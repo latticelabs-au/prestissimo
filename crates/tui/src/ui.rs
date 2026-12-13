@@ -37,6 +37,9 @@ mod search_ui;
 #[path = "settings_ui.rs"]
 mod settings_ui;
 
+#[path = "prologue_ui.rs"]
+mod prologue_ui;
+
 /// Tabs, title or search box, column headings.
 pub const HEADER_ROWS: u16 = 3;
 /// Rule, now playing, progress, status.
@@ -68,6 +71,10 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
     }
     if area.width < 24 || area.height < HEADER_ROWS + FOOTER_ROWS + 1 {
         put(buf, area.x, area.y, "prestissimo: enlarge the window", area.width, Style::new().fg(ACCENT));
+        return None;
+    }
+    if let Some(screen) = &app.prologue.screen {
+        prologue_ui::draw(buf, area, screen, app.prologue.notice.as_deref());
         return None;
     }
     let rows = list_rows(area.height) as u16;
@@ -250,6 +257,9 @@ fn tabs<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
         let mut label = StackStr::new();
         let _ = write!(label, "{} {}", i + 1, v.title());
         x = put(buf, x + 1, r.y, label.as_str(), r.right().saturating_sub(x + 1), style) + trail;
+    }
+    if r.right().saturating_sub(x) >= 11 {
+        put(buf, x + 1, r.y, "0 Prologue", 10, Style::new().fg(MUTED));
     }
 }
 
@@ -782,22 +792,7 @@ fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>)
     // Progress: elapsed, bar, duration.
     let active = p.state != PlayState::Stopped && app.queue.current().is_some();
     let (shown, total) = if active { (p.shown, p.duration) } else { (0.0, 0.0) };
-    let mut left = StackStr::new();
-    let _ = write!(left, " {} ", clock(shown).as_str());
-    // A live broadcast has no length: LIVE where the duration goes (see [`pages_ui`]).
-    let live = app.playing_live();
-    let mut end = StackStr::new();
-    if live {
-        let _ = write!(end, " {} ", pages_ui::LIVE);
-    } else {
-        let _ = write!(end, " {} ", clock(total).as_str());
-    }
-    let bx = put(buf, r.x, y2, left.as_str(), r.width, muted);
-    let ex = put_right(buf, r.right(), y2, end.as_str(), bx, if live { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { muted });
-    let bw = ex.saturating_sub(bx);
-    let filled = if total > 0.0 { ((shown / total).clamp(0.0, 1.0) * bw as f64).round() as u16 } else { 0 };
-    hline(buf, bx, y2, filled, "━", Style::new().fg(ACCENT));
-    hline(buf, bx + filled, y2, bw - filled, "─", dim);
+    progress(buf, Rect::new(r.x, y2, r.width, 1), shown, total, app.playing_live());
 
     // Status: a warning, the last message, or the key hints.
     if p.no_output {
@@ -812,6 +807,26 @@ fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>)
         let room = r.width - 1;
         put(buf, r.x + 1, y3, &hint_line_with(app.list_open(), app.page_on_shelf(), room as usize), room, dim);
     }
+}
+
+fn progress(buf: &mut Buffer, r: Rect, shown: f64, total: f64, live: bool) {
+    let muted = Style::new().fg(MUTED);
+    let dim = Style::new().fg(DIM);
+    let mut left = StackStr::new();
+    let _ = write!(left, " {} ", clock(shown).as_str());
+    // A live broadcast has no length: LIVE where the duration goes (see [`pages_ui`]).
+    let mut end = StackStr::new();
+    if live {
+        let _ = write!(end, " {} ", pages_ui::LIVE);
+    } else {
+        let _ = write!(end, " {} ", clock(total).as_str());
+    }
+    let bx = put(buf, r.x, r.y, left.as_str(), r.width, muted);
+    let ex = put_right(buf, r.right(), r.y, end.as_str(), bx, if live { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { muted });
+    let bw = ex.saturating_sub(bx);
+    let filled = if total > 0.0 { ((shown / total).clamp(0.0, 1.0) * bw as f64).round() as u16 } else { 0 };
+    hline(buf, bx, r.y, filled, "━", Style::new().fg(ACCENT));
+    hline(buf, bx + filled, r.y, bw - filled, "─", dim);
 }
 
 #[cfg(test)]

@@ -52,6 +52,8 @@ pub enum Update {
     /// An answer from the settings worker (SETTINGS track): the account, the AI assistants, the
     /// update check, a copy or an open (see [`crate::settings`]).
     Settings(crate::app::settings::Outcome),
+    /// Changes in the paired phone's playback session.
+    Prologue(Box<crate::app::prologue::Event>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

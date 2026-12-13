@@ -25,20 +25,19 @@
 //! A live station (Apple Music 1 and friends) is one queue entry under the station's own id,
 //! which the engine plays through its radio path (see prestissimo_apple::radio): the now-playing
 //! bar says LIVE, it cannot seek, and pausing stops it, so playing it again joins the broadcast
-//! live ([`App::stop_live`]). A radio show opens its page (`show:<id>`: its episodes and more);
+//! live ([`App::release_track`]). A radio show opens its page (`show:<id>`: its episodes and more);
 //! an episode plays like a song, seekable, the shelf's episodes after it.
 //!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's private state the way app.rs itself does.
 
-use super::{playable, App, Cursor, Hold, ListRef, Nav, PlayState, View, SEARCH_LIMIT};
+use super::{playable, App, Cursor, ListRef, Nav, PlayState, View, SEARCH_LIMIT};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::sidebar::Entry;
 use crossterm::event::KeyCode;
 use prestissimo_apple::browse::{Item, Page, Shelf, Show, Station};
 use prestissimo_apple::{Album, Artist, Playlist, Song};
-use prestissimo_protocol::Command;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -869,6 +868,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// connected. Pages shown before it was hooked up (the start page) are asked for now.
     pub fn set_browse_source(&mut self, ask: impl FnMut(BrowseRequest) + 'static) {
         self.browse = Some(Box::new(ask));
+        if !self.prologue.open() {
+            self.request_open_pages();
+        }
+    }
+
+    /// A phone-only launch defers the Apple Music landing page until it is shown.
+    pub(super) fn request_open_pages(&mut self) {
         let mut asked: Vec<String> = Vec::new();
         let browse = &mut self.browse;
         for p in self.pages.roots.iter_mut().chain(self.pages.stack.iter_mut()) {
@@ -1257,6 +1263,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 let row = self.sidebar.playlist_row(i);
                 self.sidebar.point_at(row, rows);
             }
+            Some(Entry::Prologue) => self.open_prologue(),
             // Settings, over the view (see crate::settings).
             Some(Entry::Settings) => self.open_settings(),
             Some(Entry::Heading(_) | Entry::Gap) | None => return,
@@ -1514,21 +1521,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.queue.current().is_some_and(|s| self.is_live(s))
     }
 
-    /// Space on a live broadcast: it stops (the engine lets the stream go) and shows paused;
-    /// playing it again joins it live, where the broadcast is then.
-    pub(crate) fn stop_live(&mut self) {
-        if self.send(Command::Stop) {
-            let p = &mut self.player;
-            p.position = p.shown;
-            p.at = None;
-            p.state = PlayState::Paused;
-            p.hold = Hold::Released;
-            p.report_due = None;
-        }
-        self.dirty = true;
-    }
-
     // ---- stations ----
+
+    /// An outstanding station request must not start music over phone audio.
+    pub(super) fn suspend_station(&mut self) {
+        if let Some(st) = self.pages.station.as_mut() {
+            if st.started {
+                st.resume = false;
+            } else {
+                self.pages.station = None;
+            }
+        }
+    }
 
     /// Plays an algorithmic station: its first songs are asked for, and when they come the queue
     /// becomes them (what plays now plays on meanwhile). A live station plays at once, as a

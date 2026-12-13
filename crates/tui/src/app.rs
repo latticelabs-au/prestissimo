@@ -35,6 +35,9 @@ pub use search::{CatalogSection, CatalogState, SearchAlbum, SearchRow, SearchSta
 #[path = "settings.rs"]
 pub mod settings;
 
+#[path = "prologue.rs"]
+pub mod prologue;
+
 /// Most search results shown for one query.
 pub const SEARCH_LIMIT: usize = 500;
 /// Most library albums the search view's "Albums" section shows for one query.
@@ -366,6 +369,7 @@ pub struct App<C, E> {
     catalog: C,
     engine: E,
     pub(crate) view: View,
+    pub(crate) prologue: prologue::Prologue,
     pub(crate) search: SearchState,
     pub(crate) songs: SongsState,
     pub(crate) albums: Collection<Album>,
@@ -454,6 +458,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             catalog,
             engine,
             view: View::Search,
+            prologue: prologue::Prologue::default(),
             search: SearchState::default(),
             songs: SongsState::default(),
             albums: Collection::default(),
@@ -550,7 +555,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Warms a stopped engine, at most once per [`WARM_RETRY`], unless it reported that no song
     /// can play.
     fn maybe_warm(&mut self) {
-        if !self.auto_warm || self.player.engine_alive || self.player.halted {
+        if !self.auto_warm || self.player.engine_alive || self.player.halted || self.prologue.open() {
             return;
         }
         if self.last_warm.is_some_and(|t| t.elapsed() < WARM_RETRY) {
@@ -624,6 +629,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// nothing to ask, so every entry point can call it. Not while a long list is still being
     /// queued (the queue is not complete) or while no song can play.
     fn maybe_autoplay(&mut self) {
+        if self.prologue.connected() {
+            return;
+        }
         // A station plays on by itself (see [`pages`]): Autoplay stays out of its way.
         if self.pages.station.is_some() {
             self.maybe_station_refill();
@@ -791,7 +799,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.status = Some("Signed in to Apple Music.".into());
                 self.status_sticky = false;
                 if self.player.halted {
-                    if self.player.state == PlayState::Paused && self.queue.current().is_some() {
+                    if self.player.state == PlayState::Paused && self.queue.current().is_some() && !self.prologue.connected() {
                         // Space's path: plays the song on from where the sign-in stopped it.
                         self.toggle_pause();
                     } else {
@@ -852,6 +860,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     let _ = reply.send(answer);
                 }
                 crate::inbox::Update::Settings(outcome) => self.settings_outcome(outcome),
+                crate::inbox::Update::Prologue(event) => self.prologue_update(*event),
             }
         }
         let wanted = self.lyrics_wanted().map(str::to_owned);
@@ -866,6 +875,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// What is playing, for remote control and the Windows media overlay.
     pub fn now_playing(&self) -> Option<prestissimo_protocol::control::NowPlaying> {
+        if self.prologue.connected() {
+            return self.prologue.now_playing(Instant::now());
+        }
         let song = self.queue.current()?;
         let state = match self.player.state {
             PlayState::Playing => "playing",
@@ -887,6 +899,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// n and p.
     pub fn handle_media_key(&mut self, key: crate::inbox::MediaKey) {
         use crate::inbox::MediaKey;
+        if self.prologue.connected() {
+            self.prologue_button(key);
+            return;
+        }
         // Like a key press: a long list still being queued is finished first, and the status
         // line makes way for whatever this key has to say.
         self.run_deferred();
@@ -955,6 +971,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         match request {
             Req::NowPlaying => return Resp::NowPlaying { now: self.now_playing() },
             Req::Queue { limit } => return self.control_queue(limit),
+            _ if self.prologue.connected() => return self.prologue_control(request),
             _ => {}
         }
         // A command clears the status line, as a key does, so an engine failure it causes is the
@@ -1137,7 +1154,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         &self.search.query
     }
     pub fn search_focused(&self) -> bool {
-        self.view == View::Search && self.search.focused
+        !self.prologue.open() && self.view == View::Search && self.search.focused
     }
     pub fn search_results(&self) -> &[Song] {
         &self.search.results
@@ -1174,7 +1191,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
     /// True while playing: the loop then ticks at 4 Hz for the progress bar.
     pub fn wants_tick(&self) -> bool {
-        self.player.state == PlayState::Playing
+        self.player.state == PlayState::Playing || self.prologue.playing()
     }
     pub fn engine_alive(&self) -> bool {
         self.player.engine_alive
@@ -1280,6 +1297,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Work deferred to once per batch of input, before drawing: the live search, and asking for
     /// the ratings of songs the next frame shows (for their hearts).
     pub fn prepare(&mut self) {
+        if self.prologue.open() {
+            return;
+        }
         if self.search.dirty {
             self.run_search();
             if self.prefetch_highlight {
@@ -1329,6 +1349,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.handle_key_inner(key);
+        if self.prologue.open() || self.quit {
+            return;
+        }
         // Decided after the key: a key that started playback has woken the engine itself, so a
         // warm-up never precedes (or competes with) the user's choice.
         self.maybe_warm();
@@ -1355,12 +1378,21 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             self.quit();
             return;
         }
+        if self.prologue.open() && self.prologue_key(key) {
+            return;
+        }
         // An open actions menu or dialog takes every key until it closes.
         if self.actions_key(key.code, ctrl, alt) {
             return;
         }
         // Settings (`,`), the keys overlay (`?`) and their questions (see [`settings`]).
         if self.settings_key(key.code, ctrl, alt) {
+            return;
+        }
+        if key.code == KeyCode::Char('0') && !ctrl && (alt || !self.search_focused()) {
+            if key.kind != KeyEventKind::Repeat {
+                self.open_prologue();
+            }
             return;
         }
         // Alt+1 to Alt+9 switch views from anywhere, even while typing a search (where plain digits
@@ -1947,10 +1979,24 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
     }
 
+    /// Keep the queue and resume point, but let go of the engine's stream.
+    /// Ignore reports still in flight for that stream until an explicit resume.
+    fn release_track(&mut self) {
+        if self.send(Command::Stop) {
+            let p = &mut self.player;
+            p.position = p.shown;
+            p.at = None;
+            p.state = PlayState::Paused;
+            p.hold = Hold::Released;
+            p.report_due = None;
+        }
+        self.dirty = true;
+    }
+
     fn toggle_pause(&mut self) {
         match self.player.state {
             // A live broadcast stops instead, so playing it again joins it live (see [`pages`]).
-            PlayState::Playing if self.playing_live() => self.stop_live(),
+            PlayState::Playing if self.playing_live() => self.release_track(),
             PlayState::Playing => {
                 if self.send(Command::Pause) {
                     let p = &mut self.player;
@@ -1964,14 +2010,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 // The engine ignores Pause until the song has started, and pausing it the moment
                 // it starts would let a blip of audio out: stop the load instead, and play from
                 // here on resume.
-                if self.send(Command::Stop) {
-                    let p = &mut self.player;
-                    p.position = p.shown;
-                    p.at = None;
-                    p.state = PlayState::Paused;
-                    p.hold = Hold::Released;
-                    p.report_due = None;
-                }
+                self.release_track();
             }
             PlayState::Paused if self.player.engine_alive && self.player.hold == Hold::Held => {
                 if self.send(Command::Resume) {
@@ -2190,7 +2229,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Whether a report about this song is news: it is the current song and we did not stop it
     /// (reports still in flight from before a Stop are stale).
     fn reports_for(&self, id: &str) -> bool {
-        self.is_current(id) && self.player.hold != Hold::Released
+        !self.prologue.connected() && self.is_current(id) && self.player.hold != Hold::Released
     }
 
     pub fn on_engine_event(&mut self, ev: Event) {
@@ -2385,6 +2424,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// The 4 Hz tick while playing: moves the progress bar between engine reports, and notices
     /// an engine that went quiet about the song after an error or a resume.
     pub fn on_tick(&mut self, now: Instant) {
+        self.dirty |= self.prologue.playing();
         let p = &mut self.player;
         if p.state != PlayState::Playing {
             return;

@@ -275,7 +275,7 @@ pub(super) fn sidebar<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, a
             Entry::Heading(t) => {
                 put(buf, area.x + 1, y, t, inner.saturating_sub(1), Style::new().fg(DIM).add_modifier(Modifier::BOLD));
             }
-            Entry::View(_) | Entry::Playlist(_) | Entry::Settings => {
+            Entry::View(_) | Entry::Playlist(_) | Entry::Prologue | Entry::Settings => {
                 if sb.focused && i == sb.cursor.selected {
                     buf.set_style(Rect::new(area.x, y, inner, 1), Style::new().bg(SELECTED_BG));
                 }

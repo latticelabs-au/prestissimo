@@ -25,6 +25,8 @@ pub enum Entry {
     Playlist(usize),
     /// A blank row; never selected.
     Gap,
+    /// The paired phone's audiobook player.
+    Prologue,
     /// Settings (also `,` from anywhere): the app's own screen, not a view.
     Settings,
 }
@@ -45,8 +47,8 @@ const TOP: [Entry; 12] = [
     Entry::View(View::Playlists),
 ];
 
-/// The rows below the playlists: the Queue, then Settings at the bottom.
-const BOTTOM: [Entry; 4] = [Entry::Gap, Entry::View(View::Queue), Entry::Gap, Entry::Settings];
+/// The rows below the playlists.
+const BOTTOM: [Entry; 5] = [Entry::Gap, Entry::Prologue, Entry::View(View::Queue), Entry::Gap, Entry::Settings];
 
 #[derive(Debug)]
 pub struct Sidebar {
@@ -95,12 +97,13 @@ impl Sidebar {
             Entry::View(v) => v.title(),
             Entry::Playlist(i) => self.playlists.get(i).map_or("", |p| p.name.as_str()),
             Entry::Gap => "",
+            Entry::Prologue => "Prologue",
             Entry::Settings => "Settings",
         }
     }
 
     fn selectable(&self, i: usize) -> bool {
-        matches!(self.entry(i), Some(Entry::View(_) | Entry::Playlist(_) | Entry::Settings))
+        matches!(self.entry(i), Some(Entry::View(_) | Entry::Playlist(_) | Entry::Prologue | Entry::Settings))
     }
 
     /// The row of Settings (the last one).
@@ -186,6 +189,7 @@ mod tests {
                 "List 0",
                 "List 1",
                 "",
+                "Prologue",
                 "Queue",
                 "",
                 "Settings"
@@ -201,6 +205,8 @@ mod tests {
         assert_eq!(s.settings_row(), s.cursor.selected);
         s.step(Nav::Up, 20);
         assert_eq!(s.entry(s.cursor.selected), Some(Entry::View(View::Queue)), "over the blank row");
+        s.step(Nav::Up, 20);
+        assert_eq!(s.entry(s.cursor.selected), Some(Entry::Prologue));
         s.step(Nav::Up, 20);
         assert_eq!(s.entry(s.cursor.selected), Some(Entry::Playlist(1)), "over the blank row");
         assert_eq!(s.row_of(View::Queue), s.len() - 3);

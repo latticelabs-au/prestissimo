@@ -246,6 +246,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("", "Anywhere"),
     ("1 to 9", "Home, New, Radio, Search, Songs, Albums, Artists, Playlists, Queue"),
     ("Alt+1 to Alt+9", "the same, also while typing a search"),
+    ("0  Alt+0", "Prologue from a paired phone (Alt+0 while typing)"),
     ("/", "search your library and Apple Music"),
     ("Space", "pause or play"),
     ("n  p", "next and previous song"),
@@ -860,7 +861,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             KeyCode::Esc | KeyCode::Backspace => self.close_settings(),
             KeyCode::Char('h') if plain => self.close_settings(),
             // A place: Settings closes, and the key goes there.
-            KeyCode::Char('1'..='9' | '/') => {
+            KeyCode::Char('0'..='9' | '/') => {
                 self.close_settings();
                 return false;
             }

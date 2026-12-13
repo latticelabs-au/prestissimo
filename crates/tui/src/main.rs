@@ -39,7 +39,8 @@ fn main() -> anyhow::Result<()> {
     if !headless && prestissimo_tui::launch::hand_over_to_windows_terminal(&args) {
         return Ok(());
     }
-    let result = run(headless);
+    let prologue = !headless && args.first().is_some_and(|a| a == "prologue");
+    let result = run(headless, prologue);
     if let (true, Err(e)) = (headless, &result) {
         let log = prestissimo_tui::state::local_dir().join("headless.log");
         if let Some(dir) = log.parent() {
@@ -50,7 +51,7 @@ fn main() -> anyhow::Result<()> {
     result
 }
 
-fn run(headless: bool) -> anyhow::Result<()> {
+fn run(headless: bool, prologue: bool) -> anyhow::Result<()> {
     let (notifier, inbox) = inbox();
     // Remote control first: a headless player that cannot have it stops before starting anything.
     // Requests that arrive before the loop runs wait in the inbox.
@@ -80,6 +81,10 @@ fn run(headless: bool) -> anyhow::Result<()> {
         let saved = prestissimo_tui::Saved { view: prestissimo_tui::View::Songs, ..start_state(&state_path) };
         let mut app = App::new(prestissimo_tui::FakeCatalog::demo(DEMO_SONGS), engine, saved);
         app.set_inbox(inbox);
+        app.enable_prologue(notifier);
+        if prologue {
+            app.open_prologue();
+        }
         return launch(app, &state_path, headless, remote_off, media_keys);
     }
 
@@ -96,6 +101,12 @@ fn run(headless: bool) -> anyhow::Result<()> {
     let saved = start_state(&state_path);
     let mut app = App::new(library, engine, saved);
     app.set_inbox(inbox);
+    if !headless {
+        app.enable_prologue(notifier.clone());
+        if prologue {
+            app.open_prologue();
+        }
+    }
     // Warm the engine right away, silently: Windows' protected playback path takes seconds to
     // warm up the first time, and this pays that before the first Play instead of on it (unless
     // Settings turned the warm-up off).
@@ -159,10 +170,11 @@ fn run(headless: bool) -> anyhow::Result<()> {
             let _ = settings.send(request);
         });
     }
-    if empty {
+    let sync = !prologue && (empty || stale);
+    if empty && sync {
         app.set_status("Syncing your Apple Music library...");
     }
-    let (lyrics, resync) = start_background(notifier, lib_path, empty || stale);
+    let (lyrics, resync) = start_background(notifier, lib_path, sync, prologue);
     if !headless {
         // Settings' Sync now and Auto sync take the same path; the timer sleeps until a sync is
         // due. Only the player on screen syncs by the clock: a headless one (started by
@@ -176,7 +188,7 @@ fn run(headless: bool) -> anyhow::Result<()> {
             move |schedule| {
                 let _ = timer.send(schedule);
             },
-            empty || stale,
+            sync,
         );
     }
     // An action that changed the library (added or deleted something, edited a playlist) syncs
@@ -241,7 +253,7 @@ fn log_headless(what: &str) {
 /// sign-in window closed, or offline): a later resync (Sync now after Sign in again, say) connects
 /// then. Its clients are made afresh once the sign-in changed ([`Kept`]), so a sync after a
 /// sign-out never syncs the old account.
-fn start_background(n: Notifier, lib_path: PathBuf, sync: bool) -> (mpsc::Sender<String>, mpsc::Sender<()>) {
+fn start_background(n: Notifier, lib_path: PathBuf, sync: bool, prologue: bool) -> (mpsc::Sender<String>, mpsc::Sender<()>) {
     let (tx, requests) = mpsc::channel::<String>();
     let (resync, resyncs) = mpsc::channel::<()>();
     std::thread::Builder::new()
@@ -250,6 +262,11 @@ fn start_background(n: Notifier, lib_path: PathBuf, sync: bool) -> (mpsc::Sender
             let mut client: Kept<prestissimo_apple::Client> = Kept::default();
             // Not signed in, or Apple refused the sign-in: wait for Apple's sign-in window, then go on.
             let first = loop {
+                // A phone-only start needs no Apple Music sign-in. A later
+                // library sync or lyrics request can open its own client.
+                if prologue {
+                    break None;
+                }
                 match client.take_or(prestissimo_apple::Client::new) {
                     Ok(c) => break Some(c),
                     Err(e) if needs_sign_in(&e) => {
