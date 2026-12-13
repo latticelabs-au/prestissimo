@@ -89,6 +89,7 @@ fn search_keystroke_update_plus_render_p95_under_16ms() {
     let mut app = new_app(FakeCatalog::demo(SONGS), View::Search);
     let mut term = terminal();
     draw(&mut term, &app);
+    press(&mut app, KeyCode::Char('/')); // the list has focus at startup
     assert!(app.search_focused());
 
     let mut keys: Vec<KeyCode> = Vec::new();
@@ -534,6 +535,7 @@ fn search_keystrokes_with_25_apple_music_songs_shown_stay_within_budget() {
     let first = t.elapsed();
     assert!(first < Duration::from_millis(50), "first frame took {first:?}");
 
+    press(&mut app, KeyCode::Char('/'));
     // The keystroke budget, each key a worst case: its library search, its catalogue request,
     // the 25-song answer for it arriving in the same pass, and the frame.
     let catalogue: Vec<prestissimo_apple::Song> = (0..25).map(catalog_song).collect();
