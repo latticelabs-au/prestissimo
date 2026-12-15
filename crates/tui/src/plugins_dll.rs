@@ -10,6 +10,11 @@
 
 use crate::app::blocks::{BlockView, KeyOutcome};
 use crate::app::blocks_ui;
+use crate::app::App;
+use crate::catalog::Catalog;
+use crate::engine::EngineLink;
+use crate::inbox::Notifier;
+use crate::plugin_bridge::TuiBridge;
 use crossterm::event::KeyEvent;
 use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply};
 use prestissimo_plugin::{Body, Event, Line, Screen, Span, Tone};
@@ -202,11 +207,12 @@ pub fn plugin_key(found: &Found) -> String {
 }
 
 /// Finds the plugins in `root`, and loads and starts each one that is on (its folder is not named
-/// in `off`), in the folders' order. `taken` holds the ids of the plugins the player has already
-/// (compiled in): a plugin with one of them is skipped, and the ones that load are the player's
-/// plugins number `taken.len()`, the one after, and on. `starting` hears each one's number and
-/// manifest just before it starts. Returns them, and every folder found with what became of it.
-pub fn load_plugins(root: &Path, off: &[String], taken: &[String], services: &Arc<Services>, mut starting: impl FnMut(usize, &Manifest)) -> (Vec<DllPlugin>, Vec<(Found, LoadState)>) {
+/// in `off`), in the folders' order. `taken` holds the ids of the plugins compiled into the
+/// player: a plugin with one of them is skipped. The ones that load are the player's plugins
+/// number `first` (how many it has already), the one after, and on. `starting` hears each one's
+/// number and manifest just before it starts. Returns them, and every folder found with what
+/// became of it.
+pub fn load_plugins(root: &Path, off: &[String], taken: &[String], first: usize, services: &Arc<Services>, mut starting: impl FnMut(usize, &Manifest)) -> (Vec<DllPlugin>, Vec<(Found, LoadState)>) {
     let mut plugins = Vec::new();
     let mut status = Vec::new();
     for found in discover(root) {
@@ -220,7 +226,6 @@ pub fn load_plugins(root: &Path, off: &[String], taken: &[String], services: &Ar
             status.push((found, LoadState::Failed(why)));
             continue;
         }
-        let first = taken.len();
         match load(&found) {
             Ok(dll) => {
                 let index = first + plugins.len();
@@ -239,6 +244,63 @@ pub fn load_plugins(root: &Path, off: &[String], taken: &[String], services: &Ar
 /// has remote control): found, and nothing loaded.
 pub fn plugins_not_here(root: &Path) -> Vec<(Found, LoadState)> {
     discover(root).into_iter().map(|found| (found, LoadState::NotHere)).collect()
+}
+
+/// Where the plugins folder's plugins come from, and where what is kept about them goes.
+pub struct PluginPlaces {
+    /// The plugins folder. None when `%LOCALAPPDATA%` is not a full path: then none loads.
+    pub folder: Option<PathBuf>,
+    /// The player's state file, which holds the plugins turned off.
+    pub state: PathBuf,
+    /// The plugins' log ([`PluginLog`]).
+    pub log: PathBuf,
+}
+
+/// Starts the plugins in the plugins folder that are on, after the plugins the player has
+/// already, and tells Settings what was found. Only the player serving the control pipe
+/// (`serving`) runs them, so nothing loads a plugin twice for one user: the window that has it,
+/// or a headless player, which always has it. Another window lists them in Settings, where they
+/// can still be turned on or off. `compiled_in` holds the ids of the plugins compiled into this
+/// program, added to the player or not: a folder's plugin with one of them is skipped.
+///
+/// Err when there is no plugins folder, with why. Otherwise each plugin that could not load, as
+/// its name and why.
+pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces, compiled_in: &[String], serving: bool) -> Result<Vec<String>, String> {
+    let Some(root) = places.folder.clone() else {
+        app.set_plugin_status(Vec::new());
+        return Err("Plugins are off: %LOCALAPPDATA% is not set to a full path.".into());
+    };
+    app.set_plugins_folder(root.clone());
+    let off = crate::state::load_plugins_off(&places.state);
+    let path = places.state.clone();
+    let store = move |off: &[String]| {
+        let _ = crate::state::save_plugins_off(&path, off);
+    };
+    if !serving {
+        app.set_plugin_status(plugins_not_here(&root));
+        app.set_plugins_off(off, store);
+        return Ok(Vec::new());
+    }
+    let log = Arc::new(PluginLog::new(places.log.clone()));
+    let lines = Arc::clone(&log);
+    let services = Arc::new(Services::new(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| lines.write(plugin, line)));
+    let mut taken: Vec<String> = app.plugin_ids().map(str::to_owned).collect();
+    taken.extend(compiled_in.iter().cloned());
+    let first = app.plugin_ids().count();
+    let (loaded, status) = load_plugins(&root, &off, &taken, first, &services, |index, manifest| log.name(index, &manifest.id));
+    for plugin in loaded {
+        app.add_plugin(Box::new(plugin), notifier);
+    }
+    let failed = status
+        .iter()
+        .filter_map(|(found, state)| match state {
+            LoadState::Failed(why) => Some(format!("{}: {why}", found.manifest.as_ref().map_or_else(|_| plugin_key(found), |m| m.name.clone()))),
+            _ => None,
+        })
+        .collect();
+    app.set_plugin_status(status);
+    app.set_plugins_off(off, store);
+    Ok(failed)
 }
 
 /// The longest line the plugins' log keeps, in characters.

@@ -13,7 +13,9 @@
 //!   the screen has an action on them). The cursor steps over section headings.
 //! - `/` opens the search box of a list that searches. A local search keeps the rows in which
 //!   every word of the query appears, case and accents aside (folded as the library folds). A
-//!   remote one sends each change of the query, and the plugin publishes the results.
+//!   remote one sends each change of the query, and the plugin publishes the results in a list
+//!   with the same id. The box stays open only on a list of that id: a screen whose list has
+//!   another id closes it, as a row's page opening should.
 //! - Esc closes the search box, with the cursor kept on its row. Otherwise, on a screen that says
 //!   where going back leads ([`Screen::back`]), Esc goes back, and so does Backspace outside a
 //!   form; without one, both are the player's. Enter on a row sends it.
@@ -162,8 +164,9 @@ impl BlockView {
 
     /// Takes the plugin's new screen. The cursor stays on its row when the list is the same one
     /// and the row is still there; otherwise it goes to the list's own cursor, else the first
-    /// row. A search stays open on the same list. A form keeps what was typed into it, except
-    /// in a field whose value the plugin changed.
+    /// row. A search stays open on the same list (a remote search's results come under the id
+    /// it was sent with), and closes on another. A form keeps what was typed into it, except in
+    /// a field whose value the plugin changed.
     pub fn set(&mut self, screen: Screen) {
         let old_list = list_of(&self.screen).map(|l| l.id.clone());
         let old_row = self.selected_row().map(str::to_owned);

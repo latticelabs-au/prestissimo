@@ -162,6 +162,27 @@ fn a_remote_search_sends_each_change_and_keeps_its_query_across_screens() {
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Ignored);
 }
 
+/// The rule the SDK states on `Search::Remote` and `List::id`: results stay in the search box
+/// only under the id the query was sent with. Another list is another screen (a row's page), so
+/// the box closes and the next letter is the screen's own key again.
+#[test]
+fn a_remote_search_closes_when_a_list_of_another_id_arrives() {
+    let actions = vec![Action { key: 'u', label: "update".into(), on_row: true }];
+    let screen = |id: &str, ids: &[&str]| Screen { actions: actions.clone(), ..list_screen(list(id, vec![Section { title: None, rows: rows(ids) }], Search::Remote, None)) };
+    let mut view = BlockView::new();
+    view.set(screen("books", &["a", "b"]));
+    assert_eq!(key(&mut view, KeyCode::Char('/')), KeyOutcome::Handled);
+    assert_eq!(key(&mut view, KeyCode::Char('d')), KeyOutcome::Send(Event::Search { list: "books".into(), query: "d".into() }));
+    // Under the same id: the box stays, and `u` is typed.
+    view.set(screen("books", &["dusk"]));
+    assert_eq!(view.query(), Some("d"));
+    assert_eq!(key(&mut view, KeyCode::Char('u')), KeyOutcome::Send(Event::Search { list: "books".into(), query: "du".into() }));
+    // Under another id: the box closes, and `u` is the action on the row again.
+    view.set(screen("chapters", &["c1", "c2"]));
+    assert_eq!(view.query(), None);
+    assert_eq!(key(&mut view, KeyCode::Char('u')), KeyOutcome::Send(Event::Action { key: 'u', row: Some("c1".into()) }));
+}
+
 #[test]
 fn the_cursor_stays_on_its_row_when_a_new_screen_arrives() {
     let section = |ids: &[&str]| vec![Section { title: Some("Books".into()), rows: rows(ids) }];

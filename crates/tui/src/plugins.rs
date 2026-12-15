@@ -216,19 +216,23 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// What a DLL plugin sent through the inbox (see crate::plugin_bridge), for the plugin at its
     /// index. Only the mode on screen redraws for it: a screen or a question from a plugin whose
-    /// mode is not on screen waits, unseen, in its view. A notice from one goes to the status
-    /// line, and so does word that it asks a question or stopped.
+    /// mode is not on screen waits, unseen, in its view. A notice from one, and word that it asks
+    /// a question or stopped, go to the mode on screen (see [`App::note_from_plugin`]).
     pub(super) fn dll_plugin_update(&mut self, update: Update) {
         match update {
             Update::PluginScreen { plugin, screen } => self.dll_payload(plugin, Payload::Screen(screen)),
-            Update::PluginNotice { plugin, text } if self.plugin != Some(plugin) => self.background_status(text),
+            Update::PluginNotice { plugin, text } if self.plugin != Some(plugin) => {
+                if let Some(title) = self.plugins.get(plugin).map(|p| p.title().to_owned()) {
+                    self.note_from_plugin(format!("{title}: {}", text.trim()));
+                }
+            }
             Update::PluginNotice { plugin, text } => self.dll_payload(plugin, Payload::Notice(text)),
             Update::PluginAsk { plugin, id, question } => {
                 // A plugin without a mode hears no at once (see DllPlugin), with nothing to say.
                 if self.plugin != Some(plugin) {
                     if let Some(p) = self.plugins.get(plugin).filter(|p| p.has_mode()) {
                         let note = format!("{} asks a question in its mode: {}", p.title(), question.trim());
-                        self.background_status(note);
+                        self.note_from_plugin(note);
                     }
                 }
                 self.dll_payload(plugin, Payload::Ask { id, question });
@@ -236,7 +240,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Update::PluginStopped { plugin, why } => {
                 self.settings_plugin_stopped(plugin, &why);
                 if self.plugin != Some(plugin) {
-                    self.background_status(why.clone());
+                    // Most reasons start with the plugin's name; one that does not gets it.
+                    let note = match self.plugins.get(plugin).map(|p| p.title()) {
+                        Some(title) if !why.starts_with(title) => format!("{title}: {why}"),
+                        _ => why.clone(),
+                    };
+                    self.note_from_plugin(note);
                 }
                 self.plugin_message(plugin, Box::new(Payload::Stopped(why)));
             }
@@ -245,6 +254,20 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 let _ = reply.send(ControlAnswer::Error("Prestissimo does not act on the player for plugins yet.".into()));
             }
             _ => {}
+        }
+    }
+
+    /// A line from a plugin whose mode is not on screen, naming the plugin, for the mode that is:
+    /// Apple Music's status line, or the notice line of another plugin's mode (until the next key
+    /// there). Apple Music's status line is not drawn in a plugin's mode, and a key there clears
+    /// it, so a line left on it then would never be seen.
+    fn note_from_plugin(&mut self, note: String) {
+        match self.plugin {
+            Some(open) => {
+                self.plugins[open].notice(note);
+                self.dirty = true;
+            }
+            None => self.background_status(note),
         }
     }
 

@@ -11,12 +11,16 @@
 //! takes only what was queued as it started ([`Inbox::queued`]), so a plugin that publishes
 //! again as soon as the player has taken its last one never keeps the player from its keys and
 //! frames.
+//!
+//! The inbox also notes whether anything but a plugin's own traffic came ([`Inbox::take_activity`]):
+//! a headless player idles out on that, so a plugin that publishes without end never keeps it
+//! running.
 
 use crate::engine::Waker;
 use prestissimo_apple::LyricLine;
 use prestissimo_plugin::{ControlAnswer, ControlOp, Screen};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -67,8 +71,8 @@ pub enum Update {
     Plugin { plugin: usize, message: Box<dyn std::any::Any + Send> },
     /// The latest screen a DLL plugin published. One waits per plugin: a newer one replaces it.
     PluginScreen { plugin: usize, screen: Screen },
-    /// A DLL plugin's one-line notice: in its mode, or on Apple Music's status line. One waits
-    /// per plugin, as screens do.
+    /// A DLL plugin's one-line notice: in its mode, or in the mode on screen after its name. One
+    /// waits per plugin, as screens do.
     PluginNotice { plugin: usize, text: String },
     /// A DLL plugin's yes or no question, for its mode. One waits per plugin, as screens do: a
     /// newer question replaces an older one in its mode anyway.
@@ -100,6 +104,15 @@ enum Latest {
 }
 
 impl Update {
+    /// Whether a plugin sent it, from its own threads: no request and no result of the player's
+    /// own work.
+    fn from_plugin(&self) -> bool {
+        matches!(
+            self,
+            Update::Plugin { .. } | Update::PluginScreen { .. } | Update::PluginNotice { .. } | Update::PluginAsk { .. } | Update::PluginStopped { .. } | Update::PluginAct { .. }
+        )
+    }
+
     /// The plugin and kind of an update of which only the latest counts.
     fn latest(&self) -> Option<(usize, Latest)> {
         match self {
@@ -131,6 +144,8 @@ pub struct Notifier {
     slots: Slots,
     /// Messages sent and not yet taken.
     queued: Arc<AtomicUsize>,
+    /// Set by each update that is not a plugin's own (see [`Inbox::take_activity`]).
+    activity: Arc<AtomicBool>,
 }
 
 impl Notifier {
@@ -140,6 +155,9 @@ impl Notifier {
     /// waiting, if there is one: only the first of a run queues word of it and wakes the loop,
     /// and the inbox hands over the latest.
     pub fn send(&self, update: Update) {
+        if !update.from_plugin() {
+            self.activity.store(true, Ordering::Release);
+        }
         let Some((plugin, kind)) = update.latest() else {
             return self.queue(Message::Update(update));
         };
@@ -169,6 +187,7 @@ pub struct Inbox {
     wake: WakeSlot,
     slots: Slots,
     queued: Arc<AtomicUsize>,
+    activity: Arc<AtomicBool>,
 }
 
 impl Inbox {
@@ -201,6 +220,13 @@ impl Inbox {
     pub(crate) fn queued(&self) -> usize {
         self.queued.load(Ordering::SeqCst)
     }
+
+    /// Whether anything but a plugin's own traffic (its screens, notices, questions, acts and
+    /// messages, and word that it stopped) was sent since the last call: a request, say, or a
+    /// result of the player's own background work.
+    pub(crate) fn take_activity(&self) -> bool {
+        self.activity.swap(false, Ordering::AcqRel)
+    }
 }
 
 /// A connected notifier (for background threads) and inbox (for the app).
@@ -209,7 +235,8 @@ pub fn inbox() -> (Notifier, Inbox) {
     let wake: WakeSlot = Arc::new(Mutex::new(None));
     let slots: Slots = Arc::new(Mutex::new(HashMap::new()));
     let queued = Arc::new(AtomicUsize::new(0));
-    (Notifier { tx, wake: wake.clone(), slots: slots.clone(), queued: queued.clone() }, Inbox { rx, wake, slots, queued })
+    let activity = Arc::new(AtomicBool::new(false));
+    (Notifier { tx, wake: wake.clone(), slots: slots.clone(), queued: queued.clone(), activity: activity.clone() }, Inbox { rx, wake, slots, queued, activity })
 }
 
 #[cfg(test)]
@@ -287,5 +314,26 @@ mod tests {
         assert!(matches!(inbox.try_recv(), Some(Update::PluginScreen { plugin: 1, screen }) if screen.header.as_deref() == Some("one more")));
         assert!(inbox.try_recv().is_none());
         assert_eq!(inbox.queued(), 0);
+    }
+
+    #[test]
+    fn a_plugins_own_traffic_is_no_activity_and_anything_else_is() {
+        let (n, inbox) = inbox();
+        assert!(!inbox.take_activity());
+        let (reply, _answer) = mpsc::channel();
+        n.send(Update::PluginScreen { plugin: 0, screen: headed("a".into()) });
+        n.send(Update::PluginNotice { plugin: 0, text: "notice".into() });
+        n.send(Update::PluginAsk { plugin: 0, id: "q".into(), question: "Sure?".into() });
+        n.send(Update::PluginStopped { plugin: 0, why: "stopped".into() });
+        n.send(Update::PluginAct { plugin: 0, op: ControlOp::NowPlaying, reply });
+        n.send(Update::Plugin { plugin: 0, message: Box::new(()) });
+        assert!(!inbox.take_activity(), "a plugin's own traffic");
+        assert_eq!(inbox.queued(), 6, "it still wakes the loop");
+        let (reply, _answer) = mpsc::channel();
+        n.send(Update::Control { request: prestissimo_protocol::control::ControlRequest::NowPlaying, reply });
+        assert!(inbox.take_activity(), "a request");
+        assert!(!inbox.take_activity(), "taken once");
+        n.send(Update::Status("synced".into()));
+        assert!(inbox.take_activity(), "the player's own work");
     }
 }

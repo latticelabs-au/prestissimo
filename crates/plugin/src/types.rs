@@ -32,7 +32,8 @@ pub enum Event {
         #[serde(default)]
         values: BTreeMap<String, String>,
     },
-    /// The query in a list that searches remotely, after each change.
+    /// The query in a list that searches remotely, after each change. Publish the results in a
+    /// list with the same id ([`List::id`]): the search box stays open only on that list.
     Search { list: String, query: String },
     /// The answer to [`crate::Host::ask`].
     Answer { id: String, yes: bool },
@@ -101,6 +102,9 @@ pub struct Action {
 /// Rows in sections, with the cursor, scrolling and search handled by Prestissimo.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct List {
+    /// Names the list in events. While each new screen has a list with the same id, the cursor
+    /// stays on its row and a search box stays open. A list with another id starts afresh: the
+    /// cursor on its first row (or [`List::cursor`]) and the search box closed.
     pub id: String,
     #[serde(default)]
     pub sections: Vec<Section>,
@@ -120,7 +124,9 @@ pub enum Search {
     Off,
     /// Prestissimo filters the rows as the user types, case and accents aside.
     Local,
-    /// Prestissimo sends each query as [`Event::Search`], and the plugin publishes the results.
+    /// Prestissimo sends each query as [`Event::Search`], and the plugin publishes the results
+    /// in a list with the same id. The search box stays open on them, and the user types on. A
+    /// screen whose list has another id closes the box, as opening a row's page should.
     Remote,
 }
 

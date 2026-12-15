@@ -14,17 +14,16 @@
 //! minutes with nothing playing and no request. Its failures go to
 //! `%LOCALAPPDATA%\prestissimo\headless.log`, since nobody sees its stderr.
 //!
-//! The player on screen runs the plugins in `%LOCALAPPDATA%\prestissimo\plugins` that are on,
-//! after the compiled-in ones, when it serves the control pipe: one player per user runs plugins,
-//! so none loads twice. Their lines go to `%LOCALAPPDATA%\prestissimo\plugins.log`.
+//! The player that serves the control pipe runs the plugins in `%LOCALAPPDATA%\prestissimo\plugins`
+//! that are on: one player per user runs plugins, so none loads twice. That is the player on
+//! screen (after its compiled-in plugins) or a headless one, so plugins watching what plays hear
+//! what an AI client plays. Their lines go to `%LOCALAPPDATA%\prestissimo\plugins.log`.
 
-use prestissimo_pluginhost::Services;
-use prestissimo_tui::plugin_bridge::TuiBridge;
-use prestissimo_tui::plugins_dll::{load_plugins, plugins_not_here, LoadState, PluginLog};
+use prestissimo_tui::plugins_dll::{add_dll_plugins, PluginPlaces};
 use prestissimo_tui::signin::{Finished, Kept, Trigger};
 use prestissimo_tui::{inbox, App, Catalog, EngineLink, Notifier, ProcessEngine, Update};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Songs in the demo library.
@@ -76,43 +75,14 @@ fn dll_modes() -> impl Iterator<Item = String> {
     found.into_iter().filter_map(|f| f.manifest.ok()).filter(|m| m.mode).map(|m| m.id)
 }
 
-/// Starts the plugins in the plugins folder that are on, after the compiled-in ones, and tells
-/// Settings what was found. Only the player serving the control pipe (`serving`) runs them, so
-/// nothing loads a plugin twice for one user; another one lists them in Settings, where they can
-/// still be turned on or off. Returns a line for the status line, if any.
-fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path, serving: bool) -> Option<String> {
-    let Some(root) = prestissimo_pluginhost::plugins_dir() else {
-        app.set_plugin_status(Vec::new());
-        return Some("Plugins are off: %LOCALAPPDATA% is not set to a full path.".into());
-    };
-    app.set_plugins_folder(root.clone());
-    let off = prestissimo_tui::state::load_plugins_off(state_path);
-    let path = state_path.to_path_buf();
-    let store = move |off: &[String]| {
-        let _ = prestissimo_tui::state::save_plugins_off(&path, off);
-    };
-    if !serving {
-        // The status line says why (see launch).
-        app.set_plugin_status(plugins_not_here(&root));
-        app.set_plugins_off(off, store);
-        return None;
-    }
-    let log = Arc::new(PluginLog::new(prestissimo_tui::state::local_dir().join("plugins.log")));
-    let lines = Arc::clone(&log);
-    let services = Arc::new(Services::new(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| lines.write(plugin, line)));
-    let taken: Vec<String> = app.plugin_ids().map(str::to_owned).collect();
-    let (loaded, status) = load_plugins(&root, &off, &taken, &services, |index, manifest| log.name(index, &manifest.id));
-    for plugin in loaded {
-        app.add_plugin(Box::new(plugin), notifier);
-    }
-    let failed = status.iter().filter(|(_, state)| matches!(state, LoadState::Failed(_))).count();
-    app.set_plugin_status(status);
-    app.set_plugins_off(off, store);
-    match failed {
-        0 => None,
-        1 => Some("A plugin could not load: see Settings › Plugins.".into()),
-        n => Some(format!("{n} plugins could not load: see Settings › Plugins.")),
-    }
+/// The plugins folder, the state file with the plugins turned off, and the plugins' log.
+fn plugin_places(state_path: &Path) -> PluginPlaces {
+    PluginPlaces { folder: prestissimo_pluginhost::plugins_dir(), state: state_path.to_path_buf(), log: prestissimo_tui::state::local_dir().join("plugins.log") }
+}
+
+/// The ids of the plugins this program ships with.
+fn compiled_in() -> Vec<String> {
+    plugins().iter().map(|p| p.id().to_owned()).collect()
 }
 
 /// The compiled-in plugins, then the plugins folder's (see [`add_dll_plugins`]), and the mode the
@@ -121,11 +91,35 @@ fn add_all_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &No
     for plugin in plugins() {
         app.add_plugin(plugin, notifier);
     }
-    if let Some(note) = add_dll_plugins(app, notifier, state_path, serving) {
+    // Without the pipe, the status line says why plugins are off (see launch).
+    let note = match add_dll_plugins(app, notifier, &plugin_places(state_path), &compiled_in(), serving) {
+        Err(note) => Some(note),
+        Ok(failed) => match failed.len() {
+            0 => None,
+            1 => Some("A plugin could not load: see Settings › Plugins.".into()),
+            n => Some(format!("{n} plugins could not load: see Settings › Plugins.")),
+        },
+    };
+    if let Some(note) = note {
         app.set_status(note);
     }
     if let Some(id) = start_on {
         app.open_plugin_by_id(id);
+    }
+}
+
+/// A headless player has the control pipe (it stops without it), so it runs the plugins folder's
+/// plugins. The compiled-in ones stay out, as before: each does its work in its mode, and a
+/// headless player shows none. What could not load goes to headless.log, as nobody sees Settings
+/// there.
+fn add_headless_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path) {
+    match add_dll_plugins(app, notifier, &plugin_places(state_path), &compiled_in(), true) {
+        Err(note) => log_headless(&note),
+        Ok(failed) => {
+            for line in failed {
+                log_headless(&format!("a plugin could not load: {line}"));
+            }
+        }
     }
 }
 
@@ -159,7 +153,9 @@ fn run(headless: bool, start_on: Option<String>) -> anyhow::Result<()> {
         let saved = prestissimo_tui::Saved { view: prestissimo_tui::View::Songs, ..start_state(&state_path) };
         let mut app = App::new(prestissimo_tui::FakeCatalog::demo(DEMO_SONGS), engine, saved);
         app.set_inbox(inbox);
-        if !headless {
+        if headless {
+            add_headless_plugins(&mut app, &notifier, &state_path);
+        } else {
             add_all_plugins(&mut app, &notifier, &state_path, remote_off.is_none(), start_on.as_deref());
         }
         return launch(app, &state_path, headless, remote_off, media_keys);
@@ -178,7 +174,9 @@ fn run(headless: bool, start_on: Option<String>) -> anyhow::Result<()> {
     let saved = start_state(&state_path);
     let mut app = App::new(library, engine, saved);
     app.set_inbox(inbox);
-    if !headless {
+    if headless {
+        add_headless_plugins(&mut app, &notifier, &state_path);
+    } else {
         add_all_plugins(&mut app, &notifier, &state_path, remote_off.is_none(), start_on.as_deref());
     }
     // Started in a plugin's mode: Apple Music's sign-in and library sync wait for its own mode.

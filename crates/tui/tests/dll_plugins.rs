@@ -114,7 +114,7 @@ fn player_with(plugins: &Path, off: &[String], built_in: Option<Box<dyn prestiss
     let sink = Arc::clone(&logs);
     let services = Arc::new(Services::new(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string()))));
     let taken: Vec<String> = app.plugin_ids().map(str::to_owned).collect();
-    let (loaded, status) = load_plugins(plugins, off, &taken, &services, |_, _| {});
+    let (loaded, status) = load_plugins(plugins, off, &taken, taken.len(), &services, |_, _| {});
     for plugin in loaded {
         app.add_plugin(Box::new(plugin), &notifier);
     }
@@ -347,7 +347,7 @@ fn a_plugin_that_failed_to_load_is_listed_with_its_reason() {
 
     // A plugin with the id of one the player has already (compiled in) is skipped.
     let taken = ["fixture".to_string()];
-    let (loaded, status) = load_plugins(&folder.plugins(), &[], &taken, &p.services, |_, _| {});
+    let (loaded, status) = load_plugins(&folder.plugins(), &[], &taken, taken.len(), &p.services, |_, _| {});
     assert!(loaded.is_empty());
     assert_eq!(status[1].1, LoadState::Failed("Prestissimo already has a plugin with the id fixture, so this one was skipped.".into()));
 }
@@ -602,6 +602,59 @@ fn a_plugin_out_of_sight_publishes_without_a_redraw_and_its_questions_wait_or_ge
     assert!(screen[H as usize - 1].contains("Remove this book?"), "{}", screen[H as usize - 1]);
     p.key(KeyCode::Char('y'));
     p.until_logged(0, r#"event {"kind":"answer","value":{"id":"remove","yes":true}}"#);
+}
+
+/// A plugin out of sight speaks where the user looks: Apple Music's status line in its mode, or
+/// the notice line of the plugin mode on screen, since Apple Music's status line is not drawn
+/// there and the next key there clears it.
+#[test]
+fn a_plugin_out_of_sight_speaks_in_the_mode_on_screen() {
+    let folder = Folder::new("notes");
+    folder.plugin("a", true);
+    folder.plugin("b", true);
+    let mut p = player(&folder.plugins(), &[]);
+    p.until_logged(1, r#"event {"kind":"started"}"#);
+    let notice = |p: &Player| assert_eq!(p.services.answer(1, HostCall::Notice { text: "Sign-in expired, sign in again".into() }), HostAnswer::Ok);
+
+    // Apple Music's mode: on its status line, after the plugin's name.
+    notice(&p);
+    p.app.poll_inbox();
+    p.line_with("Stand-in b: Sign-in expired, sign in again");
+
+    // Another plugin's mode: in place of its hints, until the next key there.
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    assert!(!p.screen().iter().any(|l| l.contains("Sign-in expired")), "the key cleared it");
+    let _ = p.app.take_dirty();
+    notice(&p);
+    p.app.poll_inbox();
+    assert!(p.app.take_dirty(), "the mode on screen redraws for it");
+    assert!(p.hints().contains("Stand-in b: Sign-in expired, sign in again"), "{}", p.hints());
+    p.key(KeyCode::Down);
+    assert!(!p.hints().contains("Sign-in expired"), "{}", p.hints());
+
+    // A question: the mode on screen says it waits, and the plugin's own mode has it.
+    assert_eq!(p.services.answer(1, HostCall::Ask { id: "remove".into(), question: "Remove this book?".into() }), HostAnswer::Ok);
+    p.app.poll_inbox();
+    assert!(p.hints().contains("Stand-in b asks a question in its mode: Remove this book?"), "{}", p.hints());
+    p.key(KeyCode::Char('0'));
+    assert_eq!(p.app.open_plugin_screen().map(|s| s.title()), Some("Stand-in b"));
+    assert!(p.hints().contains("Remove this book?") && !p.hints().contains("asks a question"), "{}", p.hints());
+    p.key(KeyCode::Char('n'));
+    p.until_logged(1, r#"event {"kind":"answer","value":{"id":"remove","yes":false}}"#);
+
+    // Word that it stopped, as its thread sends it, reaches the mode on screen too.
+    p.key(KeyCode::Char('0'));
+    p.key(KeyCode::Char('0'));
+    assert_eq!(p.app.open_plugin_screen().map(|s| s.title()), Some("Stand-in a"));
+    let bridge = TuiBridge::new(p._notifier.clone());
+    bridge.stopped(1, "Stand-in b stopped after an error in its code.".into());
+    p.app.poll_inbox();
+    assert!(p.hints().contains("Stand-in b stopped after an error in its code.") && !p.hints().contains("Stand-in b: "), "{}", p.hints());
+    // A reason that does not name it (from its start) gets its name.
+    bridge.stopped(1, "The plugin did not start: its code stopped with an error.".into());
+    p.app.poll_inbox();
+    assert!(p.hints().contains("Stand-in b: The plugin did not start"), "{}", p.hints());
 }
 
 #[test]

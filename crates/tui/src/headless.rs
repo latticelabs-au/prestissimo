@@ -7,6 +7,14 @@
 //! engine that dropped the song and keeps the reported position current), writes the volume a
 //! moment after it last changed, and exits after [`IDLE_EXIT`] with nothing playing and no
 //! request: idle, it has no timer but that one.
+//!
+//! It runs the plugins in the plugins folder too, as the player that serves the control pipe
+//! (see [`crate::plugins_dll::add_dll_plugins`]), so a plugin watching what plays hears what an
+//! AI client plays. What plugins send never holds off the idle exit ([`Inbox::take_activity`]):
+//! a plugin that publishes without end would otherwise keep it running for good. They hear Quit
+//! as it exits.
+//!
+//! [`Inbox::take_activity`]: crate::inbox::Inbox::take_activity
 
 use crate::app::{App, PlayState};
 use crate::catalog::Catalog;
@@ -42,19 +50,17 @@ struct LoopStats {
 }
 
 /// How the loop is woken: by engine events and inbox updates, each through the same waker as
-/// in `run_app` (one wake message per burst). The inbox's waker also marks activity, which holds
-/// off the idle exit.
+/// in `run_app` (one wake message per burst). What the inbox brings, but for a plugin's own
+/// traffic, holds off the idle exit (see [`crate::inbox::Inbox::take_activity`]).
 struct Wiring {
     rx: Receiver<()>,
     pending: Arc<AtomicBool>,
-    activity: Arc<AtomicBool>,
     engine_wakes: bool,
 }
 
 fn wire<C: Catalog, E: EngineLink>(app: &mut App<C, E>) -> Wiring {
     let (tx, rx) = mpsc::channel::<()>();
     let pending = Arc::new(AtomicBool::new(false));
-    let activity = Arc::new(AtomicBool::new(false));
     let waker: Waker = {
         let pending = pending.clone();
         Arc::new(move || {
@@ -64,14 +70,10 @@ fn wire<C: Catalog, E: EngineLink>(app: &mut App<C, E>) -> Wiring {
         })
     };
     if let Some(inbox) = app.inbox_ref() {
-        let (waker, activity) = (waker.clone(), activity.clone());
-        inbox.set_waker(Arc::new(move || {
-            activity.store(true, Ordering::Release);
-            waker();
-        }));
+        inbox.set_waker(waker.clone());
     }
     let engine_wakes = app.engine_mut().set_waker(waker);
-    Wiring { rx, pending, activity, engine_wakes }
+    Wiring { rx, pending, engine_wakes }
 }
 
 /// Runs the player without a terminal until the app quits or it has idled for [`IDLE_EXIT`].
@@ -145,7 +147,8 @@ fn headless_loop<C: Catalog, E: EngineLink>(
 
         let now = Instant::now();
         let busy = matches!(app.player().state, PlayState::Playing | PlayState::Loading);
-        if busy || w.activity.swap(false, Ordering::AcqRel) {
+        let activity = app.inbox_ref().is_some_and(|inbox| inbox.take_activity());
+        if busy || activity {
             idle_since = None;
         }
         if !busy && idle_since.is_none() {
@@ -465,5 +468,77 @@ mod tests {
         // The overlay costs the loop nothing: one wake per request, no timer.
         assert_eq!((with.wakes, with.ticks), (3, 0), "{with:?}");
         assert_eq!((with.wakes, with.ticks), (without.wakes, without.ticks), "with {with:?}, without {without:?}");
+    }
+
+    /// A plugins folder for a test, under the temp folder, with a copy of the stand-in plugin's
+    /// DLL (built by cargo beside this test program) for each id. A DLL stays loaded until the
+    /// test program exits, so a folder an earlier run left is emptied first, or another one taken.
+    fn plugins_folder(name: &str, ids: &[&str]) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join("prestissimo-headless-plugins");
+        let mut root = base.join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        if root.exists() {
+            root = base.join(format!("{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        let dll = std::env::current_exe().unwrap().parent().unwrap().join("prestissimo_plugin_fixture.dll");
+        for id in ids {
+            let dir = root.join("plugins").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = format!(
+                "id = \"{id}\"\nname = \"Stand-in {id}\"\nversion = \"1.0.0\"\napi = 1\nauthor = \"latticelabs-au\"\ndescription = \"A stand-in\"\nrepository = \"https://github.com/latticelabs-au/prestissimo\"\nmode = true\n"
+            );
+            std::fs::write(dir.join("manifest.toml"), manifest).unwrap();
+            std::fs::copy(&dll, dir.join(format!("{id}.dll"))).unwrap();
+        }
+        root
+    }
+
+    /// A headless player serves the control pipe, so it runs the plugins folder's plugins. It
+    /// adds none of the compiled-in ones, yet skips a folder's plugin with one of their ids, as
+    /// the window does. What plugins send wakes it and is handled, but never holds off the idle
+    /// exit, and they hear Quit as it exits.
+    #[test]
+    fn it_runs_the_plugins_and_what_they_send_never_holds_off_the_idle_exit() {
+        use crate::plugin_bridge::TuiBridge;
+        use crate::plugins_dll::{add_dll_plugins, PluginPlaces};
+        use prestissimo_pluginhost::Bridge;
+
+        let root = plugins_folder("idle", &["fixture", "taken"]);
+        let (mut app, n) = app_with_inbox(10);
+        let places = PluginPlaces { folder: Some(root.join("plugins")), state: root.join("state.json"), log: root.join("plugins.log") };
+        let failed = add_dll_plugins(&mut app, &n, &places, &["taken".to_string()], true);
+        assert_eq!(failed, Ok(vec!["Stand-in taken: Prestissimo already has a plugin with the id taken, so this one was skipped.".to_string()]));
+        assert_eq!(app.plugin_ids().collect::<Vec<_>>(), ["fixture"]);
+
+        // The plugin's threads publish without end, as a plugin with a clock on its screen would.
+        let stop = Arc::new(AtomicBool::new(false));
+        let publisher = {
+            let (stop, bridge) = (Arc::clone(&stop), TuiBridge::new(n.clone()));
+            std::thread::spawn(move || {
+                let mut i = 0u64;
+                while !stop.load(Ordering::Acquire) {
+                    i += 1;
+                    bridge.screen(0, prestissimo_plugin::Screen { header: Some(format!("{i}")), ..Default::default() });
+                    bridge.notice(0, format!("notice {i}"));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        let w = wire(&mut app);
+        let t = Instant::now();
+        let stats = headless_loop(&mut app, &w, None, Duration::from_millis(300), None).unwrap();
+        let took = t.elapsed();
+        stop.store(true, Ordering::Release);
+        publisher.join().unwrap();
+        assert_eq!(stats.exit, Exit::Idle);
+        assert!(stats.wakes >= 5, "what the plugin sent was handled: {stats:?}");
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_millis(300 + 250), "{took:?}");
+
+        // As the player exits, the plugin hears Quit.
+        drop(app);
+        let log = std::fs::read_to_string(root.join("plugins.log")).unwrap();
+        assert!(log.contains(r#" fixture: event {"kind":"started"}"#), "{log}");
+        assert!(log.contains(r#" fixture: event {"kind":"quit"}"#), "{log}");
     }
 }

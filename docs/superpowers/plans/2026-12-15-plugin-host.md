@@ -320,7 +320,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
 - Create: `crates/tui/src/settings_plugins.rs` (the Plugins section: each found plugin with on/off, version and author, load errors as dim rows, "changes take effect at the next start")
 - Modify:
   - `crates/tui/src/inbox.rs`: `Update::PluginScreen { plugin, screen }`, `Update::PluginNotice`, `Update::PluginAsk`, `Update::PluginStopped`, `Update::PluginAct { plugin, op, reply }`.
-  - `crates/tui/src/main.rs`: after `add_plugin` for the compiled-in ones, discover and load the folder's plugins that are on, wrapping each in `DllPlugin`.
+  - `crates/tui/src/main.rs`: after `add_plugin` for the compiled-in ones, discover and load the folder's plugins that are on, wrapping each in `DllPlugin`. Since the phase 2 review (round 2), a `--headless` player loads them too, as the spec says, through the same `plugins_dll::add_dll_plugins`. The compiled-in ones stay out of it, and a folder plugin with one of their ids is still skipped there. What plugins send never holds off its idle exit (`Inbox::take_activity`).
   - `crates/tui/src/settings.rs`: `Section::Plugins`, rows, and saving the on/off list.
   - `crates/tui/src/lib.rs`: coalesce screens.
 - Test: `crates/tui/tests/dll_plugins.rs` (copies the fixture DLL into a temp plugins folder; uses `App` with `FakeCatalog` and `RecordingEngine`)
@@ -483,7 +483,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
 **Files:**
 - Modify: `crates/protocol/src/control.rs`: `ControlRequest::HandOver` and `ControlResponse::HandedOver { songs: Vec<SongInfo>, current: Option<usize>, position: f64, playing: bool, volume: u8 }`. Both ends change in this commit.
 - Modify: `crates/tui/src/control.rs`: `pub fn hand_over(name: &str) -> Result<Option<HandedOver>>`. It connects as a client, sends one line and reads one line. `Ok(None)` means the player did not know the request.
-- Modify: `crates/tui/src/app.rs` (headless side):
+- Modify: `crates/tui/src/app.rs` (headless side; it runs the folder's plugins since Task 7):
   - `HandOver` answers with the queue and position.
   - Then plugins quit (2 s limit each, through `Runner::quit`), and the process exits after the reply is flushed.
 - Modify: `crates/tui/src/main.rs` (window side):

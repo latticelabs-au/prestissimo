@@ -108,7 +108,9 @@ impl Host {
         self.call(&HostCall::Show(screen));
     }
 
-    /// A one-line notice in the plugin's mode, or on Apple Music's status line.
+    /// A one-line notice in the plugin's mode, until the next key. While another mode is on
+    /// screen, it shows there instead, after the plugin's name: on Apple Music's status line, or
+    /// in place of another plugin's hints.
     pub fn notice(&self, text: &str) {
         self.call(&HostCall::Notice { text: text.into() });
     }
@@ -116,7 +118,7 @@ impl Host {
     /// A yes or no question in the plugin's mode. The answer comes back as [`Event::Answer`].
     ///
     /// - The question waits in the mode until the user answers it. While another mode is on
-    ///   screen, the status line says the plugin asks.
+    ///   screen, a notice there says the plugin asks.
     /// - A newer question replaces one still waiting, which then gets no answer.
     /// - A plugin without a mode gets `no` at once.
     pub fn ask(&self, id: &str, question: &str) {
