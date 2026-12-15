@@ -1,0 +1,264 @@
+# Audiobooks as a DLL plugin (plan 2 of 3) Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. In this repo the owner's standing rule replaces the per-task agent loop with a Workflow: implement, then a separate Opus FIND, FIX and fresh VERIFY per task.
+
+**Goal:** Audiobooks becomes a DLL plugin made as anyone's would be: screens from building blocks, books through the player service, downloads through the download service, the sign-in as a host secret, and the place rules exactly as they are. The player keeps no compiled-in plugin.
+
+**Architecture:**
+- One MIT crate, `plugins/audiobooks` (package `prestissimo-audiobooks`, lib `audiobooks`, `cdylib` and `rlib`), holds the Audiobookshelf client (module `abs`) and the plugin. It depends on the SDK by path, and stays a workspace member until plan 3 moves it to its own repo.
+- `Plugin::event` hands each event to a worker thread and returns (only `Quit` waits, at most 1.8 s). The worker owns all state; network calls run on short threads, as today.
+- Places, pauses, stops and the end come from `Event::Player`. The base gains in-mode player keys and two `PlayerEvent`s (speed, volume).
+- **Part A** (Tasks 1 to 9) ports the plugin with its tests beside the compiled-in one. **Part B** (Tasks 10 to 13) removes that, folds `prestissimo-inproc` into the TUI, updates the docs and installs the DLL on this PC.
+
+**Tech Stack:** Rust (MSVC, x86-64); the SDK; `ureq` 3, `rustls`, `serde_json`, `anyhow`; in tests, the Audiobookshelf fake and `TestHost`.
+
+**Spec:** `docs/superpowers/specs/2026-12-15-plugin-system-design.md` with its "Changed while building". Plan 1 as built: `docs/superpowers/plans/2026-12-15-plugin-host.md`. The API as built: `docs/plugins.md`.
+
+## Global Constraints
+
+- Windows x86-64, MSVC. Run every build and test from the repo root as `powershell -NoProfile -File .\build.ps1 <args> > $env:TEMP\prs-<name>.txt 2>&1` and read the file. Steps give `<args>` and `<name>`. Quote `'--'` before test-binary arguments.
+- Rerun alone before counting as failures: `setup::tests::budget_codex_edit_of_a_1mb_config_under_100ms`, the library's big_library and read_only budgets, the 50k tests in `crates/tui/tests/ui.rs`, the `dll_plugins` flood test, and this plan's budgets.
+- The place rules of `crates/audiobooks/src/worker.rs` stay exactly: a playing session always reports; a paused one writes only when the server's place is ours (`Ours`); a newer place set elsewhere wins. `Ours` and its tests move verbatim.
+- The UI thread never calls into plugin code. Idle CPU stays 0%: the worker sleeps on its channel, and position events drive reports, never a timer. Budgets at 5,000 books and 500 files a book.
+- No secret in a log, a screen, a Debug form or an error: the password, tokens, API keys, track and file addresses.
+- Live tests stay `#[ignore]` and run only on a book nobody is listening to.
+- `plugins/audiobooks` is MIT with its own `LICENSE`, and depends on nothing AGPL, dev-dependencies included.
+- Prose: plain short sentences, no em dashes. Commit subjects are plain sentences, with no "Co-Authored-By" and no mention of Claude or AI. Never push, tag, or create repos or releases. No `reset --hard`, force or stash. Do not touch `C:\Users\me\src\prs-modes-scratch`.
+
+## Review Focus
+
+1. **A place written where it does not belong:** over a newer place set elsewhere (at Quit, a stop, a resume after a long pause), or from a stopped book's late events onto the next book. Tests in Task 7.
+2. **The event thread waits on the network:** a hanging server holds up events, or Quit outlasts the host's 2 s. Tests in Tasks 6 and 7.
+3. **The sign-in carry-over runs twice, loses the sign-in, or removes the old file before the secret is kept.** Tests in Task 5.
+4. **A secret leaks** into the plugins log, a screen or a Debug form. Tests in Tasks 6 and 8.
+5. **A download's sign-in runs out partway:** the job fails for good on a 401, or retries without end. Test in Task 8.
+
+---
+
+## Part A: the port, up to a working plugin with its tests
+
+### Task 1: Leftovers from plan 1
+
+**Files:**
+- Modify: `crates/tui/src/plugins_dll.rs`; `crates/tui/src/main.rs` (`add_all_plugins` passes `handed` on, in the demo path and the normal one; the separate `take_handed_over` calls go); `crates/tui/tests/hand_over.rs` (`window()`); `CLAUDE.md`.
+
+**Interfaces:**
+- `pub fn start_window_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces, compiled_in: &[String], runs: Runs, start_on: Option<&str>, handed: Option<crate::control::HandedOver>)`, in this order: `add_dll_plugins`, `App::take_handed_over` (so `PlayOn` comes right after `Started`), `open_plugin_by_id`, the note.
+
+- [ ] **Step 1: Write the failing test** in `hand_over.rs`: `a_window_started_in_a_plugins_mode_hears_play_on_before_its_mode_opens`, as `a_plugin_playing_in_the_headless_player_hears_play_on_in_the_window` with `start_on: Some("fixture")`. In the window's lines of the stand-in's log: `started`, then `play_on`, then `mode_opened`, each once.
+- [ ] **Step 2:** Run `test --release -p prestissimo-tui --test hand_over` (`prs-handover`). Expected: FAIL.
+- [ ] **Step 3:** Implement. In `CLAUDE.md`, "The rest of the repo is AGPL-3.0-only." becomes "The rest of the repo is AGPL-3.0-only with the plugin exception (`PLUGIN-EXCEPTION.md`), except the MIT crates, each with its own `LICENSE`: the SDK (`crates/plugin`) and the stand-in plugin (`crates/plugin-fixture`)."
+- [ ] **Step 4:** Run the same, then `test --release -p prestissimo-tui` (`prs-tui`). Expected: PASS.
+- [ ] **Step 5:** Commit: "A plugin told to play on hears it before its start mode opens".
+
+### Task 2: The test kit answers some calls and waits for calls
+
+**Files:** Modify `crates/plugin/src/testkit.rs` and the test kit paragraph of `docs/plugins.md`. Test: `crates/plugin/tests/testkit.rs`.
+
+**Interfaces:**
+- `TestHost::answer_some(&self, f: impl Fn(&HostCall) -> Option<HostAnswer> + Send + Sync + 'static)`: `None` gives the default answer, settings and secrets kept.
+- `TestHost::wait_until(&self, limit: Duration, done: impl Fn(&[HostCall]) -> bool) -> bool`: wakes on each recorded call (a `Condvar`, never a sleep loop); false at the limit.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `an_answer_for_some_calls_keeps_the_defaults_for_the_rest`: `Play` refused, while a secret set is still read back.
+  - `waiting_wakes_on_the_call_and_gives_up_at_its_limit`: a `notice` from a thread after 50 ms is seen within 200 ms; a condition never met is false after 100 to 150 ms.
+- [ ] **Step 2:** Run `test --release -p prestissimo-plugin --all-features` (`prs-sdk`). Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run the same. Expected: PASS.
+- [ ] **Step 5:** Commit: "The SDK test kit answers some calls and waits for calls".
+
+### Task 3: The player keys in a plugin's mode, and speed and volume events
+
+Any book-like plugin needs these keys, and Left and Right cannot be actions.
+
+**Files:**
+- Modify: `crates/plugin/src/types.rs`: `PlayerEvent::Speed { speed: f64 }`, `PlayerEvent::Volume { volume: u8 }`.
+- Modify: `crates/pluginhost/src/player.rs`: each change of speed or volume, by `command` or `transport`, is told to the holder once, clamped.
+- Modify: `crates/tui/src/plugins_dll.rs`: in `DllPlugin::key`, a key the view ignored (`KeyOutcome::Ignored`) goes to the service while it plays for this plugin: Space `PlayPause` (not on a repeat), Left `Back`, Right `Forward`, `n` `Next`, `p` `Previous`, `[` and `]` the speed by 0.1 (tenths, 0.5 to 3.0, through `command(index, PlayerCommand::Speed)`), `+` or `=` and `-` or `_` the volume by 5.
+- Modify: `crates/tui/src/blocks_ui.rs`: `NowLine` gains `chapters: bool`; with a now line, the hints add `Space pause` (or `play`), `←/→ skip`, `n/p chapter` (with chapters), `[ ] speed`, `+/- volume`.
+- Modify: `docs/plugins.md`, the SDK's crate docs.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `every_type_round_trips_as_json` (boundary.rs) gains both variants.
+  - `speed_and_volume_changes_send_their_events_whoever_made_them` (pluginhost player.rs): `Speed(1.5)` by command and `Volume(40)` by transport are told; `Speed(1.5)` again is not; `Speed(9.0)` is told as 3.0.
+  - `in_a_plugins_mode_the_player_keys_reach_its_book_when_the_screen_does_not_use_them` (dll_plugins.rs): the stand-in plays a WAV with `p`; Space pauses, Right moves on 30 s, `]` gives 1.1 (the stand-in logs the `speed` event); `p` stays the stand-in's action.
+  - `the_hints_name_the_player_keys_while_the_service_plays_for_the_plugin` (blocks_tests.rs).
+- [ ] **Step 2:** Run `test --release -p prestissimo-plugin --all-features` (`prs-sdk`), `-p prestissimo-pluginhost --test player` (`prs-player`), `-p prestissimo-tui --test dll_plugins` (`prs-dll`), `-p prestissimo-tui --lib blocks` (`prs-blocks`). Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run all four. Expected: PASS.
+- [ ] **Step 5:** Commit: "Books played for a plugin answer the player keys in its mode, and it hears speed and volume".
+
+### Task 4: The plugin crate, with the Audiobookshelf client moved in
+
+**Files:**
+- Modify: `crates/audiobooks/Cargo.toml` (package renamed `prestissimo-audiobooks-builtin` until Task 10) and `crates/tui/Cargo.toml` (`prestissimo-audiobooks = { path = "../audiobooks", package = "prestissimo-audiobooks-builtin", optional = true }`, so no code changes).
+- Create: `plugins/audiobooks/Cargo.toml`: package `prestissimo-audiobooks`, `version = "1.0.0"`, `edition = "2021"`, `license = "MIT"`, `publish = false`, `repository = "https://github.com/latticelabs-au/prestissimo-audiobooks"`; `[lib] name = "audiobooks"`, `crate-type = ["cdylib", "rlib"]` (the DLL is `audiobooks.dll`); `prestissimo-plugin = { path = "../../crates/plugin" }` and the client's own dependencies; the SDK with `testkit` as a dev-dependency.
+- Create: `plugins/audiobooks/LICENSE` (MIT, Lattice Labs); `manifest.toml`: `id = "audiobooks"`, `name = "Audiobooks"`, `version = "1.0.0"`, `api = 1`, `author = "latticelabs-au"`, `description = "Audiobooks from Audiobookshelf, in step with Prologue"`, the repository above, `mode = true`.
+- Copy (the old crates stay until Task 10): `crates/audiobookshelf/src/{client,credentials,error,models,util,wire}.rs` to `src/abs/` (`mod.rs` from its `lib.rs`); `tests/{client,store}.rs` and `tests/support/mod.rs` to `plugins/audiobooks/tests/`.
+- In the copy, drop what the host does now: `download_file`, `part_path`, `resume_note_path`, the download agent, `CredentialStore::{default_location, save, is_private}` and `private_file.rs`. Add `Client::access_token(&self) -> anyhow::Result<String>` (renewed first under 10 minutes left, as `track_url` does) and `Client::file_url(&self, item_id: &str, ino: &str) -> String` (`<server>/api/items/<item>/file/<ino>`).
+- Create: `src/lib.rs` with `pub mod abs;`. Modify: root `Cargo.toml` members.
+
+- [ ] **Step 1: Write the failing tests:** `tests/client.rs` as it is, through `audiobooks::abs`, plus `an_access_token_is_renewed_near_its_expiry_and_a_file_url_carries_none`; `tests/store.rs`: `a_damaged_file_is_an_error_that_does_not_quote_it` and `credentials_round_trip_as_json_and_load_from_a_file`. The saving tests leave: the host's storage tests keep secrets owner-only.
+- [ ] **Step 2:** Run `test --release -p prestissimo-audiobooks` (`prs-ab`). Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run the same, then `test --release -p prestissimo-audiobooks-builtin -p prestissimo-audiobookshelf -p prestissimo-tui` (`prs-ab-old`). Expected: PASS.
+- [ ] **Step 5:** Commit: "Audiobooks plugin: a crate of its own, with the Audiobookshelf client moved in".
+
+### Task 5: The place rules, settings and the one-time carry-over
+
+**Files:**
+- Create: `src/places.rs`: `Ours`, `elsewhere`, `note_ours`, `newer_place_elsewhere` and their three tests, copied verbatim from `crates/audiobooks/src/worker.rs`. (The chapter rules and their test are the player service's since plan 1.)
+- Create: `src/settings.rs`: `Settings { speed: f64, volume: u8, device_id: String }` over host settings (keys `speed`, `volume`, `device_id`); `Settings::load(host: &Host) -> Settings` (a device id made once); `Settings::save(&self, host: &Host)`; `clamp_speed`, `DEFAULT_SPEED` 1.0, `DEFAULT_VOLUME` 80, `MIN_SPEED` 0.5, `MAX_SPEED` 3.0.
+- Create: `src/carry_over.rs`: `pub fn carry_over(host: &Host)` (public for `tests/carry_over.rs`; the worker calls it at `Started`).
+
+**Interfaces:**
+- The old files are found beside the data folder, never through `%APPDATA%`: when `host.data_dir()` ends in `plugin-data\audiobooks`, the folder two up is the old `%APPDATA%\prestissimo`. A test host with another data folder never reads the PC's real files.
+- With no `credentials` secret: `audiobookshelf.json` there (`CredentialStore::at(..).load()`) is kept as the secret `credentials` (`Credentials::to_json`), read back, and only then removed (the refresh token rotates, so a second copy only goes stale). A file that does not read stays; the log says so without quoting it.
+- With no `device_id` setting: `audiobooks.json` there gives `speed`, `volume` and `device_id`, then is removed.
+- Each logs once: `Carried over the Audiobookshelf sign-in.`, `Carried over the speed, volume and device id.` With the secret or the setting there, nothing old is read.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `settings_round_trip_with_a_device_id_made_once`, `speeds_are_tenths_within_the_players_range` (ported, through `TestHost`).
+  - `the_old_sign_in_and_settings_carry_over_once_and_the_old_files_go` (a temp `prestissimo\plugin-data\audiobooks` as `DataDir`; a second run reads nothing).
+  - `a_secret_that_could_not_be_kept_leaves_the_old_file` (`SetSecret` refused).
+  - `a_damaged_old_file_is_left_and_never_quoted`; `a_test_host_with_another_data_folder_never_reads_the_old_files`.
+- [ ] **Step 2:** Run `test --release -p prestissimo-audiobooks` (`prs-ab`). Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run the same. Expected: PASS, the three `Ours` tests unchanged.
+- [ ] **Step 5:** Commit: "Audiobooks plugin: the place rules, its settings, and the old sign-in carried over once".
+
+### Task 6: Screens as building blocks, on the plugin's worker
+
+**Files:** Create `src/lib.rs` (the plugin), `src/worker.rs` (sign-in, library, pages, questions, notices), `src/screens.rs` (state to `Screen`; `hours` and `megabytes` from `ui.rs`). Test: `tests/screens.rs`.
+
+**Interfaces:**
+- `pub const ID: &str = "audiobooks";` `pub struct Config { pub report_every: Duration, pub recheck_after: Duration, pub quit_limit: Duration }`; `Config::standard()` is 15 s, 60 s (the old `REPORT_EVERY`, `RECHECK_AFTER`) and 1.8 s.
+- `pub struct Audiobooks`; `pub fn with_config(host: Host, config: Config) -> Audiobooks` starts thread `audiobooks`; `Plugin::new` is `with_config(host, Config::standard())`; `export!(Audiobooks);`.
+- `pub(crate) struct Shared { epoch: AtomicU64, other_started_ms: AtomicU64 }`. `Plugin::event` sends `Work::Event { event, epoch }` and returns; a play intent (Enter on a chapter, `P`) raises `epoch` first. `Quit` waits up to `quit_limit` for `Work::Quit(done)`. `Watch` is not passed on: another source starting to play raises `other_started_ms`.
+- `Started`: settings, `carry_over`, `watch(true)`, `downloads()`; no network. The first `ModeOpened`: the `credentials` secret's sign-in, then the library (as `Restore`); later ones reload. `Client::on_renewed` keeps a rotated token with `set_secret`.
+- Sign-in: `Body::Form` id `sign-in`, title "Sign in to Audiobookshelf", fields `server`, `username`, `password` (secret), submit "Sign in", `busy` while it runs, `message` the failure or the old line about the password, with the old checks.
+- Library: header `<username> · <server's host>`; `Body::List` id `library`, `Search::Local`. "Continue Listening" rows are `c/<book id>` with `search: Some("")`, so a search shows each book once; "All Books" rows are `<book id>`, by title, searching title, authors, narrators and series. `detail` is the old status after the download mark (`↓`, `↓ waiting`, `↓ stopped`, `↓ downloading`); `mark` is `▶` on the book playing. Actions `P play` (on row), `r refresh`, `X sign out`.
+- A book's page: `Body::Page` with the old byline, state line and download line (naming `x` for Delete), and list `book/<id>` of chapters (`detail` the length; `mark` `▶` and `cursor` at the place). Actions `P play` or `resume`; `D` download, stop or remove; `x remove` while something is here. `back: Some("library")`.
+- Questions through `Host::ask` (`sign-out`, `remove`). Losing the sign-in forgets one left open, so a late yes does nothing.
+
+- [ ] **Step 1: Write the failing tests** (fake server, `TestHost`, `with_config`):
+  - `nothing_reaches_the_network_before_the_mode_opens`.
+  - `signing_in_keeps_the_sign_in_and_never_the_password`: the password is in no `Show`, `Log`, secret or Debug form (Review Focus 4).
+  - `the_library_lists_continue_listening_first_with_places_and_searches_each_book_once`; `a_books_page_shows_its_chapters_place_and_download_line`.
+  - `signing_out_is_asked_first`; `an_answer_after_the_sign_in_was_lost_does_nothing`.
+  - `events_return_at_once_while_the_server_hangs` (Review Focus 2): 1,000 events each within 1 ms, the worst printed.
+  - `a_library_of_5000_books_is_published_within_a_frame`: built and shown through the boundary, the worst of 20 under 16 ms.
+- [ ] **Step 2:** Run `test --release -p prestissimo-audiobooks --test screens` (`prs-ab-screens`). Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run the same, then `-p prestissimo-audiobooks` (`prs-ab`). Expected: PASS.
+- [ ] **Step 5:** Commit: "Audiobooks plugin: its screens as building blocks, on a worker of its own".
+
+### Task 7: Books play through the player service, by the place rules
+
+**Files:** Modify `src/worker.rs`; create `src/playback.rs`. The fake gains `session_delay: Option<Duration>` and a place moved "from the phone" (another time, a newer `lastUpdate`). Test: `tests/playback.rs`.
+
+**Interfaces:**
+- `Playback` keeps the old fields, plus `rechecking`.
+- Playing (`P`, Enter on a chapter, `PlayOn`): `finish_playback(false)`, then `client.play(book, device_id)`. Overtaken meanwhile (a later play intent, or `other_started_ms` after the ask), the session closes without a report. Otherwise `Host::play(PlayRequest { tracks, at, speed, volume, chapters, back_secs: 15.0, forward_secs: 30.0, title, author })`, each track a `session_track_url` with its `start_offset` and `duration` until Task 8; `at`, `Ours::opened` and the baseline as before.
+- The plugin stops its own book (`PlayerCommand::Stop`) before playing another, never leaving it to `Host::play`. Until the `Stopped` of each `Stop` the service took arrives, the player's events belong to the book stopped and are dropped.
+- `Playing { at }`: as the old `player_event`. After a pause of `recheck_after` or more that the base ended (Space, a media key, an AI client), `rechecking` holds reports while a short thread reads the server's place; moved elsewhere, the plugin seeks there, adopts it and clears `dirty`. A lost session opens a new one. `P` on its own paused book checks first, as the old `resume`.
+- `Position { at }`: a report once `report_every` has passed, while playing and not rechecking.
+- `Paused { at }`: the old `pause` (count, report, `note_server_time`), whoever paused it; the session stays open.
+- `Stopped`: `finish_playback(false)`. `Ended`: `finish_playback(true)`, "Finished <title>.". `Error { fatal: true }`: `lost`. `Speed`, `Volume`: kept for the next book.
+- `Quit`: `Plugin::event` itself pauses at once (`PlayerCommand::Pause`), so a busy worker never holds the sound; the worker then runs the old `quit` within `quit_limit`. While playing, the setting `play_on` keeps the book's id; any other Quit removes it. `PlayOn` plays that book from the server's place.
+- Reports take the place from `Host::position`. The plugin never calls `report_playing`.
+
+- [ ] **Step 1: Write the failing tests.** `answer_some` answers `Play`, `Player` and `Position` as a player would; the test sends the player's events.
+  - `playing_sends_the_books_tracks_chapters_skips_speed_and_place`.
+  - `a_playing_book_reports_each_report_interval_from_position_events` (200 ms).
+  - `a_pause_from_anywhere_reports_the_place_and_keeps_the_session`.
+  - `quitting_while_playing_always_writes_the_place`.
+  - `quitting_while_paused_writes_only_when_the_servers_place_is_ours`: moved on by the phone, the session closes without a report (Review Focus 1).
+  - `a_book_stopped_by_another_plugin_closes_by_the_same_rules`.
+  - `a_resume_after_a_long_pause_moves_to_a_newer_place_elsewhere_before_any_report` (Review Focus 1).
+  - `events_of_a_stopped_book_never_reach_the_next_one`: book A's `Position` and `Stopped` arrive after book B's `Play`; no sync of B holds A's place, and B stays open (Review Focus 1).
+  - `a_finished_book_closes_at_its_end`.
+  - `a_play_overtaken_while_its_session_opens_never_starts` (a second `P`, or Apple Music's `Watch`, during `session_delay`).
+  - `quit_returns_within_its_limit_with_a_server_that_never_answers` (Review Focus 2).
+  - `speed_and_volume_heard_from_the_player_are_kept_for_the_next_book`; `a_book_playing_at_quit_plays_on_after_play_on_from_the_servers_place`; `a_lost_session_opens_a_new_one_when_the_book_plays_on`.
+- [ ] **Step 2:** Run `test --release -p prestissimo-audiobooks --test playback` (`prs-ab-play`). Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run the same, then `-p prestissimo-audiobooks` (`prs-ab`). Expected: PASS.
+- [ ] **Step 5:** Commit: "Audiobooks plugin: books play through the player service, by the same place rules".
+
+### Task 8: Downloads through the download service
+
+**Files:** Modify `src/worker.rs`; create `src/downloads.rs` (`DownloadsView`, `job()`, `tracks()`, `ino_of`, `local_name`). Test: `tests/downloads.rs`.
+
+**Interfaces:**
+- `D`: a whole download asks `remove`; one under way or waiting stops; otherwise, on a short thread, `Client::book` and `Client::access_token`, then `Host::download(DownloadJob { id: <book id>, files })`, each `DownloadFile { id: <ino>, url: file_url(..), headers: [("Authorization", "Bearer <token>")], size, name: local_name(file) }`. Each file's length in seconds goes in the setting `lengths`.
+- The view: `Host::downloads()` at start, then `Event::Download`. `Progress` changes the page's line only; the library shows `↓ downloading` without a percentage, so 5,000 books are never sent four times a second.
+- `Failed` with a 401: the token renewed and the job started again, once per start; a second 401 says "Sign in again." and goes to the sign-in (Review Focus 5). Other failures: "The download stopped: <message>".
+- `tracks(session, local: impl Fn(&str) -> Option<PathBuf>, remote: impl Fn(u32) -> String) -> (Vec<TrackSpec>, bool)`: from this PC when `Host::local_file(<book id>, <ino>)` gives a path and its kept length is the session's within 1 s; a file replaced on the server since streams.
+- Removing, answered yes: a book playing from its files gets `PlayerCommand::Stop` first, then `remove_download`; one that streams plays on.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `d_downloads_a_book_with_its_sign_in_header_and_d_again_stops_it`; `the_library_and_the_page_show_whole_partial_waiting_and_downloading`.
+  - `a_download_refused_as_not_signed_in_renews_once_then_asks_to_sign_in` (Review Focus 5).
+  - `a_downloaded_book_plays_from_this_pc_and_the_server_still_holds_the_session`; `a_file_replaced_on_the_server_since_streams`.
+  - `removing_the_download_of_the_book_playing_from_it_stops_it_first_and_one_that_streams_plays_on`.
+  - `no_token_reaches_a_log_a_screen_or_a_debug_form` (Review Focus 4): after a sign-in, a play and a download, no token or address in any `Log`, `Show` or Debug form.
+  - `a_downloaded_book_of_500_files_resolves_its_tracks_within_budget`: 500 `local_file` calls and the request, under 50 ms, printed.
+- [ ] **Step 2:** Run `test --release -p prestissimo-audiobooks --test downloads` (`prs-ab-dl`). Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run the same, then `-p prestissimo-audiobooks` (`prs-ab`). Expected: PASS.
+- [ ] **Step 5:** Commit: "Audiobooks plugin: downloads through the download service".
+
+### Task 9: The live tests, and the plugin as a whole
+
+**Files:** Create `tests/live.rs`, all `#[ignore]`; its header names `PRESTISSIMO_ABS_SERVER`, `_USER`, `_PASSWORD`, `_BOOK` and the run (`--test live '--' --ignored --nocapture --test-threads=1`):
+- `live_sign_in_libraries_books_and_places`, from `crates/audiobookshelf/tests/live.rs`.
+- `live_play_a_book_and_the_server_follows`, from `crates/audiobooks/src/tests.rs`, through the plugin and a `TestHost` that plays nothing: `Playing`, `Position` every 250 ms for 20 s, `Paused`; the server's place moves on about 20 s and is put back only while the server holds the test's own. It refuses a book in progress, and prints no title.
+
+- [ ] **Step 1:** Run `test --release -p prestissimo-audiobooks` (`prs-ab`), then `test --release --workspace --no-fail-fast` (`prs-ws`), then `build --release -p prestissimo-audiobooks` (`prs-ab-dll`). Expected: 0 failed, counts printed, `target\release\audiobooks.dll` there.
+- [ ] **Step 2:** With the owner's server details, run the live tests on a book nobody is listening to. Expected: PASS; without them, say so.
+- [ ] **Step 3:** Commit: "Audiobooks plugin: live tests through the plugin".
+
+## Part B: removal from the base, the install on this PC, docs
+
+### Task 10: The player keeps no compiled-in plugin
+
+**Files:**
+- Delete (`git rm -r`): `crates/audiobooks`, `crates/audiobookshelf`. Modify: root members; `crates/tui/Cargo.toml` (the `audiobooks` feature, `default`, the dependency).
+- Modify: `crates/tui/src/main.rs`: `plugins()` and `compiled_in()` go; `start_on` comes from `dll_modes()` alone.
+- Modify: `crates/tui/src/plugins_dll.rs`: `add_dll_plugins` and `start_window_plugins` lose `compiled_in` (the app's own ids still count as taken); callers and tests follow.
+- Modify: comments naming the compiled-in Audiobooks (`rg -n "plan 2|compiled-in|compiled into" crates`). The test stand-ins' in-process paths stay.
+
+- [ ] **Step 1:** Make the change. `rg -n "prestissimo_audiobooks|audiobooks-builtin" crates Cargo.toml` finds nothing.
+- [ ] **Step 2:** Run `test --release -p prestissimo-tui` (`prs-tui`), then `--workspace --no-fail-fast` (`prs-ws`). Expected: 0 failed.
+- [ ] **Step 3:** Commit: "The player keeps no compiled-in plugin: Audiobooks is a DLL plugin now".
+
+### Task 11: The in-process mode interface folds into the TUI
+
+Nothing outside the TUI implements `prestissimo-inproc`'s `Plugin` trait now, so it has no reason to be a crate.
+
+**Files:** Move `crates/inproc/src/lib.rs` to `crates/tui/src/inproc.rs` (`pub mod inproc;`) and `look.rs` to `crates/tui/src/look.rs` (`pub mod look;`). `prestissimo_inproc::look` becomes `crate::look`, `prestissimo_inproc::` becomes `crate::inproc::` (`prestissimo_tui::inproc::` in `crates/tui/tests`). The crate leaves the members and `crates/tui/Cargo.toml`. The trait keeps its methods, the mailbox included.
+
+- [ ] **Step 1:** Make the move. `rg -n "prestissimo_inproc|prestissimo-inproc" crates Cargo.toml` finds nothing.
+- [ ] **Step 2:** Run `test --release -p prestissimo-tui` (`prs-tui`), then `--workspace --no-fail-fast` (`prs-ws`). Expected: 0 failed, the same count as after Task 10.
+- [ ] **Step 3:** Commit: "The in-process mode interface folds into the TUI".
+
+### Task 12: Docs
+
+**Files:**
+- `README.md`: Keys (`0`); "Audiobooks" as a plugin, its sign-in carried over, its keys (`Delete` gone), its downloads in `%APPDATA%\prestissimo\plugin-data\audiobooks\downloads` (the old folder is no longer read); the licence lines.
+- `CLAUDE.md`: the commands, `plugins/audiobooks` (in the MIT list too), no compiled-in plugins, `crates/inproc` folded, user data.
+- `docs/plugins.md` for anything else changed. The spec: "Changed while building (plan 2)". This plan: each task's deviations under it.
+
+- [ ] **Step 1:** Write them. `rg "\x{2014}" README.md CLAUDE.md docs plugins` finds nothing.
+- [ ] **Step 2:** Commit: "Docs: Audiobooks is a plugin".
+
+### Task 13: Build and install the plugin on this PC
+
+**Files:** Create `plugins/audiobooks/install-dev.ps1`: builds through `build.ps1` and copies `manifest.toml` and `target\release\audiobooks.dll` into `%LOCALAPPDATA%\prestissimo\plugins\audiobooks\`. While a Prestissimo runs, it refuses with a sentence (Windows locks a loaded DLL).
+
+- [ ] **Step 1:** `Get-Process prestissimo -ErrorAction SilentlyContinue`. If one runs, ask the owner to quit it; never end it yourself.
+- [ ] **Step 2:** `powershell -NoProfile -ExecutionPolicy Bypass -File plugins\audiobooks\install-dev.ps1 > $env:TEMP\prs-ab-install.txt 2>&1`. Expected: the folder holds both files.
+- [ ] **Step 3:** Run `build --release -p prestissimo-tui` (`prs-tui-build`). The player in `%LOCALAPPDATA%\Programs\prestissimo` dates from 2026-12-13 and has no plugin host; replacing it (`install.ps1 -NoBuild`) is the owner's call.
+- [ ] **Step 4:** Start `target\release\prestissimo.exe audiobooks` in a new Windows Terminal tab. Expected: the mode label lights Audiobooks. With `%APPDATA%\prestissimo\audiobookshelf.json` there, the library shows unasked and `plugins.log` says `Carried over the Audiobookshelf sign-in.` once; without it (none on 2026-12-16), the sign-in form shows. Settings › Plugins lists Audiobooks 1.0.0 as loaded. A second start carries nothing over.
+- [ ] **Step 5:** Commit: "Audiobooks plugin: a development install script".
