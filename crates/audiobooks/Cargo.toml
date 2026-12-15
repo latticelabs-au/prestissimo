@@ -1,0 +1,16 @@
+[package]
+name = "prestissimo-audiobooks"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prestissimo-audiobookshelf = { path = "../audiobookshelf" }
+prestissimo-bookplayer = { path = "../bookplayer" }
+prestissimo-plugin = { path = "../plugin" }
+anyhow = "1"
+crossterm = "0.29"
+ratatui = "0.30"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

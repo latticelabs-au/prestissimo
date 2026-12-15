@@ -35,8 +35,9 @@ pub use search::{CatalogSection, CatalogState, SearchAlbum, SearchRow, SearchSta
 #[path = "settings.rs"]
 pub mod settings;
 
-#[path = "prologue.rs"]
-pub mod prologue;
+/// Plugins (see prestissimo_plugin): their modes, their messages and the speakers.
+#[path = "plugins.rs"]
+pub mod plugins;
 
 /// Most search results shown for one query.
 pub const SEARCH_LIMIT: usize = 500;
@@ -369,7 +370,15 @@ pub struct App<C, E> {
     catalog: C,
     engine: E,
     pub(crate) view: View,
-    pub(crate) prologue: prologue::Prologue,
+    /// The plugins (see [`plugins`]), in mode order after Apple Music.
+    pub(crate) plugins: Vec<Box<dyn prestissimo_plugin::Plugin>>,
+    /// The plugin whose mode is on screen; None is Apple Music's.
+    pub(crate) plugin: Option<usize>,
+    /// The plugin playing (or about to) after the last call into the plugins.
+    pub(crate) plugin_sounding: Option<usize>,
+    /// The plugin that last started playing, which has the transport while it holds the
+    /// speakers; None while Apple Music has it.
+    pub(crate) transport_plugin: Option<usize>,
     pub(crate) search: SearchState,
     pub(crate) songs: SongsState,
     pub(crate) albums: Collection<Album>,
@@ -458,7 +467,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             catalog,
             engine,
             view: View::Search,
-            prologue: prologue::Prologue::default(),
+            plugins: Vec::new(),
+            plugin: None,
+            plugin_sounding: None,
+            transport_plugin: None,
             search: SearchState::default(),
             songs: SongsState::default(),
             albums: Collection::default(),
@@ -555,7 +567,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Warms a stopped engine, at most once per [`WARM_RETRY`], unless it reported that no song
     /// can play.
     fn maybe_warm(&mut self) {
-        if !self.auto_warm || self.player.engine_alive || self.player.halted || self.prologue.open() {
+        if !self.auto_warm || self.player.engine_alive || self.player.halted || self.plugin_open() {
             return;
         }
         if self.last_warm.is_some_and(|t| t.elapsed() < WARM_RETRY) {
@@ -629,7 +641,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// nothing to ask, so every entry point can call it. Not while a long list is still being
     /// queued (the queue is not complete) or while no song can play.
     fn maybe_autoplay(&mut self) {
-        if self.prologue.connected() {
+        if self.plugin_heard() {
             return;
         }
         // A station plays on by itself (see [`pages`]): Autoplay stays out of its way.
@@ -799,7 +811,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.status = Some("Signed in to Apple Music.".into());
                 self.status_sticky = false;
                 if self.player.halted {
-                    if self.player.state == PlayState::Paused && self.queue.current().is_some() && !self.prologue.connected() {
+                    if self.player.state == PlayState::Paused && self.queue.current().is_some() && !self.plugin_heard() {
                         // Space's path: plays the song on from where the sign-in stopped it.
                         self.toggle_pause();
                     } else {
@@ -860,7 +872,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     let _ = reply.send(answer);
                 }
                 crate::inbox::Update::Settings(outcome) => self.settings_outcome(outcome),
-                crate::inbox::Update::Prologue(event) => self.prologue_update(*event),
+                crate::inbox::Update::Plugin { plugin, message } => self.plugin_message(plugin, message),
             }
         }
         let wanted = self.lyrics_wanted().map(str::to_owned);
@@ -875,8 +887,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// What is playing, for remote control and the Windows media overlay.
     pub fn now_playing(&self) -> Option<prestissimo_protocol::control::NowPlaying> {
-        if self.prologue.connected() {
-            return self.prologue.now_playing(Instant::now());
+        if self.plugin_has_transport() {
+            return self.plugin_now_playing();
         }
         let song = self.queue.current()?;
         let state = match self.player.state {
@@ -899,8 +911,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// n and p.
     pub fn handle_media_key(&mut self, key: crate::inbox::MediaKey) {
         use crate::inbox::MediaKey;
-        if self.prologue.connected() {
-            self.prologue_button(key);
+        if self.plugin_has_transport() {
+            self.plugin_media_key(key);
             return;
         }
         // Like a key press: a long list still being queued is finished first, and the status
@@ -971,7 +983,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         match request {
             Req::NowPlaying => return Resp::NowPlaying { now: self.now_playing() },
             Req::Queue { limit } => return self.control_queue(limit),
-            _ if self.prologue.connected() => return self.prologue_control(request),
+            _ if self.plugin_takes(&request) => return self.plugin_control(request),
             _ => {}
         }
         // A command clears the status line, as a key does, so an engine failure it causes is the
@@ -1154,7 +1166,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         &self.search.query
     }
     pub fn search_focused(&self) -> bool {
-        !self.prologue.open() && self.view == View::Search && self.search.focused
+        !self.plugin_open() && self.view == View::Search && self.search.focused
     }
     pub fn search_results(&self) -> &[Song] {
         &self.search.results
@@ -1191,7 +1203,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
     /// True while playing: the loop then ticks at 4 Hz for the progress bar.
     pub fn wants_tick(&self) -> bool {
-        self.player.state == PlayState::Playing || self.prologue.playing()
+        self.player.state == PlayState::Playing || self.plugin_wants_tick()
     }
     pub fn engine_alive(&self) -> bool {
         self.player.engine_alive
@@ -1297,7 +1309,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Work deferred to once per batch of input, before drawing: the live search, and asking for
     /// the ratings of songs the next frame shows (for their hearts).
     pub fn prepare(&mut self) {
-        if self.prologue.open() {
+        if self.plugin_open() {
             return;
         }
         if self.search.dirty {
@@ -1349,7 +1361,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     pub fn handle_key(&mut self, key: KeyEvent) {
         self.handle_key_inner(key);
-        if self.prologue.open() || self.quit {
+        if self.plugin_open() || self.quit {
             return;
         }
         // Decided after the key: a key that started playback has woken the engine itself, so a
@@ -1378,7 +1390,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             self.quit();
             return;
         }
-        if self.prologue.open() && self.prologue_key(key) {
+        // A plugin's mode takes every key (see [`plugins`]).
+        if self.plugin_open() {
+            self.plugin_key(key);
             return;
         }
         // An open actions menu or dialog takes every key until it closes.
@@ -1389,9 +1403,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if self.settings_key(key.code, ctrl, alt) {
             return;
         }
-        if key.code == KeyCode::Char('0') && !ctrl && (alt || !self.search_focused()) {
+        // 0 moves to the next mode, the first plugin's (Alt+0 also while typing a search).
+        if key.code == KeyCode::Char('0') && !ctrl && (alt || !self.search_focused()) && !self.plugins.is_empty() {
             if key.kind != KeyEventKind::Repeat {
-                self.open_prologue();
+                self.next_mode();
             }
             return;
         }
@@ -1888,6 +1903,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     // ---- playback ----
 
     fn send(&mut self, cmd: Command) -> bool {
+        // Apple Music is about to play: a plugin playing pauses first.
+        if matches!(cmd, Command::Play { .. } | Command::Resume) {
+            self.reclaim_audio();
+        }
         match self.engine.send(cmd) {
             Ok(()) => true,
             Err(e) => {
@@ -2229,7 +2248,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Whether a report about this song is news: it is the current song and we did not stop it
     /// (reports still in flight from before a Stop are stale).
     fn reports_for(&self, id: &str) -> bool {
-        !self.prologue.connected() && self.is_current(id) && self.player.hold != Hold::Released
+        !self.plugin_heard() && self.is_current(id) && self.player.hold != Hold::Released
     }
 
     pub fn on_engine_event(&mut self, ev: Event) {
@@ -2424,7 +2443,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// The 4 Hz tick while playing: moves the progress bar between engine reports, and notices
     /// an engine that went quiet about the song after an error or a resume.
     pub fn on_tick(&mut self, now: Instant) {
-        self.dirty |= self.prologue.playing();
+        self.dirty |= self.plugin_wants_tick();
         let p = &mut self.player;
         if p.state != PlayState::Playing {
             return;
@@ -2453,7 +2472,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
         if shown != p.shown {
             p.shown = shown;
-            self.dirty = true;
+            // Apple Music's bar is not on screen in a plugin's mode.
+            self.dirty |= self.plugin.is_none();
         }
     }
 

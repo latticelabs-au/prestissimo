@@ -1,8 +1,8 @@
 // prs.adityav.au: `irm prs.adityav.au | iex` installs Prestissimo. PowerShell gets the latest
 // release's install.ps1 (which downloads the release, checks its SHA-256 and installs); a browser
 // is sent to the project page. Plain http is redirected to https before anything is served.
-const SCRIPT = "https://github.com/addievo/prestissimo/releases/latest/download/install.ps1";
-const PAGE = "https://github.com/addievo/prestissimo";
+const SCRIPT = "https://github.com/latticelabs-au/prestissimo/releases/latest/download/install.ps1";
+const PAGE = "https://github.com/latticelabs-au/prestissimo";
 
 export default {
   async fetch(request) {

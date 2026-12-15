@@ -47,7 +47,7 @@ param(
 $script:PrestissimoRoot = $PSScriptRoot
 # Where the one-line install (`irm .../install.ps1 | iex`) gets the programs: the latest release.
 # PRESTISSIMO_RELEASE_BASE points it elsewhere (a test server, a fork).
-$script:PrestissimoReleaseBase = if ($env:PRESTISSIMO_RELEASE_BASE) { $env:PRESTISSIMO_RELEASE_BASE } else { 'https://github.com/addievo/prestissimo/releases/latest/download' }
+$script:PrestissimoReleaseBase = if ($env:PRESTISSIMO_RELEASE_BASE) { $env:PRESTISSIMO_RELEASE_BASE } else { 'https://github.com/latticelabs-au/prestissimo/releases/latest/download' }
 $script:PrestissimoPackage = 'prestissimo-windows-x64.zip'
 # Set when run as `irm ... | iex`: the install then also serves the window it runs in.
 $script:PrestissimoSameWindow = $false

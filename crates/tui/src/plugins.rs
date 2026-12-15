@@ -1,0 +1,264 @@
+//! The player's side of plugins (see prestissimo_plugin): modes, messages and the speakers.
+//!
+//! Prestissimo has modes: Apple Music, the default, and one for each plugin. Each mode is a whole
+//! screen of its own, and nothing of one shows in another; only the top row's brand and mode
+//! label belong to the player and show in every mode. `0` moves to the next mode (`Alt+0` while
+//! typing in a search box), round to Apple Music after the last plugin. While a plugin's mode is
+//! on screen, Apple Music's screen work waits: no warm-up, no live search and no pages asked for
+//! (they are asked for when Apple Music's mode is back).
+//!
+//! Switching modes never changes what is heard. One source plays at a time: a plugin that starts
+//! playing pauses Apple Music ([`App::yield_audio`]), and Apple Music about to play pauses the
+//! plugin playing ([`App::reclaim_audio`], called on every Play or Resume sent to the engine).
+//! Each mode's screen shows and controls only its own source. The media keys, the media overlay
+//! and AI clients' transport reach what is heard: the source that last started playing.
+//!
+//! This module is a child of crate::app (declared there), so its `impl App` block reaches the
+//! app's private state the way app.rs itself does.
+
+use super::{App, PlayState};
+use crate::catalog::Catalog;
+use crate::engine::EngineLink;
+use crate::inbox::{MediaKey, Notifier, Update};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use prestissimo_plugin::{Command, Mailbox, NowPlaying, Plugin, Reply};
+use prestissimo_protocol::control::{ControlRequest, ControlResponse};
+use std::any::Any;
+use std::time::Instant;
+
+#[cfg(test)]
+#[path = "plugins_tests.rs"]
+mod tests;
+
+impl<C: Catalog, E: EngineLink> App<C, E> {
+    /// Adds a plugin, as the next mode after Apple Music and the plugins before it. Its threads
+    /// reach the app through `notifier`. Nothing opens, and the plugin touches no device yet.
+    pub fn add_plugin(&mut self, mut plugin: Box<dyn Plugin>, notifier: &Notifier) {
+        let index = self.plugins.len();
+        let notifier = notifier.clone();
+        plugin.attach(Mailbox::new(move |message| notifier.send(Update::Plugin { plugin: index, message })));
+        self.plugins.push(plugin);
+    }
+
+    /// The plugins' titles, in mode order.
+    pub fn plugin_titles(&self) -> impl Iterator<Item = &str> {
+        self.plugins.iter().map(|p| p.title())
+    }
+
+    /// The plugin whose mode is on screen, to draw it.
+    pub fn open_plugin_screen(&self) -> Option<&dyn Plugin> {
+        self.plugin.map(|i| &*self.plugins[i])
+    }
+
+    /// Switches to the mode of the plugin launched as `prestissimo <id>`; false when there is none.
+    pub fn open_plugin_by_id(&mut self, id: &str) -> bool {
+        let Some(i) = self.plugins.iter().position(|p| p.id() == id) else { return false };
+        self.open_plugin(i);
+        true
+    }
+
+    /// Switches to plugin `index`'s mode. What plays plays on.
+    pub fn open_plugin(&mut self, index: usize) {
+        if index >= self.plugins.len() || self.plugin == Some(index) {
+            return;
+        }
+        if let Some(i) = self.plugin.take() {
+            self.plugins[i].close();
+        }
+        self.sidebar.focused = false;
+        self.plugin = Some(index);
+        self.plugins[index].open();
+        self.after_plugin();
+    }
+
+    /// Whether a plugin's mode is on screen (not Apple Music's).
+    pub(crate) fn plugin_open(&self) -> bool {
+        self.plugin.is_some()
+    }
+
+    /// Back to Apple Music's mode. What plays plays on. Apple Music's pages that waited meanwhile
+    /// are asked for now.
+    pub(crate) fn close_plugin(&mut self) {
+        let Some(i) = self.plugin.take() else { return };
+        self.plugins[i].close();
+        self.after_plugin();
+        if self.browse.is_some() {
+            self.request_open_pages();
+        }
+        // A start straight into the plugin held Apple Music's library sync back until now.
+        self.release_deferred_sync();
+    }
+
+    /// The mode `0` moves to: the plugin after the one on screen (the first one from Apple
+    /// Music), or Apple Music (None) after the last.
+    pub(crate) fn mode_after(&self) -> Option<usize> {
+        let next = self.plugin.map_or(0, |i| i + 1);
+        (next < self.plugins.len()).then_some(next)
+    }
+
+    /// `0`: the next mode.
+    pub(super) fn next_mode(&mut self) {
+        match self.mode_after() {
+            Some(i) => self.open_plugin(i),
+            None => self.close_plugin(),
+        }
+    }
+
+    /// Whether mode `mode` (None: Apple Music) is what is heard now, playing or about to.
+    pub(crate) fn mode_heard(&self, mode: Option<usize>) -> bool {
+        match mode {
+            None => matches!(self.player.state, PlayState::Playing | PlayState::Loading),
+            Some(i) => self.plugin_sounding == Some(i),
+        }
+    }
+
+    /// The first plugin playing or about to, by what it reports.
+    fn sounding(&self) -> Option<usize> {
+        let now = Instant::now();
+        self.plugins.iter().position(|p| p.now_playing(now).is_some_and(|n| n.state == "playing" || n.state == "loading"))
+    }
+
+    /// The plugin with the transport: the one that last started playing, while it still holds
+    /// the speakers. None: Apple Music has it.
+    fn transport_plugin(&self) -> Option<usize> {
+        self.transport_plugin.filter(|&i| self.plugins[i].holds_audio())
+    }
+
+    /// Whether the media keys, the media overlay and AI clients' transport reach a plugin.
+    pub(crate) fn plugin_has_transport(&self) -> bool {
+        self.transport_plugin().is_some()
+    }
+
+    /// Whether the plugin on screen moves by itself.
+    pub(super) fn plugin_wants_tick(&self) -> bool {
+        self.plugin.is_some_and(|i| self.plugins[i].wants_tick())
+    }
+
+    pub(super) fn plugin_now_playing(&self) -> Option<NowPlaying> {
+        self.transport_plugin().and_then(|i| self.plugins[i].now_playing(Instant::now()))
+    }
+
+    /// After every call into a plugin: the screen redraws, and a plugin that has just started
+    /// playing pauses Apple Music and takes the transport.
+    fn after_plugin(&mut self) {
+        let sounding = self.sounding();
+        if let Some(i) = sounding.filter(|&i| self.plugin_sounding != Some(i)) {
+            self.yield_audio();
+            self.transport_plugin = Some(i);
+        }
+        self.plugin_sounding = sounding;
+        self.dirty = true;
+    }
+
+    /// A plugin started playing: Apple Music pauses as Space pauses it (a live broadcast stops,
+    /// so playing it again joins it live; a song still loading stops and plays from there later),
+    /// and a station or Autoplay about to start stays quiet.
+    fn yield_audio(&mut self) {
+        if matches!(self.player.state, PlayState::Playing | PlayState::Loading) {
+            self.toggle_pause();
+        }
+        self.autoplay_resume = false;
+        self.suspend_station();
+    }
+
+    /// Apple Music is about to play: a plugin playing pauses first (it keeps its place, and its
+    /// own mode plays it on), and the transport is Apple Music's again.
+    pub(super) fn reclaim_audio(&mut self) {
+        if let Some(i) = self.plugin_sounding {
+            // A plugin reports itself paused as soon as Pause returns (see Plugin::command).
+            let _ = self.plugins[i].command(Command::Pause);
+        }
+        self.transport_plugin = None;
+        self.plugin_sounding = self.sounding();
+        self.dirty = true;
+    }
+
+    /// Whether a plugin is heard now: Apple Music must not start by itself meanwhile (Autoplay,
+    /// a station's next songs, a resume after signing in, late reports about its song).
+    pub(crate) fn plugin_heard(&self) -> bool {
+        self.plugin_sounding.is_some()
+    }
+
+    /// A message from plugin `index`'s threads, whether its mode is on screen or not.
+    pub(super) fn plugin_message(&mut self, index: usize, message: Box<dyn Any + Send>) {
+        let Some(plugin) = self.plugins.get_mut(index) else { return };
+        plugin.message(message);
+        self.after_plugin();
+    }
+
+    /// A key in a plugin's mode: the plugin's first. Of the player's own keys only `q` (quit) and
+    /// `0` (the next mode) act here; nothing of Apple Music's does.
+    pub(super) fn plugin_key(&mut self, key: KeyEvent) {
+        let Some(i) = self.plugin else { return };
+        let reply = self.plugins[i].key(key);
+        self.after_plugin();
+        if reply == Reply::Handled {
+            return;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Ctrl or Alt combinations are not bindings in a plugin's mode, but Alt+0 is (`0` may be
+        // text there). Both together is AltGr on Windows: a plain key.
+        if ctrl != alt && (ctrl || key.code != KeyCode::Char('0')) {
+            return;
+        }
+        match key.code {
+            KeyCode::Char('q') => self.quit(),
+            KeyCode::Char('0') if key.kind != KeyEventKind::Repeat => self.next_mode(),
+            _ => {}
+        }
+    }
+
+    /// A media key (or the media overlay) while a plugin has the transport.
+    pub(super) fn plugin_media_key(&mut self, key: MediaKey) {
+        let Some(i) = self.transport_plugin() else { return };
+        let command = match key {
+            MediaKey::Play => Command::Play,
+            MediaKey::Pause | MediaKey::Stop => Command::Pause,
+            MediaKey::PlayPause => Command::PlayPause,
+            MediaKey::Next => Command::Next,
+            MediaKey::Previous => Command::Previous,
+        };
+        if let Err(message) = self.plugins[i].command(command) {
+            if self.plugin == Some(i) {
+                self.plugins[i].notice(message);
+            } else {
+                self.status = Some(message);
+            }
+        }
+        self.after_plugin();
+    }
+
+    /// Whether remote control's `request` goes to the plugin with the transport: the transport
+    /// does; what would play Apple Music (or change its queue) goes to Apple Music, which pauses
+    /// the plugin as it plays.
+    pub(super) fn plugin_takes(&self, request: &ControlRequest) -> bool {
+        use ControlRequest as Req;
+        self.plugin_has_transport()
+            && matches!(request, Req::Resume | Req::Pause | Req::TogglePause | Req::Next | Req::Previous | Req::Seek { .. } | Req::SetVolume { .. })
+    }
+
+    /// Remote control (AI clients) for the plugin with the transport (see [`App::plugin_takes`]).
+    pub(super) fn plugin_control(&mut self, request: ControlRequest) -> ControlResponse {
+        use ControlRequest as Req;
+        let Some(i) = self.transport_plugin() else {
+            return ControlResponse::Error { message: "Nothing of a plugin is playing.".into() };
+        };
+        let command = match request {
+            Req::Resume => Command::Play,
+            Req::Pause => Command::Pause,
+            Req::TogglePause => Command::PlayPause,
+            Req::Next => Command::Next,
+            Req::Previous => Command::Previous,
+            Req::Seek { seconds } => Command::Seek(seconds),
+            Req::SetVolume { percent } => Command::SetVolume(percent),
+            _ => return ControlResponse::Error { message: "That goes to Apple Music.".into() },
+        };
+        let answer = match self.plugins[i].command(command) {
+            Ok(()) => ControlResponse::Ok,
+            Err(message) => ControlResponse::Error { message },
+        };
+        self.after_plugin();
+        answer
+    }
+}

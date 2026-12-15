@@ -1,0 +1,192 @@
+//! Plugins for Prestissimo: what the player offers a plugin, and what it asks of one.
+//!
+//! The player is the harness, and Apple Music is its own, built-in source. The player has modes:
+//! Apple Music's, the default, and one for each plugin. A plugin's mode is its own whole screen,
+//! under the player's top row (its brand, and the mode label naming the modes); nothing of Apple
+//! Music shows there, and nothing of the plugin shows in Apple Music's mode. `0` moves to the next
+//! mode, and `prestissimo <id>` starts in a plugin's. In its mode a plugin sees every key first.
+//!
+//! Switching modes never changes what is heard: a book plays on while the user looks through
+//! Apple Music. One source plays at a time:
+//!
+//! - The moment a plugin starts playing ([`Plugin::now_playing`] says playing or loading), the
+//!   player pauses Apple Music, and a station or Autoplay waiting to start stays quiet. Nothing of
+//!   Apple Music starts by itself while the plugin plays.
+//! - The moment anything of Apple Music is about to play, the player sends the plugin playing
+//!   [`Command::Pause`]: it pauses and keeps its place, ready to play on in its own mode.
+//! - The media keys, the Windows media overlay and AI clients' transport reach the source that
+//!   last started playing, whichever mode is on screen ([`Plugin::command`]); in Apple Music's
+//!   mode the screen's own keys stay Apple Music's.
+//!
+//! Every method runs on the player's UI thread and must not block. Work that waits (devices, the
+//! network) belongs on the plugin's own threads, which hand their results back through the
+//! [`Mailbox`]; the player wakes and passes each one to [`Plugin::message`].
+
+pub mod look;
+
+pub use prestissimo_protocol::control::{NowPlaying, SongInfo};
+
+use crossterm::event::KeyEvent;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use std::any::Any;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// The smallest area [`Plugin::draw`] is given; a smaller window shows the player's own
+/// "enlarge the window" line instead.
+pub const MIN_AREA: (u16, u16) = (24, 7);
+
+/// A plugin, as the player sees it. See the crate documentation for the rules.
+pub trait Plugin: Send {
+    /// Its name, in the mode label ("Audiobooks").
+    fn title(&self) -> &str;
+
+    /// Its launch word: `prestissimo <id>` starts on its screen. Lowercase, no spaces.
+    fn id(&self) -> &str;
+
+    /// Given once, before anything else: how the plugin's threads reach it.
+    fn attach(&mut self, mailbox: Mailbox);
+
+    /// Its mode comes on screen. Start what the screen needs; nothing before this may touch a
+    /// device.
+    fn open(&mut self);
+
+    /// Another mode comes on screen. What it plays plays on.
+    fn close(&mut self);
+
+    /// Whether it has something to play: playing, or paused and ready to play on, in its mode or
+    /// not.
+    fn holds_audio(&self) -> bool;
+
+    /// A key, while its mode is on screen. [`Reply::Ignored`] leaves the key to the player: `q`
+    /// quits, `0` (or `Alt+0`) moves to the next mode, and anything else is dropped. AltGr
+    /// arrives as Ctrl and Alt together with the character it typed (`@` on a German layout,
+    /// say): treat it as that plain character, not a shortcut.
+    fn key(&mut self, key: KeyEvent) -> Reply;
+
+    /// Something its threads sent through its [`Mailbox`]. It may arrive after the screen closed.
+    fn message(&mut self, message: Box<dyn Any + Send>);
+
+    /// Draws its whole screen into `area` (at least [`MIN_AREA`]): the window under the player's
+    /// top row. Nothing of Apple Music is shown meanwhile.
+    fn draw(&self, buf: &mut Buffer, area: Rect, now: Instant);
+
+    /// What it plays, while it holds the speakers, for AI clients and the Windows media overlay.
+    /// Its state ("playing", "loading" or "paused") is how the player knows it plays.
+    fn now_playing(&self, now: Instant) -> Option<NowPlaying>;
+
+    /// A transport command while it holds the speakers, from a media key or an AI client, or a
+    /// Pause from the player because Apple Music is about to play. After a Pause returns,
+    /// [`Plugin::now_playing`] says paused. An error is one short sentence for the user.
+    fn command(&mut self, command: Command) -> Result<(), String>;
+
+    /// Shows a short message on its screen: a media key it could not act on, say.
+    fn notice(&mut self, message: String) {
+        let _ = message;
+    }
+
+    /// Whether its screen changes by itself (a clock running): the player then redraws four
+    /// times a second. Idle, it must be false, so the player sleeps.
+    fn wants_tick(&self) -> bool {
+        false
+    }
+}
+
+/// What a plugin did with a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Handled,
+    /// The player's own keys apply (see [`Plugin::key`]).
+    Ignored,
+}
+
+/// A transport command for a plugin that holds the speakers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Command {
+    Play,
+    Pause,
+    PlayPause,
+    Next,
+    Previous,
+    /// Back by the plugin's own skip interval (Left in the player).
+    Back,
+    /// Forward by the plugin's own skip interval (Right in the player).
+    Forward,
+    /// To this many seconds into what plays.
+    Seek(f64),
+    /// 0 to 100.
+    SetVolume(u8),
+}
+
+/// A plugin's way back to the player from its own threads. Each [`Mailbox::send`] wakes the
+/// player, which hands the message to [`Plugin::message`]. Sending after the player has exited
+/// does nothing.
+#[derive(Clone)]
+pub struct Mailbox(Arc<dyn Fn(Box<dyn Any + Send>) + Send + Sync>);
+
+impl Mailbox {
+    pub fn new(deliver: impl Fn(Box<dyn Any + Send>) + Send + Sync + 'static) -> Self {
+        Mailbox(Arc::new(deliver))
+    }
+
+    pub fn send<T: Any + Send>(&self, message: T) {
+        (self.0)(Box::new(message));
+    }
+}
+
+impl std::fmt::Debug for Mailbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Mailbox")
+    }
+}
+
+/// Opens a link, a file or a Windows Settings page (`ms-settings:bluetooth`) the way Explorer
+/// would.
+pub fn open_target(target: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                window: *mut c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show: i32,
+            ) -> *mut c_void;
+        }
+        let operation: Vec<u16> = "open\0".encode_utf16().collect();
+        let file: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: NUL-terminated strings that outlive the call; 1 is SW_SHOWNORMAL.
+        let r = unsafe { ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+        if (r as isize) <= 32 {
+            return Err(format!("Windows answered {}", r as isize));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open").arg(target).spawn().map(drop).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn a_mailbox_delivers_any_message_and_clones_share_the_way_back() {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let mailbox = Mailbox::new(move |m| tx.lock().unwrap().send(m).unwrap());
+        let copy = mailbox.clone();
+        std::thread::spawn(move || copy.send(7u32)).join().unwrap();
+        mailbox.send("words");
+        assert_eq!(*rx.recv().unwrap().downcast::<u32>().unwrap(), 7);
+        assert_eq!(*rx.recv().unwrap().downcast::<&str>().unwrap(), "words");
+    }
+}

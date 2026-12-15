@@ -13,9 +13,10 @@ use prestissimo_apple::Song;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Span;
 use ratatui::Frame;
 use std::fmt::Write as _;
+// The player's look, shared with plugins (and so with the child modules here).
+use prestissimo_plugin::look::{clock, hline, progress, put, put_right, width, StackStr, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
 
 /// The actions menu's boxes and the Favourite hearts (PARITY ACTIONS track): a child module, so
 /// it draws with the helpers here.
@@ -37,9 +38,6 @@ mod search_ui;
 #[path = "settings_ui.rs"]
 mod settings_ui;
 
-#[path = "prologue_ui.rs"]
-mod prologue_ui;
-
 /// Tabs, title or search box, column headings.
 pub const HEADER_ROWS: u16 = 3;
 /// Rule, now playing, progress, status.
@@ -49,12 +47,6 @@ pub const FOOTER_ROWS: u16 = 4;
 pub fn list_rows(height: u16) -> usize {
     height.saturating_sub(HEADER_ROWS + FOOTER_ROWS) as usize
 }
-
-const ACCENT: Color = Color::Rgb(250, 45, 85);
-const MUTED: Color = Color::Gray;
-const DIM: Color = Color::DarkGray;
-const SELECTED_BG: Color = Color::Rgb(46, 46, 58);
-const WARN: Color = Color::Yellow;
 
 pub fn render<C: Catalog, E: EngineLink>(frame: &mut Frame, app: &App<C, E>) {
     let area = frame.area();
@@ -73,8 +65,10 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
         put(buf, area.x, area.y, "prestissimo: enlarge the window", area.width, Style::new().fg(ACCENT));
         return None;
     }
-    if let Some(screen) = &app.prologue.screen {
-        prologue_ui::draw(buf, area, screen, app.prologue.notice.as_deref());
+    // A plugin's mode: its own whole screen, under the player's top row (see crate::app's plugins).
+    if let Some(plugin) = app.open_plugin_screen() {
+        mode_row(buf, Rect::new(area.x, area.y, area.width, 1), app);
+        plugin.draw(buf, Rect::new(area.x, area.y + 1, area.width, area.height - 1), std::time::Instant::now());
         return None;
     }
     let rows = list_rows(area.height) as u16;
@@ -128,44 +122,6 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
 
 // ---- small helpers ----
 
-/// A short string formatted on the stack.
-struct StackStr {
-    buf: [u8; 64],
-    len: usize,
-}
-
-impl StackStr {
-    fn new() -> Self {
-        StackStr { buf: [0; 64], len: 0 }
-    }
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
-    }
-}
-
-impl std::fmt::Write for StackStr {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let b = s.as_bytes();
-        if self.len + b.len() > self.buf.len() {
-            return Err(std::fmt::Error);
-        }
-        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
-        self.len += b.len();
-        Ok(())
-    }
-}
-
-fn clock(secs: f64) -> StackStr {
-    let t = if secs.is_finite() && secs > 0.0 { secs as u64 } else { 0 };
-    let mut s = StackStr::new();
-    let _ = if t >= 3600 {
-        write!(s, "{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
-    } else {
-        write!(s, "{}:{:02}", t / 60, t % 60)
-    };
-    s
-}
-
 fn thousands(n: usize) -> StackStr {
     let mut digits = StackStr::new();
     let _ = write!(digits, "{n}");
@@ -178,37 +134,6 @@ fn thousands(n: usize) -> StackStr {
         let _ = s.write_char(c);
     }
     s
-}
-
-fn width(s: &str) -> usize {
-    Span::raw(s).width()
-}
-
-/// Writes `s` in at most `max` cells, ending with an ellipsis when cut; returns the next x.
-fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, max: u16, style: Style) -> u16 {
-    if max == 0 || s.is_empty() {
-        return x;
-    }
-    // A UTF-8 string is never wider than its byte length, so short strings skip the width scan.
-    if s.len() <= max as usize || width(s) <= max as usize {
-        return buf.set_stringn(x, y, s, max as usize, style).0;
-    }
-    let (end, _) = buf.set_stringn(x, y, s, max as usize - 1, style);
-    buf.set_stringn(end, y, "…", 1, style).0
-}
-
-/// Writes `s` so it ends at `right` (exclusive); returns its start x.
-fn put_right(buf: &mut Buffer, right: u16, y: u16, s: &str, min_x: u16, style: Style) -> u16 {
-    let w = width(s) as u16;
-    let x = right.saturating_sub(w).max(min_x);
-    put(buf, x, y, s, right.saturating_sub(x), style);
-    x
-}
-
-fn hline(buf: &mut Buffer, x: u16, y: u16, w: u16, symbol: &str, style: Style) {
-    for cx in x..x + w {
-        buf[(cx, y)].set_symbol(symbol).set_style(style);
-    }
 }
 
 fn centered(buf: &mut Buffer, area: Rect, text: &str, style: Style) {
@@ -231,13 +156,79 @@ fn state_symbol(state: PlayState) -> &'static str {
 
 // ---- header ----
 
+const BRAND: &str = " prestissimo ";
+
+fn brand(buf: &mut Buffer, r: Rect) -> u16 {
+    put(buf, r.x, r.y, BRAND, r.width, Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)) + 1
+}
+
+/// The top row in a plugin's mode: the player's brand and the mode label.
+fn mode_row<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
+    let label = mode_label_width(app, false);
+    let x = if width(BRAND) as u16 + 2 + label <= r.width { brand(buf, r) } else { r.x };
+    mode_label(buf, x, r.right(), r.y, app);
+}
+
+/// The modes, in order: Apple Music (None), then each plugin.
+fn modes<'a, C: Catalog, E: EngineLink>(app: &'a App<C, E>) -> impl Iterator<Item = (Option<usize>, &'a str)> + 'a {
+    std::iter::once((None, "Apple Music")).chain(app.plugin_titles().enumerate().map(|(i, t)| (Some(i), t)))
+}
+
+/// The width of the mode label (0 without plugins); `short` leaves out the mode on screen.
+fn mode_label_width<C: Catalog, E: EngineLink>(app: &App<C, E>, short: bool) -> u16 {
+    if app.plugins.is_empty() {
+        return 0;
+    }
+    let next = app.mode_after();
+    let shown = modes(app).filter(|(m, _)| !short || *m != app.plugin);
+    let (mut w, mut n) = (0u16, 0u16);
+    for (m, title) in shown {
+        w += width(title) as u16 + if m == next { 2 } else { 0 } + if app.mode_heard(m) { 2 } else { 0 };
+        n += 1;
+    }
+    w + 3 * n.saturating_sub(1)
+}
+
+/// The mode label at the right end of the top row, the player's own in every mode: Apple Music
+/// and each plugin, the one on screen lit, the one `0` moves to with its key, and ▶ after the one
+/// heard. The mode on screen is left out when the whole label does not fit after `left`, and the
+/// label altogether when even that does not.
+fn mode_label<C: Catalog, E: EngineLink>(buf: &mut Buffer, left: u16, right: u16, y: u16, app: &App<C, E>) {
+    let room = right.saturating_sub(left + 1);
+    let short = match (mode_label_width(app, false), mode_label_width(app, true)) {
+        (0, _) => return,
+        (w, _) if w <= room => false,
+        (_, w) if w <= room => true,
+        _ => return,
+    };
+    let next = app.mode_after();
+    let mut x = right.saturating_sub(mode_label_width(app, short) + 1);
+    let mut first = true;
+    for (m, title) in modes(app).filter(|(m, _)| !short || *m != app.plugin) {
+        if !first {
+            x = put(buf, x, y, " · ", 3, Style::new().fg(DIM));
+        }
+        first = false;
+        let style = if m == app.plugin { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new().fg(MUTED) };
+        if m == next {
+            x = put(buf, x, y, "0 ", 2, style);
+        }
+        x = put(buf, x, y, title, right.saturating_sub(x), style);
+        if app.mode_heard(m) {
+            x = put(buf, x, y, " ▶", 2, Style::new().fg(ACCENT));
+        }
+    }
+}
+
 fn tabs<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
-    const BRAND: &str = " prestissimo ";
-    // Each tab is "N Title" with a space each side; the name goes first when everything fits,
-    // and on a narrow terminal the tabs close up to one space apart.
+    // Each tab is "N Title" with a space each side; the name goes first when everything fits
+    // (with the mode label at the right end), and on a narrow terminal the tabs close up to one
+    // space apart.
     let labels: u16 = View::ALL.iter().map(|v| 2 + width(v.title()) as u16).sum();
     let n = View::ALL.len() as u16;
-    let (brand, trail) = if width(BRAND) as u16 + 1 + labels + 2 * n <= r.width {
+    let modes = mode_label_width(app, false);
+    let modes = if modes > 0 { modes + 2 } else { 0 };
+    let (brand_shown, trail) = if width(BRAND) as u16 + 1 + labels + 2 * n + modes <= r.width {
         (true, 1)
     } else if labels + 2 * n <= r.width {
         (false, 1)
@@ -245,8 +236,8 @@ fn tabs<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
         (false, 0)
     };
     let mut x = r.x;
-    if brand {
-        x = put(buf, r.x, r.y, BRAND, r.width, Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)) + 1;
+    if brand_shown {
+        x = brand(buf, r);
     }
     for (i, v) in View::ALL.iter().enumerate() {
         let style = if *v == app.view {
@@ -258,9 +249,7 @@ fn tabs<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
         let _ = write!(label, "{} {}", i + 1, v.title());
         x = put(buf, x + 1, r.y, label.as_str(), r.right().saturating_sub(x + 1), style) + trail;
     }
-    if r.right().saturating_sub(x) >= 11 {
-        put(buf, x + 1, r.y, "0 Prologue", 10, Style::new().fg(MUTED));
-    }
+    mode_label(buf, x, r.right(), r.y, app);
 }
 
 /// The view's list, or the page shown (see [`pages_ui`]).
@@ -740,7 +729,6 @@ fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>)
     hline(buf, r.x, r.y, r.width, "─", dim);
     let p = &app.player;
     let (y1, y2, y3) = (r.y + 1, r.y + 2, r.y + 3);
-
     // Now playing, with volume, shuffle, Autoplay and repeat on the right.
     let mut right = StackStr::new();
     if app.queue.shuffle() {
@@ -807,26 +795,6 @@ fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>)
         let room = r.width - 1;
         put(buf, r.x + 1, y3, &hint_line_with(app.list_open(), app.page_on_shelf(), room as usize), room, dim);
     }
-}
-
-fn progress(buf: &mut Buffer, r: Rect, shown: f64, total: f64, live: bool) {
-    let muted = Style::new().fg(MUTED);
-    let dim = Style::new().fg(DIM);
-    let mut left = StackStr::new();
-    let _ = write!(left, " {} ", clock(shown).as_str());
-    // A live broadcast has no length: LIVE where the duration goes (see [`pages_ui`]).
-    let mut end = StackStr::new();
-    if live {
-        let _ = write!(end, " {} ", pages_ui::LIVE);
-    } else {
-        let _ = write!(end, " {} ", clock(total).as_str());
-    }
-    let bx = put(buf, r.x, r.y, left.as_str(), r.width, muted);
-    let ex = put_right(buf, r.right(), r.y, end.as_str(), bx, if live { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { muted });
-    let bw = ex.saturating_sub(bx);
-    let filled = if total > 0.0 { ((shown / total).clamp(0.0, 1.0) * bw as f64).round() as u16 } else { 0 };
-    hline(buf, bx, r.y, filled, "━", Style::new().fg(ACCENT));
-    hline(buf, bx + filled, r.y, bw - filled, "─", dim);
 }
 
 #[cfg(test)]

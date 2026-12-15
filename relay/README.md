@@ -46,7 +46,7 @@ and type the approval code on the page that opens.
 To create the Worker from the Cloudflare dashboard instead:
 
 ```markdown
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/addievo/prestissimo/tree/main/relay)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/latticelabs-au/prestissimo/tree/main/relay)
 ```
 
 Cloudflare forks the repository, creates the KV namespace and the Durable Object, and asks for

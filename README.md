@@ -55,7 +55,7 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
 One line in PowerShell (no admin):
 
 ```powershell
-irm https://github.com/addievo/prestissimo/releases/latest/download/install.ps1 | iex
+irm https://github.com/latticelabs-au/prestissimo/releases/latest/download/install.ps1 | iex
 ```
 
 It downloads the latest release, checks it against its published SHA-256, installs it for your
@@ -64,7 +64,7 @@ account and adds `prs` (and a Start menu entry). Then type `prs`.
 To build it yourself instead (needs Rust: rustup with the MSVC toolchain):
 
 ```powershell
-git clone https://github.com/addievo/prestissimo; cd prestissimo
+git clone https://github.com/latticelabs-au/prestissimo; cd prestissimo
 powershell -ExecutionPolicy Bypass -File .\install.ps1   # builds, installs, adds to PATH
 ```
 
@@ -83,7 +83,7 @@ engine binary the first time it plays protected audio.
 ## Keys
 
 Prestissimo starts on Home (Settings can change that). `1` Home, `2` New, `3` Radio, `4` Search, `5` Songs, `6` Albums, `7`
-Artists, `8` Playlists, `9` Queue, `0` Prologue (`Alt` plus a digit also works while typing a search), `/` search,
+Artists, `8` Playlists, `9` Queue, `0` Audiobooks mode (`Alt` plus a digit also works while typing a search), `/` search,
 `Enter` play (from the search box it also leaves the box), `Esc` back, `Space` pause, `n` / `p`
 next and previous, `Left` / `Right` seek 5 s, `+` / `-` volume, `a` add to queue, `A` play next,
 `s` shuffle the queue, `r` repeat, `o` Autoplay, `l` lyrics, `,` Settings, `?` every key, `q`
@@ -92,7 +92,7 @@ all of it in order and `S` shuffles all of it.
 
 On a terminal at least 100 columns wide the sidebar shows on the left, as on the web: Home, New,
 Radio, Search, your Library (Recently Added, Artists, Albums, Songs, Made for You), your
-playlists, Prologue and the Queue. `Tab` moves between it and the list (in the search box `Tab` leaves the
+playlists and the Queue. `Tab` moves between it and the list (in the search box `Tab` leaves the
 box for the results, as `Esc` does; a Tab inside pasted text stays a space), `Up` / `Down` and
 `Enter` work in it, and `b` hides or shows it (remembered).
 
@@ -148,24 +148,43 @@ choices are saved.
 The keyboard's media keys, headset buttons and the Windows media overlay work too, also while a
 game has focus.
 
-### Prologue on a paired phone
+### Audiobooks
 
-Start `prestissimo prologue` or press `0` in the player (`Alt+0` while searching).
-Choose your paired phone and press `Enter`. Open a book in Prologue on the phone.
-Windows plays the phone's Bluetooth audio through the PC, including audio from other apps.
-The phone keeps your place, bookmarks and playback speed. The book library stays on the phone.
-This mode starts without an Apple Music sign-in. Prestissimo leaves progress reporting to Prologue.
+Prestissimo plays audiobooks from an [Audiobookshelf](https://www.audiobookshelf.org) server, as a
+plugin with a mode of its own: a whole screen apart from Apple Music's. `0` switches between Apple
+Music and Audiobooks (`Alt+0` while typing in a search box), and `prestissimo audiobooks` starts in
+Audiobooks. The top right names the modes, lights the one on screen and marks the one playing
+with `▶`. Sign in once with the
+server's address, your username and your password; Prestissimo stays signed in and never stores
+the password (only the session the server hands back, readable only by your Windows account).
 
-On an iPhone that shares Apple Media Service data, the screen shows the current book and
-the timeline Prologue reports, which may be a single chapter. With Prologue active, use
-`Space` to play or pause, `Left` / `Right` (also `p` / `n`) to skip by the phone's intervals,
-and `+` / `-` for phone volume. Available controls depend on the phone. If only audio is
-available, use the phone's controls.
+The screen lists Continue Listening, then every book (`/` searches titles, authors, narrators and
+series as you type). `Enter` opens a book's page with its chapters, `P` plays a book from your
+place, and `Enter` on a chapter plays from there. While a book plays: `Space` pauses, `Left` /
+`Right` go back 15 s and forward 30 s, `n` / `p` move by chapter, `[` / `]` change the speed
+(0.5x to 3.0x, the voice keeps its pitch) and `+` / `-` the volume.
 
-Press `Esc` to disconnect. An Apple Music song pauses when the phone connects.
-Press `Space` back in the music player to resume from there. If your phone is missing or
-the connection keeps failing, press `b` for Windows Bluetooth settings, pair the phone
-again if needed, then press `r` to refresh the list.
+Switching modes never changes what you hear: a book plays on while you look through Apple Music.
+One plays at a time: playing a book pauses Apple Music, and playing anything from Apple Music
+pauses the book, which keeps its place and plays on from Audiobooks. Each mode's keys and bar are
+its own; the media keys, headphone buttons and AI clients' pause and skip reach whatever you
+hear.
+
+Your place is kept on the server, as Audiobookshelf's own listening sessions, every 15 seconds and
+whenever you pause or skip. So the Prologue app on a phone (with the same Audiobookshelf account)
+carries on where Prestissimo stopped, and Prestissimo where Prologue stopped. Prologue only takes
+places from an Audiobookshelf server: with Plex it writes its place but never reads one back.
+
+`D` on a book's page downloads it to this PC (`%LOCALAPPDATA%\prestissimo\audiobooks`), one book
+at a time, in the background; the library marks downloaded books with `↓`. A downloaded book opens
+at once and plays from disk instead of streaming, which matters most for long single-file books.
+Playing still needs the server, which keeps your place as it does for any book. `D` again stops a
+download, and `D` later carries it on from where it stopped. `Delete` (or `x`) removes a book's
+download, whole or stopped part way, asked first; `D` on a downloaded book does the same. A
+download that gets nothing for a minute stops by itself.
+
+Audiobookshelf counts one folder as one book: give each book its own folder, and turn on the
+library's "Audiobooks only" setting when ebooks sit next to the audio.
 
 ## AI clients (MCP)
 

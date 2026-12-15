@@ -1,0 +1,483 @@
+use super::*;
+use crate::app::View;
+use crate::inbox::inbox;
+use crate::{FakeCatalog, RecordingEngine, Saved};
+use prestissimo_plugin::SongInfo;
+use prestissimo_protocol::{Command as Engine, Event as EngineEvent};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// What the stand-in plugin saw and what it reports.
+#[derive(Default)]
+struct Seen {
+    opened: usize,
+    closed: usize,
+    audio: bool,
+    playing: bool,
+    volume: u8,
+    keys: Vec<KeyCode>,
+    handles: Vec<KeyCode>,
+    commands: Vec<Command>,
+    notices: Vec<String>,
+    refuse: Option<String>,
+    mailbox: Option<Mailbox>,
+}
+
+/// A plugin that plays nothing: it starts playing when its thread says so ("take"), as a book
+/// player would after its first Play, and pauses when its thread says "paused".
+struct Fake(Arc<Mutex<Seen>>, &'static str, &'static str);
+
+impl Plugin for Fake {
+    fn title(&self) -> &str {
+        self.1
+    }
+    fn id(&self) -> &str {
+        self.2
+    }
+    fn attach(&mut self, mailbox: Mailbox) {
+        self.0.lock().unwrap().mailbox = Some(mailbox);
+    }
+    fn open(&mut self) {
+        self.0.lock().unwrap().opened += 1;
+    }
+    fn close(&mut self) {
+        self.0.lock().unwrap().closed += 1;
+    }
+    fn holds_audio(&self) -> bool {
+        self.0.lock().unwrap().audio
+    }
+    fn key(&mut self, key: KeyEvent) -> Reply {
+        let mut s = self.0.lock().unwrap();
+        s.keys.push(key.code);
+        if s.handles.contains(&key.code) {
+            Reply::Handled
+        } else {
+            Reply::Ignored
+        }
+    }
+    fn message(&mut self, message: Box<dyn Any + Send>) {
+        let mut s = self.0.lock().unwrap();
+        match message.downcast::<&str>().map(|m| *m) {
+            Ok("take") => {
+                s.audio = true;
+                s.playing = true;
+            }
+            Ok("paused") => s.playing = false,
+            Ok("drop") => {
+                s.audio = false;
+                s.playing = false;
+            }
+            _ => {}
+        }
+    }
+    fn draw(&self, buf: &mut Buffer, area: Rect, _now: Instant) {
+        buf.set_string(area.x, area.y, "Fake screen", ratatui::style::Style::new());
+    }
+    fn now_playing(&self, _now: Instant) -> Option<NowPlaying> {
+        let s = self.0.lock().unwrap();
+        s.audio.then(|| NowPlaying {
+            song: SongInfo { name: "Chapter 11".into(), album: "The Book".into(), artist: "A. Writer".into(), ..SongInfo::default() },
+            state: if s.playing { "playing" } else { "paused" }.into(),
+            position: 125.0,
+            duration: 2245.0,
+            volume_percent: s.volume,
+        })
+    }
+    fn command(&mut self, command: Command) -> Result<(), String> {
+        let mut s = self.0.lock().unwrap();
+        s.commands.push(command);
+        match command {
+            Command::PlayPause => s.playing = !s.playing,
+            Command::Pause => s.playing = false,
+            Command::Play => s.playing = true,
+            _ => {}
+        }
+        if let Command::SetVolume(v) = command {
+            s.volume = v;
+        }
+        s.refuse.clone().map_or(Ok(()), Err)
+    }
+    fn notice(&mut self, message: String) {
+        self.0.lock().unwrap().notices.push(message);
+    }
+    fn wants_tick(&self) -> bool {
+        let s = self.0.lock().unwrap();
+        s.audio && s.playing
+    }
+}
+
+type Player = App<FakeCatalog, RecordingEngine>;
+
+fn player_with(songs: usize, plugins: usize) -> (Player, Arc<Mutex<Seen>>) {
+    let saved = Saved { view: View::Songs, ..Saved::default() };
+    let mut app = App::new(FakeCatalog::demo(songs), RecordingEngine::default(), saved);
+    app.set_rows(10);
+    app.engine_mut().take_sent();
+    let (notifier, events) = inbox();
+    app.set_inbox(events);
+    let seen = Arc::new(Mutex::new(Seen { volume: 40, ..Seen::default() }));
+    if plugins > 0 {
+        app.add_plugin(Box::new(Fake(seen.clone(), "Fake", "fake")), &notifier);
+    }
+    if plugins > 1 {
+        app.add_plugin(Box::new(Fake(Arc::new(Mutex::new(Seen::default())), "Other", "other")), &notifier);
+    }
+    (app, seen)
+}
+
+fn player() -> (Player, Arc<Mutex<Seen>>) {
+    player_with(4, 1)
+}
+
+fn key(app: &mut Player, code: KeyCode) {
+    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    app.prepare();
+}
+
+fn alt(app: &mut Player, c: char) {
+    app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT));
+    app.prepare();
+}
+
+/// What the plugin's thread says (it started playing: "take"; it paused: "paused"; it let go:
+/// "drop").
+fn says(app: &mut Player, seen: &Arc<Mutex<Seen>>, what: &'static str) {
+    let mailbox = seen.lock().unwrap().mailbox.clone().unwrap();
+    mailbox.send(what);
+    app.poll_inbox();
+}
+
+/// An Apple Music song playing at 42 s.
+fn music(app: &mut Player) -> String {
+    key(app, KeyCode::Enter);
+    let id = app.current_id().unwrap().to_owned();
+    app.on_engine_event(EngineEvent::Playing { catalog_id: id.clone(), position: 42.0, duration: 200.0, first_audio_ms: None });
+    app.engine_mut().take_sent();
+    id
+}
+
+fn screen(app: &Player, w: u16, h: u16) -> String {
+    let area = Rect::new(0, 0, w, h);
+    let mut buf = Buffer::empty(area);
+    crate::ui::draw(&mut buf, area, app);
+    buf.content.iter().map(|c| c.symbol()).collect()
+}
+
+/// The top row, trimmed.
+fn top(app: &Player, w: u16) -> String {
+    screen(app, w, 20).chars().take(w as usize).collect::<String>().trim_end().to_owned()
+}
+
+#[test]
+fn zero_moves_between_modes_and_alt_zero_leaves_a_search_as_it_was() {
+    let (mut app, seen) = player();
+    for c in "/2001".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    assert_eq!(app.search_query(), "2001", "a plain 0 in the search box is text");
+    assert_eq!(seen.lock().unwrap().opened, 0);
+    alt(&mut app, '0');
+    assert_eq!(seen.lock().unwrap().opened, 1);
+    assert!(app.open_plugin_screen().is_some());
+    key(&mut app, KeyCode::Esc);
+    assert!(app.open_plugin_screen().is_some(), "Esc is the plugin's, not a way out of its mode");
+    key(&mut app, KeyCode::Char('0'));
+    assert_eq!(seen.lock().unwrap().closed, 1);
+    assert!(app.open_plugin_screen().is_none());
+    assert!(app.search_focused());
+    assert_eq!(app.search_query(), "2001", "Apple Music's mode is as it was left");
+    alt(&mut app, '0');
+    alt(&mut app, '0');
+    assert!(app.open_plugin_screen().is_none(), "Alt+0 also moves on in a plugin's mode");
+}
+
+#[test]
+fn zero_goes_round_every_plugin_and_back_to_apple_music() {
+    let (mut app, _) = player_with(4, 2);
+    let titles = |app: &Player| app.open_plugin_screen().map(|p| p.title().to_owned());
+    key(&mut app, KeyCode::Char('0'));
+    assert_eq!(titles(&app).as_deref(), Some("Fake"));
+    assert!(top(&app, 200).ends_with("Apple Music · Fake · 0 Other"), "{}", top(&app, 200));
+    key(&mut app, KeyCode::Char('0'));
+    assert_eq!(titles(&app).as_deref(), Some("Other"));
+    assert!(top(&app, 200).ends_with("0 Apple Music · Fake · Other"), "{}", top(&app, 200));
+    key(&mut app, KeyCode::Char('0'));
+    assert_eq!(titles(&app), None);
+    assert!(app.open_plugin_by_id("other"));
+    assert_eq!(titles(&app).as_deref(), Some("Other"));
+}
+
+#[test]
+fn without_plugins_zero_does_nothing_and_there_is_no_mode_label() {
+    let (mut app, _) = player_with(4, 0);
+    let view = app.view();
+    key(&mut app, KeyCode::Char('0'));
+    assert_eq!(app.view(), view);
+    assert!(app.open_plugin_screen().is_none());
+    assert!(top(&app, 200).ends_with("9 Queue"), "{}", top(&app, 200));
+    let (app, _) = player();
+    let row = top(&app, 200);
+    assert!(row.starts_with(" prestissimo ") && row.ends_with("Apple Music · 0 Fake"), "{row}");
+    assert!(!row.contains("0 Fake ▶"));
+}
+
+#[test]
+fn the_mode_label_gives_way_on_a_narrow_terminal() {
+    let (mut app, _) = player();
+    assert!(top(&app, 200).ends_with("Apple Music · 0 Fake"));
+    let row = top(&app, 100);
+    assert!(row.ends_with("0 Fake") && !row.contains("Apple Music") && row.contains("9 Queue"), "the tabs first: {row}");
+    assert!(!top(&app, 70).contains("0 Fake"), "{}", top(&app, 70));
+    key(&mut app, KeyCode::Char('0'));
+    assert!(top(&app, 40).ends_with("0 Apple Music · Fake"), "{}", top(&app, 40));
+    assert!(top(&app, 24).ends_with("0 Apple Music · Fake"), "in a plugin's mode the way back always shows: {}", top(&app, 24));
+    assert!(!top(&app, 24).contains("prestissimo"), "the brand gives way first");
+}
+
+#[test]
+fn in_a_plugins_mode_only_q_and_0_are_the_players() {
+    let (mut app, seen) = player();
+    seen.lock().unwrap().handles = vec![KeyCode::Down];
+    let view = app.view();
+    key(&mut app, KeyCode::Char('0'));
+    key(&mut app, KeyCode::Down);
+    assert_eq!(seen.lock().unwrap().keys, [KeyCode::Down]);
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    for code in [KeyCode::Char('3'), KeyCode::Char('/'), KeyCode::Char(','), KeyCode::Char('?'), KeyCode::Esc, KeyCode::Backspace, KeyCode::Tab] {
+        key(&mut app, code);
+        assert!(app.open_plugin_screen().is_some(), "{code:?} leaves the plugin's mode");
+    }
+    alt(&mut app, '3');
+    assert!(app.open_plugin_screen().is_some());
+    assert_eq!(app.view(), view);
+    assert!(!app.search_focused() && !app.settings_open());
+    assert!(app.engine_mut().take_sent().is_empty());
+    key(&mut app, KeyCode::Char('q'));
+    assert!(app.should_quit());
+}
+
+#[test]
+fn switching_modes_never_changes_what_is_heard() {
+    let (mut app, seen) = player();
+    let id = music(&mut app);
+    key(&mut app, KeyCode::Char('0'));
+    assert!(app.engine_mut().take_sent().is_empty(), "Apple Music plays on in the plugin's mode");
+    assert_eq!(app.player().state, PlayState::Playing);
+    assert_eq!(app.now_playing().unwrap().song.catalog_id.as_deref(), Some(id.as_str()));
+    assert!(top(&app, 120).ends_with("0 Apple Music ▶ · Fake"), "{}", top(&app, 120));
+    key(&mut app, KeyCode::Char('0'));
+    assert!(app.engine_mut().take_sent().is_empty());
+    assert_eq!(app.player().state, PlayState::Playing);
+
+    // The book, started in its mode, plays on in Apple Music's.
+    key(&mut app, KeyCode::Char('0'));
+    says(&mut app, &seen, "take");
+    app.engine_mut().take_sent();
+    key(&mut app, KeyCode::Char('0'));
+    assert!(seen.lock().unwrap().commands.is_empty(), "nothing was sent to the book");
+    assert!(seen.lock().unwrap().playing);
+    assert!(top(&app, 200).ends_with("Apple Music · 0 Fake ▶"), "{}", top(&app, 200));
+}
+
+#[test]
+fn a_book_starting_pauses_apple_music_and_late_reports_about_the_song_are_stale() {
+    let (mut app, seen) = player();
+    let id = music(&mut app);
+    key(&mut app, KeyCode::Char('0'));
+    says(&mut app, &seen, "take");
+    assert_eq!(app.engine_mut().take_sent(), [Engine::Pause], "the song pauses where it was");
+    assert_eq!(app.player().state, PlayState::Paused);
+    app.on_engine_event(EngineEvent::Ended { catalog_id: id.clone() });
+    assert_eq!(app.player().state, PlayState::Paused, "nothing of Apple Music moves on under the book");
+    assert!(app.engine_mut().take_sent().is_empty());
+    let now = app.now_playing().unwrap();
+    assert!(now.song.catalog_id.is_none(), "what is heard: the book");
+    assert_eq!(now.song.name, "Chapter 11");
+    assert!(app.wants_tick(), "the plugin's screen moves");
+    assert!(top(&app, 120).ends_with("0 Apple Music · Fake ▶"), "{}", top(&app, 120));
+}
+
+#[test]
+fn apple_musics_mode_keeps_its_own_bar_and_keys_and_playing_it_pauses_the_book() {
+    let (mut app, seen) = player();
+    music(&mut app);
+    key(&mut app, KeyCode::Char('0'));
+    says(&mut app, &seen, "take");
+    key(&mut app, KeyCode::Char('0'));
+    app.engine_mut().take_sent();
+    let s = screen(&app, 120, 20);
+    assert!(!s.contains("Chapter 11") && !s.contains("The Book"), "nothing of the book in Apple Music's mode: {s}");
+    key(&mut app, KeyCode::Char(' '));
+    let sent = app.engine_mut().take_sent();
+    assert!(sent.iter().any(|c| matches!(c, Engine::Resume | Engine::Play { .. })), "Space is Apple Music's: {sent:?}");
+    assert_eq!(seen.lock().unwrap().commands, [Command::Pause], "the book paused first");
+    let s = seen.lock().unwrap();
+    assert!(s.audio && !s.playing, "paused, not let go: its mode plays it on");
+    drop(s);
+    assert!(top(&app, 200).ends_with("Apple Music ▶ · 0 Fake"), "{}", top(&app, 200));
+    // What is heard is Apple Music again: the media keys follow.
+    app.handle_media_key(MediaKey::PlayPause);
+    assert_eq!(app.engine_mut().take_sent(), [Engine::Pause]);
+    assert_eq!(seen.lock().unwrap().commands.len(), 1);
+}
+
+#[test]
+fn media_keys_and_ai_clients_reach_what_is_heard_in_any_mode() {
+    let (mut app, seen) = player();
+    music(&mut app);
+    let queue = app.handle_control(ControlRequest::Queue { limit: 10 });
+    key(&mut app, KeyCode::Char('0'));
+    says(&mut app, &seen, "take");
+    key(&mut app, KeyCode::Char('0'));
+    app.engine_mut().take_sent();
+    app.handle_media_key(MediaKey::PlayPause);
+    assert_eq!(seen.lock().unwrap().commands, [Command::PlayPause], "the book, from Apple Music's mode");
+    says(&mut app, &seen, "paused");
+    app.handle_media_key(MediaKey::Play);
+    assert_eq!(seen.lock().unwrap().commands.last(), Some(&Command::Play), "a paused book still has the transport");
+    assert_eq!(app.handle_control(ControlRequest::Pause), ControlResponse::Ok);
+    assert_eq!(app.handle_control(ControlRequest::Seek { seconds: 90.0 }), ControlResponse::Ok);
+    assert_eq!(seen.lock().unwrap().commands[2..], [Command::Pause, Command::Seek(90.0)]);
+    assert_eq!(app.handle_control(ControlRequest::Queue { limit: 10 }), queue, "the queue is still Apple Music's");
+    match app.handle_control(ControlRequest::NowPlaying) {
+        ControlResponse::NowPlaying { now: Some(now) } => assert_eq!(now.song.name, "Chapter 11"),
+        other => panic!("{other:?}"),
+    }
+    seen.lock().unwrap().refuse = Some("Not that.".into());
+    assert_eq!(app.handle_control(ControlRequest::Next), ControlResponse::Error { message: "Not that.".into() });
+    seen.lock().unwrap().refuse = None;
+    assert!(app.engine_mut().take_sent().is_empty(), "none of it reached Apple Music");
+
+    // Playing a song from an AI client, the book playing in its own mode: the book pauses.
+    key(&mut app, KeyCode::Char('0'));
+    app.handle_control(ControlRequest::Resume);
+    assert!(seen.lock().unwrap().playing);
+    let songs = vec![prestissimo_protocol::control::SongInfo { catalog_id: Some("c9".into()), name: "x".into(), ..Default::default() }];
+    app.handle_control(ControlRequest::Play { songs, start: 0 });
+    assert_eq!(seen.lock().unwrap().commands.last(), Some(&Command::Pause));
+    assert!(!seen.lock().unwrap().playing);
+    assert!(app.engine_mut().take_sent().iter().any(|c| matches!(c, Engine::Play { .. })));
+    assert!(app.open_plugin_screen().is_some(), "the mode on screen stays");
+    app.handle_media_key(MediaKey::PlayPause);
+    assert_eq!(seen.lock().unwrap().commands.last(), Some(&Command::Pause), "the media keys are Apple Music's now");
+}
+
+#[test]
+fn a_station_answer_cannot_start_playing_over_a_book() {
+    use prestissimo_apple::{browse::Station, Song};
+    let (mut app, seen) = player();
+    app.set_browse_source(|_| {});
+    app.start_station(Station { id: "radio".into(), ..Station::default() });
+    key(&mut app, KeyCode::Char('0'));
+    says(&mut app, &seen, "take");
+    app.station_songs("radio".into(), vec![Song { catalog_id: Some("later".into()), ..Song::default() }]);
+    assert!(app.queue().is_empty());
+    assert!(app.engine_mut().take_sent().is_empty());
+}
+
+#[test]
+fn a_plugins_mode_defers_apple_pages_and_warm_up_until_apple_musics_mode_is_back() {
+    let (mut app, _) = player();
+    app.go_to(View::Home);
+    key(&mut app, KeyCode::Char('0'));
+    let (pages, fetched) = std::sync::mpsc::channel();
+    app.set_browse_source(move |page| pages.send(page).unwrap());
+    app.enable_auto_warm();
+    app.enable_highlight_prefetch();
+    app.prepare();
+    assert!(fetched.try_recv().is_err());
+    assert!(app.engine_mut().take_sent().is_empty());
+    key(&mut app, KeyCode::Char('0'));
+    assert!(fetched.try_recv().is_ok());
+    assert!(app.engine_mut().take_sent().iter().any(|cmd| matches!(cmd, Engine::Warm { .. })));
+}
+
+#[test]
+fn a_plugins_mode_is_its_own_screen_under_the_players_top_row() {
+    let (mut app, seen) = player();
+    key(&mut app, KeyCode::Char('0'));
+    let s = screen(&app, 120, 20);
+    let rows: Vec<String> = s.chars().collect::<Vec<_>>().chunks(120).map(|r| r.iter().collect()).collect();
+    assert!(rows[0].starts_with(" prestissimo ") && rows[0].trim_end().ends_with("0 Apple Music · Fake"), "{}", rows[0]);
+    assert!(rows[1].starts_with("Fake screen"), "{}", rows[1]);
+    assert!(!s.contains("Nothing playing") && !s.contains("1 Home"), "nothing of Apple Music: {s}");
+    // A book its thread starts (or stops) with Apple Music's mode on screen counts all the same.
+    key(&mut app, KeyCode::Char('0'));
+    music(&mut app);
+    says(&mut app, &seen, "take");
+    assert_eq!(app.engine_mut().take_sent(), [Engine::Pause]);
+    assert!(app.now_playing().unwrap().song.catalog_id.is_none());
+    says(&mut app, &seen, "drop");
+    assert!(app.now_playing().unwrap().song.catalog_id.is_some(), "a plugin that let go leaves the transport to Apple Music");
+    key(&mut app, KeyCode::Char(' '));
+    assert!(app.engine_mut().take_sent().iter().any(|c| matches!(c, Engine::Resume | Engine::Play { .. })), "Space plays the song on");
+}
+
+/// With a 50,000-song library: keys in a plugin's mode, and Apple Music's mode drawn while a
+/// book is heard, stay within a frame.
+#[test]
+fn a_plugin_over_a_large_library_stays_within_a_frame() {
+    let (mut app, seen) = player_with(50_000, 1);
+    app.set_rows(50);
+    key(&mut app, KeyCode::Char('0'));
+    says(&mut app, &seen, "take");
+    let area = Rect::new(0, 0, 200, 60);
+    let mut buf = Buffer::empty(area);
+    let mut worst = Duration::ZERO;
+    for n in 0..1000 {
+        let t = Instant::now();
+        key(&mut app, if n % 2 == 0 { KeyCode::Down } else { KeyCode::Up });
+        buf.reset();
+        crate::ui::draw(&mut buf, area, &app);
+        worst = worst.max(t.elapsed());
+    }
+    key(&mut app, KeyCode::Char('0'));
+    for n in 0..1000 {
+        let t = Instant::now();
+        key(&mut app, if n % 2 == 0 { KeyCode::Char('j') } else { KeyCode::Char('k') });
+        buf.reset();
+        crate::ui::draw(&mut buf, area, &app);
+        worst = worst.max(t.elapsed());
+    }
+    eprintln!("worst key plus frame with a plugin over 50,000 songs: {worst:?}");
+    assert!(worst < Duration::from_millis(16), "{worst:?}");
+}
+
+#[test]
+fn altgr_keys_reach_the_plugin_as_characters() {
+    let (mut app, seen) = player();
+    key(&mut app, KeyCode::Char('0'));
+    let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    app.handle_key(KeyEvent::new(KeyCode::Char('@'), altgr));
+    assert_eq!(seen.lock().unwrap().keys.last(), Some(&KeyCode::Char('@')), "the plugin sees AltGr characters");
+    app.handle_key(KeyEvent::new(KeyCode::Char('/'), altgr));
+    assert!(app.open_plugin_screen().is_some(), "AltGr / is the plugin's too");
+    assert!(!app.search_focused());
+}
+
+#[test]
+fn a_start_in_a_plugins_mode_holds_the_library_sync_back_until_apple_musics_mode() {
+    let (mut app, _) = player();
+    let synced = Arc::new(Mutex::new(0));
+    let schedules = Arc::new(Mutex::new(0));
+    app.defer_library_sync(true);
+    let (s, t) = (synced.clone(), schedules.clone());
+    app.set_settings_sync(
+        move || {
+            *s.lock().unwrap() += 1;
+            true
+        },
+        move |_| *t.lock().unwrap() += 1,
+        false,
+    );
+    app.open_plugin_by_id("fake");
+    assert_eq!((*synced.lock().unwrap(), *schedules.lock().unwrap()), (0, 0), "nothing of Apple Music while the plugin's mode is up");
+    key(&mut app, KeyCode::Char('0'));
+    assert_eq!(*synced.lock().unwrap(), 1, "the sync due at launch runs when Apple Music's mode comes");
+    assert!(*schedules.lock().unwrap() >= 1, "and the auto sync timer is told");
+    key(&mut app, KeyCode::Char('0'));
+    key(&mut app, KeyCode::Char('0'));
+    assert_eq!(*synced.lock().unwrap(), 1, "only once");
+}

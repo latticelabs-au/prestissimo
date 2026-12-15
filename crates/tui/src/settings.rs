@@ -39,11 +39,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// This build's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Where the update check asks (one GET, only when the user picks it or reaches About).
-pub const RELEASES_URL: &str = "https://api.github.com/repos/addievo/prestissimo/releases/latest";
+pub const RELEASES_URL: &str = "https://api.github.com/repos/latticelabs-au/prestissimo/releases/latest";
 /// The README's one-line install, which also updates.
-pub const UPDATE_COMMAND: &str = "irm https://github.com/addievo/prestissimo/releases/latest/download/install.ps1 | iex";
+pub const UPDATE_COMMAND: &str = "irm https://github.com/latticelabs-au/prestissimo/releases/latest/download/install.ps1 | iex";
 /// Help: the README on GitHub.
-pub const HELP_URL: &str = "https://github.com/addievo/prestissimo#readme";
+pub const HELP_URL: &str = "https://github.com/latticelabs-au/prestissimo#readme";
 /// Windows' per-app sound output and volume.
 pub const APP_VOLUME_SETTINGS: &str = "ms-settings:apps-volume";
 /// Windows' sound settings.
@@ -246,7 +246,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("", "Anywhere"),
     ("1 to 9", "Home, New, Radio, Search, Songs, Albums, Artists, Playlists, Queue"),
     ("Alt+1 to Alt+9", "the same, also while typing a search"),
-    ("0  Alt+0", "Prologue from a paired phone (Alt+0 while typing)"),
+    ("0  Alt+0", "the next mode: Apple Music, then each plugin, such as Audiobooks (Alt+0 while typing)"),
     ("/", "search your library and Apple Music"),
     ("Space", "pause or play"),
     ("n  p", "next and previous song"),
@@ -404,6 +404,10 @@ pub struct Settings {
     /// When the last sync asked for (at launch, by Sync now) started: the timer counts from it
     /// until the sync's own time is known.
     sync_started: Option<u64>,
+    /// A start straight into a plugin's mode (main.rs) holds the library sync back until Apple
+    /// Music's mode first comes on screen: whether a sync was due at launch. The timer is not told
+    /// meanwhile.
+    deferred_sync: Option<bool>,
     assistants_asked: Option<Instant>,
     /// The user asked for the update check (its answer goes to the status line too).
     update_asked: bool,
@@ -1160,8 +1164,27 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
     }
 
+    /// Holds Apple Music's library sync back (a start straight into a plugin's mode): neither the
+    /// sync at launch (`due`) nor the auto sync timer runs until [`App::release_deferred_sync`].
+    pub fn defer_library_sync(&mut self, due: bool) {
+        self.settings.deferred_sync = Some(due);
+    }
+
+    /// Apple Music's mode came on screen after a start straight into a plugin's: the sync due at
+    /// launch runs now, and the auto sync timer is told.
+    pub(crate) fn release_deferred_sync(&mut self) {
+        let Some(due) = self.settings.deferred_sync.take() else { return };
+        if due && self.settings.sync.is_some() {
+            self.sync_now();
+        }
+        self.reschedule();
+    }
+
     /// Tells the auto sync timer when the next sync is due.
     fn reschedule(&mut self) {
+        if self.settings.deferred_sync.is_some() {
+            return;
+        }
         let schedule = Schedule { last: self.last_sync_for_schedule(), every: self.settings.auto_sync };
         if let Some(tell) = self.settings.schedule.as_mut() {
             tell(schedule);
@@ -1537,35 +1560,7 @@ impl Jobs for SystemJobs {
 }
 
 /// Opens a URL or a Windows settings page (`ms-settings:...`) with the shell, as a click would.
-pub fn open_target(target: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ShellExecuteW(
-                window: *mut c_void,
-                operation: *const u16,
-                file: *const u16,
-                parameters: *const u16,
-                directory: *const u16,
-                show: i32,
-            ) -> *mut c_void;
-        }
-        let operation: Vec<u16> = "open\0".encode_utf16().collect();
-        let file: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: NUL-terminated strings that outlive the call; 1 is SW_SHOWNORMAL.
-        let r = unsafe { ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
-        if (r as isize) <= 32 {
-            return Err(format!("Windows answered {}", r as isize));
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        std::process::Command::new("xdg-open").arg(target).spawn().map(drop).map_err(|e| e.to_string())
-    }
-}
+pub use prestissimo_plugin::open_target;
 
 // ---------------------------------------------------------------------------------------------
 // Auto sync

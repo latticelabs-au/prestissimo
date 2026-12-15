@@ -14,3 +14,4 @@ dev-token.txt
 .env.*
 .dev.vars.*
 !.dev.vars.example
+.wrangler/

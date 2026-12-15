@@ -1,12 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/apple", "crates/engine", "crates/library", "crates/mcp", "crates/media", "crates/protocol", "crates/tui"]
+members = ["crates/apple", "crates/audiobooks", "crates/audiobookshelf", "crates/bookplayer", "crates/engine", "crates/library", "crates/mcp", "crates/media", "crates/plugin", "crates/protocol", "crates/tui"]
 
 [workspace.package]
 edition = "2021"
 version = "0.2.2"
 license = "AGPL-3.0-only"
-repository = "https://github.com/addievo/prestissimo"
+repository = "https://github.com/latticelabs-au/prestissimo"
 
 [workspace.dependencies]
 windows = { version = "0.62" }

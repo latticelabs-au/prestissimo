@@ -1,0 +1,521 @@
+# Plugin host and SDK (plan 1 of 3) Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. In this repo the owner's standing rule replaces the per-task agent loop with a Workflow: implement, then a separate Opus FIND, FIX and fresh VERIFY per task.
+
+**Goal:** Prestissimo loads native Rust plugin DLLs at start and gives them modes drawn from building blocks, the player, downloads, watching, acting, storage and settings, with the window taking over from a headless player. A stand-in plugin proves all of it.
+
+**Architecture:**
+- A new MIT SDK crate (`prestissimo-plugin`) defines a JSON-over-C-ABI boundary, the `Plugin` trait and the `export!` macro.
+- A new host crate (`prestissimo-pluginhost`) finds, loads and runs plugins on their own threads and owns the services.
+- The TUI adapts each DLL plugin onto its existing in-process mode interface, so the modes logic in `crates/tui/src/plugins.rs` stays as it is.
+- Audiobooks stays compiled in until plan 2.
+
+**Tech Stack:**
+- Rust (MSVC, Windows x86-64).
+- `libloading` for DLLs, `serde_json` across the boundary, `toml` for manifests.
+- ratatui and crossterm for drawing.
+- Existing crates: `prestissimo-bookplayer`, `prestissimo-library`, `prestissimo-apple`, `prestissimo-protocol`.
+
+**Spec:** `docs/superpowers/specs/2026-12-15-plugin-system-design.md`. Read it with this plan.
+
+Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repos) are written after this one lands, against the interfaces it fixes.
+
+## Global Constraints
+
+- Windows on x86-64 with MSVC only. Build and test only through `.\build.ps1` (for example `.\build.ps1 test --release -p prestissimo-pluginhost`). Quote `'--'` when passing test-binary arguments. Its output goes to the console, so redirect with `*> file` to read it.
+- `API_VERSION = 1`. Exported symbols: `prestissimo_plugin_api` and `prestissimo_plugin_start`.
+- Plugin code lives in `%LOCALAPPDATA%\prestissimo\plugins\<id>\` (`manifest.toml` and the DLL). Plugin data lives in `%APPDATA%\prestissimo\plugin-data\<id>\`.
+- `manifest.toml` fields: `id`, `name`, `version`, `api`, `author`, `description`, `repository`. Optional: `dll` (default `<id>.dll`) and `mode` (default `false`).
+- The UI thread never calls into plugin code or waits on it. Idle CPU stays 0%: no polling timers. Every new hot path gets a wall-clock budget test at the largest plausible size.
+- Budgets:
+  - Start with 20 plugins: within 150 ms of start without them.
+  - A 5,000-row list block: scroll and search within 16 ms per key, frame included.
+  - A key in a plugin's mode to the redrawn screen: within 16 ms.
+  - A watch event reaches 20 watchers: within 16 ms.
+  - A downloaded book of 500 files: its tracks resolve within 50 ms.
+- No permission system and no prompts: every plugin gets the whole host API.
+- The plugin API never hands out the Apple user token or lyrics.
+- `prestissimo_protocol::control` changes land in the same commit as both ends.
+- Licences:
+  - `crates/plugin` and `crates/plugin-fixture` are MIT.
+  - Everything else stays AGPL-3.0-only, with the plugin exception added in Task 14.
+- Prose in docs, comments, UI text and commit messages: plain short sentences, no em dashes. No AI attribution in commits. Commit only once the owner has said commits on this branch are fine.
+- Messages across the boundary are at most 16 MiB (the control pipe's `MAX_LINE`). Larger ones are refused with an error.
+
+## Review Focus
+
+1. **A plugin that blocks its thread forever when Prestissimo quits.** Quitting must still finish: the host waits at most 2 s per plugin, then exits anyway. Test in Task 4.
+2. **A plugin publishing screens in a tight loop.** The UI keeps only the latest screen per plugin and redraws at most once per input batch; memory stays flat. Test in Task 7.
+3. **A plugin sending a malformed or oversized message** (bad JSON, over 16 MiB). The call fails with an error the plugin sees, the host logs once, and nothing crashes. Test in Task 4.
+4. **Two folders whose manifests claim one id, or a folder name that differs from its manifest id.** The folder whose name matches loads; the other is skipped with a notice naming both. Test in Task 3.
+5. **A plugin calling the host after it was stopped (panic) or during shutdown.** Every call returns an error at once and nothing deadlocks. Test in Task 4.
+
+---
+
+### Task 1: Free the SDK's name: the in-process interface becomes `prestissimo-inproc`
+
+**Files:**
+- Move: `crates/plugin/` to `crates/inproc/` (package `prestissimo-inproc`; the `look` module, `Plugin` trait, `Mailbox`, `Command`, `Reply`, `open_target` and `MIN_AREA` unchanged)
+- Modify: root `Cargo.toml` members; `crates/tui/Cargo.toml`, `crates/audiobooks/Cargo.toml` (dependency renamed)
+- Modify: every `use prestissimo_plugin::` in `crates/tui/src/**` and `crates/audiobooks/src/**` to `prestissimo_inproc::`
+- Modify: `CLAUDE.md` (the Plugins section names `prestissimo-inproc` as the TUI's in-process mode interface)
+
+**Interfaces:**
+- Produces: crate `prestissimo_inproc` with the same items `prestissimo_plugin` has today.
+
+- [ ] **Step 1:** Move the folder with `git mv crates/plugin crates/inproc` and rename the package. Update the members list and both dependents.
+- [ ] **Step 2:** Replace the imports. Run: `.\build.ps1 test --release --workspace --no-fail-fast`. Expected: the same 840 passed, 0 failed as before the move.
+- [ ] **Step 3:** Commit: "Plugins: the in-process mode interface becomes prestissimo-inproc".
+
+### Task 2: The SDK: types, the boundary, `Plugin`, `export!` and the test kit
+
+**Files:**
+- Create: `crates/plugin/Cargo.toml` (package `prestissimo-plugin`, `license = "MIT"`; deps `serde` with derive, `serde_json`; features `testkit` and `host`)
+- Create: `crates/plugin/LICENSE` (MIT, copyright Lattice Labs)
+- Create: `crates/plugin/src/lib.rs` (crate docs: the rules, a minimal plugin example; re-exports)
+- Create: `crates/plugin/src/types.rs` (every type below)
+- Create: `crates/plugin/src/host.rs` (`Host`)
+- Create: `crates/plugin/src/abi.rs` (C-ABI structs, `export!`, the host-side `LoadedPlugin` behind feature `host`)
+- Create: `crates/plugin/src/testkit.rs` (feature `testkit`)
+- Test: `crates/plugin/tests/boundary.rs`
+- Modify: root `Cargo.toml` (member `crates/plugin`)
+
+**Interfaces:**
+- Produces:
+  - `pub const API_VERSION: u32 = 1;`
+  - `pub trait Plugin: Send + 'static { fn new(host: Host) -> Self where Self: Sized; fn event(&mut self, event: Event); }`
+  - `export!(T)` generates:
+    - `#[no_mangle] extern "C" fn prestissimo_plugin_api() -> u32`
+    - `#[no_mangle] extern "C" fn prestissimo_plugin_start(host: *const HostVtable) -> PluginVtable`
+  - `#[repr(C)] pub struct HostVtable { pub api: u32, pub ctx: *const c_void, pub call: extern "C" fn(ctx: *const c_void, req: *const u8, len: usize, out: *mut c_void, write: extern "C" fn(*mut c_void, *const u8, usize)) -> u8 }`. The status is 0 ok, 1 refused (the answer explains).
+  - `#[repr(C)] pub struct PluginVtable { pub api: u32, pub instance: *mut c_void, pub event: extern "C" fn(*mut c_void, *const u8, usize) -> u8, pub drop: extern "C" fn(*mut c_void) }`. The status from `event` is 0 ok, 2 panicked. Every `extern "C"` body runs inside `catch_unwind`.
+  - Feature `host`: `pub struct LoadedPlugin` with:
+    - `unsafe fn start(start: StartFn, host: &'static HostVtable) -> Result<LoadedPlugin, String>`
+    - `fn event(&mut self, e: &Event) -> Result<(), Panicked>`
+    - `Drop` calls the plugin's `drop`.
+  - `#[derive(Clone)] pub struct Host` (Send + Sync). Every method sends one JSON `HostCall` through `HostVtable::call` and parses a `HostAnswer`:
+    - Screens:
+      - `show(&self, screen: Screen)`
+      - `notice(&self, text: &str)`
+      - `ask(&self, id: &str, question: &str)`
+      - `settings_form(&self, form: Form)`
+    - Player:
+      - `play(&self, request: PlayRequest) -> Result<(), String>`
+      - `player(&self, command: PlayerCommand) -> Result<(), String>`
+      - `position(&self) -> Option<f64>`
+      - `report_playing(&self, playing: Option<Playing>)`
+    - Downloads:
+      - `download(&self, job: DownloadJob) -> Result<(), String>`
+      - `stop_download(&self, job: &str)`
+      - `remove_download(&self, job: &str) -> Result<(), String>`
+      - `downloads(&self) -> Vec<DownloadStatus>`
+      - `local_file(&self, job: &str, file: &str) -> Option<PathBuf>`
+    - Watching and acting:
+      - `watch(&self, on: bool)`
+      - `act(&self, op: ControlOp) -> ControlAnswer`
+    - Storage:
+      - `data_dir(&self) -> PathBuf`
+      - `setting(&self, key: &str) -> Option<serde_json::Value>`
+      - `set_setting(&self, key: &str, value: serde_json::Value)`
+      - `secret(&self, key: &str) -> Option<String>`
+      - `set_secret(&self, key: &str, value: Option<&str>)`
+    - `log(&self, line: &str)`
+  - Types in `types.rs` (all `Serialize`, `Deserialize`, `Clone`, `Debug`, `PartialEq`; every optional field `#[serde(default)]`; enums tagged `#[serde(tag = "kind", rename_all = "snake_case")]`):
+    - `Event`:
+      - `Started`, `ModeOpened`, `ModeClosed`
+      - `Row { list: String, row: String }`
+      - `Action { key: char, row: Option<String> }`
+      - `Form { form: String, values: BTreeMap<String, String> }`
+      - `Search { list: String, query: String }`
+      - `Answer { id: String, yes: bool }`
+      - `Player(PlayerEvent)`, `Download(DownloadEvent)`, `Watch(Playing)`
+      - `Transport(TransportCommand)`, `Settings { values: BTreeMap<String, String> }`, `Quit`
+    - `Screen { header: Option<String>, body: Body, actions: Vec<Action> }`; `Body`: `List(List)`, `Page(Page)`, `Form(Form)`, `Text(Vec<Line>)`
+    - `Action { key: char, label: String, on_row: bool }`
+    - `List { id: String, sections: Vec<Section>, search: Search, cursor: Option<String> }`
+    - `Search`: `Off`, `Local`, `Remote`
+    - `Section { title: Option<String>, rows: Vec<Row> }`
+    - `Row { id: String, text: String, detail: Option<String>, mark: Option<String>, dim: bool, search: Option<String> }`
+    - `Page { title: String, byline: Option<String>, info: Vec<String>, status: Option<String>, list: List }`
+    - `Form { id: String, title: String, fields: Vec<Field>, submit: String, message: Option<String>, busy: bool }`
+    - `Field { id: String, label: String, value: String, secret: bool }`
+    - `Line { spans: Vec<Span> }`, `Span { text: String, tone: Tone }`; `Tone`: `Normal`, `Muted`, `Dim`, `Accent`, `Warn`, `Bold`
+    - `PlayRequest { tracks: Vec<TrackSpec>, at: f64, speed: f64, volume: u8, chapters: Vec<ChapterSpec>, back_secs: f64, forward_secs: f64, title: String, author: String }`
+    - `TrackSpec { source: String, start: f64, length: f64 }`, `ChapterSpec { title: String, start: f64, end: f64 }`
+    - `PlayerCommand`: `Pause`, `Resume`, `Seek(f64)`, `Speed(f64)`, `Volume(u8)`, `Stop`
+    - `PlayerEvent`: `Playing { at: f64 }`, `Paused { at: f64 }`, `Position { at: f64 }`, `Track { index: usize }`, `Ended`, `Error { message: String, fatal: bool }`, `Stopped { at: f64 }`
+    - `TransportCommand`: `Play`, `Pause`, `PlayPause`, `Next`, `Previous`, `Back`, `Forward`, `Seek(f64)`, `Volume(u8)`
+    - `DownloadJob { id: String, files: Vec<DownloadFile> }`
+    - `DownloadFile { id: String, url: String, headers: Vec<(String, String)>, size: Option<u64>, name: String }`
+    - `DownloadEvent`: `Progress { job: String, done: u64, total: u64 }`, `Done { job: String }`, `Stopped { job: String }`, `Failed { job: String, message: String }`
+    - `DownloadStatus { job: String, state: DownloadState, done: u64, total: u64 }`; `DownloadState`: `Whole`, `Partial`, `Active`, `Waiting`
+    - `Playing { source: String, title: String, artist: String, album: String, length: f64, position: f64, state: PlaybackState, at_ms: u64 }`; `PlaybackState`: `Playing`, `Paused`, `Stopped`
+    - `SongRef { id: Option<String>, name: String, artist: String, album: String, length: f64 }`
+    - `ControlOp`:
+      - `NowPlaying`, `Play { songs: Vec<SongRef>, start: usize }`, `Enqueue { songs: Vec<SongRef>, next: bool }`
+      - `Pause`, `Resume`, `TogglePause`, `Next`, `Previous`, `Seek(f64)`, `Volume(u8)`
+      - `Queue { limit: usize }`, `SearchLibrary { query: String, limit: usize }`, `SearchCatalog { query: String, limit: usize }`
+      - `Playlists`, `PlayPlaylist { name: String }`
+    - `ControlAnswer`: `Ok`, `NowPlaying(Option<Playing>)`, `Songs { current: Option<usize>, songs: Vec<SongRef> }`, `Playlists(Vec<String>)`, `Error(String)`
+    - `HostCall` and `HostAnswer`: one variant per `Host` method and per answer shape.
+  - Feature `testkit`:
+    - `pub struct TestHost` with `fn new() -> TestHost`, `fn host(&self) -> Host`, `fn calls(&self) -> Vec<HostCall>` and `fn answer_with(&self, f: impl Fn(&HostCall) -> HostAnswer + Send + Sync + 'static)`.
+    - `pub fn drive<P: Plugin>(host: &TestHost) -> P` builds the plugin through the same JSON path the real host uses.
+
+- [ ] **Step 1: Write the failing tests** in `crates/plugin/tests/boundary.rs`:
+  - `every_type_round_trips_as_json`: one value of every `Event`, `HostCall`, `HostAnswer`, `Screen` body, `ControlOp` and `ControlAnswer` variant; `serde_json::from_str(&to_string(x)) == x`.
+  - `a_newer_field_is_ignored_and_a_missing_optional_field_defaults`: `Row` JSON with an extra `"badge":"x"` parses; `Row` JSON without `detail`, `mark`, `dim` or `search` parses with `None`/`false`.
+  - `an_exported_plugin_answers_events_through_the_c_boundary`: a test plugin `Echo` exported with `export!`; call the generated `prestissimo_plugin_start` directly with a `TestHost` vtable; send `Event::ModeOpened`; assert `TestHost::calls()` holds one `HostCall::Show` whose `Screen.header == Some("echo".into())`.
+  - `a_panic_in_event_is_caught_and_reported`: `Echo` panics on `Event::Action { key: '!', .. }`; `LoadedPlugin::event` returns `Err(Panicked)` and the test process lives.
+  - `a_message_over_16_mib_is_refused`: `Host::show` with a screen whose JSON exceeds 16 MiB returns without calling the vtable; the `TestHost` records `HostCall::Log` naming the refusal.
+- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-plugin --all-features`. Expected: FAIL (items do not exist).
+- [ ] **Step 3:** Implement the types, `Host`, the vtables, `export!` and `LoadedPlugin` with the signatures above.
+  - Answers come back through the `write` callback into a `Vec<u8>` owned by the caller, so no memory crosses sides.
+  - `Host` keeps the vtable pointer, which stays valid for the process lifetime (the host leaks one `HostVtable` per plugin).
+- [ ] **Step 4:** Run the same command. Expected: PASS, 5 tests.
+- [ ] **Step 5:** Commit: "Plugin SDK: types, the C boundary, Plugin, export and a test kit (MIT)".
+
+### Task 3: The stand-in plugin, manifests, discovery and loading
+
+**Files:**
+- Create: `crates/plugin-fixture/` (package `prestissimo-plugin-fixture`, `publish = false`, `crate-type = ["cdylib", "rlib"]`, MIT). It is built as a DLL as a dependency of the host's tests. Behaviour:
+  - `ModeOpened`: shows a list screen of `n` rows, with `n` from `setting("rows")`, default 3.
+  - `Action '!'`: panics.
+  - `Action 's'`: shows 10,000 screens in a loop.
+  - `Action 'w'`: calls `watch(true)`.
+  - `Action 'p'`: calls `play` with one track from `setting("track")`.
+  - `Watch(p)`: logs `watched <title>`.
+  - `Quit` with `setting("hang") == true`: sleeps forever.
+  - Every event is logged with `log`.
+- Create: `crates/pluginhost/Cargo.toml` (package `prestissimo-pluginhost`, AGPL; deps `prestissimo-plugin` with feature `host`, `libloading`, `toml`, `serde`, `serde_json`; dev-dep `prestissimo-plugin-fixture`)
+- Create: `crates/pluginhost/src/lib.rs`, `manifest.rs`, `loader.rs`
+- Test: `crates/pluginhost/tests/load.rs` (finds the fixture DLL beside the test binary: `std::env::current_exe()?.parent()` joined with `prestissimo_plugin_fixture.dll`)
+
+**Interfaces:**
+- Produces:
+  - `pub struct Manifest { pub id: String, pub name: String, pub version: String, pub api: u32, pub author: String, pub description: String, pub repository: String, pub dll: Option<String>, pub mode: bool }` with `Manifest::parse(text: &str) -> Result<Manifest, String>`.
+  - `pub struct Found { pub dir: PathBuf, pub manifest: Result<Manifest, String> }` and `pub fn discover(root: &Path) -> Vec<Found>`, sorted by folder name.
+  - `pub struct PluginDll { pub manifest: Manifest, lib: libloading::Library, start: StartFn }` and `pub fn load(found: &Found) -> Result<PluginDll, LoadError>`.
+  - `pub enum LoadError { Manifest(String), FolderMismatch { folder: String, id: String }, Api { plugin: u32, host: u32 }, MissingDll(PathBuf), Symbol(String), Load(String) }`, whose `Display` is one plain sentence each.
+  - `pub fn plugins_dir() -> PathBuf` (`%LOCALAPPDATA%\prestissimo\plugins`) and `pub fn data_dir(id: &str) -> PathBuf` (`%APPDATA%\prestissimo\plugin-data\<id>`).
+
+- [ ] **Step 1: Write the failing tests** in `crates/pluginhost/tests/load.rs` (each builds a temp plugins folder with the fixture DLL copied in and a manifest):
+  - `the_stand_in_loads_and_reports_api_1`.
+  - `a_plugin_built_for_another_api_is_refused_naming_both_versions`: manifest `api = 2`; `LoadError::Api { plugin: 2, host: 1 }`, and its message contains "2" and "1".
+  - `a_missing_dll_and_a_bad_manifest_are_errors_not_crashes`.
+  - `a_folder_named_differently_from_its_id_is_skipped_and_the_matching_one_loads` (Review Focus 4): folders `fixture` (id `fixture`) and `copy` (id `fixture`). `copy` gives `FolderMismatch { folder: "copy", id: "fixture" }`, and `fixture` loads.
+  - `twenty_plugins_are_found_and_loaded_within_budget`: 20 folders, each a copy of the fixture with a distinct id; `discover` plus `load` of all 20 under 150 ms; prints the time.
+- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-pluginhost --test load`. Expected: FAIL.
+- [ ] **Step 3:** Implement the manifest, `discover`, `load` and the fixture plugin with the signatures above. `load` checks `prestissimo_plugin_api()` before resolving `prestissimo_plugin_start`.
+- [ ] **Step 4:** Run the same command. Expected: PASS, 5 tests.
+- [ ] **Step 5:** Commit: "Plugin host: manifests, discovery and loading DLLs, with a stand-in plugin".
+
+### Task 4: Running plugins: one thread each, host calls, panics and quitting
+
+**Files:**
+- Create: `crates/pluginhost/src/runner.rs`, `crates/pluginhost/src/calls.rs`
+- Test: `crates/pluginhost/tests/run.rs`
+
+**Interfaces:**
+- Consumes: `PluginDll` (Task 3), `LoadedPlugin`, `HostVtable`, `HostCall`, `HostAnswer` (Task 2).
+- Produces:
+  - `pub trait Bridge: Send + Sync`. The UI side implements it; every method returns at once.
+    - `fn screen(&self, plugin: usize, screen: Screen)`
+    - `fn notice(&self, plugin: usize, text: String)`
+    - `fn ask(&self, plugin: usize, id: String, question: String)`
+    - `fn settings_form(&self, plugin: usize, form: Form)`
+    - `fn act(&self, plugin: usize, op: ControlOp, reply: Sender<ControlAnswer>)`
+    - `fn stopped(&self, plugin: usize, why: String)`
+  - `pub struct Services` holds the bridge plus the services added in Tasks 8 to 12; until then they answer `HostAnswer::Refused("not yet")`. `Services::answer(&self, plugin: usize, call: HostCall) -> HostAnswer` is the single dispatch.
+  - `pub struct Runner` with:
+    - `pub fn start(index: usize, dll: PluginDll, services: Arc<Services>) -> Runner`, which spawns thread `plugin-<id>`, calls `prestissimo_plugin_start`, then sends `Event::Started`
+    - `pub fn send(&self, event: Event)`
+    - `pub fn state(&self) -> RunState` (`Running`, `Stopped(String)`)
+    - `pub fn quit(self, limit: Duration)`, which sends `Event::Quit` and waits up to `limit`, then returns regardless
+  - `act` waits on its reply channel for at most 5 s, then answers `ControlAnswer::Error("the player is busy")`.
+
+- [ ] **Step 1: Write the failing tests** in `crates/pluginhost/tests/run.rs` with a `RecordingBridge`:
+  - `a_mode_opening_shows_the_stand_ins_screen`: `send(ModeOpened)`; the bridge receives one `Screen` with 3 rows within 1 s.
+  - `a_panic_stops_only_that_plugin` (part of Review Focus 5): `send(Action '!')`; `state()` becomes `Stopped(..)`, `bridge.stopped` is called once, and a second runner keeps answering.
+  - `calls_after_a_stop_fail_at_once_and_never_deadlock` (Review Focus 5): after the panic, a host call from a thread the plugin spawned earlier returns `HostAnswer::Refused` within 10 ms.
+  - `quitting_a_plugin_that_hangs_takes_at_most_its_limit` (Review Focus 1): fixture with `hang = true`; `quit(Duration::from_secs(2))` returns within 2.2 s.
+  - `a_malformed_or_oversized_message_is_refused_without_a_crash` (Review Focus 3): call `HostVtable::call` directly with invalid JSON and then with a 17 MiB buffer; both return status 1, and the runner keeps running.
+  - `a_key_to_a_new_screen_takes_well_under_a_frame`: 1,000 `Action` round trips through the fixture to `bridge.screen`; the worst one is under 16 ms, printed.
+- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-pluginhost --test run`. Expected: FAIL.
+- [ ] **Step 3:** Implement `Runner`, `Services::answer` and the `extern "C"` call trampoline (`ctx` is `Arc<Services>` plus the plugin index, leaked once per plugin). Refuse requests over 16 MiB before parsing.
+- [ ] **Step 4:** Run the same command. Expected: PASS, 6 tests.
+- [ ] **Step 5:** Commit: "Plugin host: a thread per plugin, host calls, panics stop one plugin, bounded quit".
+
+### Task 5: Building blocks in the TUI
+
+**Files:**
+- Create: `crates/tui/src/blocks.rs` (state per published screen: the cursor by row id, the search query, the form's field values and focus, the open question; key handling; child module of `app` like `plugins.rs`)
+- Create: `crates/tui/src/blocks_ui.rs` (drawing with the `prestissimo_inproc::look` helpers)
+- Modify: `crates/tui/src/app.rs` (declare both modules)
+- Test: `crates/tui/src/blocks_tests.rs`
+
+**Interfaces:**
+- Consumes: `Screen`, `Body`, `List`, `Row`, `Page`, `Form`, `Line`, `Tone`, `Action`, `Event` (Task 2); `prestissimo_library::fold`.
+- Produces:
+  - `pub struct BlockView { screen: Screen, list: ListState, form: FormState, question: Option<(String, String)>, notice: Option<String> }`
+  - `impl BlockView`:
+    - `pub fn new() -> BlockView`
+    - `pub fn set(&mut self, screen: Screen)`: keeps the cursor on the same row id when it still exists, else on `List.cursor`, else on the first row.
+    - `pub fn key(&mut self, key: KeyEvent) -> KeyOutcome`
+    - `pub fn notice(&mut self, text: String)`
+    - `pub fn ask(&mut self, id: String, question: String)`
+  - `pub enum KeyOutcome { Handled, Ignored, Send(Event) }`.
+  - Keys:
+    - Up, Down, PageUp, PageDown, Home and End move the cursor.
+    - `/` opens a `Search::Local` or `Search::Remote` box. Local filtering matches every query word against `fold(row.search.unwrap_or(row.text))`. Remote sends `Event::Search` on each change.
+    - Esc clears the search, else gives `Ignored`. Enter on a row gives `Send(Event::Row)`.
+    - An action key gives `Send(Event::Action { key, row })`, with `row` set when `on_row`.
+    - In a form: typed text, Backspace, Tab and Shift+Tab; Enter gives `Send(Event::Form)`.
+    - With a question open, `y` gives `Send(Event::Answer { yes: true })` and any other key `yes: false`.
+    - AltGr (Ctrl and Alt together) is a plain character.
+  - `pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView, now_playing: Option<&NowLine>)`:
+    - the header on row 0, a rule on row 1, the body,
+    - the now-playing line and progress above the hints when `now_playing` is set,
+    - the hints row built from the actions plus `/ search` and `0 Apple Music`,
+    - the notice or question replacing the hints.
+  - `pub struct NowLine { pub title: String, pub detail: String, pub playing: bool, pub position: f64, pub length: f64 }`, filled in by Task 8.
+
+- [ ] **Step 1: Write the failing tests** in `blocks_tests.rs`:
+  - `a_list_moves_searches_locally_and_sends_the_row_on_enter`: two sections; `/`, then type `bran`; Enter gives `Event::Row` with the id of the only folded match ("Brandon").
+  - `the_cursor_stays_on_its_row_when_a_new_screen_arrives`.
+  - `a_form_types_hides_secrets_and_sends_its_values`: a secret field draws as dots and never shows its text in the buffer.
+  - `actions_send_their_key_and_row_and_appear_in_the_hints`.
+  - `a_question_takes_the_next_key`.
+  - `every_body_draws_in_the_smallest_area` (24 by 7).
+  - `five_thousand_rows_scroll_and_search_within_a_frame`: 5,000 rows; 1,000 Down and Up keys plus 200 search keystrokes, each with a full draw at 200 by 60; worst under 16 ms, printed.
+- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-tui --lib blocks`. Expected: FAIL.
+- [ ] **Step 3:** Implement with the signatures above. Draw only visible rows.
+- [ ] **Step 4:** Run the same command. Expected: PASS, 7 tests.
+- [ ] **Step 5:** Commit: "Building blocks: lists, pages, forms and text drawn by the player".
+
+### Task 6: A shared lookups crate for library and catalogue search
+
+**Files:**
+- Move: `crates/mcp/src/sources.rs` to `crates/sources/src/lib.rs` (package `prestissimo-sources`, AGPL). Nothing else changes in it.
+- Modify: `crates/mcp/Cargo.toml` and `crates/mcp/src/*.rs` (`use prestissimo_sources::…`); root members
+- Test: the existing MCP tests, unchanged
+
+**Interfaces:**
+- Produces: the same traits and types `crates/mcp/src/sources.rs` has today, at `prestissimo_sources::*`.
+
+- [ ] **Step 1:** Move the file and fix the imports.
+- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-mcp -p prestissimo-sources`. Expected: every MCP test passes as before (`parity.rs` included).
+- [ ] **Step 3:** Commit: "Library and catalogue lookups move to prestissimo-sources for plugins to share".
+
+### Task 7: DLL plugins as modes, loaded at start, with a Plugins section in Settings
+
+**Files:**
+- Create: `crates/tui/src/plugins_dll.rs` (`DllPlugin`, which implements `prestissimo_inproc::Plugin` over a `Runner` and a `BlockView`)
+- Create: `crates/tui/src/plugin_bridge.rs` (`TuiBridge`, which implements `prestissimo_pluginhost::Bridge` by posting inbox updates)
+- Create: `crates/tui/src/settings_plugins.rs` (the Plugins section: each found plugin with on/off, version and author, load errors as dim rows, "changes take effect at the next start")
+- Modify:
+  - `crates/tui/src/inbox.rs`: `Update::PluginScreen { plugin, screen }`, `Update::PluginNotice`, `Update::PluginAsk`, `Update::PluginStopped`, `Update::PluginAct { plugin, op, reply }`.
+  - `crates/tui/src/main.rs`: after `add_plugin` for the compiled-in ones, discover and load the folder's plugins that are on, wrapping each in `DllPlugin`.
+  - `crates/tui/src/settings.rs`: `Section::Plugins`, rows, and saving the on/off list.
+  - `crates/tui/src/lib.rs`: coalesce screens.
+- Test: `crates/tui/tests/dll_plugins.rs` (copies the fixture DLL into a temp plugins folder; uses `App` with `FakeCatalog` and `RecordingEngine`)
+
+**Interfaces:**
+- Consumes: `Runner`, `Services`, `Bridge` (Task 4); `BlockView`, `draw` (Task 5); `App::add_plugin` and the modes in `plugins.rs`.
+- Produces:
+  - `impl DllPlugin`:
+    - `pub fn new(manifest: Manifest, runner: Runner) -> DllPlugin`
+    - `title()` is `manifest.name` and `id()` is `manifest.id`
+    - `open()` sends `ModeOpened` and `close()` sends `ModeClosed`
+    - `key()` goes to `BlockView::key`; a `Send(e)` goes to `runner.send(e)`, and `Ignored` gives `Reply::Ignored`
+    - `draw()` calls `blocks_ui::draw`
+    - `message()` applies `Update::Plugin*` payloads to its `BlockView`
+  - Settings stores the on/off list in the settings file under `plugins_off: Vec<String>` (plugins are on unless listed).
+  - `App::set_plugin_status(found: Vec<(Found, Option<String>)>)` feeds the Settings section: the error text, or `None` when loaded.
+
+- [ ] **Step 1: Write the failing tests** in `crates/tui/tests/dll_plugins.rs`:
+  - `a_dll_plugin_is_a_mode_on_zero_and_draws_its_screen`: `0`, then the screen shows the fixture's 3 rows under the player's top row, and the mode label names the fixture.
+  - `turning_a_plugin_off_is_saved_and_it_is_not_loaded_next_start`.
+  - `a_plugin_that_failed_to_load_is_listed_with_its_reason`.
+  - `a_plugin_that_panics_shows_it_stopped_and_the_player_carries_on`.
+  - `screens_published_in_a_tight_loop_keep_only_the_latest` (Review Focus 2): fixture action `s` publishes 10,000 screens; after the inbox drains, the view holds the last one, at most one redraw per batch, and the time from the first to the drawn last is under 1 s.
+- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-tui --test dll_plugins`. Expected: FAIL.
+- [ ] **Step 3:** Implement with the interfaces above. The inbox keeps one pending `PluginScreen` per plugin, replacing an older one in place.
+- [ ] **Step 4:** Run the same command, then `.\build.ps1 test --release -p prestissimo-tui`. Expected: PASS, and the existing tests are unchanged.
+- [ ] **Step 5:** Commit: "DLL plugins load at start as modes, with a Plugins section in Settings".
+
+### Task 8: The player service
+
+**Files:**
+- Create: `crates/pluginhost/src/player.rs` (wraps `prestissimo_bookplayer::Player`)
+- Modify: `crates/pluginhost/src/calls.rs` (`Play`, `Player`, `Position`, `ReportPlaying`)
+- Modify: `crates/tui/src/plugins_dll.rs`:
+  - `holds_audio()`: the service is held by this plugin, or it reported playing.
+  - `now_playing()` and `command()`: from the service, or `Event::Transport` for a plugin that reported its own audio.
+  - The `NowLine` comes from the service.
+- Test: `crates/pluginhost/tests/player.rs` (`NullOutput::paced(1.0)` and `unpaced()`, WAV files written by the test as in `crates/audiobooks/src/tests.rs` `wav()`)
+
+**Interfaces:**
+- Produces:
+  - `pub struct PlayerService` with:
+    - `pub fn new(output: Arc<dyn Fn() -> Box<dyn AudioOutput> + Send + Sync>, events: impl Fn(usize, PlayerEvent) + Send + Sync + 'static) -> PlayerService`
+    - `pub fn play(&self, plugin: usize, request: PlayRequest) -> Result<(), String>`, which stops another plugin's playback first
+    - `pub fn command(&self, plugin: usize, c: PlayerCommand) -> Result<(), String>`
+    - `pub fn transport(&self, c: TransportCommand) -> Result<(), String>`
+    - `pub fn holder(&self) -> Option<usize>`
+    - `pub fn now(&self) -> Option<(usize, NowState)>`
+    - `pub fn position(&self, plugin: usize) -> Option<f64>`
+  - `NowState { title, chapter, playing, position, chapter_start, chapter_length, volume }`.
+  - Transport rules (from `crates/audiobooks/src/worker.rs` `next_chapter` and `previous_chapter`):
+    - `Back` and `Forward` skip `back_secs` and `forward_secs`.
+    - `Next` goes to the next chapter's start.
+    - `Previous` goes to the current chapter's start, or the one before within its first 3 s.
+  - After 10 minutes paused, the service closes the device stream and reopens it on resume. The holding plugin sees no event for this.
+
+- [ ] **Step 1: Write the failing tests** in `crates/pluginhost/tests/player.rs`:
+  - `play_pause_resume_seek_speed_and_volume_send_their_events`.
+  - `chapters_follow_the_usual_rules_for_next_previous_back_and_forward` (port the cases of `worker::tests::next_and_previous_chapter_follow_the_usual_rules`).
+  - `a_second_plugin_playing_stops_the_first_with_a_stopped_event`.
+  - `a_paused_book_closes_its_stream_after_ten_minutes_and_plays_on` (the limit is injected as a parameter in the test).
+  - `a_request_of_500_local_tracks_starts_within_budget`: 500 one-second WAVs; `play` returns and the first `Playing` arrives, with the time to resolve the tracks under 50 ms, printed.
+- [ ] **Step 2:** Add to `crates/tui/tests/dll_plugins.rs`:
+  - `a_plugin_playing_pauses_apple_music_and_the_media_keys_reach_it`: the fixture's `p` action plays a WAV; the engine gets `Pause`; `handle_media_key(PlayPause)` pauses the service.
+- [ ] **Step 3:** Run `.\build.ps1 test --release -p prestissimo-pluginhost --test player`, then `-p prestissimo-tui --test dll_plugins`. Expected: FAIL.
+- [ ] **Step 4:** Implement with the interfaces above.
+- [ ] **Step 5:** Run both again. Expected: PASS.
+- [ ] **Step 6:** Commit: "Plugin host: the player service, with chapters, skips and the speakers rule".
+
+### Task 9: The download service
+
+**Files:**
+- Create: `crates/pluginhost/src/downloads/mod.rs` (jobs, queue, stall watchdog), `fetch.rs` (one file over HTTP), `store.rs` (folders, `job.json` written last, scan)
+  - These move the logic of `crates/audiobookshelf/src/client.rs` `download_file` and `crates/audiobooks/src/downloads.rs` into the base: resume with `Range` and `If-Range`, the ETag note, checkpoints every 8 MiB, sync before rename, safe names (Windows device names prefixed), `Accept-Encoding: identity`, size limits, and the 90 s stall limit with a 60 s read limit.
+  - The audiobooks crate keeps its own copy until plan 2 removes it.
+- Create: `crates/pluginhost/tests/support/mod.rs` (copy of the Audiobookshelf fake's HTTP server, plus keep-alive)
+- Test: `crates/pluginhost/tests/downloads.rs`
+
+**Interfaces:**
+- Produces:
+  - `pub struct Downloads` with:
+    - `pub fn new(root: PathBuf, events: impl Fn(usize, DownloadEvent) + Send + Sync + 'static) -> Downloads`, where the root is `data_dir(id)\downloads`
+    - `pub fn start(&self, plugin: usize, job: DownloadJob)`, one job at a time per plugin, others waiting
+    - `pub fn stop(&self, plugin: usize, job: &str)`
+    - `pub fn remove(&self, plugin: usize, job: &str) -> Result<(), String>`
+    - `pub fn status(&self, plugin: usize) -> Vec<DownloadStatus>`
+    - `pub fn local_file(&self, plugin: usize, job: &str, file: &str) -> Option<PathBuf>`
+  - A job's files are fetched with one `ureq::Agent` built once per job, so connections are reused.
+
+- [ ] **Step 1: Write the failing tests:**
+  - Port every test in `crates/audiobookshelf/tests/download.rs` and `crates/audiobooks/src/downloads.rs` `mod tests` to the service API (same assertions).
+  - Add `a_stopped_download_never_touches_the_disk_again_even_after_a_slow_answer`: the fake answers the first request after 1 s; `stop` arrives during the wait; the `.part` file's length and modified time are unchanged afterwards.
+  - Add `one_connection_serves_every_file_of_a_job`: a keep-alive fake counts TCP accepts; a 3-file job makes 1.
+  - Keep the budgets: 64 MB within 5 s, and 500 files scanned and resolved within 50 ms.
+- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-pluginhost --test downloads`. Expected: FAIL.
+- [ ] **Step 3:** Implement by moving the code; add the stop check before every write (truncation included) and the per-job agent.
+- [ ] **Step 4:** Run the same command. Expected: PASS.
+- [ ] **Step 5:** Commit: "Plugin host: downloads move into the base, with the last review's two fixes".
+
+### Task 10: Watching what plays, from every source
+
+**Files:**
+- Create: `crates/pluginhost/src/watch.rs`
+- Modify: `crates/tui/src/lib.rs`: after each input batch, compare `app.now_playing()` with the last one published (song, state, or a seek of more than 2 s) and publish to the hub.
+- Modify: `crates/pluginhost/src/player.rs`: publish on every player event except `Position`.
+- Modify: `crates/pluginhost/src/calls.rs`: `ReportPlaying` and `Watch`.
+- Test: `crates/pluginhost/tests/watch.rs`; add to `crates/tui/tests/dll_plugins.rs`
+
+**Interfaces:**
+- Produces: `pub struct WatchHub` with `pub fn set(&self, plugin: usize, on: bool)` and `pub fn publish(&self, playing: Playing)`, which sends `Event::Watch` to every plugin that is on, including the one playing.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `a_watcher_sees_apple_music_and_another_plugins_book` (in `dll_plugins.rs`): two fixture copies; one turns watching on with `w`; Apple Music plays a song, then the other copy plays a WAV; the watcher logs `watched <song>` then `watched <book title>`. Neither event carries a token or lyrics; assert the JSON has no `token` or `lyrics` field.
+  - `twenty_watchers_hear_an_event_within_a_frame` (in `watch.rs`): under 16 ms, printed.
+- [ ] **Step 2:** Run both. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run both. Expected: PASS.
+- [ ] **Step 5:** Commit: "Plugins can watch what plays, from Apple Music and every plugin".
+
+### Task 11: Acting on the player
+
+**Files:**
+- Modify: `crates/pluginhost/src/calls.rs`:
+  - `Act` with a search or playlist op is answered on the calling thread through `prestissimo_sources`, using the same paths `prestissimo-mcp` uses (`library.db` read-only per call, the Apple catalogue).
+  - Any other op goes to `Bridge::act`.
+- Modify: `crates/tui/src/plugin_bridge.rs` and `crates/tui/src/app.rs`: `Update::PluginAct` maps `ControlOp` onto `App::handle_control` (`NowPlaying`, `Play`, `Enqueue`, `Pause`, `Resume`, `TogglePause`, `Next`, `Previous`, `Seek`, `SetVolume`, `Queue`) and `PlayPlaylist` onto the app's playlist play. It replies on the channel.
+- Test: add to `crates/tui/tests/dll_plugins.rs` and `crates/pluginhost/tests/run.rs`
+
+**Interfaces:**
+- Consumes: `prestissimo_sources` (Task 6), `App::handle_control`.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `a_plugin_can_play_queue_and_pause_apple_music` (TUI): `Play` of two `SongRef`s makes the `RecordingEngine` see `Play` of the first, and `Pause` makes it see `Pause`.
+  - `a_plugin_searching_the_library_gets_songs_without_the_ui_thread` (host): a temp `library.db` with 50,000 songs; `SearchLibrary { query: "love", limit: 20 }` returns 20 within 100 ms; the bridge saw no call.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run. Expected: PASS.
+- [ ] **Step 5:** Commit: "Plugins can act on the player: play, queue, transport, search and playlists".
+
+### Task 12: Storage, secrets and settings pages
+
+**Files:**
+- Create: `crates/pluginhost/src/storage.rs`:
+  - `settings.json` in the plugin's data folder.
+  - Secrets in `secrets.json`, created owner-only with the code moved from `crates/audiobookshelf/src/private_file.rs` into `crates/pluginhost/src/private_file.rs`. The audiobookshelf copy stays until plan 2.
+- Modify: `crates/pluginhost/src/calls.rs` (`DataDir`, `Setting`, `SetSetting`, `Secret`, `SetSecret`, `SettingsForm`)
+- Modify: `crates/tui/src/settings_plugins.rs`: Enter on a loaded plugin opens Settings › Plugins › <name> with its form (`BlockView` in form mode); submitting sends `Event::Settings`.
+- Test: `crates/pluginhost/tests/storage.rs`; add to `crates/tui/tests/dll_plugins.rs`
+
+- [ ] **Step 1: Write the failing tests:**
+  - `settings_round_trip_and_secrets_are_owner_only` (host): after `set_secret`, `private_file::is_owner_only(secrets.json) == true`; the secret's value never appears in any `log` output or `Debug` string.
+  - `a_plugin_settings_page_shows_its_form_and_sends_the_values` (TUI).
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run. Expected: PASS.
+- [ ] **Step 5:** Commit: "Plugins get a data folder, settings, owner-only secrets and a settings page".
+
+### Task 13: The window takes over from a headless player
+
+**Files:**
+- Modify: `crates/protocol/src/control.rs`: `ControlRequest::HandOver` and `ControlResponse::HandedOver { songs: Vec<SongInfo>, current: Option<usize>, position: f64, playing: bool, volume: u8 }`. Both ends change in this commit.
+- Modify: `crates/tui/src/control.rs`: `pub fn hand_over(name: &str) -> Result<Option<HandedOver>>`. It connects as a client, sends one line and reads one line. `Ok(None)` means the player did not know the request.
+- Modify: `crates/tui/src/app.rs` (headless side):
+  - `HandOver` answers with the queue and position.
+  - Then plugins quit (2 s limit each, through `Runner::quit`), and the process exits after the reply is flushed.
+- Modify: `crates/tui/src/main.rs` (window side):
+  - When `control::serve` fails with the pipe taken and this is the window, call `hand_over`.
+  - On `Some`: wait up to 3 s for the pipe to free, serve it, load plugins, replace the queue and play from `position` when `playing`.
+  - On `None` or an error: run without the pipe and without DLL plugins; the status line says "Another Prestissimo is running and could not hand over, so plugins are off."
+  - Plugins load only after the pipe is served.
+- Test: `crates/tui/tests/hand_over.rs` (a stand-in headless serving a test pipe name through `control::serve_on`)
+
+- [ ] **Step 1: Write the failing tests:**
+  - `a_window_takes_the_queue_and_position_from_a_headless_player_and_plugins_load_once`.
+  - `a_headless_player_that_does_not_know_hand_over_leaves_the_window_without_plugins`.
+  - `requests_and_responses_round_trip`: extend the test in `crates/protocol/src/control.rs` with the new variants.
+- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-tui --test hand_over` and `-p prestissimo-protocol`. Expected: FAIL.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run. Expected: PASS.
+- [ ] **Step 5:** Commit: "The window takes over from a headless player: queue, place and plugins".
+
+### Task 14: Licensing and documentation
+
+**Files:**
+- Create: `PLUGIN-EXCEPTION.md`, the additional permission under AGPL-3.0 section 7, worded:
+
+  > As a special exception, the copyright holders of Prestissimo give you permission to combine Prestissimo with a plugin, and to distribute that plugin under terms of your choice, provided that the plugin communicates with Prestissimo only through the plugin interface defined by the `prestissimo-plugin` crate (the `Plugin` trait, the `export!` macro and the functions it exports, and the host functions it calls). This exception applies to the plugin and not to Prestissimo: Prestissimo itself, and any modified version of it, remains under the GNU Affero General Public License version 3.
+
+  The owner checks this wording before the SDK tag is published (plan 3).
+- Create: `docs/plugins.md`, the authoring guide for the template (plan 3 copies it):
+  - the manifest,
+  - the `Plugin` trait and `export!`,
+  - each `Host` method in a line,
+  - building blocks,
+  - the development loop (build the DLL and copy it with its manifest into `%LOCALAPPDATA%\prestissimo\plugins\<id>\`),
+  - the rules (no blocking on calls the host makes into you; a Pause is reflected at once).
+- Modify: `README.md`: a "Plugins" section for users (Settings › Plugins, the plugins folder) and a "Licence" line naming the exception.
+- Modify: `CLAUDE.md`: architecture for `crates/plugin` (SDK, MIT), `crates/plugin-fixture`, `crates/pluginhost`, `crates/sources` and `crates/inproc`; how plugins load; the budgets.
+- Modify: `docs/superpowers/specs/2026-12-15-plugin-system-design.md`: none, unless something changed while building; note it there if so.
+
+- [ ] **Step 1:** Write the files. Check for em dashes: `rg "\x{2014}" README.md CLAUDE.md docs/plugins.md PLUGIN-EXCEPTION.md crates/plugin crates/pluginhost` finds nothing.
+- [ ] **Step 2:** Run `.\build.ps1 test --release --workspace --no-fail-fast`. Expected: 0 failed; the count printed.
+- [ ] **Step 3:** Commit: "Plugins: the SDK is MIT, Prestissimo gains a plugin exception, and an authoring guide".

@@ -868,12 +868,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// connected. Pages shown before it was hooked up (the start page) are asked for now.
     pub fn set_browse_source(&mut self, ask: impl FnMut(BrowseRequest) + 'static) {
         self.browse = Some(Box::new(ask));
-        if !self.prologue.open() {
+        if !self.plugin_open() {
             self.request_open_pages();
         }
     }
 
-    /// A phone-only launch defers the Apple Music landing page until it is shown.
+    /// Asks for the pages on screen and under it that have not been asked for yet. A plugin's
+    /// mode defers this until Apple Music's mode is back (a launch straight into one asks for
+    /// nothing).
     pub(super) fn request_open_pages(&mut self) {
         let mut asked: Vec<String> = Vec::new();
         let browse = &mut self.browse;
@@ -1263,7 +1265,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 let row = self.sidebar.playlist_row(i);
                 self.sidebar.point_at(row, rows);
             }
-            Some(Entry::Prologue) => self.open_prologue(),
             // Settings, over the view (see crate::settings).
             Some(Entry::Settings) => self.open_settings(),
             Some(Entry::Heading(_) | Entry::Gap) | None => return,
@@ -1523,7 +1524,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     // ---- stations ----
 
-    /// An outstanding station request must not start music over phone audio.
+    /// A plugin started playing: a station still waiting for its first songs is dropped (they
+    /// must not start over the plugin's audio), and one that plays is not resumed.
     pub(super) fn suspend_station(&mut self) {
         if let Some(st) = self.pages.station.as_mut() {
             if st.started {

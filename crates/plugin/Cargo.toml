@@ -1,0 +1,11 @@
+[package]
+name = "prestissimo-plugin"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+prestissimo-protocol = { path = "../protocol" }
+crossterm = "0.29"
+ratatui = "0.30"
