@@ -257,9 +257,15 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
 - `live_sign_in_libraries_books_and_places`, from `crates/audiobookshelf/tests/live.rs`.
 - `live_play_a_book_and_the_server_follows`, from `crates/audiobooks/src/tests.rs`, through the plugin and a `TestHost` that plays nothing: `Playing`, `Position` every 250 ms for 20 s, `Paused`; the server's place moves on about 20 s and is put back only while the server holds the test's own. It refuses a book in progress, and prints no title.
 
-- [ ] **Step 1:** Run `test --release -p prestissimo-audiobooks` (`prs-ab`), then `test --release --workspace --no-fail-fast` (`prs-ws`), then `build --release -p prestissimo-audiobooks` (`prs-ab-dll`). Expected: 0 failed, counts printed, `target\release\audiobooks.dll` there.
-- [ ] **Step 2:** With the owner's server details, run the live tests on a book nobody is listening to. Expected: PASS; without them, say so.
-- [ ] **Step 3:** Commit: "Audiobooks plugin: live tests through the plugin".
+- [x] **Step 1:** Run `test --release -p prestissimo-audiobooks` (`prs-ab`), then `test --release --workspace --no-fail-fast` (`prs-ws`), then `build --release -p prestissimo-audiobooks` (`prs-ab-dll`). Expected: 0 failed, counts printed, `target\release\audiobooks.dll` there.
+- [x] **Step 2:** With the owner's server details, run the live tests on a book nobody is listening to. Expected: PASS; without them, say so.
+- [x] **Step 3:** Commit: "Audiobooks plugin: live tests through the plugin".
+
+**Results:** `prs-ab`: 90 passed, 2 ignored (the live tests), 0 failed. `prs-ws`: 1,089 passed, 22 ignored, 0 failed, in 76 test binaries. `prs-ab-dll`: `target\release\audiobooks.dll` (4.8 MB). Step 2: the live settings (`PRESTISSIMO_ABS_SERVER`, `_USER`, `_PASSWORD`, `_BOOK`) are not set on this PC, so the live tests did not run.
+
+**Deviations:**
+- `live_play_a_book_and_the_server_follows` puts the place back by the plugin's own rules rather than playing the book again: the place moved back while paused is written as the book stops, here by signing out (which also ends the session the plugin made on the server), only while the server's place is the test's own. Quit is then timed against its limit.
+- `live_sign_in_libraries_books_and_places` also checks that a file's download address carries no token.
 
 ## Part B: removal from the base, the install on this PC, docs
 
