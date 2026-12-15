@@ -1,0 +1,13 @@
+[package]
+name = "prestissimo-plugin-fixture-api2"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A stand-in DLL for Prestissimo's own tests that reports plugin API version 2."
+publish = false
+
+[lib]
+name = "prestissimo_plugin_fixture_api2"
+# The DLL is what the host's tests load. The rlib only lets cargo build it as a dependency.
+crate-type = ["cdylib", "rlib"]

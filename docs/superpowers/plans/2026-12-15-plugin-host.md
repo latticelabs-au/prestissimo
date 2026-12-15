@@ -48,7 +48,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
 2. **A plugin publishing screens in a tight loop.** The UI keeps only the latest screen per plugin and redraws at most once per input batch; memory stays flat. Test in Task 7.
 3. **A plugin sending a malformed or oversized message** (bad JSON, over 16 MiB). The call fails with an error the plugin sees, the host logs once, and nothing crashes. Test in Task 4.
 4. **Two folders whose manifests claim one id, or a folder name that differs from its manifest id.** The folder whose name matches loads; the other is skipped with a notice naming both. Test in Task 3.
-5. **A plugin calling the host after it was stopped (panic) or during shutdown.** Every call returns an error at once and nothing deadlocks. Test in Task 4.
+5. **A plugin calling the host after it was stopped (panic) or during shutdown.** After a stop, every call returns an error at once. During shutdown, a call acting on the player (the only call that waits on the UI) returns an error at once, including one already waiting; other calls are served at once until `quit` returns, then refused. Nothing deadlocks. Test in Task 4.
 
 ---
 
@@ -86,13 +86,15 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
   - `pub trait Plugin: Send + 'static { fn new(host: Host) -> Self where Self: Sized; fn event(&mut self, event: Event); }`
   - `export!(T)` generates:
     - `#[no_mangle] extern "C" fn prestissimo_plugin_api() -> u32`
-    - `#[no_mangle] extern "C" fn prestissimo_plugin_start(host: *const HostVtable) -> PluginVtable`
-  - `#[repr(C)] pub struct HostVtable { pub api: u32, pub ctx: *const c_void, pub call: extern "C" fn(ctx: *const c_void, req: *const u8, len: usize, out: *mut c_void, write: extern "C" fn(*mut c_void, *const u8, usize)) -> u8 }`. The status is 0 ok, 1 refused (the answer explains).
-  - `#[repr(C)] pub struct PluginVtable { pub api: u32, pub instance: *mut c_void, pub event: extern "C" fn(*mut c_void, *const u8, usize) -> u8, pub drop: extern "C" fn(*mut c_void) }`. The status from `event` is 0 ok, 2 panicked. Every `extern "C"` body runs inside `catch_unwind`.
+    - `#[no_mangle] unsafe extern "C" fn prestissimo_plugin_start(host: *const HostVtable) -> PluginVtable`
+  - Every function that takes raw pointers across the boundary is an `unsafe extern "C" fn` (the ABI is the same), so safe code cannot call one with a bad pointer. `Host` and `LoadedPlugin` are the safe wrappers.
+  - `#[repr(C)] pub struct HostVtable { pub api: u32, pub ctx: *const c_void, pub call: CallFn }`, with `CallFn = unsafe extern "C" fn(ctx: *const c_void, req: *const u8, len: usize, out: *mut c_void, write: WriteFn) -> u8` and `WriteFn = unsafe extern "C" fn(*mut c_void, *const u8, usize)`. The status is 0 ok, 1 refused (the answer explains).
+  - `#[repr(C)] pub struct PluginVtable { pub api: u32, pub instance: *mut c_void, pub event: EventFn, pub drop: DropFn }`, with `EventFn = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> u8` and `DropFn = unsafe extern "C" fn(*mut c_void)`. The status from `event` is 0 ok, 1 unread, 2 panicked. After a panic the plugin runs none of its code, `drop` included. Every `extern "C"` body runs inside `catch_unwind`.
+  - A plugin DLL carries its own copy of the standard library. When the host is in another module, `start` sets that copy's panic hook to send each panic to the plugin's log as one line, never to the console.
   - Feature `host`: `pub struct LoadedPlugin` with:
     - `unsafe fn start(start: StartFn, host: &'static HostVtable) -> Result<LoadedPlugin, String>`
     - `fn event(&mut self, e: &Event) -> Result<(), Panicked>`
-    - `Drop` calls the plugin's `drop`.
+    - `Drop` calls the plugin's `drop`, unless the plugin panicked.
   - `#[derive(Clone)] pub struct Host` (Send + Sync). Every method sends one JSON `HostCall` through `HostVtable::call` and parses a `HostAnswer`:
     - Screens:
       - `show(&self, screen: Screen)`
@@ -112,15 +114,15 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
       - `local_file(&self, job: &str, file: &str) -> Option<PathBuf>`
     - Watching and acting:
       - `watch(&self, on: bool)`
-      - `act(&self, op: ControlOp) -> ControlAnswer`
+      - `act(&self, op: ControlOp) -> ControlAnswer`. The only call that waits: for the player, up to 5 s. It belongs on a thread the plugin starts, not in `Plugin::event`.
     - Storage:
-      - `data_dir(&self) -> PathBuf`
+      - `data_dir(&self) -> Result<PathBuf, String>` (a refusal is an error, never an empty path that would point at the current folder)
       - `setting(&self, key: &str) -> Option<serde_json::Value>`
       - `set_setting(&self, key: &str, value: serde_json::Value)`
       - `secret(&self, key: &str) -> Option<String>`
       - `set_secret(&self, key: &str, value: Option<&str>)`
     - `log(&self, line: &str)`
-  - Types in `types.rs` (all `Serialize`, `Deserialize`, `Clone`, `Debug`, `PartialEq`; every optional field `#[serde(default)]`; enums tagged `#[serde(tag = "kind", rename_all = "snake_case")]`):
+  - Types in `types.rs` (all `Serialize`, `Deserialize`, `Clone`, `Debug`, `PartialEq`; every optional field `#[serde(default)]`; enums adjacently tagged `#[serde(tag = "kind", content = "value", rename_all = "snake_case")]`, so a variant's name is in `kind` and its data, if any, in `value`. Internal tagging cannot carry variants such as `Seek(f64)`, `Text(Vec<Line>)` or `Refused(String)`. For example `{"kind":"seek","value":61.5}` and `{"kind":"row","value":{"list":"books","row":"b1"}}`):
     - `Event`:
       - `Started`, `ModeOpened`, `ModeClosed`
       - `Row { list: String, row: String }`
@@ -187,7 +189,8 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
   - `Watch(p)`: logs `watched <title>`.
   - `Quit` with `setting("hang") == true`: sleeps forever.
   - Every event is logged with `log`.
-- Create: `crates/pluginhost/Cargo.toml` (package `prestissimo-pluginhost`, AGPL; deps `prestissimo-plugin` with feature `host`, `libloading`, `toml`, `serde`, `serde_json`; dev-dep `prestissimo-plugin-fixture`)
+- Create: `crates/plugin-fixture-api2/` (package `prestissimo-plugin-fixture-api2`, `publish = false`, AGPL): a hand-written DLL whose `prestissimo_plugin_api` reports 2 and whose start function ends the process, for the loader's own version check.
+- Create: `crates/pluginhost/Cargo.toml` (package `prestissimo-pluginhost`, AGPL; deps `prestissimo-plugin` with feature `host`, `libloading`, `toml`, `serde`, `serde_json`; dev-deps `prestissimo-plugin-fixture` and `prestissimo-plugin-fixture-api2`)
 - Create: `crates/pluginhost/src/lib.rs`, `manifest.rs`, `loader.rs`
 - Test: `crates/pluginhost/tests/load.rs` (finds the fixture DLL beside the test binary: `std::env::current_exe()?.parent()` joined with `prestissimo_plugin_fixture.dll`)
 
@@ -202,6 +205,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
 - [x] **Step 1: Write the failing tests** in `crates/pluginhost/tests/load.rs` (each builds a temp plugins folder with the fixture DLL copied in and a manifest):
   - `the_stand_in_loads_and_reports_api_1`.
   - `a_plugin_built_for_another_api_is_refused_naming_both_versions`: manifest `api = 2`; `LoadError::Api { plugin: 2, host: 1 }`, and its message contains "2" and "1".
+  - `a_dll_that_reports_another_api_is_refused_whatever_its_manifest_says`: the API 2 DLL with a manifest saying 1 gives `LoadError::Api { plugin: 2, host: 1 }`, and its start function is never called.
   - `a_missing_dll_and_a_bad_manifest_are_errors_not_crashes`.
   - `a_folder_named_differently_from_its_id_is_skipped_and_the_matching_one_loads` (Review Focus 4): folders `fixture` (id `fixture`) and `copy` (id `fixture`). `copy` gives `FolderMismatch { folder: "copy", id: "fixture" }`, and `fixture` loads.
   - `twenty_plugins_are_found_and_loaded_within_budget`: 20 folders, each a copy of the fixture with a distinct id; `discover` plus `load` of all 20 under 150 ms; prints the time.
@@ -231,7 +235,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
     - `pub fn start(index: usize, dll: PluginDll, services: Arc<Services>) -> Runner`, which spawns thread `plugin-<id>`, calls `prestissimo_plugin_start`, then sends `Event::Started`
     - `pub fn send(&self, event: Event)`
     - `pub fn state(&self) -> RunState` (`Running`, `Stopped(String)`)
-    - `pub fn quit(self, limit: Duration)`, which sends `Event::Quit` and waits up to `limit`, then returns regardless
+    - `pub fn quit(self, limit: Duration)`, which answers the plugin's waiting acts with an error and refuses later ones, sends `Event::Quit` and waits up to `limit` for the plugin to finish (never for its thread to end), then returns regardless
   - `act` waits on its reply channel for at most 5 s, then answers `ControlAnswer::Error("the player is busy")`.
 
 - [x] **Step 1: Write the failing tests** in `crates/pluginhost/tests/run.rs` with a `RecordingBridge`:

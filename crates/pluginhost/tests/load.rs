@@ -2,18 +2,23 @@
 //! that does not match its id, and 20 plugins within the start budget.
 //!
 //! Each test builds its own plugins folder with copies of the stand-in plugin's DLL, which cargo
-//! builds beside this test binary.
+//! builds beside this test binary. The folders go under cargo's target folder.
 
 use prestissimo_plugin::API_VERSION;
 use prestissimo_pluginhost::{discover, load, LoadError};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The stand-in plugin's DLL, built by cargo beside this test binary.
-fn fixture_dll() -> PathBuf {
-    let dll = std::env::current_exe().unwrap().parent().unwrap().join("prestissimo_plugin_fixture.dll");
+/// A DLL that cargo builds beside this test binary, by its file name.
+fn built_dll(name: &str) -> PathBuf {
+    let dll = std::env::current_exe().unwrap().parent().unwrap().join(name);
     assert!(dll.is_file(), "{} is missing: cargo builds it as a dev-dependency", dll.display());
     dll
+}
+
+/// The stand-in plugin's DLL.
+fn fixture_dll() -> PathBuf {
+    built_dll("prestissimo_plugin_fixture.dll")
 }
 
 /// A plugins folder of its own for one test, removed afterwards.
@@ -21,19 +26,29 @@ struct Plugins(PathBuf);
 
 impl Plugins {
     fn new(name: &str) -> Plugins {
-        let dir = std::env::temp_dir().join(format!("prestissimo-pluginhost-load-{name}-{}", std::process::id()));
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pluginhost-load");
+        let mut dir = root.join(name);
         let _ = std::fs::remove_dir_all(&dir);
+        if dir.exists() {
+            // Another run still holds a DLL in it.
+            dir = root.join(format!("{name}-{}", std::process::id()));
+        }
         std::fs::create_dir_all(&dir).unwrap();
         Plugins(dir)
     }
 
     /// A plugin folder with this manifest, and a copy of the stand-in's DLL as `dll` when given.
     fn add(&self, folder: &str, manifest: &str, dll: Option<&str>) -> PathBuf {
+        self.add_copy(folder, manifest, dll.map(|dll| (fixture_dll(), dll)))
+    }
+
+    /// A plugin folder with this manifest, and a copy of `from` named `to` when given.
+    fn add_copy(&self, folder: &str, manifest: &str, dll: Option<(PathBuf, &str)>) -> PathBuf {
         let dir = self.0.join(folder);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("manifest.toml"), manifest).unwrap();
-        if let Some(dll) = dll {
-            std::fs::copy(fixture_dll(), dir.join(dll)).unwrap();
+        if let Some((from, to)) = dll {
+            std::fs::copy(from, dir.join(to)).unwrap();
         }
         dir
     }
@@ -84,6 +99,53 @@ fn a_plugin_built_for_another_api_is_refused_naming_both_versions() {
 }
 
 #[test]
+fn a_dll_that_reports_another_api_is_refused_whatever_its_manifest_says() {
+    let plugins = Plugins::new("api_dll");
+    // The manifest says 1, but the DLL was built for version 2. Its start function ends the
+    // process if called, so this test passing also shows it never was.
+    plugins.add_copy("future", &manifest("future", 1), Some((built_dll("prestissimo_plugin_fixture_api2.dll"), "future.dll")));
+
+    let found = discover(plugins.path());
+    let err = load(&found[0]).err().expect("a DLL for API 2 loaded");
+    assert_eq!(err, LoadError::Api { plugin: 2, host: 1 });
+}
+
+#[test]
+fn a_relative_plugins_folder_loads() {
+    let plugins = Plugins::new("relative");
+    plugins.add("fixture", &manifest("fixture", 1), Some("fixture.dll"));
+
+    // The same folder, relative to the folder the tests run in.
+    let here = std::env::current_dir().unwrap();
+    let Some(relative) = relative_path(&here, plugins.path()) else {
+        println!("skipped: {} and {} are on different drives", here.display(), plugins.path().display());
+        return;
+    };
+    assert!(relative.is_relative() && relative.is_dir(), "{}", relative.display());
+
+    let found = discover(&relative);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].dir.is_relative());
+    let dll = load(&found[0]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dll.manifest.id, "fixture");
+}
+
+/// `to` written relative to `from`, both full paths, or `None` when they are on different drives.
+fn relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
+    let from: Vec<Component> = from.components().collect();
+    let to: Vec<Component> = to.components().collect();
+    // Drive letters ignore case.
+    let drive = |path: &[Component]| path.first().map(|c| c.as_os_str().to_ascii_lowercase());
+    if from.is_empty() || drive(&from) != drive(&to) {
+        return None;
+    }
+    let shared = 1 + from[1..].iter().zip(&to[1..]).take_while(|(a, b)| a == b).count();
+    let mut relative: PathBuf = std::iter::repeat_n("..", from.len() - shared).collect();
+    relative.extend(&to[shared..]);
+    Some(relative)
+}
+
+#[test]
 fn a_missing_dll_and_a_bad_manifest_are_errors_not_crashes() {
     let plugins = Plugins::new("broken");
     let no_dll = plugins.add("nodll", &manifest("nodll", 1), None);
@@ -111,7 +173,14 @@ fn a_missing_dll_and_a_bad_manifest_are_errors_not_crashes() {
         }
     }
     match result("garbage") {
-        Err(e @ LoadError::Load(_)) => assert!(!e.to_string().is_empty()),
+        Err(e @ LoadError::Load(_)) => {
+            // Windows' own reason, not the name of the function that failed.
+            let message = e.to_string();
+            println!("a DLL that is not one: {message}");
+            assert!(!message.contains("LoadLibraryExW") && !message.contains("%1"), "{message}");
+            assert!(message.contains("os error 193"), "{message}");
+            assert!(message.ends_with('.') && !message.contains('\n'), "{message}");
+        }
         other => panic!("garbage: {:?}", other.map(|d| d.manifest.id.clone())),
     }
     for e in [result("nodll").err().unwrap(), result("bad").err().unwrap()] {

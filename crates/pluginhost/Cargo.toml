@@ -16,3 +16,5 @@ toml = "1"
 [dev-dependencies]
 # Built as a DLL beside the test binaries, which load it like any plugin.
 prestissimo-plugin-fixture = { path = "../plugin-fixture" }
+# A DLL that reports plugin API version 2, for the loader's own version check.
+prestissimo-plugin-fixture-api2 = { path = "../plugin-fixture-api2" }

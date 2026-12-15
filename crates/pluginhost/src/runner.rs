@@ -1,16 +1,15 @@
 //! Running a plugin: its own thread, its events, its calls to the host, a panic and quitting.
 
-use crate::calls::Services;
+use crate::calls::{Acts, Services};
 use crate::loader::PluginDll;
 use crate::manifest::Manifest;
-use prestissimo_plugin::abi::{HostVtable, LoadedPlugin, CALL_OK, CALL_REFUSED};
+use prestissimo_plugin::abi::{HostVtable, LoadedPlugin, WriteFn, CALL_OK, CALL_REFUSED};
 use prestissimo_plugin::{Event, HostAnswer, HostCall, API_VERSION, MAX_MESSAGE};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Whether a plugin runs.
@@ -29,9 +28,9 @@ struct Ctx {
     plugin: usize,
     stopped: AtomicBool,
     why: Mutex<Option<String>>,
-    /// Set when Prestissimo asks the plugin to quit. Calls that would wait on the UI are then
-    /// refused at once.
-    quitting: AtomicBool,
+    /// The plugin's calls waiting on the UI. Closed when Prestissimo asks the plugin to quit, or
+    /// when it stops: each is then answered at once, and later ones are refused.
+    acts: Acts,
 }
 
 impl Ctx {
@@ -43,6 +42,8 @@ impl Ctx {
         }
         *slot = Some(why.to_string());
         self.stopped.store(true, Ordering::SeqCst);
+        drop(slot);
+        self.acts.close(why);
         true
     }
 
@@ -53,7 +54,10 @@ impl Ctx {
         }
     }
 
-    fn answer(&self, req: *const u8, len: usize) -> HostAnswer {
+    /// # Safety
+    ///
+    /// `req` is null or points at `len` readable bytes for the length of the call.
+    unsafe fn answer(&self, req: *const u8, len: usize) -> HostAnswer {
         if self.stopped.load(Ordering::SeqCst) {
             return HostAnswer::Refused("The plugin has stopped.".into());
         }
@@ -75,10 +79,7 @@ impl Ctx {
                 return HostAnswer::Refused("The call could not be read.".into());
             }
         };
-        if self.quitting.load(Ordering::SeqCst) && matches!(call, HostCall::Act(_)) {
-            return HostAnswer::Refused("Prestissimo is quitting.".into());
-        }
-        self.services.answer(self.plugin, call)
+        self.services.answer_with(self.plugin, call, Some(&self.acts))
     }
 }
 
@@ -87,14 +88,16 @@ fn one_line(text: &str) -> String {
 }
 
 /// The host's side of every plugin's calls: `ctx` is the plugin's leaked [`Ctx`].
-extern "C" fn host_call(ctx: *const c_void, req: *const u8, len: usize, out: *mut c_void, write: extern "C" fn(*mut c_void, *const u8, usize)) -> u8 {
+unsafe extern "C" fn host_call(ctx: *const c_void, req: *const u8, len: usize, out: *mut c_void, write: WriteFn) -> u8 {
     catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: every table this function is in points at a leaked `Ctx`.
         let ctx = unsafe { &*(ctx as *const Ctx) };
-        let answer = catch_unwind(AssertUnwindSafe(|| ctx.answer(req, len))).unwrap_or_else(|_| HostAnswer::Refused("Prestissimo could not answer the call.".into()));
+        // SAFETY: the plugin keeps the promises of `CallFn`, which are `answer`'s.
+        let answer = catch_unwind(AssertUnwindSafe(|| unsafe { ctx.answer(req, len) })).unwrap_or_else(|_| HostAnswer::Refused("Prestissimo could not answer the call.".into()));
         let status = if matches!(answer, HostAnswer::Refused(_)) { CALL_REFUSED } else { CALL_OK };
         if let Ok(bytes) = serde_json::to_vec(&answer) {
-            write(out, bytes.as_ptr(), bytes.len());
+            // SAFETY: `write` and `out` are the caller's pair, and `bytes` is readable.
+            unsafe { write(out, bytes.as_ptr(), bytes.len()) };
         }
         status
     }))
@@ -107,9 +110,10 @@ pub struct Runner {
     events: Sender<Event>,
     ctx: &'static Ctx,
     vtable: &'static HostVtable,
-    /// Disconnects when the plugin's thread ends.
+    /// Disconnects once the plugin's thread has run the last of the plugin's work: its drop, or
+    /// its panic. The thread itself is never joined: as it ends, Windows still runs the DLL's
+    /// thread-local drops, which may wait on anything.
     done: Receiver<()>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl Runner {
@@ -119,7 +123,7 @@ impl Runner {
         let (manifest, lib, start) = dll.into_parts();
         // Never unloaded: the plugin's own threads may run its code until the process exits.
         std::mem::forget(lib);
-        let ctx: &'static Ctx = Box::leak(Box::new(Ctx { services, plugin: index, stopped: AtomicBool::new(false), why: Mutex::new(None), quitting: AtomicBool::new(false) }));
+        let ctx: &'static Ctx = Box::leak(Box::new(Ctx { services, plugin: index, stopped: AtomicBool::new(false), why: Mutex::new(None), acts: Acts::new() }));
         let vtable: &'static HostVtable = Box::leak(Box::new(HostVtable { api: API_VERSION, ctx: ctx as *const Ctx as *const c_void, call: host_call }));
         let (events, inbox) = channel::<Event>();
         let (done_tx, done) = channel::<()>();
@@ -140,8 +144,8 @@ impl Runner {
             for event in std::iter::once(Event::Started).chain(inbox) {
                 let quit = event == Event::Quit;
                 if plugin.event(&event).is_err() {
-                    // None of its code runs again, not even its drop.
-                    std::mem::forget(plugin);
+                    // None of its code runs again: `LoadedPlugin` skips its drop after a panic.
+                    drop(plugin);
                     let why = format!("{name} stopped after an error in its code.");
                     if ctx.stop(&why) {
                         ctx.services.bridge.stopped(index, why);
@@ -154,17 +158,14 @@ impl Runner {
             }
             drop(plugin);
         });
-        let thread = match spawned {
-            Ok(thread) => Some(thread),
-            Err(e) => {
-                let why = format!("{} could not start a thread: {e}.", manifest.name);
-                if ctx.stop(&why) {
-                    ctx.services.bridge.stopped(index, why);
-                }
-                None
+        // The handle is dropped, so the thread runs detached.
+        if let Err(e) = spawned {
+            let why = format!("{} could not start a thread: {e}.", manifest.name);
+            if ctx.stop(&why) {
+                ctx.services.bridge.stopped(index, why);
             }
-        };
-        Runner { manifest, events, ctx, vtable, done, thread }
+        }
+        Runner { manifest, events, ctx, vtable, done }
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -187,15 +188,14 @@ impl Runner {
 
     /// Sends [`Event::Quit`] and waits for the plugin to finish, for at most `limit`. Then it
     /// returns whatever the plugin does, and every later call from the plugin is refused.
-    pub fn quit(mut self, limit: Duration) {
-        self.ctx.quitting.store(true, Ordering::SeqCst);
+    ///
+    /// First, the plugin's calls acting on the player are answered with an error, and later ones
+    /// refused: the UI that would answer them is busy here, quitting the plugin.
+    pub fn quit(self, limit: Duration) {
+        self.ctx.acts.close("Prestissimo is quitting.");
         self.send(Event::Quit);
-        let finished = !matches!(self.done.recv_timeout(limit), Err(RecvTimeoutError::Timeout));
-        if finished {
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-        }
+        // Ok never comes: the channel only disconnects, when the plugin is done.
+        let _ = self.done.recv_timeout(limit);
         self.ctx.stop("Prestissimo quit.");
     }
 }

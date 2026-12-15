@@ -11,15 +11,18 @@
 //! - Each plugin runs on its own thread. Its [`Event`]s arrive there, one at a time. Return from
 //!   [`Plugin::event`] quickly: work that waits belongs on threads the plugin starts itself.
 //! - A plugin reaches Prestissimo through its [`Host`], from any of its threads. Every call is
-//!   answered on the calling thread, and none waits on Prestissimo's UI thread.
+//!   answered on the calling thread. Every call but [`Host::act`] is answered at once; `act` waits
+//!   for Prestissimo's player, for up to 5 seconds, so it belongs on a thread the plugin starts
+//!   and not in [`Plugin::event`].
 //! - A plugin with a mode publishes its screen with [`Host::show`], built from blocks (lists,
 //!   pages, forms and text). Prestissimo draws it in its own look and handles the cursor,
 //!   scrolling, typing and local search; the plugin hears only what matters (Enter on a row, an
 //!   action key, a submitted form, a remote search).
 //! - A Pause, from [`Event::Transport`] or [`Event::Player`], is reflected at once.
 //! - On [`Event::Quit`], finish quickly. Prestissimo waits at most 2 seconds, then exits anyway.
-//! - A panic in plugin code stops that plugin, and Prestissimo carries on. A worse crash ends
-//!   Prestissimo, as with any native code.
+//! - A panic in plugin code stops that plugin, and Prestissimo carries on. The panic's message
+//!   goes to the plugin's log as one line, never to the console. A worse crash ends Prestissimo,
+//!   as with any native code.
 //! - A message across the boundary is at most [`MAX_MESSAGE`] bytes. A longer one is refused.
 //! - The host API never hands out the Apple user token or lyrics.
 //!

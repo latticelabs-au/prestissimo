@@ -11,14 +11,35 @@
 //! - Action `t`, with a file path as its row, starts a probe thread. Action `!` wakes it before
 //!   panicking. The probe then calls the host until a call is refused and writes how long that
 //!   call took to the file: `refused in <microseconds> us, ...`.
+//! - Action `A` acts on the player (now playing) on the plugin's own thread, then logs
+//!   `act answered <the answer's JSON> in <microseconds> us`.
 //! - Any other action shows the list again, headed `key <the key>`.
 //! - A watch event logs `watched <title>`.
-//! - On quit, with the setting `hang` true, it sleeps forever.
+//! - On quit, in this order:
+//!   - with the setting `act_on_quit` true, it pauses the player and logs
+//!     `act on quit answered <the answer's JSON> in <microseconds> us`;
+//!   - with the setting `linger_ms` set, its thread lingers that long as it ends, in a
+//!     thread-local value's drop, after the plugin itself has been dropped;
+//!   - with the setting `hang` true, it sleeps forever.
 
 use prestissimo_plugin::serde_json::Value;
-use prestissimo_plugin::{export, Action, Body, Event, Host, HostAnswer, HostCall, List, PlayRequest, Plugin, Row, Screen, Search, Section, TrackSpec};
+use prestissimo_plugin::{export, Action, Body, ControlOp, Event, Host, HostAnswer, HostCall, List, PlayRequest, Plugin, Row, Screen, Search, Section, TrackSpec};
+use std::cell::Cell;
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
+
+/// Sleeps for its milliseconds when its thread ends.
+struct Linger(Cell<u64>);
+
+impl Drop for Linger {
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_millis(self.0.get()));
+    }
+}
+
+thread_local! {
+    static LINGER: Linger = const { Linger(Cell::new(0)) };
+}
 
 pub struct Fixture {
     host: Host,
@@ -89,6 +110,29 @@ impl Fixture {
             let _ = std::fs::write(report, result);
         });
     }
+
+    /// Acts on the player and logs the answer and how long it took, after `label`.
+    fn act(&self, label: &str, op: ControlOp) {
+        let started = Instant::now();
+        let answer = self.host.act(op);
+        let took = started.elapsed().as_micros();
+        let json = prestissimo_plugin::serde_json::to_string(&answer).unwrap_or_default();
+        self.host.log(&format!("{label} answered {json} in {took} us"));
+    }
+
+    fn quit(&self) {
+        if self.host.setting("act_on_quit") == Some(Value::Bool(true)) {
+            self.act("act on quit", ControlOp::Pause);
+        }
+        if let Some(ms) = self.host.setting("linger_ms").and_then(|v| v.as_u64()) {
+            LINGER.with(|linger| linger.0.set(ms));
+        }
+        if self.host.setting("hang") == Some(Value::Bool(true)) {
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+    }
 }
 
 impl Plugin for Fixture {
@@ -116,11 +160,10 @@ impl Plugin for Fixture {
             Event::Action { key: 'w', .. } => self.host.watch(true),
             Event::Action { key: 'p', .. } => self.play(),
             Event::Action { key: 't', row: Some(report) } => self.start_probe(report),
+            Event::Action { key: 'A', .. } => self.act("act", ControlOp::NowPlaying),
             Event::Action { key, .. } => self.host.show(self.screen(format!("key {key}"), self.rows())),
             Event::Watch(playing) => self.host.log(&format!("watched {}", playing.title)),
-            Event::Quit if self.host.setting("hang") == Some(Value::Bool(true)) => loop {
-                std::thread::sleep(Duration::from_secs(3600));
-            },
+            Event::Quit => self.quit(),
             _ => {}
         }
     }

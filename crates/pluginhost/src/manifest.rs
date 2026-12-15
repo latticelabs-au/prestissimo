@@ -5,7 +5,8 @@ use serde::Deserialize;
 /// A plugin's `manifest.toml`. Unknown fields are ignored, so newer manifests still read.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Manifest {
-    /// Lowercase letters, digits, `-` and `_`. Also the folder's name and `prestissimo <id>`.
+    /// Lowercase letters, digits, `-` and `_`, starting with a letter or digit. Also the folder's
+    /// name and `prestissimo <id>`, so never a name Prestissimo or Windows uses itself.
     pub id: String,
     /// Shown in the mode label, Settings and the marketplace.
     pub name: String,
@@ -28,7 +29,10 @@ impl Manifest {
     pub fn parse(text: &str) -> Result<Manifest, String> {
         let manifest: Manifest = toml::from_str(text).map_err(|e| format!("manifest.toml could not be read: {}", one_line(e.message())))?;
         if !valid_id(&manifest.id) {
-            return Err(format!("manifest.toml has the id \"{}\", but an id is lowercase letters, digits, - and _ only.", manifest.id));
+            return Err(format!("manifest.toml has the id \"{}\", but an id is lowercase letters, digits, - and _ only, starting with a letter or digit.", manifest.id));
+        }
+        if reserved_id(&manifest.id) {
+            return Err(format!("manifest.toml has the id \"{}\", which Prestissimo or Windows uses itself.", manifest.id));
         }
         for (field, value) in [("name", &manifest.name), ("version", &manifest.version)] {
             if value.trim().is_empty() {
@@ -50,7 +54,18 @@ impl Manifest {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    let first_ok = id.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    first_ok && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// Ids a plugin cannot have:
+/// - `apple-music`, the source name watchers see for Apple Music;
+/// - Prestissimo's subcommands, since `prestissimo <id>` starts in a plugin's mode;
+/// - Windows' device names, which cannot be folder names.
+fn reserved_id(id: &str) -> bool {
+    const NAMES: [&str; 9] = ["apple-music", "setup", "connect", "signin", "plugin", "con", "prn", "aux", "nul"];
+    let numbered = |prefix: &str| id.strip_prefix(prefix).is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit());
+    NAMES.contains(&id) || numbered("com") || numbered("lpt")
 }
 
 /// A plain file name: no folders, no drive, nothing that climbs out of the plugin's folder.
@@ -85,6 +100,8 @@ mod tests {
             FULL.replace("\"fixture\"", "\"Fixture\""),
             FULL.replace("\"fixture\"", "\"two words\""),
             FULL.replace("\"fixture\"", "\"\""),
+            FULL.replace("\"fixture\"", "\"--headless\""),
+            FULL.replace("\"fixture\"", "\"_x\""),
             FULL.replace("name = \"Fixture\"\n", ""),
             FULL.replace("api = 1", "api = \"one\""),
             format!("{FULL}dll = \"..\\\\x.dll\"\n"),
@@ -94,6 +111,19 @@ mod tests {
         ] {
             let e = Manifest::parse(&bad).unwrap_err();
             assert!(e.ends_with('.') && !e.contains('\n'), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn ids_that_prestissimo_or_windows_use_are_refused_in_one_sentence() {
+        for id in ["apple-music", "setup", "connect", "signin", "plugin", "con", "prn", "aux", "nul", "com0", "com1", "com9", "lpt0", "lpt1", "lpt9"] {
+            let e = Manifest::parse(&FULL.replace("\"fixture\"", &format!("\"{id}\""))).unwrap_err();
+            assert_eq!(e, format!("manifest.toml has the id \"{id}\", which Prestissimo or Windows uses itself."));
+        }
+        // Names that only look like them are fine.
+        for id in ["apple-music-2", "setups", "console", "com10", "lpt", "nul1"] {
+            let m = Manifest::parse(&FULL.replace("\"fixture\"", &format!("\"{id}\""))).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(m.id, id);
         }
     }
 }

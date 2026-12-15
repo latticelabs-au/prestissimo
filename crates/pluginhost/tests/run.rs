@@ -1,9 +1,9 @@
 //! Running plugins: each on its own thread, calls to the host, a panic that stops one plugin,
-//! malformed and oversized calls, a plugin that hangs when asked to quit, and the time from a key
-//! to the plugin's new screen.
+//! malformed and oversized calls, a plugin that hangs when asked to quit, calls acting on the
+//! player while it quits, and the time from a key to the plugin's new screen.
 //!
 //! Each test loads its own copies of the stand-in plugin's DLL, which cargo builds beside this
-//! test binary.
+//! test binary. The copies go under cargo's target folder, so `cargo clean` removes them.
 
 use prestissimo_plugin::abi::HostVtable;
 use prestissimo_plugin::serde_json::{self, json};
@@ -22,14 +22,19 @@ fn fixture_dll() -> PathBuf {
     dll
 }
 
-/// A plugins folder of its own for one test, removed afterwards (as far as Windows lets go of
-/// the DLLs, which stay loaded).
+/// A plugins folder of its own for one test. The DLLs in it stay loaded until the test program
+/// exits, so the folder is emptied when the next run starts.
 struct Plugins(PathBuf);
 
 impl Plugins {
     fn new(name: &str) -> Plugins {
-        let dir = std::env::temp_dir().join(format!("prestissimo-pluginhost-run-{name}-{}", std::process::id()));
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pluginhost-run");
+        let mut dir = root.join(name);
         let _ = std::fs::remove_dir_all(&dir);
+        if dir.exists() {
+            // Another run still holds a DLL in it.
+            dir = root.join(format!("{name}-{}", std::process::id()));
+        }
         std::fs::create_dir_all(&dir).unwrap();
         Plugins(dir)
     }
@@ -52,16 +57,14 @@ impl Plugins {
     }
 }
 
-impl Drop for Plugins {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A UI side that records what it is given.
+/// A UI side that records what it is given. It answers each act with `Ok`, or with `hold_acts`
+/// keeps the reply and never answers, as a UI busy elsewhere would.
 struct RecordingBridge {
     screens: Sender<(usize, Screen)>,
     stopped: Sender<(usize, String)>,
+    acts: Sender<ControlOp>,
+    hold_acts: bool,
+    held: Mutex<Vec<Sender<ControlAnswer>>>,
 }
 
 impl Bridge for RecordingBridge {
@@ -75,8 +78,13 @@ impl Bridge for RecordingBridge {
 
     fn settings_form(&self, _plugin: usize, _form: Form) {}
 
-    fn act(&self, _plugin: usize, _op: ControlOp, reply: Sender<ControlAnswer>) {
-        let _ = reply.send(ControlAnswer::Ok);
+    fn act(&self, _plugin: usize, op: ControlOp, reply: Sender<ControlAnswer>) {
+        if self.hold_acts {
+            self.held.lock().unwrap().push(reply);
+        } else {
+            let _ = reply.send(ControlAnswer::Ok);
+        }
+        let _ = self.acts.send(op);
     }
 
     fn stopped(&self, plugin: usize, why: String) {
@@ -87,6 +95,7 @@ impl Bridge for RecordingBridge {
 struct Recorder {
     screens: Receiver<(usize, Screen)>,
     stopped: Receiver<(usize, String)>,
+    acts: Receiver<ControlOp>,
     logs: Arc<Mutex<Vec<(usize, String)>>>,
 }
 
@@ -94,26 +103,37 @@ impl Recorder {
     fn logs(&self) -> Vec<(usize, String)> {
         self.logs.lock().unwrap().clone()
     }
+
+    /// The first log line that starts with `prefix`.
+    fn log_starting(&self, prefix: &str) -> Option<String> {
+        self.logs().into_iter().map(|(_, line)| line).find(|line| line.starts_with(prefix))
+    }
 }
 
 fn services() -> (Arc<Services>, Recorder) {
+    services_with(false)
+}
+
+fn services_with(hold_acts: bool) -> (Arc<Services>, Recorder) {
     let (screens_tx, screens) = channel();
     let (stopped_tx, stopped) = channel();
+    let (acts_tx, acts) = channel();
     let logs = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&logs);
-    let bridge = Arc::new(RecordingBridge { screens: screens_tx, stopped: stopped_tx });
+    let bridge = Arc::new(RecordingBridge { screens: screens_tx, stopped: stopped_tx, acts: acts_tx, hold_acts, held: Mutex::new(Vec::new()) });
     let services = Services::new(bridge, move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string())));
-    (Arc::new(services), Recorder { screens, stopped, logs })
+    (Arc::new(services), Recorder { screens, stopped, acts, logs })
 }
 
 /// Calls the host as a plugin would, with raw bytes.
 fn call_raw(vtable: &HostVtable, request: &[u8]) -> (u8, HostAnswer) {
-    extern "C" fn write(out: *mut c_void, bytes: *const u8, len: usize) {
+    unsafe extern "C" fn write(out: *mut c_void, bytes: *const u8, len: usize) {
         // SAFETY: `out` is the Vec below, and the host passes `len` readable bytes.
         unsafe { (*(out as *mut Vec<u8>)).extend_from_slice(std::slice::from_raw_parts(bytes, len)) };
     }
     let mut out: Vec<u8> = Vec::new();
-    let status = (vtable.call)(vtable.ctx, request.as_ptr(), request.len(), &mut out as *mut Vec<u8> as *mut c_void, write);
+    // SAFETY: the table is the runner's, the request is readable, and `out` is what `write` expects.
+    let status = unsafe { (vtable.call)(vtable.ctx, request.as_ptr(), request.len(), &mut out as *mut Vec<u8> as *mut c_void, write) };
     (status, serde_json::from_slice(&out).expect("the host's answer is a HostAnswer"))
 }
 
@@ -163,6 +183,11 @@ fn a_panic_stops_only_that_plugin() {
     assert!(!why.is_empty() && !why.contains('\n'), "{why:?}");
     assert!(matches!(panics.state(), RunState::Stopped(_)), "{:?}", panics.state());
     assert!(recorder.stopped.recv_timeout(Duration::from_millis(200)).is_err(), "stopped is called once");
+
+    // The panic's message reached the plugin's log as one line, and not the console.
+    let panic_lines: Vec<String> = recorder.logs().into_iter().filter(|(plugin, line)| *plugin == 0 && line.starts_with("The plugin panicked at ")).map(|(_, line)| line).collect();
+    assert_eq!(panic_lines.len(), 1, "{:?}", recorder.logs());
+    assert!(panic_lines[0].contains("plugin-fixture") && panic_lines[0].ends_with(": the fixture was asked to panic"), "{}", panic_lines[0]);
 
     // The stopped plugin hears nothing more; the other one answers.
     panics.send(Event::ModeOpened);
@@ -247,12 +272,15 @@ fn a_malformed_or_oversized_message_is_refused_without_a_crash() {
     assert_eq!(status, 1);
     assert!(matches!(answer, HostAnswer::Refused(_)), "{answer:?}");
 
-    let oversized = vec![b' '; 17 << 20];
+    // A well-formed call that only its size makes wrong: only the size check can refuse it.
+    let payload = "x".repeat(17 << 20);
+    let oversized = serde_json::to_vec(&HostCall::Log { line: payload.clone() }).unwrap();
     let started = Instant::now();
     let (status, answer) = call_raw(vtable, &oversized);
     assert_eq!(status, 1);
-    assert!(matches!(answer, HostAnswer::Refused(_)), "{answer:?}");
+    assert_eq!(answer, HostAnswer::Refused("The call was over 16 MiB.".into()));
     assert!(started.elapsed() < Duration::from_millis(50), "the oversized call was read: {:?}", started.elapsed());
+    assert!(!recorder.logs().iter().any(|(_, line)| line.len() >= payload.len()), "the oversized line reached the log");
 
     let (status, _) = call_raw(vtable, b"");
     assert_eq!(status, 1);
@@ -261,6 +289,7 @@ fn a_malformed_or_oversized_message_is_refused_without_a_crash() {
     let refusals: Vec<String> = recorder.logs().into_iter().map(|(_, line)| line).filter(|line| line.starts_with("Prestissimo refused")).collect();
     assert_eq!(refusals.len(), 3, "{refusals:?}");
     assert!(refusals.iter().all(|line| !line.contains('\n')));
+    assert_eq!(refusals[1], format!("Prestissimo refused a call of {} bytes: the limit is 16 MiB.", oversized.len()));
 
     // And the plugin carries on.
     assert_eq!(runner.state(), RunState::Running);
@@ -268,6 +297,51 @@ fn a_malformed_or_oversized_message_is_refused_without_a_crash() {
     let (_, screen) = recorder.screens.recv_timeout(Duration::from_secs(1)).expect("the plugin stopped answering");
     assert_eq!(rows(&screen), 3);
     runner.quit(QUIT);
+}
+
+/// The microseconds in a fixture line "... answered <json> in <n> us".
+fn micros(line: &str) -> u64 {
+    line.rsplit(" in ").next().and_then(|rest| rest.strip_suffix(" us")).and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{line}"))
+}
+
+#[test]
+fn an_act_waiting_on_the_ui_is_answered_when_quitting_starts() {
+    let plugins = Plugins::new("act_waiting");
+    let (services, recorder) = services_with(true);
+    let runner = plugins.start("acting", 0, &services);
+
+    // The plugin's own thread acts on the player, and the UI never answers.
+    runner.send(Event::Action { key: 'A', row: None });
+    assert_eq!(recorder.acts.recv_timeout(Duration::from_secs(1)).expect("the act never reached the UI"), ControlOp::NowPlaying);
+
+    let started = Instant::now();
+    runner.quit(QUIT);
+    let took = started.elapsed();
+    println!("quit of a plugin waiting on the UI: {:.1} ms", took.as_secs_f64() * 1000.0);
+    assert!(took < Duration::from_millis(500), "quit waited for the act: {took:?}");
+
+    let answered = recorder.log_starting("act answered ").expect("the act never returned");
+    assert!(answered.contains("Prestissimo is quitting"), "{answered}");
+    assert!(recorder.logs().iter().any(|(_, line)| line == r#"event {"kind":"quit"}"#), "the plugin never heard Quit: {:?}", recorder.logs());
+}
+
+#[test]
+fn a_call_acting_on_the_player_during_quit_is_answered_at_once() {
+    let plugins = Plugins::new("act_on_quit");
+    let (services, recorder) = services_with(true);
+    let runner = plugins.start("quitting", 0, &services);
+    assert_eq!(call(runner.host_vtable(), &HostCall::SetSetting { key: "act_on_quit".into(), value: json!(true) }), HostAnswer::Ok);
+
+    let started = Instant::now();
+    runner.quit(QUIT);
+    let took = started.elapsed();
+    println!("quit of a plugin that acts as it quits: {:.1} ms", took.as_secs_f64() * 1000.0);
+    assert!(took < Duration::from_millis(500), "quit waited for the act: {took:?}");
+
+    let answered = recorder.log_starting("act on quit answered ").expect("the plugin never acted");
+    assert!(answered.contains("Prestissimo is quitting"), "{answered}");
+    assert!(micros(&answered) < 10_000, "{answered}");
+    assert!(recorder.acts.try_recv().is_err(), "the UI was asked while quitting");
 }
 
 #[test]

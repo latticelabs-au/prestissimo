@@ -1740,12 +1740,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "prestissimo-plugin-fixture-api2"
+version = "0.2.2"
+
+[[package]]
 name = "prestissimo-pluginhost"
 version = "0.2.2"
 dependencies = [
  "libloading",
  "prestissimo-plugin",
  "prestissimo-plugin-fixture",
+ "prestissimo-plugin-fixture-api2",
  "serde",
  "serde_json",
  "toml",

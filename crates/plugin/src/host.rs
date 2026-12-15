@@ -9,10 +9,12 @@ use std::path::PathBuf;
 
 /// Prestissimo, as a plugin sees it. Cheap to clone, and usable from any of the plugin's threads.
 ///
-/// Each method sends one call across the boundary and waits for the answer. Prestissimo answers
-/// on the calling thread and never waits on its UI thread to do so, so a call takes little time.
-/// A call that Prestissimo refuses (after the plugin stopped, say) comes back at once: as an
-/// `Err` where the method returns a `Result`, and otherwise as nothing or an empty value.
+/// Each method sends one call across the boundary and waits for the answer, which Prestissimo
+/// gives on the calling thread. Every call but [`Host::act`] is answered at once. `act` waits for
+/// Prestissimo's player, for up to 5 seconds, so make it from a thread the plugin starts and not
+/// from [`crate::Plugin::event`]. A call that Prestissimo refuses (after the plugin stopped, say)
+/// comes back at once: as an `Err` where the method returns a `Result`, and otherwise as nothing
+/// or an empty value.
 #[derive(Clone)]
 pub struct Host {
     vtable: &'static HostVtable,
@@ -32,7 +34,7 @@ struct Sink {
 
 /// Appends the host's answer to the caller's [`Sink`]. The host's bytes are copied, so no memory
 /// changes sides.
-extern "C" fn write_answer(out: *mut c_void, ptr: *const u8, len: usize) {
+unsafe extern "C" fn write_answer(out: *mut c_void, ptr: *const u8, len: usize) {
     if out.is_null() || len == 0 || ptr.is_null() {
         return;
     }
@@ -80,7 +82,9 @@ impl Host {
 
     fn send_bytes(&self, request: &[u8]) -> HostAnswer {
         let mut sink = Sink { bytes: Vec::new(), over: false };
-        let _status = (self.vtable.call)(self.vtable.ctx, request.as_ptr(), request.len(), &mut sink as *mut Sink as *mut c_void, write_answer);
+        // SAFETY: the table is Prestissimo's, with its own `ctx`; `request` is readable for the
+        // whole call, and `write_answer` gets the `Sink` it expects, alive until the call returns.
+        let _status = unsafe { (self.vtable.call)(self.vtable.ctx, request.as_ptr(), request.len(), &mut sink as *mut Sink as *mut c_void, write_answer) };
         if sink.over {
             return HostAnswer::Refused("Prestissimo's answer was over 16 MiB.".into());
         }
@@ -182,7 +186,9 @@ impl Host {
         self.call(&HostCall::Watch { on });
     }
 
-    /// Acts on Prestissimo's own player.
+    /// Acts on Prestissimo's own player. Unlike every other call, this one waits for the player,
+    /// for up to 5 seconds, so make it from a thread the plugin starts and not from
+    /// [`crate::Plugin::event`]. While Prestissimo quits, it is answered at once with an error.
     pub fn act(&self, op: ControlOp) -> ControlAnswer {
         match self.call(&HostCall::Act(op)) {
             HostAnswer::Control(answer) => answer,
@@ -193,11 +199,15 @@ impl Host {
 
     // Storage.
 
-    /// The plugin's own folder, `%APPDATA%\prestissimo\plugin-data\<id>`. Empty when refused.
-    pub fn data_dir(&self) -> PathBuf {
+    /// The plugin's own folder, `%APPDATA%\prestissimo\plugin-data\<id>`. A refusal (after the
+    /// plugin stopped, say) is an `Err`, never an empty path that would point at the current
+    /// folder.
+    pub fn data_dir(&self) -> Result<PathBuf, String> {
         match self.call(&HostCall::DataDir) {
-            HostAnswer::DataDir(path) => path,
-            _ => PathBuf::new(),
+            HostAnswer::DataDir(path) if path.is_absolute() => Ok(path),
+            HostAnswer::DataDir(path) => Err(format!("Prestissimo answered a folder that is not a full path: {}.", path.display())),
+            HostAnswer::Refused(why) => Err(why),
+            other => Err(format!("Prestissimo answered {other:?}.")),
         }
     }
 

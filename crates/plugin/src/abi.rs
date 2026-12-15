@@ -9,11 +9,16 @@
 //! The host calls the plugin's `event` from one thread at a time, and the plugin calls the host's
 //! `call` from any of its threads. Every C function body runs inside `catch_unwind`, so a panic
 //! never crosses the boundary.
+//!
+//! Every function across the boundary takes raw pointers, so each is an `unsafe` function: the
+//! caller keeps the promises its type documents. [`crate::Host`] and [`LoadedPlugin`] keep them,
+//! so plugins and Prestissimo never call these directly.
 
 use crate::{Event, Host, Plugin, API_VERSION, MAX_MESSAGE};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::null_mut;
+use std::sync::OnceLock;
 
 /// The host's call succeeded.
 pub const CALL_OK: u8 = 0;
@@ -27,6 +32,42 @@ pub const EVENT_UNREAD: u8 = 1;
 /// The plugin panicked, now or earlier, and runs no more of its code.
 pub const EVENT_PANICKED: u8 = 2;
 
+/// Where the host writes its answer to a call: `write(out, bytes, len)` appends `len` bytes to the
+/// caller's buffer.
+///
+/// # Safety
+///
+/// `out` is the `out` the caller passed to this call, and `bytes` points at `len` readable bytes.
+pub type WriteFn = unsafe extern "C" fn(out: *mut c_void, bytes: *const u8, len: usize);
+
+/// One call to the host: `req` holds `len` bytes of a JSON `HostCall`. The host writes its
+/// answer, a JSON `HostAnswer`, by calling `write(out, bytes, len)` once or more before
+/// returning, and returns [`CALL_OK`] or [`CALL_REFUSED`].
+///
+/// # Safety
+///
+/// `ctx` is the `ctx` of the table this function came from, `req` points at `len` readable bytes
+/// for the length of the call, and `out` is whatever `write` expects, alive until the call
+/// returns.
+pub type CallFn = unsafe extern "C" fn(ctx: *const c_void, req: *const u8, len: usize, out: *mut c_void, write: WriteFn) -> u8;
+
+/// One event for the plugin: `len` bytes of a JSON `Event`. Returns [`EVENT_OK`],
+/// [`EVENT_UNREAD`] or [`EVENT_PANICKED`].
+///
+/// # Safety
+///
+/// `instance` is the instance of the table this function came from, not yet dropped, and no
+/// other event for it runs at the same time. `event` points at `len` readable bytes.
+pub type EventFn = unsafe extern "C" fn(instance: *mut c_void, event: *const u8, len: usize) -> u8;
+
+/// Ends the plugin and frees it.
+///
+/// # Safety
+///
+/// `instance` is the instance of the table this function came from. It is called once, last, and
+/// the instance is never used again.
+pub type DropFn = unsafe extern "C" fn(instance: *mut c_void);
+
 /// Prestissimo's side, handed to the plugin at start. The host leaks one per plugin, so it lives
 /// as long as the process.
 #[repr(C)]
@@ -34,10 +75,8 @@ pub struct HostVtable {
     pub api: u32,
     /// The host's own context, passed back on each call.
     pub ctx: *const c_void,
-    /// One call: `req` holds `len` bytes of a JSON `HostCall`. The host writes its answer, a JSON
-    /// `HostAnswer`, by calling `write(out, bytes, len)` once or more before returning, and
-    /// returns [`CALL_OK`] or [`CALL_REFUSED`].
-    pub call: extern "C" fn(ctx: *const c_void, req: *const u8, len: usize, out: *mut c_void, write: extern "C" fn(*mut c_void, *const u8, usize)) -> u8,
+    /// One call, from any of the plugin's threads. See [`CallFn`].
+    pub call: CallFn,
 }
 
 // SAFETY: the host promises that `ctx` and `call` may be used from any thread at once.
@@ -50,11 +89,11 @@ pub struct PluginVtable {
     pub api: u32,
     /// The running plugin; null when it failed to start.
     pub instance: *mut c_void,
-    /// One event: `len` bytes of a JSON `Event`. Returns [`EVENT_OK`], [`EVENT_UNREAD`] or
-    /// [`EVENT_PANICKED`].
-    pub event: extern "C" fn(*mut c_void, *const u8, usize) -> u8,
-    /// Ends the plugin and frees it. Called once, last.
-    pub drop: extern "C" fn(*mut c_void),
+    /// One event. See [`EventFn`].
+    pub event: EventFn,
+    /// Ends the plugin and frees it, once, last. After the plugin panicked it frees nothing and
+    /// runs none of its code. See [`DropFn`].
+    pub drop: DropFn,
 }
 
 /// The type of `prestissimo_plugin_api`.
@@ -85,11 +124,74 @@ pub unsafe fn start<P: Plugin>(host: *const HostVtable) -> PluginVtable {
         if vtable.api != API_VERSION {
             return null_mut();
         }
-        let plugin = P::new(Host::from_vtable(vtable));
+        let host = Host::from_vtable(vtable);
+        if host_is_another_module(vtable) {
+            log_panics_through(&host);
+        }
+        let plugin = P::new(host);
         Box::into_raw(Box::new(Instance { plugin, panicked: false })) as *mut c_void
     }))
     .unwrap_or(null_mut());
     PluginVtable { api: API_VERSION, instance, event: event::<P>, drop: drop_instance::<P> }
+}
+
+/// The host that this copy of the standard library reports panics to.
+static PANIC_HOST: OnceLock<Host> = OnceLock::new();
+
+/// Sends every panic in this copy of the standard library to the plugin's log, as one line,
+/// instead of to the console, where it would land on top of Prestissimo's screen. Only the first
+/// host counts.
+///
+/// A plugin's DLL carries its own copy of the standard library, so its panic hook is its own: this
+/// changes nothing for Prestissimo or for another plugin. It is called only when the host is in
+/// another module, so a test that links a plugin and a stand-in host into one program keeps its
+/// own hook.
+fn log_panics_through(host: &Host) {
+    if PANIC_HOST.set(host.clone()).is_ok() {
+        std::panic::set_hook(Box::new(|info| {
+            if let Some(host) = PANIC_HOST.get() {
+                host.log(&panic_line(info));
+            }
+        }));
+    }
+}
+
+/// "The plugin panicked at <file:line:column>: <message>", on one line.
+fn panic_line(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let message = info.payload_as_str().unwrap_or("a panic with no message");
+    let place = info.location().map_or_else(|| "an unknown place".to_string(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+    let line = format!("The plugin panicked at {place}: {message}");
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether the host's code is in another module (DLL or program) than this code, as it is for a
+/// plugin DLL that Prestissimo loaded. Then this copy of the standard library is the plugin's own.
+#[cfg(windows)]
+fn host_is_another_module(vtable: &HostVtable) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
+    }
+    const FROM_ADDRESS: u32 = 0x4;
+    const UNCHANGED_REFCOUNT: u32 = 0x2;
+    /// An address in this module.
+    static HERE: u8 = 0;
+    let module = |address: *const c_void| {
+        let mut module = null_mut();
+        // SAFETY: with FROM_ADDRESS the name is only an address inside a module, and with
+        // UNCHANGED_REFCOUNT the module's reference count stays as it is.
+        let found = unsafe { GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, address as *const u16, &mut module) };
+        (found != 0).then_some(module)
+    };
+    match (module(vtable.call as *const c_void), module(&HERE as *const u8 as *const c_void)) {
+        (Some(host), Some(here)) => host != here,
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn host_is_another_module(_vtable: &HostVtable) -> bool {
+    false
 }
 
 /// Takes the plugin back out of an instance that [`start`] made.
@@ -103,7 +205,7 @@ pub(crate) unsafe fn into_plugin<P: Plugin>(instance: *mut c_void) -> P {
     unsafe { Box::from_raw(instance as *mut Instance<P>) }.plugin
 }
 
-extern "C" fn event<P: Plugin>(instance: *mut c_void, ptr: *const u8, len: usize) -> u8 {
+unsafe extern "C" fn event<P: Plugin>(instance: *mut c_void, ptr: *const u8, len: usize) -> u8 {
     catch_unwind(AssertUnwindSafe(|| {
         if instance.is_null() {
             return EVENT_UNREAD;
@@ -133,12 +235,19 @@ extern "C" fn event<P: Plugin>(instance: *mut c_void, ptr: *const u8, len: usize
     .unwrap_or(EVENT_PANICKED)
 }
 
-extern "C" fn drop_instance<P: Plugin>(instance: *mut c_void) {
+unsafe extern "C" fn drop_instance<P: Plugin>(instance: *mut c_void) {
     if instance.is_null() {
         return;
     }
-    // SAFETY: a non-null instance came from `start::<P>`, and the host drops it once, last.
-    let _ = catch_unwind(AssertUnwindSafe(|| drop(unsafe { Box::from_raw(instance as *mut Instance<P>) })));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: a non-null instance came from `start::<P>`, and the host drops it once, last.
+        let instance = unsafe { Box::from_raw(instance as *mut Instance<P>) };
+        if instance.panicked {
+            // A plugin that panicked runs no more of its code, not even its drop: its state may be
+            // half changed, and its drop could wait for something that never comes. Leaked.
+            std::mem::forget(instance);
+        }
+    }));
 }
 
 /// The plugin panicked, now or earlier. It runs no more of its code.
@@ -153,10 +262,12 @@ impl std::fmt::Display for Panicked {
 
 impl std::error::Error for Panicked {}
 
-/// A started plugin, from the host's side. Dropping it ends the plugin.
+/// A started plugin, from the host's side. Dropping it ends the plugin, unless it panicked: then
+/// none of its code runs again, its drop included.
 #[cfg(feature = "host")]
 pub struct LoadedPlugin {
     vtable: PluginVtable,
+    panicked: bool,
 }
 
 // SAFETY: a plugin is `Send` (the `Plugin` trait requires it), and `LoadedPlugin` calls into it
@@ -182,20 +293,28 @@ impl LoadedPlugin {
         if vtable.instance.is_null() {
             return Err("The plugin did not start: its code stopped with an error.".into());
         }
-        Ok(LoadedPlugin { vtable })
+        Ok(LoadedPlugin { vtable, panicked: false })
     }
 
     /// Hands the plugin one event and waits for it to return. An event the plugin cannot read
-    /// is ignored on its side.
+    /// is ignored on its side. After a panic the plugin is not called again.
     pub fn event(&mut self, e: &Event) -> Result<(), Panicked> {
+        if self.panicked {
+            return Err(Panicked);
+        }
         let Ok(bytes) = serde_json::to_vec(e) else {
             return Ok(());
         };
         if bytes.len() > MAX_MESSAGE {
             return Ok(());
         }
-        match (self.vtable.event)(self.vtable.instance, bytes.as_ptr(), bytes.len()) {
-            EVENT_PANICKED => Err(Panicked),
+        // SAFETY: the table and its live instance came from the plugin's start function, events
+        // go one at a time (`&mut self`), and the instance is dropped only with `self`.
+        match unsafe { (self.vtable.event)(self.vtable.instance, bytes.as_ptr(), bytes.len()) } {
+            EVENT_PANICKED => {
+                self.panicked = true;
+                Err(Panicked)
+            }
             _ => Ok(()),
         }
     }
@@ -204,7 +323,11 @@ impl LoadedPlugin {
 #[cfg(feature = "host")]
 impl Drop for LoadedPlugin {
     fn drop(&mut self) {
-        (self.vtable.drop)(self.vtable.instance);
+        if self.panicked {
+            return;
+        }
+        // SAFETY: as in `event`; this is the last use of the instance.
+        unsafe { (self.vtable.drop)(self.vtable.instance) };
     }
 }
 
@@ -218,11 +341,14 @@ macro_rules! export {
             $crate::API_VERSION
         }
 
-        /// Starts the plugin. `host` points at Prestissimo's table, which lives as long as the
-        /// process does.
+        /// Starts the plugin.
+        ///
+        /// # Safety
+        ///
+        /// `host` is null or points at Prestissimo's table, which lives as long as the process.
         #[no_mangle]
-        pub extern "C" fn prestissimo_plugin_start(host: *const $crate::abi::HostVtable) -> $crate::abi::PluginVtable {
-            // SAFETY: Prestissimo passes its table, which it never frees.
+        pub unsafe extern "C" fn prestissimo_plugin_start(host: *const $crate::abi::HostVtable) -> $crate::abi::PluginVtable {
+            // SAFETY: the caller's promise.
             unsafe { $crate::abi::start::<$plugin>(host) }
         }
     };

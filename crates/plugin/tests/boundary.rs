@@ -1,6 +1,6 @@
 //! The boundary between Prestissimo and a plugin: every type crosses as JSON, an exported plugin
-//! answers through the C functions `export!` generates, a panic stays on the plugin's side, and a
-//! message over 16 MiB never reaches the host.
+//! answers through the C functions `export!` generates, a panic stays on the plugin's side and
+//! runs none of its code afterwards, and a message over 16 MiB never reaches the host.
 //!
 //! Run with `.\build.ps1 test --release -p prestissimo-plugin --all-features`.
 
@@ -13,10 +13,16 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::PathBuf;
 
-/// A plugin for these tests: it shows a screen headed "echo" when its mode opens and panics on
-/// the action `!`.
+/// A plugin for these tests: it shows a screen headed "echo" when its mode opens, panics on the
+/// action `!`, and logs "echo dropped" when it is dropped.
 struct Echo {
     host: Host,
+}
+
+impl Drop for Echo {
+    fn drop(&mut self) {
+        self.host.log("echo dropped");
+    }
 }
 
 impl Plugin for Echo {
@@ -258,16 +264,29 @@ fn a_newer_field_is_ignored_and_a_missing_optional_field_defaults() {
     assert_eq!(older, Row { id: "b1".into(), text: "Dusk".into(), detail: None, mark: None, dim: false, search: None });
 }
 
+fn logs(test_host: &TestHost) -> Vec<String> {
+    test_host
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            HostCall::Log { line } => Some(line),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn an_exported_plugin_answers_events_through_the_c_boundary() {
     let test_host = TestHost::new();
-    let vtable = prestissimo_plugin_start(test_host.vtable());
+    // SAFETY: the test host's table is leaked, so it lives as long as the process.
+    let vtable = unsafe { prestissimo_plugin_start(test_host.vtable()) };
     assert_eq!(vtable.api, API_VERSION);
     assert_eq!(prestissimo_plugin_api(), API_VERSION);
     assert!(!vtable.instance.is_null());
 
     let event = serde_json::to_vec(&Event::ModeOpened).unwrap();
-    assert_eq!((vtable.event)(vtable.instance, event.as_ptr(), event.len()), 0);
+    // SAFETY: the instance is live, and this is its only event at the time.
+    assert_eq!(unsafe { (vtable.event)(vtable.instance, event.as_ptr(), event.len()) }, 0);
 
     let shows: Vec<Screen> = test_host
         .calls()
@@ -279,7 +298,9 @@ fn an_exported_plugin_answers_events_through_the_c_boundary() {
         .collect();
     assert_eq!(shows.len(), 1, "{:?}", test_host.calls());
     assert_eq!(shows[0].header, Some("echo".into()));
-    (vtable.drop)(vtable.instance);
+    // SAFETY: the last use of the instance.
+    unsafe { (vtable.drop)(vtable.instance) };
+    assert_eq!(logs(&test_host), ["echo dropped"], "a plugin that did not panic is dropped");
 }
 
 #[test]
@@ -289,10 +310,47 @@ fn a_panic_in_event_is_caught_and_reported() {
     let mut plugin = unsafe { LoadedPlugin::start(prestissimo_plugin_start, test_host.vtable()) }.unwrap();
     assert_eq!(plugin.event(&Event::ModeOpened), Ok(()));
     assert_eq!(plugin.event(&Event::Action { key: '!', row: None }), Err(Panicked));
-    // A plugin that panicked runs no more of its code: every later event reports the panic.
+    // A plugin that panicked runs no more of its code: every later event reports the panic, and
+    // dropping it runs none of its drop.
     assert_eq!(plugin.event(&Event::ModeOpened), Err(Panicked));
     drop(plugin);
-    // Still here: the panic stayed on the plugin's side of the boundary.
+    // Still here: the panic stayed on the plugin's side of the boundary. The plugin and this host
+    // share one program, so the panic went to the program's own hook and not to the host's log.
+    assert!(logs(&test_host).is_empty(), "{:?}", logs(&test_host));
+}
+
+#[test]
+fn a_plugin_that_panicked_is_not_dropped_even_through_the_raw_table() {
+    let test_host = TestHost::new();
+    // SAFETY: the test host's table is leaked, so it lives as long as the process.
+    let vtable = unsafe { prestissimo_plugin_start(test_host.vtable()) };
+    let event = serde_json::to_vec(&Event::Action { key: '!', row: None }).unwrap();
+    // SAFETY: the instance is live, and this is its only event at the time.
+    assert_eq!(unsafe { (vtable.event)(vtable.instance, event.as_ptr(), event.len()) }, abi::EVENT_PANICKED);
+    // A host that calls drop anyway still runs none of the plugin's code.
+    // SAFETY: the last use of the instance.
+    unsafe { (vtable.drop)(vtable.instance) };
+    assert!(logs(&test_host).is_empty(), "the plugin's drop ran after its panic: {:?}", logs(&test_host));
+}
+
+#[test]
+fn data_dir_is_an_error_when_refused_never_an_empty_path() {
+    let test_host = TestHost::new();
+    let host = test_host.host();
+    let dir = host.data_dir().expect("the test host answers a folder");
+    assert!(dir.is_absolute(), "{}", dir.display());
+
+    test_host.answer_with(|call| match call {
+        HostCall::DataDir => HostAnswer::Refused("The plugin has stopped.".into()),
+        _ => HostAnswer::Ok,
+    });
+    assert_eq!(host.data_dir(), Err("The plugin has stopped.".to_string()));
+
+    // A relative path would put the plugin's files in whatever folder Prestissimo started in.
+    test_host.answer_with(|_| HostAnswer::DataDir(PathBuf::new()));
+    assert!(host.data_dir().is_err());
+    test_host.answer_with(|_| HostAnswer::DataDir(PathBuf::from("relative")));
+    assert!(host.data_dir().is_err());
 }
 
 #[test]

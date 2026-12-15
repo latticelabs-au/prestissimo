@@ -24,7 +24,7 @@
 //! assert_eq!(test_host.calls(), vec![HostCall::Notice { text: "Hello".into() }]);
 //! ```
 
-use crate::abi::{HostVtable, CALL_OK, CALL_REFUSED};
+use crate::abi::{HostVtable, WriteFn, CALL_OK, CALL_REFUSED};
 use crate::{ControlAnswer, ControlOp, Hidden, Host, HostAnswer, HostCall, Plugin, API_VERSION, MAX_MESSAGE};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -131,19 +131,24 @@ impl Inner {
     }
 }
 
-extern "C" fn call(ctx: *const c_void, req: *const u8, len: usize, out: *mut c_void, write: extern "C" fn(*mut c_void, *const u8, usize)) -> u8 {
+unsafe extern "C" fn call(ctx: *const c_void, req: *const u8, len: usize, out: *mut c_void, write: WriteFn) -> u8 {
     catch_unwind(AssertUnwindSafe(|| {
-        let answered = catch_unwind(AssertUnwindSafe(|| answer(ctx, req, len))).unwrap_or_else(|_| HostAnswer::Refused("The test host's answer panicked.".into()));
+        // SAFETY: the caller keeps the promises of `CallFn`, which are `answer`'s.
+        let answered = catch_unwind(AssertUnwindSafe(|| unsafe { answer(ctx, req, len) })).unwrap_or_else(|_| HostAnswer::Refused("The test host's answer panicked.".into()));
         let status = if matches!(answered, HostAnswer::Refused(_)) { CALL_REFUSED } else { CALL_OK };
         if let Ok(bytes) = serde_json::to_vec(&answered) {
-            write(out, bytes.as_ptr(), bytes.len());
+            // SAFETY: `write` and `out` are the caller's pair, and `bytes` is readable.
+            unsafe { write(out, bytes.as_ptr(), bytes.len()) };
         }
         status
     }))
     .unwrap_or(CALL_REFUSED)
 }
 
-fn answer(ctx: *const c_void, req: *const u8, len: usize) -> HostAnswer {
+/// # Safety
+///
+/// `ctx` is a test host's context, and `req` points at `len` readable bytes.
+unsafe fn answer(ctx: *const c_void, req: *const u8, len: usize) -> HostAnswer {
     // SAFETY: `ctx` is the leaked `Arc<Inner>` of `TestHost::new`.
     let inner = unsafe { &*(ctx as *const Inner) };
     if len > MAX_MESSAGE || (req.is_null() && len > 0) {

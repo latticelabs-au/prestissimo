@@ -124,7 +124,7 @@ pub fn load(found: &Found) -> Result<PluginDll, LoadError> {
     if !path.is_file() {
         return Err(LoadError::MissingDll(path));
     }
-    let lib = open(&path).map_err(|e| LoadError::Load(e.to_string()))?;
+    let lib = open(&path).map_err(|e| LoadError::Load(windows_reason(&e)))?;
     // SAFETY: the symbols are looked up with the types `export!` gives them. Calling
     // `prestissimo_plugin_api` runs no plugin code beyond returning a number.
     let version = unsafe { lib.get::<ApiFn>(API_SYMBOL).map(|api| api()) }.map_err(|_| LoadError::Symbol("prestissimo_plugin_api".into()))?;
@@ -136,11 +136,22 @@ pub fn load(found: &Found) -> Result<PluginDll, LoadError> {
     Ok(PluginDll { manifest, lib, start })
 }
 
+/// Why Windows did not load a DLL, in its own words: libloading's message only names the function
+/// that failed, and Windows' reason is the error's source.
+fn windows_reason(e: &libloading::Error) -> String {
+    let reason = std::error::Error::source(e).map_or_else(|| e.to_string(), |source| source.to_string());
+    // Windows' text for a bad file has a placeholder for the file's name.
+    reason.replace("%1 is", "It is")
+}
+
 /// Loads a DLL so that DLLs beside it are found first, then the usual system folders.
 fn open(path: &Path) -> Result<libloading::Library, libloading::Error> {
     #[cfg(windows)]
     {
         use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR};
+        // Windows needs a full path to search the DLL's own folder, and the plugins folder may be
+        // given as a relative one.
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         // SAFETY: loading runs the DLL's initialisation, which is the point: it is a plugin the
         // user put in the plugins folder.
         unsafe { Library::load_with_flags(path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }.map(Into::into)
