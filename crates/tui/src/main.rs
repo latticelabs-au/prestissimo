@@ -23,6 +23,9 @@
 //! window loads them only once it serves the pipe, so after a headless player's plugins have
 //! quit. Their lines go to `%LOCALAPPDATA%\prestissimo\plugins.log`. The player has no plugin
 //! compiled in: Audiobooks is a plugin in that folder like any other.
+//!
+//! `prestissimo plugin install, update, remove and list` manage that folder (see
+//! [`prestissimo_tui::plugin_cli`]).
 
 use prestissimo_tui::control::{HandedOver, TakeOver};
 use prestissimo_tui::plugins_dll::{add_dll_plugins, start_window_plugins, PluginPlaces, Runs};
@@ -45,6 +48,10 @@ fn main() -> anyhow::Result<()> {
     if args.first().map(String::as_str) == Some("signin") {
         // Apple's sign-in window alone, started by the player when it is not signed in.
         std::process::exit(prestissimo_tui::signin::signin_command(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("plugin") {
+        // Installing, updating, removing and listing plugins, in the console it was typed in.
+        std::process::exit(prestissimo_tui::plugin_cli::run(&args[1..]));
     }
     let headless = args.iter().any(|a| a == "--headless");
     // A double-click from Explorer lands in a bare console: Prestissimo belongs in Windows Terminal.

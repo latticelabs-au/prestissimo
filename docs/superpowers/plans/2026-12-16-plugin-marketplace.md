@@ -160,14 +160,29 @@
   - `remove <id>`: "Removed Audiobooks." or "Audiobooks goes the next time Prestissimo starts."
   - Anything else prints the usage and gives 2. A failure gives 1 and its sentence.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `install_list_update_and_remove_through_the_command_line`.
   - `list_never_reaches_the_network`: the fake sees no request.
   - `an_unknown_command_prints_the_usage_and_fails`.
-- [ ] **Step 2:** Run `test --release -p prestissimo-tui --test plugin_cli` (`prs-cli`). Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run the same. Expected: PASS.
-- [ ] **Step 5:** Commit: "prestissimo plugin install, update, remove and list".
+- [x] **Step 2:** Run `test --release -p prestissimo-tui --test plugin_cli` (`prs-cli`). Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run the same. Expected: PASS.
+- [x] **Step 5:** Commit: "prestissimo plugin install, update, remove and list".
+
+**Deviations (Task 3):**
+- `run` and `run_with` take the words after `plugin`.
+- `list` says "No plugins are installed." for an empty folder, and lists a folder that is not a
+  plugin with why ("broken: The folder has no manifest.toml.").
+- `update` says "Updated <name> from <old> to <new>. It starts the next time Prestissimo
+  starts." or "<name> <version> is the newest." Without an id it runs for every plugin, a line
+  each, and a failure gives 1 after the others ran. With an id it checks the plugin is installed
+  before it fetches anything.
+- When the plugin list cannot be fetched and none is kept, `install <id>` and `update` fail with
+  why: they never fall back to the repositories, so a plugin in the list is never updated around
+  the list's checks.
+- `install <id>` and `remove <id>` check the id with `check_id` first. `remove` leaves the
+  plugin's data and whether it is on or off.
+- `sha2` is a dev-dependency of `prestissimo-tui`, for the fake plugin list's SHA-256s.
 
 ### Task 4: The marketplace in Settings
 

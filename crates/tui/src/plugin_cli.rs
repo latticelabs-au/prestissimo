@@ -1,0 +1,168 @@
+//! `prestissimo plugin <command>`: installing, updating, removing and listing plugins from the
+//! command line, as Settings › Plugins does.
+//!
+//! - `list`: each plugin in the plugins folder, its version, on or off, and a newer version when
+//!   the plugin list kept on this PC has one. It never reaches the network.
+//! - `install <id>`: from the plugin list (fetched, or kept for a day). `install <owner/repo>`: the
+//!   latest release of that GitHub repository, for a plugin not in the list (yet).
+//! - `update [<id>]`: one plugin, or every one installed.
+//! - `remove <id>`: the plugin's files. Its data and settings stay.
+//!
+//! Each answers in plain lines and gives 0. A failure gives 1 and says why in a sentence; anything
+//! else prints the usage and gives 2. What changes takes effect the next time Prestissimo starts.
+
+use crate::plugins_dll::plugin_key;
+use prestissimo_pluginhost::market::{Index, Installed, Market, Removed};
+use prestissimo_pluginhost::{check_id, discover};
+use std::io::Write;
+use std::path::Path;
+use std::time::SystemTime;
+
+const USAGE: &str = "Usage: prestissimo plugin <command>
+  list                   the plugins installed, on or off, and newer versions known
+  install <id>           a plugin from the plugin list
+  install <owner/repo>   the latest release of a plugin's GitHub repository
+  update [<id>]          one plugin, or every one installed
+  remove <id>            a plugin's files (its settings stay)
+What changes takes effect the next time Prestissimo starts.
+";
+
+/// `prestissimo plugin <args>`, with the standard plugins folder, plugin list and state file,
+/// printing to stdout. `args` are the words after `plugin`. Returns the exit code.
+pub fn run(args: &[String]) -> i32 {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let Some(market) = Market::standard() else {
+        let _ = writeln!(out, "Plugins are off: %LOCALAPPDATA% is not set to a full path.");
+        return 1;
+    };
+    run_with(args, &market, &crate::state::state_path(), &mut out)
+}
+
+/// [`run`] with the market, the player's state file (which holds the plugins turned off) and
+/// where to print given.
+pub fn run_with(args: &[String], market: &Market, state: &Path, out: &mut dyn Write) -> i32 {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let said = match words[..] {
+        ["list"] => Ok(list(market, state)),
+        ["install", what] => install(market, what),
+        ["update"] => update_all(market),
+        ["update", id] => update(market, id),
+        ["remove", id] => remove(market, id),
+        _ => {
+            let _ = out.write_all(USAGE.as_bytes());
+            return 2;
+        }
+    };
+    match said {
+        Ok(lines) => {
+            let _ = out.write_all(lines.as_bytes());
+            0
+        }
+        Err(lines) => {
+            let _ = out.write_all(lines.as_bytes());
+            1
+        }
+    }
+}
+
+/// Every plugin folder, from the disk and the plugin list kept: never the network.
+fn list(market: &Market, state: &Path) -> String {
+    let found = discover(market.root());
+    if found.is_empty() {
+        return "No plugins are installed.\n".into();
+    }
+    let off = crate::state::load_plugins_off(state);
+    let kept = market.cached();
+    let mut lines = String::new();
+    for f in &found {
+        let key = plugin_key(f);
+        let line = match &f.manifest {
+            Err(why) => format!("{key}: {why}"),
+            Ok(m) => {
+                let on = if off.iter().any(|o| o.eq_ignore_ascii_case(&key)) { "off" } else { "on" };
+                let newer = kept.as_ref().and_then(|k| k.index.get(&m.id)).filter(|e| prestissimo_pluginhost::market::newer(&e.version, &m.version));
+                match newer {
+                    Some(e) => format!("{} {} ({}), {on}. Version {} is out.", m.name, m.version, m.id, e.version),
+                    None => format!("{} {} ({}), {on}.", m.name, m.version, m.id),
+                }
+            }
+        };
+        lines.push_str(&line);
+        lines.push('\n');
+    }
+    lines
+}
+
+fn install(market: &Market, what: &str) -> Result<String, String> {
+    let installed = if what.contains('/') {
+        market.install_repo(what)
+    } else {
+        check_id(what).and_then(|()| {
+            let index = fetch(market)?;
+            let entry = index.get(what).ok_or_else(|| format!("No plugin {what} is in the plugin list."))?;
+            market.install(entry)
+        })
+    };
+    let Installed { name, version, .. } = installed.map_err(line)?;
+    Ok(format!("Installed {name} {version}. It starts the next time Prestissimo starts.\n"))
+}
+
+fn update(market: &Market, id: &str) -> Result<String, String> {
+    check_id(id).map_err(line)?;
+    market.installed(id).map_err(line)?;
+    let index = fetch(market).map_err(line)?;
+    update_one(market, id, &index).map_err(line).map(line)
+}
+
+/// Every plugin installed, each said on its line. A failure gives 1, after the others ran.
+fn update_all(market: &Market) -> Result<String, String> {
+    let ids: Vec<String> = discover(market.root()).into_iter().filter_map(|f| f.manifest.ok()).map(|m| m.id).collect();
+    if ids.is_empty() {
+        return Ok("No plugins are installed.\n".into());
+    }
+    let index = fetch(market).map_err(line)?;
+    let mut lines = String::new();
+    let mut failed = false;
+    for id in ids {
+        let said = update_one(market, &id, &index).unwrap_or_else(|why| {
+            failed = true;
+            why
+        });
+        lines.push_str(&line(said));
+    }
+    if failed {
+        Err(lines)
+    } else {
+        Ok(lines)
+    }
+}
+
+fn update_one(market: &Market, id: &str, index: &Index) -> Result<String, String> {
+    match market.update(id, index)? {
+        Some(Installed { name, version, before: Some(before), .. }) => Ok(format!("Updated {name} from {before} to {version}. It starts the next time Prestissimo starts.")),
+        Some(Installed { name, version, before: None, .. }) => Ok(format!("Installed {name} {version}. It starts the next time Prestissimo starts.")),
+        None => {
+            let m = market.installed(id)?;
+            Ok(format!("{} {} is the newest.", m.name, m.version))
+        }
+    }
+}
+
+fn remove(market: &Market, id: &str) -> Result<String, String> {
+    check_id(id).map_err(line)?;
+    let name = market.installed(id).map_or_else(|_| id.to_owned(), |m| m.name);
+    match market.remove(id).map_err(line)? {
+        Removed::Gone => Ok(format!("Removed {name}.\n")),
+        Removed::AtNextStart => Ok(format!("{name} goes the next time Prestissimo starts.\n")),
+    }
+}
+
+/// The plugin list, fetched or kept.
+fn fetch(market: &Market) -> Result<Index, String> {
+    market.index(SystemTime::now()).map(|f| f.index)
+}
+
+fn line(text: String) -> String {
+    format!("{text}\n")
+}
