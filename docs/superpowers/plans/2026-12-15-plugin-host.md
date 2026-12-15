@@ -162,18 +162,18 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
     - `pub struct TestHost` with `fn new() -> TestHost`, `fn host(&self) -> Host`, `fn calls(&self) -> Vec<HostCall>` and `fn answer_with(&self, f: impl Fn(&HostCall) -> HostAnswer + Send + Sync + 'static)`.
     - `pub fn drive<P: Plugin>(host: &TestHost) -> P` builds the plugin through the same JSON path the real host uses.
 
-- [ ] **Step 1: Write the failing tests** in `crates/plugin/tests/boundary.rs`:
+- [x] **Step 1: Write the failing tests** in `crates/plugin/tests/boundary.rs`:
   - `every_type_round_trips_as_json`: one value of every `Event`, `HostCall`, `HostAnswer`, `Screen` body, `ControlOp` and `ControlAnswer` variant; `serde_json::from_str(&to_string(x)) == x`.
   - `a_newer_field_is_ignored_and_a_missing_optional_field_defaults`: `Row` JSON with an extra `"badge":"x"` parses; `Row` JSON without `detail`, `mark`, `dim` or `search` parses with `None`/`false`.
   - `an_exported_plugin_answers_events_through_the_c_boundary`: a test plugin `Echo` exported with `export!`; call the generated `prestissimo_plugin_start` directly with a `TestHost` vtable; send `Event::ModeOpened`; assert `TestHost::calls()` holds one `HostCall::Show` whose `Screen.header == Some("echo".into())`.
   - `a_panic_in_event_is_caught_and_reported`: `Echo` panics on `Event::Action { key: '!', .. }`; `LoadedPlugin::event` returns `Err(Panicked)` and the test process lives.
   - `a_message_over_16_mib_is_refused`: `Host::show` with a screen whose JSON exceeds 16 MiB returns without calling the vtable; the `TestHost` records `HostCall::Log` naming the refusal.
-- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-plugin --all-features`. Expected: FAIL (items do not exist).
-- [ ] **Step 3:** Implement the types, `Host`, the vtables, `export!` and `LoadedPlugin` with the signatures above.
+- [x] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-plugin --all-features`. Expected: FAIL (items do not exist).
+- [x] **Step 3:** Implement the types, `Host`, the vtables, `export!` and `LoadedPlugin` with the signatures above.
   - Answers come back through the `write` callback into a `Vec<u8>` owned by the caller, so no memory crosses sides.
   - `Host` keeps the vtable pointer, which stays valid for the process lifetime (the host leaks one `HostVtable` per plugin).
-- [ ] **Step 4:** Run the same command. Expected: PASS, 5 tests.
-- [ ] **Step 5:** Commit: "Plugin SDK: types, the C boundary, Plugin, export and a test kit (MIT)".
+- [x] **Step 4:** Run the same command. Expected: PASS, 5 tests.
+- [x] **Step 5:** Commit: "Plugin SDK: types, the C boundary, Plugin, export and a test kit (MIT)".
 
 ### Task 3: The stand-in plugin, manifests, discovery and loading
 

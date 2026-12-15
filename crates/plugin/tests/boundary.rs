@@ -1,0 +1,316 @@
+//! The boundary between Prestissimo and a plugin: every type crosses as JSON, an exported plugin
+//! answers through the C functions `export!` generates, a panic stays on the plugin's side, and a
+//! message over 16 MiB never reaches the host.
+//!
+//! Run with `.\build.ps1 test --release -p prestissimo-plugin --all-features`.
+
+use prestissimo_plugin::abi::LoadedPlugin;
+use prestissimo_plugin::testkit::TestHost;
+use prestissimo_plugin::*;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+use std::path::PathBuf;
+
+/// A plugin for these tests: it shows a screen headed "echo" when its mode opens and panics on
+/// the action `!`.
+struct Echo {
+    host: Host,
+}
+
+impl Plugin for Echo {
+    fn new(host: Host) -> Self {
+        Echo { host }
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::ModeOpened => self.host.show(Screen { header: Some("echo".into()), body: Body::Text(Vec::new()), actions: Vec::new() }),
+            Event::Action { key: '!', .. } => panic!("Echo was asked to panic"),
+            _ => {}
+        }
+    }
+}
+
+export!(Echo);
+
+fn round_trips<T: Serialize + DeserializeOwned + PartialEq + Debug>(values: &[T]) {
+    for value in values {
+        let json = serde_json::to_string(value).unwrap();
+        let back: T = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{json} does not parse back: {e}"));
+        assert_eq!(&back, value, "{json}");
+    }
+}
+
+fn row(id: &str, text: &str) -> Row {
+    Row { id: id.into(), text: text.into(), detail: Some("4 h".into()), mark: Some("▶".into()), dim: true, search: Some("folded".into()) }
+}
+
+fn list() -> List {
+    List {
+        id: "books".into(),
+        sections: vec![Section { title: Some("Continue Listening".into()), rows: vec![row("b1", "Dusk")] }, Section { title: None, rows: vec![row("b2", "Emma")] }],
+        search: Search::Local,
+        cursor: Some("b2".into()),
+    }
+}
+
+fn form() -> Form {
+    Form {
+        id: "sign-in".into(),
+        title: "Sign in".into(),
+        fields: vec![
+            Field { id: "server".into(), label: "Server".into(), value: "https://abs.example".into(), secret: false },
+            Field { id: "password".into(), label: "Password".into(), value: "hunter2".into(), secret: true },
+        ],
+        submit: "Sign in".into(),
+        message: Some("Wrong password".into()),
+        busy: true,
+    }
+}
+
+fn playing() -> Playing {
+    Playing {
+        source: "apple-music".into(),
+        title: "Song".into(),
+        artist: "Artist".into(),
+        album: "Album".into(),
+        length: 215.5,
+        position: 12.25,
+        state: PlaybackState::Paused,
+        at_ms: 1_765_800_000_000,
+    }
+}
+
+fn song() -> SongRef {
+    SongRef { id: Some("1440".into()), name: "Song".into(), artist: "Artist".into(), album: "Album".into(), length: 180.0 }
+}
+
+fn screens() -> Vec<Screen> {
+    let actions = vec![Action { key: 'D', label: "download".into(), on_row: true }, Action { key: 'X', label: "sign out".into(), on_row: false }];
+    let text = vec![Line { spans: vec![Span { text: "Hello".into(), tone: Tone::Accent }, Span { text: " there".into(), tone: Tone::Muted }] }];
+    vec![
+        Screen { header: Some("me@abs".into()), body: Body::List(list()), actions: actions.clone() },
+        Screen {
+            header: None,
+            body: Body::Page(Page { title: "Dusk".into(), byline: Some("Frank Hammond".into()), info: vec!["21 h".into()], status: Some("Downloaded".into()), list: list() }),
+            actions: actions.clone(),
+        },
+        Screen { header: None, body: Body::Form(form()), actions: Vec::new() },
+        Screen { header: None, body: Body::Text(text), actions },
+    ]
+}
+
+fn play_request() -> PlayRequest {
+    PlayRequest {
+        tracks: vec![TrackSpec { source: "C:\\books\\dusk\\01.mp3".into(), start: 0.0, length: 3600.0 }, TrackSpec { source: "https://abs.example/02.mp3".into(), start: 3600.0, length: 1800.5 }],
+        at: 120.5,
+        speed: 1.25,
+        volume: 80,
+        chapters: vec![ChapterSpec { title: "One".into(), start: 0.0, end: 900.0 }],
+        back_secs: 10.0,
+        forward_secs: 30.0,
+        title: "Dusk".into(),
+        author: "Frank Hammond".into(),
+    }
+}
+
+fn job() -> DownloadJob {
+    DownloadJob {
+        id: "b1".into(),
+        files: vec![DownloadFile { id: "f1".into(), url: "https://abs.example/f1".into(), headers: vec![("Authorization".into(), "Bearer x".into())], size: Some(1024), name: "01.mp3".into() }],
+    }
+}
+
+#[test]
+fn every_type_round_trips_as_json() {
+    let values = BTreeMap::from([("server".to_string(), "https://abs.example".to_string())]);
+    round_trips(&[
+        Event::Started,
+        Event::ModeOpened,
+        Event::ModeClosed,
+        Event::Row { list: "books".into(), row: "b1".into() },
+        Event::Action { key: 'D', row: Some("b1".into()) },
+        Event::Action { key: 'X', row: None },
+        Event::Form { form: "sign-in".into(), values: values.clone() },
+        Event::Search { list: "books".into(), query: "dun".into() },
+        Event::Answer { id: "remove".into(), yes: true },
+        Event::Player(PlayerEvent::Playing { at: 1.5 }),
+        Event::Player(PlayerEvent::Paused { at: 2.5 }),
+        Event::Player(PlayerEvent::Position { at: 3.5 }),
+        Event::Player(PlayerEvent::Track { index: 4 }),
+        Event::Player(PlayerEvent::Ended),
+        Event::Player(PlayerEvent::Error { message: "no device".into(), fatal: true }),
+        Event::Player(PlayerEvent::Stopped { at: 5.5 }),
+        Event::Download(DownloadEvent::Progress { job: "b1".into(), done: 10, total: 20 }),
+        Event::Download(DownloadEvent::Done { job: "b1".into() }),
+        Event::Download(DownloadEvent::Stopped { job: "b1".into() }),
+        Event::Download(DownloadEvent::Failed { job: "b1".into(), message: "disk full".into() }),
+        Event::Watch(playing()),
+        Event::Transport(TransportCommand::Play),
+        Event::Transport(TransportCommand::Pause),
+        Event::Transport(TransportCommand::PlayPause),
+        Event::Transport(TransportCommand::Next),
+        Event::Transport(TransportCommand::Previous),
+        Event::Transport(TransportCommand::Back),
+        Event::Transport(TransportCommand::Forward),
+        Event::Transport(TransportCommand::Seek(61.5)),
+        Event::Transport(TransportCommand::Volume(70)),
+        Event::Settings { values },
+        Event::Quit,
+    ]);
+
+    round_trips(&screens());
+
+    round_trips(&[
+        ControlOp::NowPlaying,
+        ControlOp::Play { songs: vec![song()], start: 0 },
+        ControlOp::Enqueue { songs: vec![song()], next: true },
+        ControlOp::Pause,
+        ControlOp::Resume,
+        ControlOp::TogglePause,
+        ControlOp::Next,
+        ControlOp::Previous,
+        ControlOp::Seek(30.5),
+        ControlOp::Volume(40),
+        ControlOp::Queue { limit: 20 },
+        ControlOp::SearchLibrary { query: "love".into(), limit: 20 },
+        ControlOp::SearchCatalog { query: "love".into(), limit: 20 },
+        ControlOp::Playlists,
+        ControlOp::PlayPlaylist { name: "Road trip".into() },
+    ]);
+
+    round_trips(&[
+        ControlAnswer::Ok,
+        ControlAnswer::NowPlaying(Some(playing())),
+        ControlAnswer::NowPlaying(None),
+        ControlAnswer::Songs { current: Some(0), songs: vec![song()] },
+        ControlAnswer::Playlists(vec!["Road trip".into()]),
+        ControlAnswer::Error("the player is busy".into()),
+    ]);
+
+    let mut calls: Vec<HostCall> = screens().into_iter().map(HostCall::Show).collect();
+    calls.extend([
+        HostCall::Notice { text: "Signed in".into() },
+        HostCall::Ask { id: "remove".into(), question: "Remove the download?".into() },
+        HostCall::SettingsForm(form()),
+        HostCall::Play(play_request()),
+        HostCall::Player(PlayerCommand::Pause),
+        HostCall::Player(PlayerCommand::Resume),
+        HostCall::Player(PlayerCommand::Seek(12.5)),
+        HostCall::Player(PlayerCommand::Speed(1.5)),
+        HostCall::Player(PlayerCommand::Volume(90)),
+        HostCall::Player(PlayerCommand::Stop),
+        HostCall::Position,
+        HostCall::ReportPlaying(Some(playing())),
+        HostCall::ReportPlaying(None),
+        HostCall::Download(job()),
+        HostCall::StopDownload { job: "b1".into() },
+        HostCall::RemoveDownload { job: "b1".into() },
+        HostCall::Downloads,
+        HostCall::LocalFile { job: "b1".into(), file: "f1".into() },
+        HostCall::Watch { on: true },
+        HostCall::Act(ControlOp::SearchLibrary { query: "love".into(), limit: 20 }),
+        HostCall::DataDir,
+        HostCall::Setting { key: "rows".into() },
+        HostCall::SetSetting { key: "rows".into(), value: serde_json::json!({ "n": 3, "on": true }) },
+        HostCall::Secret { key: "token".into() },
+        HostCall::SetSecret { key: "token".into(), value: Some(Hidden("abc".into())) },
+        HostCall::SetSecret { key: "token".into(), value: None },
+        HostCall::Log { line: "hello".into() },
+    ]);
+    round_trips(&calls);
+
+    round_trips(&[
+        HostAnswer::Ok,
+        HostAnswer::Refused("not yet".into()),
+        HostAnswer::Position(Some(12.5)),
+        HostAnswer::Position(None),
+        HostAnswer::Downloads(vec![
+            DownloadStatus { job: "b1".into(), state: DownloadState::Whole, done: 20, total: 20 },
+            DownloadStatus { job: "b2".into(), state: DownloadState::Partial, done: 5, total: 20 },
+            DownloadStatus { job: "b3".into(), state: DownloadState::Active, done: 6, total: 20 },
+            DownloadStatus { job: "b4".into(), state: DownloadState::Waiting, done: 0, total: 20 },
+        ]),
+        HostAnswer::LocalFile(Some(PathBuf::from("C:\\data\\b1\\01.mp3"))),
+        HostAnswer::LocalFile(None),
+        HostAnswer::Control(ControlAnswer::Songs { current: None, songs: vec![song()] }),
+        HostAnswer::DataDir(PathBuf::from("C:\\data")),
+        HostAnswer::Setting(Some(serde_json::json!([1, 2]))),
+        HostAnswer::Setting(None),
+        HostAnswer::Secret(Some(Hidden("abc".into()))),
+        HostAnswer::Secret(None),
+    ]);
+
+    // The states and tones that the values above did not use.
+    round_trips(&[PlaybackState::Playing, PlaybackState::Paused, PlaybackState::Stopped]);
+    round_trips(&[Tone::Normal, Tone::Muted, Tone::Dim, Tone::Accent, Tone::Warn, Tone::Bold]);
+    round_trips(&[Search::Off, Search::Local, Search::Remote]);
+}
+
+#[test]
+fn a_newer_field_is_ignored_and_a_missing_optional_field_defaults() {
+    let newer: Row = serde_json::from_str(r#"{"id":"b1","text":"Dusk","detail":"4 h","mark":"▶","dim":true,"search":"dusk","badge":"x"}"#).unwrap();
+    assert_eq!(newer, Row { id: "b1".into(), text: "Dusk".into(), detail: Some("4 h".into()), mark: Some("▶".into()), dim: true, search: Some("dusk".into()) });
+
+    let older: Row = serde_json::from_str(r#"{"id":"b1","text":"Dusk"}"#).unwrap();
+    assert_eq!(older, Row { id: "b1".into(), text: "Dusk".into(), detail: None, mark: None, dim: false, search: None });
+}
+
+#[test]
+fn an_exported_plugin_answers_events_through_the_c_boundary() {
+    let test_host = TestHost::new();
+    let vtable = prestissimo_plugin_start(test_host.vtable());
+    assert_eq!(vtable.api, API_VERSION);
+    assert_eq!(prestissimo_plugin_api(), API_VERSION);
+    assert!(!vtable.instance.is_null());
+
+    let event = serde_json::to_vec(&Event::ModeOpened).unwrap();
+    assert_eq!((vtable.event)(vtable.instance, event.as_ptr(), event.len()), 0);
+
+    let shows: Vec<Screen> = test_host
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            HostCall::Show(screen) => Some(screen),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shows.len(), 1, "{:?}", test_host.calls());
+    assert_eq!(shows[0].header, Some("echo".into()));
+    (vtable.drop)(vtable.instance);
+}
+
+#[test]
+fn a_panic_in_event_is_caught_and_reported() {
+    let test_host = TestHost::new();
+    // SAFETY: the start function is this test binary's own, and the vtable lives for the process.
+    let mut plugin = unsafe { LoadedPlugin::start(prestissimo_plugin_start, test_host.vtable()) }.unwrap();
+    assert_eq!(plugin.event(&Event::ModeOpened), Ok(()));
+    assert_eq!(plugin.event(&Event::Action { key: '!', row: None }), Err(Panicked));
+    // A plugin that panicked runs no more of its code: every later event reports the panic.
+    assert_eq!(plugin.event(&Event::ModeOpened), Err(Panicked));
+    drop(plugin);
+    // Still here: the panic stayed on the plugin's side of the boundary.
+}
+
+#[test]
+fn a_message_over_16_mib_is_refused() {
+    let test_host = TestHost::new();
+    let host = test_host.host();
+    let huge = "x".repeat(MAX_MESSAGE + 1);
+    host.show(Screen { header: None, body: Body::Text(vec![Line { spans: vec![Span { text: huge, tone: Tone::Normal }] }]), actions: Vec::new() });
+
+    let calls = test_host.calls();
+    assert!(!calls.iter().any(|c| matches!(c, HostCall::Show(_))), "the screen reached the host");
+    let logs: Vec<&str> = calls
+        .iter()
+        .filter_map(|c| match c {
+            HostCall::Log { line } => Some(line.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert!(logs[0].contains("refused") && logs[0].contains("16 MiB"), "{}", logs[0]);
+}

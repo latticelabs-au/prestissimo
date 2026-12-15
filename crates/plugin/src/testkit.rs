@@ -1,0 +1,164 @@
+//! A stand-in for Prestissimo, so a plugin's own tests can drive it and check what it asks of
+//! the host, without Prestissimo. Turn on the `testkit` feature in `[dev-dependencies]`.
+//!
+//! ```
+//! use prestissimo_plugin::testkit::{drive, TestHost};
+//! use prestissimo_plugin::{Event, Host, HostCall, Plugin};
+//!
+//! struct Hello(Host);
+//!
+//! impl Plugin for Hello {
+//!     fn new(host: Host) -> Self {
+//!         Hello(host)
+//!     }
+//!     fn event(&mut self, event: Event) {
+//!         if event == Event::ModeOpened {
+//!             self.0.notice("Hello");
+//!         }
+//!     }
+//! }
+//!
+//! let test_host = TestHost::new();
+//! let mut plugin: Hello = drive(&test_host);
+//! plugin.event(Event::ModeOpened);
+//! assert_eq!(test_host.calls(), vec![HostCall::Notice { text: "Hello".into() }]);
+//! ```
+
+use crate::abi::{HostVtable, CALL_OK, CALL_REFUSED};
+use crate::{ControlAnswer, ControlOp, Hidden, Host, HostAnswer, HostCall, Plugin, API_VERSION, MAX_MESSAGE};
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+type Answer = Arc<dyn Fn(&HostCall) -> HostAnswer + Send + Sync>;
+
+/// A stand-in host. It records every call and answers it: by default with an empty answer of the
+/// right shape, keeping settings and secrets in memory; or as [`TestHost::answer_with`] says.
+pub struct TestHost {
+    inner: Arc<Inner>,
+    vtable: &'static HostVtable,
+}
+
+#[derive(Default)]
+struct Inner {
+    calls: Mutex<Vec<HostCall>>,
+    answer: RwLock<Option<Answer>>,
+    settings: Mutex<BTreeMap<String, serde_json::Value>>,
+    secrets: Mutex<BTreeMap<String, String>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Default for TestHost {
+    fn default() -> Self {
+        TestHost::new()
+    }
+}
+
+impl TestHost {
+    pub fn new() -> TestHost {
+        let inner = Arc::new(Inner::default());
+        // The table and the context it points at are leaked, as Prestissimo leaks its own: a
+        // plugin may keep its `Host` for as long as it likes.
+        let ctx = Arc::into_raw(Arc::clone(&inner)) as *const c_void;
+        let vtable = Box::leak(Box::new(HostVtable { api: API_VERSION, ctx, call }));
+        TestHost { inner, vtable }
+    }
+
+    /// A [`Host`] that reaches this test host through the same C boundary and JSON a real one
+    /// does.
+    pub fn host(&self) -> Host {
+        Host::from_vtable(self.vtable)
+    }
+
+    /// The table to pass to a plugin's `prestissimo_plugin_start`.
+    pub fn vtable(&self) -> &'static HostVtable {
+        self.vtable
+    }
+
+    /// Every call so far, in order.
+    pub fn calls(&self) -> Vec<HostCall> {
+        lock(&self.inner.calls).clone()
+    }
+
+    /// Answers every later call with `f`.
+    pub fn answer_with(&self, f: impl Fn(&HostCall) -> HostAnswer + Send + Sync + 'static) {
+        *self.inner.answer.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+    }
+}
+
+/// Builds plugin `P` through the start function `export!` uses, with `host`'s table. A panic in
+/// [`Plugin::new`] fails the test.
+pub fn drive<P: Plugin>(host: &TestHost) -> P {
+    // SAFETY: the test host's table is leaked, so it lives as long as the process.
+    let vtable = unsafe { crate::abi::start::<P>(host.vtable()) };
+    assert!(!vtable.instance.is_null(), "the plugin did not start: its new() panicked");
+    // SAFETY: the instance came from start::<P> just now and is used nowhere else.
+    unsafe { crate::abi::into_plugin::<P>(vtable.instance) }
+}
+
+impl Inner {
+    fn default_answer(&self, call: &HostCall) -> HostAnswer {
+        match call {
+            HostCall::Position => HostAnswer::Position(None),
+            HostCall::Downloads => HostAnswer::Downloads(Vec::new()),
+            HostCall::LocalFile { .. } => HostAnswer::LocalFile(None),
+            HostCall::Act(op) => HostAnswer::Control(match op {
+                ControlOp::NowPlaying => ControlAnswer::NowPlaying(None),
+                ControlOp::Queue { .. } | ControlOp::SearchLibrary { .. } | ControlOp::SearchCatalog { .. } => ControlAnswer::Songs { current: None, songs: Vec::new() },
+                ControlOp::Playlists => ControlAnswer::Playlists(Vec::new()),
+                _ => ControlAnswer::Ok,
+            }),
+            HostCall::DataDir => HostAnswer::DataDir(std::env::temp_dir().join("prestissimo-plugin-test")),
+            HostCall::Setting { key } => HostAnswer::Setting(lock(&self.settings).get(key).cloned()),
+            HostCall::SetSetting { key, value } => {
+                lock(&self.settings).insert(key.clone(), value.clone());
+                HostAnswer::Ok
+            }
+            HostCall::Secret { key } => HostAnswer::Secret(lock(&self.secrets).get(key).cloned().map(Hidden)),
+            HostCall::SetSecret { key, value } => {
+                match value {
+                    Some(value) => lock(&self.secrets).insert(key.clone(), value.0.clone()),
+                    None => lock(&self.secrets).remove(key),
+                };
+                HostAnswer::Ok
+            }
+            _ => HostAnswer::Ok,
+        }
+    }
+}
+
+extern "C" fn call(ctx: *const c_void, req: *const u8, len: usize, out: *mut c_void, write: extern "C" fn(*mut c_void, *const u8, usize)) -> u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let answered = catch_unwind(AssertUnwindSafe(|| answer(ctx, req, len))).unwrap_or_else(|_| HostAnswer::Refused("The test host's answer panicked.".into()));
+        let status = if matches!(answered, HostAnswer::Refused(_)) { CALL_REFUSED } else { CALL_OK };
+        if let Ok(bytes) = serde_json::to_vec(&answered) {
+            write(out, bytes.as_ptr(), bytes.len());
+        }
+        status
+    }))
+    .unwrap_or(CALL_REFUSED)
+}
+
+fn answer(ctx: *const c_void, req: *const u8, len: usize) -> HostAnswer {
+    // SAFETY: `ctx` is the leaked `Arc<Inner>` of `TestHost::new`.
+    let inner = unsafe { &*(ctx as *const Inner) };
+    if len > MAX_MESSAGE || (req.is_null() && len > 0) {
+        return HostAnswer::Refused("The call was over 16 MiB.".into());
+    }
+    // SAFETY: the caller passes `len` readable bytes at `req`.
+    let bytes = if len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(req, len) } };
+    let call: HostCall = match serde_json::from_slice(bytes) {
+        Ok(call) => call,
+        Err(e) => return HostAnswer::Refused(format!("The call could not be read: {e}")),
+    };
+    lock(&inner.calls).push(call.clone());
+    let custom = inner.answer.read().unwrap_or_else(|e| e.into_inner()).clone();
+    match custom {
+        Some(answer) => answer(&call),
+        None => inner.default_answer(&call),
+    }
+}

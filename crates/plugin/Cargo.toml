@@ -1,0 +1,18 @@
+[package]
+name = "prestissimo-plugin"
+edition.workspace = true
+version.workspace = true
+# The SDK is MIT, unlike the rest of the workspace, so plugins may use any licence.
+license = "MIT"
+repository.workspace = true
+description = "The SDK for Prestissimo plugins: the Plugin trait, the host API, building blocks and the export macro."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+# A stand-in host for a plugin's own tests: TestHost and drive.
+testkit = []
+# The host's side of the boundary (LoadedPlugin). Prestissimo uses it; plugins do not need it.
+host = []

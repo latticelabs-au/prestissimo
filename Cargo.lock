@@ -1714,6 +1714,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "prestissimo-plugin"
+version = "0.2.2"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "prestissimo-protocol"
 version = "0.2.2"
 dependencies = [

@@ -1,0 +1,537 @@
+//! Everything that crosses between Prestissimo and a plugin. Each value crosses as JSON.
+//!
+//! Within one API version, fields may be added. An unknown field is ignored, and a field left out
+//! takes its default, so older plugins keep working with a newer Prestissimo and the other way
+//! round. Enums carry their variant in `kind`, and the variant's data, if any, in `value`.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// What Prestissimo tells a plugin. Each arrives on the plugin's own thread, one at a time.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Event {
+    /// The first event, once the plugin is running.
+    Started,
+    /// Its mode came on screen. Publish a screen with [`crate::Host::show`].
+    ModeOpened,
+    /// Another mode came on screen. What the plugin plays plays on.
+    ModeClosed,
+    /// Enter on a row of a list.
+    Row { list: String, row: String },
+    /// An action key, with the row under the cursor when the action is `on_row`.
+    Action {
+        key: char,
+        #[serde(default)]
+        row: Option<String>,
+    },
+    /// A submitted form: each field's id and value.
+    Form {
+        form: String,
+        #[serde(default)]
+        values: BTreeMap<String, String>,
+    },
+    /// The query in a list that searches remotely, after each change.
+    Search { list: String, query: String },
+    /// The answer to [`crate::Host::ask`].
+    Answer { id: String, yes: bool },
+    /// What the player service is doing for this plugin.
+    Player(PlayerEvent),
+    /// What the download service is doing for this plugin.
+    Download(DownloadEvent),
+    /// What plays changed, from any source, while the plugin watches.
+    Watch(Playing),
+    /// A media key or an AI client's transport, for a plugin that plays its own audio.
+    Transport(TransportCommand),
+    /// The plugin's settings page was submitted.
+    Settings {
+        #[serde(default)]
+        values: BTreeMap<String, String>,
+    },
+    /// Prestissimo is quitting. Finish quickly: it waits at most a short while.
+    Quit,
+}
+
+/// A whole screen, drawn by Prestissimo in its own look.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Screen {
+    /// A line above the body, for example the account.
+    #[serde(default)]
+    pub header: Option<String>,
+    pub body: Body,
+    /// Single keys shown in the hint row.
+    #[serde(default)]
+    pub actions: Vec<Action>,
+}
+
+/// The building block a screen is made of.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Body {
+    List(List),
+    Page(Page),
+    Form(Form),
+    Text(Vec<Line>),
+}
+
+impl Default for Body {
+    fn default() -> Self {
+        Body::Text(Vec::new())
+    }
+}
+
+/// A single key with a label in the hint row (`D download`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Action {
+    pub key: char,
+    pub label: String,
+    /// Sent with the id of the row under the cursor.
+    #[serde(default)]
+    pub on_row: bool,
+}
+
+/// Rows in sections, with the cursor, scrolling and search handled by Prestissimo.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct List {
+    pub id: String,
+    #[serde(default)]
+    pub sections: Vec<Section>,
+    #[serde(default)]
+    pub search: Search,
+    /// The row the cursor starts on, by id, when the list first shows.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// How `/` searches a list.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Search {
+    /// No search box.
+    #[default]
+    Off,
+    /// Prestissimo filters the rows as the user types, case and accents aside.
+    Local,
+    /// Prestissimo sends each query as [`Event::Search`], and the plugin publishes the results.
+    Remote,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Section {
+    /// A heading ("Continue Listening"), or none.
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub rows: Vec<Row>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Row {
+    /// Sent back in [`Event::Row`] and [`Event::Action`].
+    pub id: String,
+    pub text: String,
+    /// Shown on the right.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// A short mark before the text (▶, ↓).
+    #[serde(default)]
+    pub mark: Option<String>,
+    #[serde(default)]
+    pub dim: bool,
+    /// What a local search matches, when it differs from `text`.
+    #[serde(default)]
+    pub search: Option<String>,
+}
+
+/// A title, a byline, a few info lines and a status line, then a list (a book's chapters).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Page {
+    pub title: String,
+    #[serde(default)]
+    pub byline: Option<String>,
+    #[serde(default)]
+    pub info: Vec<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    pub list: List,
+}
+
+/// Labelled fields, typed into in Prestissimo, sent back as [`Event::Form`] on submit.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Form {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub fields: Vec<Field>,
+    /// The submit label ("Sign in").
+    pub submit: String,
+    /// A line under the fields, for example why a sign-in failed.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Shown as working, with submit off.
+    #[serde(default)]
+    pub busy: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Field {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub value: String,
+    /// Drawn as dots.
+    #[serde(default)]
+    pub secret: bool,
+}
+
+/// One line of styled text.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Line {
+    #[serde(default)]
+    pub spans: Vec<Span>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Span {
+    pub text: String,
+    #[serde(default)]
+    pub tone: Tone,
+}
+
+/// Prestissimo's colours, by role.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Tone {
+    #[default]
+    Normal,
+    Muted,
+    Dim,
+    Accent,
+    Warn,
+    Bold,
+}
+
+/// Tracks for the player service, played as one timeline from `at`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PlayRequest {
+    pub tracks: Vec<TrackSpec>,
+    /// Where to start, in seconds into the whole timeline.
+    #[serde(default)]
+    pub at: f64,
+    #[serde(default = "one")]
+    pub speed: f64,
+    /// 0 to 100.
+    #[serde(default = "full_volume")]
+    pub volume: u8,
+    #[serde(default)]
+    pub chapters: Vec<ChapterSpec>,
+    /// What Back skips, in seconds.
+    #[serde(default = "ten")]
+    pub back_secs: f64,
+    /// What Forward skips, in seconds.
+    #[serde(default = "thirty")]
+    pub forward_secs: f64,
+    /// For the now-playing line, the media overlay and watchers.
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+}
+
+impl Default for PlayRequest {
+    fn default() -> Self {
+        PlayRequest { tracks: Vec::new(), at: 0.0, speed: one(), volume: full_volume(), chapters: Vec::new(), back_secs: ten(), forward_secs: thirty(), title: String::new(), author: String::new() }
+    }
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+fn full_volume() -> u8 {
+    100
+}
+
+fn ten() -> f64 {
+    10.0
+}
+
+fn thirty() -> f64 {
+    30.0
+}
+
+/// One file or URL, placed at `start` seconds on the timeline.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct TrackSpec {
+    /// A path, or an http or https URL.
+    pub source: String,
+    #[serde(default)]
+    pub start: f64,
+    /// Its length in seconds.
+    #[serde(default)]
+    pub length: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct ChapterSpec {
+    pub title: String,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// A command to the player service, for what this plugin plays.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum PlayerCommand {
+    Pause,
+    Resume,
+    /// To this many seconds into the timeline.
+    Seek(f64),
+    Speed(f64),
+    /// 0 to 100.
+    Volume(u8),
+    Stop,
+}
+
+/// What the player service did. Positions are seconds into the timeline.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum PlayerEvent {
+    Playing { at: f64 },
+    Paused { at: f64 },
+    Position { at: f64 },
+    /// It moved on to this track of the request.
+    Track { index: usize },
+    Ended,
+    Error {
+        message: String,
+        #[serde(default)]
+        fatal: bool,
+    },
+    /// Another source took the speakers, or the plugin stopped.
+    Stopped { at: f64 },
+}
+
+/// A media key or an AI client's transport command.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum TransportCommand {
+    Play,
+    Pause,
+    PlayPause,
+    Next,
+    Previous,
+    /// Back by the skip interval.
+    Back,
+    /// Forward by the skip interval.
+    Forward,
+    Seek(f64),
+    /// 0 to 100.
+    Volume(u8),
+}
+
+/// Files to fetch into the plugin's download folder, as one job.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct DownloadJob {
+    pub id: String,
+    #[serde(default)]
+    pub files: Vec<DownloadFile>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct DownloadFile {
+    pub id: String,
+    pub url: String,
+    /// Sent with each request, for example a bearer token.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    /// The expected size in bytes, when known.
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// The file name on disk, made safe by Prestissimo.
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum DownloadEvent {
+    /// Bytes so far of the whole job.
+    Progress { job: String, done: u64, total: u64 },
+    Done { job: String },
+    Stopped { job: String },
+    Failed { job: String, message: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DownloadStatus {
+    pub job: String,
+    pub state: DownloadState,
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum DownloadState {
+    /// Every file is on disk.
+    Whole,
+    /// Some files or bytes are on disk, and nothing is fetching.
+    Partial,
+    /// Fetching now.
+    Active,
+    /// Queued behind another job of this plugin.
+    Waiting,
+}
+
+/// What plays, from any source. Never the Apple user token or lyrics.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Playing {
+    /// `apple-music` or a plugin's id.
+    pub source: String,
+    pub title: String,
+    /// The artist or author.
+    #[serde(default)]
+    pub artist: String,
+    /// The album or book.
+    #[serde(default)]
+    pub album: String,
+    /// Seconds.
+    #[serde(default)]
+    pub length: f64,
+    /// Seconds, at `at_ms`.
+    #[serde(default)]
+    pub position: f64,
+    pub state: PlaybackState,
+    /// Milliseconds since the Unix epoch when this was true, so watchers can measure listening
+    /// time without position ticks.
+    #[serde(default)]
+    pub at_ms: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum PlaybackState {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+/// A song, as acting on the player sees it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct SongRef {
+    /// The Apple Music catalogue id; songs without one cannot be played.
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub album: String,
+    /// Seconds.
+    #[serde(default)]
+    pub length: f64,
+}
+
+/// Acting on Prestissimo's own player: the operations AI clients have.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ControlOp {
+    NowPlaying,
+    /// Replace the queue with `songs` and play `songs[start]`.
+    Play { songs: Vec<SongRef>, start: usize },
+    /// Add songs after the current one (`next`) or at the end of the queue.
+    Enqueue { songs: Vec<SongRef>, next: bool },
+    Pause,
+    Resume,
+    TogglePause,
+    Next,
+    Previous,
+    /// Seconds into the song.
+    Seek(f64),
+    /// 0 to 100.
+    Volume(u8),
+    /// The queue from the current song on.
+    Queue { limit: usize },
+    /// The local mirror of the user's library.
+    SearchLibrary { query: String, limit: usize },
+    /// The Apple Music catalogue.
+    SearchCatalog { query: String, limit: usize },
+    /// The library's playlists, by name.
+    Playlists,
+    PlayPlaylist { name: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ControlAnswer {
+    Ok,
+    NowPlaying(Option<Playing>),
+    /// `current` indexes `songs`, when one of them is the current song.
+    Songs {
+        #[serde(default)]
+        current: Option<usize>,
+        songs: Vec<SongRef>,
+    },
+    Playlists(Vec<String>),
+    /// One short sentence for the user.
+    Error(String),
+}
+
+/// A secret's text. It crosses as a plain string, and its `Debug` form never shows it.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+#[serde(transparent)]
+pub struct Hidden(pub String);
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hidden(..)")
+    }
+}
+
+/// A call from a plugin to Prestissimo: one per [`crate::Host`] method.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum HostCall {
+    Show(Screen),
+    Notice { text: String },
+    Ask { id: String, question: String },
+    SettingsForm(Form),
+    Play(PlayRequest),
+    Player(PlayerCommand),
+    Position,
+    ReportPlaying(Option<Playing>),
+    Download(DownloadJob),
+    StopDownload { job: String },
+    RemoveDownload { job: String },
+    Downloads,
+    LocalFile { job: String, file: String },
+    Watch { on: bool },
+    Act(ControlOp),
+    DataDir,
+    Setting { key: String },
+    SetSetting { key: String, value: serde_json::Value },
+    Secret { key: String },
+    SetSecret {
+        key: String,
+        #[serde(default)]
+        value: Option<Hidden>,
+    },
+    Log { line: String },
+}
+
+/// Prestissimo's answer to a [`HostCall`]: one variant per shape of answer.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum HostAnswer {
+    Ok,
+    /// The call was not carried out; one short sentence says why.
+    Refused(String),
+    Position(Option<f64>),
+    Downloads(Vec<DownloadStatus>),
+    LocalFile(Option<PathBuf>),
+    Control(ControlAnswer),
+    DataDir(PathBuf),
+    Setting(Option<serde_json::Value>),
+    Secret(Option<Hidden>),
+}
