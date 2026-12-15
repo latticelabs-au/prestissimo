@@ -1,4 +1,4 @@
-//! Drawing building blocks in the player's look (prestissimo_inproc::look), into the area under
+//! Drawing building blocks in the player's look (crate::look), into the area under
 //! the player's top row:
 //!
 //! - the screen's header on the first row and a rule on the second,
@@ -12,7 +12,7 @@
 //! thousands of rows draws as fast as one of ten.
 
 use super::blocks::{list_of, BlockView, Entry};
-use prestissimo_inproc::look::{hline, progress, put, put_right, width, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use crate::look::{hline, progress, put, put_right, width, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
 use prestissimo_plugin::{Body, Form, Line, List, Page, Search, Tone};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;

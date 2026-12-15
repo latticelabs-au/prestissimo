@@ -16,7 +16,11 @@ pub mod control;
 pub mod engine;
 pub mod headless;
 pub mod inbox;
+/// The in-process mode interface: what the player offers a plugin in its own process.
+pub mod inproc;
 pub mod login;
+/// The player's look: its colours and drawing helpers.
+pub mod look;
 pub mod media_keys;
 pub mod online;
 /// The player's side of the plugin host: what DLL plugins ask of the player, through the inbox.

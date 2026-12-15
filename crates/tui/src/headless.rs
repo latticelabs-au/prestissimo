@@ -513,28 +513,28 @@ mod tests {
     /// An in-process plugin slow to quit: its drop sleeps for the time it holds.
     struct SlowToQuit(Duration);
 
-    impl prestissimo_inproc::Plugin for SlowToQuit {
+    impl crate::inproc::Plugin for SlowToQuit {
         fn title(&self) -> &str {
             "Slow"
         }
         fn id(&self) -> &str {
             "slow"
         }
-        fn attach(&mut self, _mailbox: prestissimo_inproc::Mailbox) {}
+        fn attach(&mut self, _mailbox: crate::inproc::Mailbox) {}
         fn open(&mut self) {}
         fn close(&mut self) {}
         fn holds_audio(&self) -> bool {
             false
         }
-        fn key(&mut self, _key: crossterm::event::KeyEvent) -> prestissimo_inproc::Reply {
-            prestissimo_inproc::Reply::Ignored
+        fn key(&mut self, _key: crossterm::event::KeyEvent) -> crate::inproc::Reply {
+            crate::inproc::Reply::Ignored
         }
         fn message(&mut self, _message: Box<dyn std::any::Any + Send>) {}
         fn draw(&self, _buf: &mut ratatui::buffer::Buffer, _area: ratatui::layout::Rect, _now: Instant) {}
-        fn now_playing(&self, _now: Instant) -> Option<prestissimo_inproc::NowPlaying> {
+        fn now_playing(&self, _now: Instant) -> Option<crate::inproc::NowPlaying> {
             None
         }
-        fn command(&mut self, _command: prestissimo_inproc::Command) -> Result<(), String> {
+        fn command(&mut self, _command: crate::inproc::Command) -> Result<(), String> {
             Ok(())
         }
     }

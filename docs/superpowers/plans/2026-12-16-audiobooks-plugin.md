@@ -293,9 +293,14 @@ Nothing outside the TUI implements `prestissimo-inproc`'s `Plugin` trait now, so
 
 **Files:** Move `crates/inproc/src/lib.rs` to `crates/tui/src/inproc.rs` (`pub mod inproc;`) and `look.rs` to `crates/tui/src/look.rs` (`pub mod look;`). `prestissimo_inproc::look` becomes `crate::look`, `prestissimo_inproc::` becomes `crate::inproc::` (`prestissimo_tui::inproc::` in `crates/tui/tests`). The crate leaves the members and `crates/tui/Cargo.toml`. The trait keeps its methods, the mailbox included.
 
-- [ ] **Step 1:** Make the move. `rg -n "prestissimo_inproc|prestissimo-inproc" crates Cargo.toml` finds nothing.
-- [ ] **Step 2:** Run `test --release -p prestissimo-tui` (`prs-tui`), then `--workspace --no-fail-fast` (`prs-ws`). Expected: 0 failed, the same count as after Task 10.
-- [ ] **Step 3:** Commit: "The in-process mode interface folds into the TUI".
+- [x] **Step 1:** Make the move. `rg -n "prestissimo_inproc|prestissimo-inproc" crates Cargo.toml` finds nothing.
+- [x] **Step 2:** Run `test --release -p prestissimo-tui` (`prs-tui`), then `--workspace --no-fail-fast` (`prs-ws`). Expected: 0 failed, the same count as after Task 10.
+- [x] **Step 3:** Commit: "The in-process mode interface folds into the TUI".
+
+**Results:** `prs-tui`: 495 passed, 5 ignored, 0 failed (the crate's 3 tests joined the TUI's own). `prs-ws`: 994 tests, 20 ignored, in 66 test binaries (the crate's two went), the same count as after Task 10. One failed in that run: `engine::tests::the_watchdog_kills_only_past_a_deadline_and_never_wakes_while_nothing_is_due`, a timing test of the engine watchdog (untouched here), which saw one wake more than it allows in 600 ms while the whole workspace ran beside it. Alone it passed four times out of four.
+
+**Deviations:**
+- None in what moved. `inproc.rs` no longer declares `look`, its sibling in the TUI now, and the two modules' docs say they are the TUI's own: nothing outside it implements the interface.
 
 ### Task 12: Docs
 

@@ -1,6 +1,6 @@
 //! The in-process mode interface: what the player offers a plugin in its own process, and what it
-//! asks of one. The player sees each DLL plugin through it (the TUI's `plugins_dll`), and the
-//! TUI's tests add stand-ins of their own.
+//! asks of one. The player sees each DLL plugin through it ([`crate::plugins_dll`]), and the
+//! tests add stand-ins of their own. Nothing outside this crate implements it.
 //!
 //! The player is the harness, and Apple Music is its own, built-in source. The player has modes:
 //! Apple Music's, the default, and one for each plugin. A plugin's mode is its own whole screen,
@@ -23,8 +23,6 @@
 //! Every method runs on the player's UI thread and must not block. Work that waits (devices, the
 //! network) belongs on the plugin's own threads, which hand their results back through the
 //! [`Mailbox`]; the player wakes and passes each one to [`Plugin::message`].
-
-pub mod look;
 
 pub use prestissimo_protocol::control::{NowPlaying, SongInfo};
 

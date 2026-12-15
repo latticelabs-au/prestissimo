@@ -184,7 +184,7 @@ impl BlockView {
                     state.query = None;
                 }
                 state.folded = None;
-                state.mark_width = list.sections.iter().flat_map(|s| &s.rows).filter_map(|r| r.mark.as_deref()).map(|m| prestissimo_inproc::look::width(m) as u16).max().unwrap_or(0).min(MARK_MAX);
+                state.mark_width = list.sections.iter().flat_map(|s| &s.rows).filter_map(|r| r.mark.as_deref()).map(|m| crate::look::width(m) as u16).max().unwrap_or(0).min(MARK_MAX);
                 refilter(list, state);
                 let kept = old_row.filter(|_| same).and_then(|id| find(list, state, &id));
                 state.cursor = kept.or_else(|| list.cursor.as_deref().and_then(|id| find(list, state, id))).unwrap_or_else(|| first_row(state));

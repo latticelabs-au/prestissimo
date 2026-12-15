@@ -35,7 +35,7 @@ pub use search::{CatalogSection, CatalogState, SearchAlbum, SearchRow, SearchSta
 #[path = "settings.rs"]
 pub mod settings;
 
-/// Plugins (see prestissimo_inproc): their modes, their messages and the speakers.
+/// Plugins (see crate::inproc): their modes, their messages and the speakers.
 #[path = "plugins.rs"]
 pub mod plugins;
 
@@ -385,7 +385,7 @@ pub struct App<C, E> {
     engine: E,
     pub(crate) view: View,
     /// The plugins (see [`plugins`]), in mode order after Apple Music.
-    pub(crate) plugins: Vec<Box<dyn prestissimo_inproc::Plugin>>,
+    pub(crate) plugins: Vec<Box<dyn crate::inproc::Plugin>>,
     /// The plugin whose mode is on screen; None is Apple Music's.
     pub(crate) plugin: Option<usize>,
     /// The plugins playing (or about to) after the last call into the plugins: one, or none, once
@@ -483,7 +483,7 @@ pub struct App<C, E> {
     pub(crate) settings: settings::Settings,
 }
 
-/// Quitting: every plugin hears it first ([`prestissimo_inproc::Plugin::quitting`]), then the
+/// Quitting: every plugin hears it first ([`crate::inproc::Plugin::quitting`]), then the
 /// fields drop, the plugins with them, so their waits to finish run side by side.
 impl<C, E> Drop for App<C, E> {
     fn drop(&mut self) {

@@ -16,7 +16,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 use std::fmt::Write as _;
 // The player's look, shared with plugins (and so with the child modules here).
-use prestissimo_inproc::look::{clock, hline, progress, put, put_right, width, StackStr, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use crate::look::{clock, hline, progress, put, put_right, width, StackStr, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
 
 /// The actions menu's boxes and the Favourite hearts (PARITY ACTIONS track): a child module, so
 /// it draws with the helpers here.

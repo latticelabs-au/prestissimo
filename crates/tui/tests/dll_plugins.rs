@@ -106,7 +106,7 @@ fn player(plugins: &Path, off: &[String]) -> Player {
 }
 
 /// [`player`], with an in-process plugin added first when given.
-fn player_with(plugins: &Path, off: &[String], built_in: Option<Box<dyn prestissimo_inproc::Plugin>>) -> Player {
+fn player_with(plugins: &Path, off: &[String], built_in: Option<Box<dyn prestissimo_tui::inproc::Plugin>>) -> Player {
     let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved { view: View::Songs, sidebar: false, ..Saved::default() });
     app.resize(W, H);
     let (notifier, inbox) = inbox();
@@ -222,14 +222,14 @@ impl Player {
 /// An in-process plugin, with this id and no mode.
 struct BuiltIn(&'static str);
 
-impl prestissimo_inproc::Plugin for BuiltIn {
+impl prestissimo_tui::inproc::Plugin for BuiltIn {
     fn title(&self) -> &str {
         "Built in"
     }
     fn id(&self) -> &str {
         self.0
     }
-    fn attach(&mut self, _mailbox: prestissimo_inproc::Mailbox) {}
+    fn attach(&mut self, _mailbox: prestissimo_tui::inproc::Mailbox) {}
     fn has_mode(&self) -> bool {
         false
     }
@@ -238,15 +238,15 @@ impl prestissimo_inproc::Plugin for BuiltIn {
     fn holds_audio(&self) -> bool {
         false
     }
-    fn key(&mut self, _key: KeyEvent) -> prestissimo_inproc::Reply {
-        prestissimo_inproc::Reply::Ignored
+    fn key(&mut self, _key: KeyEvent) -> prestissimo_tui::inproc::Reply {
+        prestissimo_tui::inproc::Reply::Ignored
     }
     fn message(&mut self, _message: Box<dyn std::any::Any + Send>) {}
     fn draw(&self, _buf: &mut Buffer, _area: Rect, _now: Instant) {}
-    fn now_playing(&self, _now: Instant) -> Option<prestissimo_inproc::NowPlaying> {
+    fn now_playing(&self, _now: Instant) -> Option<prestissimo_tui::inproc::NowPlaying> {
         None
     }
-    fn command(&mut self, _command: prestissimo_inproc::Command) -> Result<(), String> {
+    fn command(&mut self, _command: prestissimo_tui::inproc::Command) -> Result<(), String> {
         Err("Nothing plays.".into())
     }
 }
@@ -436,8 +436,8 @@ fn in_a_plugins_mode_the_player_keys_reach_its_book_when_the_screen_does_not_use
 struct Sound {
     holds: bool,
     playing: bool,
-    commands: Vec<prestissimo_inproc::Command>,
-    mailbox: Option<prestissimo_inproc::Mailbox>,
+    commands: Vec<prestissimo_tui::inproc::Command>,
+    mailbox: Option<prestissimo_tui::inproc::Mailbox>,
     /// Its speed and when it started, when its place moves as it plays; otherwise it stays at
     /// 10 s, at 1x.
     pace: Option<(f64, Instant)>,
@@ -462,7 +462,7 @@ impl Speaker {
         p.app.poll_inbox();
     }
 
-    fn commands(&self) -> Vec<prestissimo_inproc::Command> {
+    fn commands(&self) -> Vec<prestissimo_tui::inproc::Command> {
         self.0.lock().unwrap().commands.clone()
     }
 
@@ -471,14 +471,14 @@ impl Speaker {
     }
 }
 
-impl prestissimo_inproc::Plugin for Speaker {
+impl prestissimo_tui::inproc::Plugin for Speaker {
     fn title(&self) -> &str {
         "Speaker"
     }
     fn id(&self) -> &str {
         "speaker"
     }
-    fn attach(&mut self, mailbox: prestissimo_inproc::Mailbox) {
+    fn attach(&mut self, mailbox: prestissimo_tui::inproc::Mailbox) {
         self.0.lock().unwrap().mailbox = Some(mailbox);
     }
     fn has_mode(&self) -> bool {
@@ -489,15 +489,15 @@ impl prestissimo_inproc::Plugin for Speaker {
     fn holds_audio(&self) -> bool {
         self.0.lock().unwrap().holds
     }
-    fn key(&mut self, _key: KeyEvent) -> prestissimo_inproc::Reply {
-        prestissimo_inproc::Reply::Ignored
+    fn key(&mut self, _key: KeyEvent) -> prestissimo_tui::inproc::Reply {
+        prestissimo_tui::inproc::Reply::Ignored
     }
     fn message(&mut self, _message: Box<dyn std::any::Any + Send>) {}
     fn draw(&self, _buf: &mut Buffer, _area: Rect, _now: Instant) {}
-    fn now_playing(&self, _now: Instant) -> Option<prestissimo_inproc::NowPlaying> {
+    fn now_playing(&self, _now: Instant) -> Option<prestissimo_tui::inproc::NowPlaying> {
         let s = self.0.lock().unwrap();
-        s.holds.then(|| prestissimo_inproc::NowPlaying {
-            song: prestissimo_inproc::SongInfo { name: "Speaker song".into(), album: "Speaker album".into(), artist: "Speaker artist".into(), duration_ms: 300_000, catalog_id: None },
+        s.holds.then(|| prestissimo_tui::inproc::NowPlaying {
+            song: prestissimo_tui::inproc::SongInfo { name: "Speaker song".into(), album: "Speaker album".into(), artist: "Speaker artist".into(), duration_ms: 300_000, catalog_id: None },
             state: if s.playing { "playing" } else { "paused" }.into(),
             position: match s.pace {
                 Some((speed, since)) if s.playing => 10.0 + since.elapsed().as_secs_f64() * speed,
@@ -510,8 +510,8 @@ impl prestissimo_inproc::Plugin for Speaker {
     fn speed(&self) -> f64 {
         self.0.lock().unwrap().pace.map_or(1.0, |(speed, _)| speed)
     }
-    fn command(&mut self, command: prestissimo_inproc::Command) -> Result<(), String> {
-        use prestissimo_inproc::Command as C;
+    fn command(&mut self, command: prestissimo_tui::inproc::Command) -> Result<(), String> {
+        use prestissimo_tui::inproc::Command as C;
         let mut s = self.0.lock().unwrap();
         s.commands.push(command);
         match command {
@@ -529,7 +529,7 @@ impl prestissimo_inproc::Plugin for Speaker {
 /// Apple Music about to play pauses whichever plays.
 #[test]
 fn one_source_plays_at_a_time_and_the_media_keys_follow_the_plugin_that_started_last() {
-    use prestissimo_inproc::Command as To;
+    use prestissimo_tui::inproc::Command as To;
     let folder = Folder::new("two_sources");
     folder.plugin("fixture", true);
     let book = folder.0.join("book.wav");
@@ -1046,28 +1046,28 @@ static MODED_NOTICE: Mutex<Option<String>> = Mutex::new(None);
 /// An in-process plugin with a mode, which keeps the notice it is given.
 struct Moded;
 
-impl prestissimo_inproc::Plugin for Moded {
+impl prestissimo_tui::inproc::Plugin for Moded {
     fn title(&self) -> &str {
         "Moded"
     }
     fn id(&self) -> &str {
         "moded"
     }
-    fn attach(&mut self, _mailbox: prestissimo_inproc::Mailbox) {}
+    fn attach(&mut self, _mailbox: prestissimo_tui::inproc::Mailbox) {}
     fn open(&mut self) {}
     fn close(&mut self) {}
     fn holds_audio(&self) -> bool {
         false
     }
-    fn key(&mut self, _key: KeyEvent) -> prestissimo_inproc::Reply {
-        prestissimo_inproc::Reply::Ignored
+    fn key(&mut self, _key: KeyEvent) -> prestissimo_tui::inproc::Reply {
+        prestissimo_tui::inproc::Reply::Ignored
     }
     fn message(&mut self, _message: Box<dyn std::any::Any + Send>) {}
     fn draw(&self, _buf: &mut Buffer, _area: Rect, _now: Instant) {}
-    fn now_playing(&self, _now: Instant) -> Option<prestissimo_inproc::NowPlaying> {
+    fn now_playing(&self, _now: Instant) -> Option<prestissimo_tui::inproc::NowPlaying> {
         None
     }
-    fn command(&mut self, _command: prestissimo_inproc::Command) -> Result<(), String> {
+    fn command(&mut self, _command: prestissimo_tui::inproc::Command) -> Result<(), String> {
         Err("Nothing plays.".into())
     }
     fn notice(&mut self, message: String) {
@@ -1519,18 +1519,18 @@ fn plugins_flooding_the_inbox_never_hold_up_the_player() {
 /// An in-process plugin that sends itself a message as it attaches, and another each time it
 /// hears one, up to a thousand: as a plugin publishing again as soon as the player took its last.
 struct Echo {
-    mailbox: Option<prestissimo_inproc::Mailbox>,
+    mailbox: Option<prestissimo_tui::inproc::Mailbox>,
     heard: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-impl prestissimo_inproc::Plugin for Echo {
+impl prestissimo_tui::inproc::Plugin for Echo {
     fn title(&self) -> &str {
         "Echo"
     }
     fn id(&self) -> &str {
         "echo"
     }
-    fn attach(&mut self, mailbox: prestissimo_inproc::Mailbox) {
+    fn attach(&mut self, mailbox: prestissimo_tui::inproc::Mailbox) {
         mailbox.send(());
         self.mailbox = Some(mailbox);
     }
@@ -1542,8 +1542,8 @@ impl prestissimo_inproc::Plugin for Echo {
     fn holds_audio(&self) -> bool {
         false
     }
-    fn key(&mut self, _key: KeyEvent) -> prestissimo_inproc::Reply {
-        prestissimo_inproc::Reply::Ignored
+    fn key(&mut self, _key: KeyEvent) -> prestissimo_tui::inproc::Reply {
+        prestissimo_tui::inproc::Reply::Ignored
     }
     fn message(&mut self, _message: Box<dyn std::any::Any + Send>) {
         if self.heard.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 1_000 {
@@ -1553,10 +1553,10 @@ impl prestissimo_inproc::Plugin for Echo {
         }
     }
     fn draw(&self, _buf: &mut Buffer, _area: Rect, _now: Instant) {}
-    fn now_playing(&self, _now: Instant) -> Option<prestissimo_inproc::NowPlaying> {
+    fn now_playing(&self, _now: Instant) -> Option<prestissimo_tui::inproc::NowPlaying> {
         None
     }
-    fn command(&mut self, _command: prestissimo_inproc::Command) -> Result<(), String> {
+    fn command(&mut self, _command: prestissimo_tui::inproc::Command) -> Result<(), String> {
         Err("Nothing plays.".into())
     }
 }

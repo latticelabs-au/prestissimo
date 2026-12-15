@@ -1659,15 +1659,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prestissimo-inproc"
-version = "0.2.2"
-dependencies = [
- "crossterm",
- "prestissimo-protocol",
- "ratatui",
-]
-
-[[package]]
 name = "prestissimo-library"
 version = "0.2.2"
 dependencies = [
@@ -1776,7 +1767,6 @@ dependencies = [
  "anyhow",
  "crossterm",
  "prestissimo-apple",
- "prestissimo-inproc",
  "prestissimo-library",
  "prestissimo-plugin",
  "prestissimo-plugin-fixture",

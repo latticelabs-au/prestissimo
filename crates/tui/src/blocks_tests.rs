@@ -384,7 +384,7 @@ fn every_body_draws_in_the_smallest_area() {
     let lines = vec![Line { spans: vec![Span { text: "Signed in as ".into(), tone: Tone::Muted }, Span { text: "me".into(), tone: Tone::Bold }] }; 12];
     let bodies = [Body::List(books), Body::Page(page), sign_in(false, Some("Wrong password.")).body, Body::Text(lines)];
     let now = NowLine { title: "Chapter 3".into(), detail: "The Way of Kites".into(), playing: true, position: 61.0, length: 1800.0, chapters: true };
-    let (w, h) = prestissimo_inproc::MIN_AREA;
+    let (w, h) = crate::inproc::MIN_AREA;
     for body in bodies {
         for now in [None, Some(&now)] {
             for extra in 0..4 {

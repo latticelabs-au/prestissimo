@@ -20,7 +20,6 @@ demo = []
 [dependencies]
 prestissimo-apple = { path = "../apple" }
 prestissimo-library = { path = "../library" }
-prestissimo-inproc = { path = "../inproc" }
 # The SDK's types for DLL plugins' screens and events (crates/plugin).
 prestissimo-plugin = { path = "../plugin" }
 # Finds, loads and runs DLL plugins (crates/pluginhost).

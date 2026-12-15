@@ -1,6 +1,6 @@
-//! The player's look, shared with plugins: its colours and the small drawing helpers its own
-//! screens use, so a plugin's screen looks like the rest of Prestissimo. Drawing goes straight
-//! into the frame buffer with no heap formatting.
+//! The player's look: its colours and the small drawing helpers its own screens use, and the
+//! building blocks plugins' screens are drawn with, so a plugin's screen looks like the rest of
+//! Prestissimo. Drawing goes straight into the frame buffer with no heap formatting.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;

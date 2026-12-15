@@ -1,6 +1,6 @@
 //! DLL plugins in the player: each found in the plugins folder, loaded at start, run on its own
 //! thread by the plugin host ([`Runner`]), and seen by the player as a plugin of the in-process
-//! kind ([`prestissimo_inproc::Plugin`]), through which the modes, the speakers and the transport
+//! kind ([`crate::inproc::Plugin`]), through which the modes, the speakers and the transport
 //! work.
 //!
 //! The plugin's screen is a [`BlockView`] the player keeps and draws: keys move its cursor and
@@ -23,7 +23,7 @@ use crate::inbox::{Notifier, Update};
 use crate::plugin_bridge::TuiBridge;
 use crate::signin::Trigger;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply, SongInfo};
+use crate::inproc::{Command, Mailbox, NowPlaying, Plugin, Reply, SongInfo};
 use prestissimo_plugin::{Body, Event, Line, PlaybackState, PlayerCommand, Screen, Span, Tone, TransportCommand};
 use prestissimo_pluginhost::{discover, load, Found, Manifest, Runner, Services};
 use prestissimo_sources::{AppleCatalogue, LocalLibrary};
