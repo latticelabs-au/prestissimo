@@ -307,9 +307,9 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
 **Interfaces:**
 - Produces: the same traits and types `crates/mcp/src/sources.rs` has today, at `prestissimo_sources::*`.
 
-- [ ] **Step 1:** Move the file and fix the imports.
-- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-mcp -p prestissimo-sources`. Expected: every MCP test passes as before (`parity.rs` included).
-- [ ] **Step 3:** Commit: "Library and catalogue lookups move to prestissimo-sources for plugins to share".
+- [x] **Step 1:** Move the file and fix the imports.
+- [x] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-mcp -p prestissimo-sources`. Expected: every MCP test passes as before (`parity.rs` included).
+- [x] **Step 3:** Commit: "Library and catalogue lookups move to prestissimo-sources for plugins to share".
 
 ### Task 7: DLL plugins as modes, loaded at start, with a Plugins section in Settings
 

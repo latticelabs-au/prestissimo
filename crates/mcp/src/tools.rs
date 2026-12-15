@@ -7,7 +7,7 @@
 //! either. There is deliberately no lyrics tool.
 
 use crate::player::Player;
-use crate::sources::{Catalogue, Library};
+use prestissimo_sources::{Catalogue, Library};
 use prestissimo_apple::{Playlist, Song};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse, NowPlaying, SongInfo};
 use schemars::JsonSchema;

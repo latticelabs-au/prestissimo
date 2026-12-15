@@ -2,6 +2,9 @@
 //! player) and the Apple Music catalogue. Both sit behind small traits so the tools run under
 //! tests with fakes. Neither is touched until a tool needs it: the MCP handshake never waits on
 //! a database or the network.
+//!
+//! Shared by prestissimo-mcp's tools and by the player's plugin host, which answers plugins'
+//! searches through the same paths.
 
 use prestissimo_apple::{Playlist, Song};
 use anyhow::{Context, Result};
@@ -53,6 +56,14 @@ impl<T: Catalogue + ?Sized> Catalogue for Box<T> {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Serializes the tests that measure wall-clock budgets, so a measurement never shares the CPU
+/// with another heavy test of this binary (cargo runs tests on parallel threads).
+#[cfg(test)]
+fn budget_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    lock(&LOCK)
 }
 
 /// The library database the player keeps (`%LOCALAPPDATA%\prestissimo\library.db`), read through a
@@ -111,12 +122,19 @@ impl Library for LocalLibrary {
 /// The Apple Music catalogue through [`prestissimo_apple::Client`], created on the first catalogue tool
 /// (it needs the network) and kept. The user token stays inside the client: nothing here prints
 /// or returns it.
-#[derive(Default)]
 pub struct AppleCatalogue {
     client: Mutex<Option<prestissimo_apple::Client>>,
+    /// Opens Apple's sign-in window on the PC, when Apple refuses the sign-in or there is none.
+    open_sign_in: Box<dyn Fn() + Send + Sync>,
 }
 
 impl AppleCatalogue {
+    /// The catalogue, with the way to open Apple's sign-in window on the PC: prestissimo-mcp
+    /// starts `prestissimo signin --background`, and the player opens its own.
+    pub fn new(open_sign_in: impl Fn() + Send + Sync + 'static) -> AppleCatalogue {
+        AppleCatalogue { client: Mutex::new(None), open_sign_in: Box::new(open_sign_in) }
+    }
+
     fn client(&self) -> Result<prestissimo_apple::Client> {
         let mut c = lock(&self.client);
         if let Some(client) = c.as_ref() {
@@ -128,8 +146,8 @@ impl AppleCatalogue {
     }
 
     /// A refused sign-in (or none at all): forgets the client, opens Apple's sign-in window on the
-    /// PC (`prestissimo signin --background`, quiet for a while after the user closed one) and says
-    /// so in words the AI client can pass on. Other failures pass through.
+    /// PC (see [`AppleCatalogue::new`]) and says so in words the AI client can pass on. Other
+    /// failures pass through.
     fn signed_in<T>(&self, result: Result<T>) -> Result<T> {
         let Err(e) = result else { return result };
         let text = format!("{e:#}");
@@ -137,9 +155,7 @@ impl AppleCatalogue {
             return Err(e);
         }
         *lock(&self.client) = None;
-        if let Ok(player) = crate::player::player_path() {
-            let _ = crate::player::spawn_detached(&player, &["signin", "--background"], None);
-        }
+        (self.open_sign_in)();
         anyhow::bail!(
             "Apple Music needs the user to sign in again: Apple's sign-in window is opening on their PC. \
              Ask them to sign in there, then try again."

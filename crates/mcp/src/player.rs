@@ -193,6 +193,14 @@ fn player_path_from(am_player: Option<OsString>, this_exe: impl FnOnce() -> std:
     }
 }
 
+/// Opens Apple's sign-in window on the PC: `prestissimo signin --background`, which stays quiet for
+/// a while after the user closed one.
+pub fn open_sign_in() {
+    if let Ok(player) = player_path() {
+        let _ = spawn_detached(&player, &["signin", "--background"], None);
+    }
+}
+
 /// Starts `prestissimo --headless` detached: no window, no console of ours, its own process group, and
 /// (when the job we run in allows it) outside our job, so the music outlives this MCP session.
 /// It inherits none of our handles: holding the stdio pipes our MCP client gave us would hide

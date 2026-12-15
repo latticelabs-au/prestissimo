@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/apple", "crates/audiobooks", "crates/audiobookshelf", "crates/bookplayer", "crates/engine", "crates/inproc", "crates/library", "crates/mcp", "crates/media", "crates/plugin", "crates/plugin-fixture", "crates/plugin-fixture-api2", "crates/pluginhost", "crates/protocol", "crates/tui"]
+members = ["crates/apple", "crates/audiobooks", "crates/audiobookshelf", "crates/bookplayer", "crates/engine", "crates/inproc", "crates/library", "crates/mcp", "crates/media", "crates/plugin", "crates/plugin-fixture", "crates/plugin-fixture-api2", "crates/pluginhost", "crates/protocol", "crates/sources", "crates/tui"]
 
 [workspace.package]
 edition = "2021"

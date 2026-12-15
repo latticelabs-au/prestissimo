@@ -22,6 +22,7 @@ path = "src/bin/prestissimo-relay.rs"
 prestissimo-apple = { path = "../apple" }
 prestissimo-library = { path = "../library" }
 prestissimo-protocol = { path = "../protocol" }
+prestissimo-sources = { path = "../sources" }
 anyhow = "1"
 futures-util = { version = "0.3.28", default-features = false, features = ["sink", "std"] }
 rmcp = { version = "3.13.0", features = ["server", "macros", "transport-io"] }

@@ -5,8 +5,11 @@ pub mod dispatch;
 pub mod player;
 pub mod relay;
 pub mod server;
-pub mod sources;
 pub mod tools;
+
+/// Where songs come from: the library and the catalogue (crates/sources, shared with the
+/// player's plugin host).
+pub use prestissimo_sources as sources;
 
 /// Serializes the tests that measure wall-clock budgets, so a measurement never shares the CPU
 /// with another heavy test of this binary (cargo runs tests on parallel threads).

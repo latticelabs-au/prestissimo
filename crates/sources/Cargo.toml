@@ -1,0 +1,13 @@
+[package]
+name = "prestissimo-sources"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Where songs come from for remote control and plugins: the local library, read only, and the Apple Music catalogue."
+
+[dependencies]
+prestissimo-apple = { path = "../apple" }
+prestissimo-library = { path = "../library" }
+anyhow = "1"
+serde_json = "1"

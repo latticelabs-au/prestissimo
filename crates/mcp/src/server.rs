@@ -5,7 +5,7 @@
 //! `prestissimo-relay` serves the same handler for each message from claude.ai (see [`crate::dispatch`]).
 
 use crate::player::{PipeClient, Player};
-use crate::sources::{AppleCatalogue, Catalogue, Library, LocalLibrary};
+use prestissimo_sources::{AppleCatalogue, Catalogue, Library, LocalLibrary};
 use crate::tools::*;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -29,7 +29,7 @@ impl AmServer {
 
     /// The server over the user's player (started when needed), library and catalogue.
     pub fn real() -> Self {
-        Self::with(PipeClient::new(), LocalLibrary::new(prestissimo_library::default_path()), AppleCatalogue::default())
+        Self::with(PipeClient::new(), LocalLibrary::new(prestissimo_library::default_path()), AppleCatalogue::new(crate::player::open_sign_in))
     }
 
     /// The server over the given player, library and catalogue.
@@ -212,7 +212,7 @@ mod tests {
             assert!(!text.contains("lyric"), "no lyrics through remote control: {}", t.name);
             assert!(!text.contains('\u{2014}'), "no em dash in {}", t.name);
         }
-        let info = AmServer::with(PipeClient::new(), LocalLibrary::new("unused.db".into()), AppleCatalogue::default()).get_info();
+        let info = AmServer::with(PipeClient::new(), LocalLibrary::new("unused.db".into()), AppleCatalogue::new(|| {})).get_info();
         let instructions = info.instructions.unwrap_or_default();
         assert!(instructions.contains("play_playlist") && !instructions.contains('\u{2014}'), "{instructions}");
         assert_eq!(info.server_info.name, "prestissimo");

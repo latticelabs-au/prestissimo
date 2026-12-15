@@ -1701,6 +1701,7 @@ dependencies = [
  "prestissimo-apple",
  "prestissimo-library",
  "prestissimo-protocol",
+ "prestissimo-sources",
  "rmcp",
  "rustls",
  "schemars",
@@ -1761,6 +1762,16 @@ name = "prestissimo-protocol"
 version = "0.2.2"
 dependencies = [
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "prestissimo-sources"
+version = "0.2.2"
+dependencies = [
+ "anyhow",
+ "prestissimo-apple",
+ "prestissimo-library",
  "serde_json",
 ]
 
