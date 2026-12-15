@@ -5,8 +5,8 @@
 //! event-driven (no polling timer for background work). The app drains its [`Inbox`] once per
 //! loop pass ([`crate::App::poll_inbox`]).
 //!
-//! Of a DLL plugin's screens, notices and questions only the latest counts, so each waits one
-//! per plugin: a newer one replaces the one still waiting, in place. A plugin publishing in a
+//! Of a DLL plugin's screens, notices, questions and word that what it plays changed only the
+//! latest counts, so each waits one per plugin: a newer one replaces the one still waiting, in place. A plugin publishing in a
 //! tight loop costs the player at most one of each per pass, and no memory beyond it. A pass
 //! takes only what was queued as it started ([`Inbox::queued`]), so a plugin that publishes
 //! again as soon as the player has taken its last one never keeps the player from its keys and
@@ -81,6 +81,9 @@ pub enum Update {
     PluginStopped { plugin: usize, why: String },
     /// A DLL plugin acts on the player; the answer goes to `reply`, once.
     PluginAct { plugin: usize, op: ControlOp, reply: Sender<ControlAnswer> },
+    /// What a DLL plugin plays changed (through the player service, or as it reported its own
+    /// audio): the player reads it anew. One waits per plugin, as screens do.
+    PluginAudio { plugin: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +104,7 @@ enum Latest {
     Screen,
     Notice,
     Ask,
+    Audio,
 }
 
 impl Update {
@@ -109,7 +113,13 @@ impl Update {
     fn from_plugin(&self) -> bool {
         matches!(
             self,
-            Update::Plugin { .. } | Update::PluginScreen { .. } | Update::PluginNotice { .. } | Update::PluginAsk { .. } | Update::PluginStopped { .. } | Update::PluginAct { .. }
+            Update::Plugin { .. }
+                | Update::PluginScreen { .. }
+                | Update::PluginNotice { .. }
+                | Update::PluginAsk { .. }
+                | Update::PluginStopped { .. }
+                | Update::PluginAct { .. }
+                | Update::PluginAudio { .. }
         )
     }
 
@@ -119,6 +129,7 @@ impl Update {
             Update::PluginScreen { plugin, .. } => Some((*plugin, Latest::Screen)),
             Update::PluginNotice { plugin, .. } => Some((*plugin, Latest::Notice)),
             Update::PluginAsk { plugin, .. } => Some((*plugin, Latest::Ask)),
+            Update::PluginAudio { plugin } => Some((*plugin, Latest::Audio)),
             _ => None,
         }
     }
@@ -327,8 +338,10 @@ mod tests {
         n.send(Update::PluginStopped { plugin: 0, why: "stopped".into() });
         n.send(Update::PluginAct { plugin: 0, op: ControlOp::NowPlaying, reply });
         n.send(Update::Plugin { plugin: 0, message: Box::new(()) });
+        n.send(Update::PluginAudio { plugin: 0 });
+        n.send(Update::PluginAudio { plugin: 0 });
         assert!(!inbox.take_activity(), "a plugin's own traffic");
-        assert_eq!(inbox.queued(), 6, "it still wakes the loop");
+        assert_eq!(inbox.queued(), 7, "it still wakes the loop, once for what it plays");
         let (reply, _answer) = mpsc::channel();
         n.send(Update::Control { request: prestissimo_protocol::control::ControlRequest::NowPlaying, reply });
         assert!(inbox.take_activity(), "a request");

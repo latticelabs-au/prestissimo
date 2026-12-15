@@ -903,7 +903,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 | crate::inbox::Update::PluginNotice { .. }
                 | crate::inbox::Update::PluginAsk { .. }
                 | crate::inbox::Update::PluginStopped { .. }
-                | crate::inbox::Update::PluginAct { .. }) => self.dll_plugin_update(u),
+                | crate::inbox::Update::PluginAct { .. }
+                | crate::inbox::Update::PluginAudio { .. }) => self.dll_plugin_update(u),
             }
         }
         let wanted = self.lyrics_wanted().map(str::to_owned);

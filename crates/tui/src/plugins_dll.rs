@@ -7,17 +7,23 @@
 //! type into it on the UI thread, and only what matters goes to the plugin ([`Runner::send`],
 //! which never waits). What the plugin publishes comes back through the inbox (see
 //! [`crate::plugin_bridge`]) as a [`Payload`].
+//!
+//! What it plays is the host's to say, never the plugin's code's: the player service's state
+//! for it ([`prestissimo_pluginhost::PlayerService`]), or what it reported of its own audio. The
+//! player reads both on its own thread (each a lock held for moments). The media keys and AI
+//! clients' transport go to the player service, or as [`Event::Transport`] to a plugin that plays
+//! its own audio; its mode draws the now-playing line from the service.
 
 use crate::app::blocks::{BlockView, KeyOutcome};
-use crate::app::blocks_ui;
+use crate::app::blocks_ui::{self, NowLine};
 use crate::app::App;
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::inbox::Notifier;
 use crate::plugin_bridge::TuiBridge;
 use crossterm::event::KeyEvent;
-use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply};
-use prestissimo_plugin::{Body, Event, Line, Screen, Span, Tone};
+use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply, SongInfo};
+use prestissimo_plugin::{Body, Event, Line, PlaybackState, Screen, Span, Tone, TransportCommand};
 use prestissimo_pluginhost::{discover, load, Found, Manifest, Runner, Services};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -47,6 +53,10 @@ pub enum Payload {
 /// A DLL plugin, as the player sees it.
 pub struct DllPlugin {
     manifest: Manifest,
+    /// Its number, which the services know it by.
+    index: usize,
+    /// What the host offers it: the player service, and what it reported of its own audio.
+    services: Arc<Services>,
     /// Taken when the plugin quits.
     runner: Option<Runner>,
     view: BlockView,
@@ -66,7 +76,30 @@ impl DllPlugin {
     pub fn new(manifest: Manifest, runner: Runner) -> DllPlugin {
         let mut view = BlockView::new();
         view.set(Screen { header: None, body: Body::Text(vec![line(&format!("Opening {}...", manifest.name), Tone::Muted)]), actions: Vec::new(), back: None });
-        DllPlugin { manifest, runner: Some(runner), view, stopped: false, quit_by: None, headless: false }
+        let (index, services) = (runner.index(), Arc::clone(runner.services()));
+        DllPlugin { manifest, index, services, runner: Some(runner), view, stopped: false, quit_by: None, headless: false }
+    }
+
+    /// What the player service plays for it, when it holds the service.
+    fn service_now(&self) -> Option<prestissimo_pluginhost::NowState> {
+        self.services.player().now().filter(|(p, _)| *p == self.index).map(|(_, now)| now)
+    }
+
+    /// What it reported of its own audio, unless it stopped.
+    fn reported(&self) -> Option<prestissimo_plugin::Playing> {
+        self.services.reported(self.index).filter(|p| p.state != PlaybackState::Stopped)
+    }
+
+    /// The now-playing line under its screen: the chapter (or the title), the book (or the
+    /// author), and the place in the chapter (or the whole).
+    fn now_line(&self) -> Option<NowLine> {
+        let now = self.service_now()?;
+        let (title, detail) = match now.chapter {
+            Some(chapter) => (chapter, now.title),
+            None => (now.title, now.author),
+        };
+        let position = (now.position - now.chapter_start).clamp(0.0, now.chapter_length.max(0.0));
+        Some(NowLine { title, detail, playing: now.playing, position, length: now.chapter_length })
     }
 
     /// It runs in a headless player: no mode ever opens there, so each question it asks is
@@ -131,9 +164,9 @@ impl Plugin for DllPlugin {
         self.send(Event::ModeClosed);
     }
 
-    /// The player service comes later: until then a DLL plugin plays nothing through the player.
+    /// The player service plays for it, or it reported audio of its own, playing or paused.
     fn holds_audio(&self) -> bool {
-        false
+        self.services.player().holder() == Some(self.index) || self.reported().is_some()
     }
 
     fn key(&mut self, key: KeyEvent) -> Reply {
@@ -154,15 +187,76 @@ impl Plugin for DllPlugin {
     }
 
     fn draw(&self, buf: &mut Buffer, area: Rect, _now: Instant) {
-        blocks_ui::draw(buf, area, &self.view, None);
+        blocks_ui::draw(buf, area, &self.view, self.now_line().as_ref());
     }
 
+    /// From the player service, as the now-playing line counts it (the chapter, or the whole);
+    /// or from what it reported of its own audio, moved on by the time since.
     fn now_playing(&self, _now: Instant) -> Option<NowPlaying> {
-        None
+        if let Some(now) = self.service_now() {
+            let name = now.chapter.clone().unwrap_or_else(|| now.title.clone());
+            let length = now.chapter_length.max(0.0);
+            return Some(NowPlaying {
+                song: SongInfo { name, album: now.title, artist: now.author, duration_ms: (length * 1000.0) as u32, catalog_id: None },
+                state: if now.playing { "playing" } else { "paused" }.into(),
+                position: (now.position - now.chapter_start).clamp(0.0, length),
+                duration: length,
+                volume_percent: now.volume,
+            });
+        }
+        let p = self.reported()?;
+        let playing = p.state == PlaybackState::Playing;
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64).saturating_sub(p.at_ms);
+        let moved = if playing { since as f64 / 1000.0 } else { 0.0 };
+        let length = p.length.max(0.0);
+        let position = if length > 0.0 { (p.position + moved).clamp(0.0, length) } else { p.position + moved };
+        Some(NowPlaying {
+            song: SongInfo { name: p.title, album: p.album, artist: p.artist, duration_ms: (length * 1000.0) as u32, catalog_id: None },
+            state: if playing { "playing" } else { "paused" }.into(),
+            position,
+            duration: length,
+            volume_percent: 100,
+        })
     }
 
-    fn command(&mut self, _command: Command) -> Result<(), String> {
-        Err(format!("Nothing of {} is playing.", self.manifest.name))
+    /// To the player service when it plays for this plugin; otherwise, to a plugin playing its
+    /// own audio, as [`Event::Transport`]. A Pause is taken as done at once there too, as the
+    /// player expects, until the plugin reports again.
+    fn command(&mut self, command: Command) -> Result<(), String> {
+        let transport = match command {
+            Command::Play => TransportCommand::Play,
+            Command::Pause => TransportCommand::Pause,
+            Command::PlayPause => TransportCommand::PlayPause,
+            Command::Next => TransportCommand::Next,
+            Command::Previous => TransportCommand::Previous,
+            Command::Back => TransportCommand::Back,
+            Command::Forward => TransportCommand::Forward,
+            Command::Seek(seconds) => TransportCommand::Seek(seconds),
+            Command::SetVolume(volume) => TransportCommand::Volume(volume),
+        };
+        if self.services.player().holder() == Some(self.index) {
+            return self.services.player().transport(transport);
+        }
+        let Some(p) = self.reported().filter(|_| !self.stopped) else {
+            return Err(format!("Nothing of {} is playing.", self.manifest.name));
+        };
+        let playing = p.state == PlaybackState::Playing;
+        let state = match command {
+            Command::Pause => Some(PlaybackState::Paused),
+            Command::Play => Some(PlaybackState::Playing),
+            Command::PlayPause => Some(if playing { PlaybackState::Paused } else { PlaybackState::Playing }),
+            _ => None,
+        };
+        if let Some(state) = state {
+            self.services.assume_reported(self.index, state);
+        }
+        self.send(Event::Transport(transport));
+        Ok(())
+    }
+
+    /// Its progress moves while the player service plays for it.
+    fn wants_tick(&self) -> bool {
+        self.service_now().is_some_and(|now| now.playing)
     }
 
     fn notice(&mut self, message: String) {

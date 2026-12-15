@@ -146,7 +146,8 @@ fn headless_loop<C: Catalog, E: EngineLink>(
         }
 
         let now = Instant::now();
-        let busy = matches!(app.player().state, PlayState::Playing | PlayState::Loading);
+        // A plugin playing (through the player service, or its own audio) counts too.
+        let busy = matches!(app.player().state, PlayState::Playing | PlayState::Loading) || app.plugin_heard();
         let activity = app.inbox_ref().is_some_and(|inbox| inbox.take_activity());
         if busy || activity {
             idle_since = None;

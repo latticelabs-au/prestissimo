@@ -249,11 +249,28 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
                 self.plugin_message(plugin, Box::new(Payload::Stopped(why)));
             }
+            Update::PluginAudio { plugin } => self.plugin_audio(plugin),
             Update::PluginAct { reply, .. } => {
                 // Acting on the player comes with its own step of the plugin host.
                 let _ = reply.send(ControlAnswer::Error("Prestissimo does not act on the player for plugins yet.".into()));
             }
             _ => {}
+        }
+    }
+
+    /// What DLL plugin `plugin` plays changed, out of the UI's sight (its player service events,
+    /// or its own report): one source at a time, as after any call into a plugin. The screen
+    /// redraws only when what shows changed: what is heard, or the plugin's own mode.
+    fn plugin_audio(&mut self, plugin: usize) {
+        let before = self.plugin_sounding;
+        let sounding = self.sounding();
+        if let Some(i) = sounding.filter(|&i| before != Some(i)) {
+            self.yield_audio();
+            self.transport_plugin = Some(i);
+        }
+        self.plugin_sounding = sounding;
+        if before != sounding || self.plugin == Some(plugin) {
+            self.dirty = true;
         }
     }
 

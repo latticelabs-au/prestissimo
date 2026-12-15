@@ -379,18 +379,32 @@ Changed since (phase 2 review): `AppleCatalogue` no longer opens Apple's sign-in
     - `Previous` goes to the current chapter's start, or the one before within its first 3 s.
   - After 10 minutes paused, the service closes the device stream and reopens it on resume. The holding plugin sees no event for this.
 
-- [ ] **Step 1: Write the failing tests** in `crates/pluginhost/tests/player.rs`:
+- [x] **Step 1: Write the failing tests** in `crates/pluginhost/tests/player.rs`:
   - `play_pause_resume_seek_speed_and_volume_send_their_events`.
   - `chapters_follow_the_usual_rules_for_next_previous_back_and_forward` (port the cases of `worker::tests::next_and_previous_chapter_follow_the_usual_rules`).
   - `a_second_plugin_playing_stops_the_first_with_a_stopped_event`.
   - `a_paused_book_closes_its_stream_after_ten_minutes_and_plays_on` (the limit is injected as a parameter in the test).
   - `a_request_of_500_local_tracks_starts_within_budget`: 500 one-second WAVs; `play` returns and the first `Playing` arrives, with the time to resolve the tracks under 50 ms, printed.
-- [ ] **Step 2:** Add to `crates/tui/tests/dll_plugins.rs`:
+- [x] **Step 2:** Add to `crates/tui/tests/dll_plugins.rs`:
   - `a_plugin_playing_pauses_apple_music_and_the_media_keys_reach_it`: the fixture's `p` action plays a WAV; the engine gets `Pause`; `handle_media_key(PlayPause)` pauses the service.
-- [ ] **Step 3:** Run `.\build.ps1 test --release -p prestissimo-pluginhost --test player`, then `-p prestissimo-tui --test dll_plugins`. Expected: FAIL.
-- [ ] **Step 4:** Implement with the interfaces above.
-- [ ] **Step 5:** Run both again. Expected: PASS.
-- [ ] **Step 6:** Commit: "Plugin host: the player service, with chapters, skips and the speakers rule".
+- [x] **Step 3:** Run `.\build.ps1 test --release -p prestissimo-pluginhost --test player`, then `-p prestissimo-tui --test dll_plugins`. Expected: FAIL.
+- [x] **Step 4:** Implement with the interfaces above.
+- [x] **Step 5:** Run both again. Expected: PASS.
+- [x] **Step 6:** Commit: "Plugin host: the player service, with chapters, skips and the speakers rule".
+
+Built as planned, with these differences:
+
+- `NowState` also has `author`, `length` (the whole timeline) and `speed`: the now-playing line, AI clients and the tests need them. `PlayerService::release_after(limit)` injects the pause limit for the test; `forget(plugin)` stops a plugin's playback without an event.
+- `Bridge` gains `audio_changed(plugin)` (a default that does nothing, so other bridges are unchanged). The services call it on each player event but `Position`, and on each `Play`, `Player` and `ReportPlaying` call; the TUI turns it into `Update::PluginAudio`, which waits one per plugin in the inbox like screens. The UI then reads the state from `Services::player()` and `Services::reported()`, so one source at a time holds for plugins out of sight too.
+- `Services::with_output(bridge, log, output)` makes the services with another output (silent in tests); `Services::new` plays to the default device. `Runner::index()` and `Runner::services()` let `DllPlugin` read the service's state for its own number.
+- Whether it plays is the book player's own paused flag, never an event: a `Playing` event still in flight after a Pause can never make the player think a plugin plays again.
+- The transport's `Seek` is into the chapter heard (the whole timeline without chapters), as the now-playing line and AI clients count it. `PlayerCommand::Seek` stays a place on the whole timeline.
+- Speed and volume have no player event; the first test checks them in `NowState`.
+- After the device is let go and opened again, the same track is not announced again (`Track` comes only when the track changes).
+- A request is checked at once: no tracks, starts out of order, a path that is not full, or a file that is not there is refused with one sentence that names the track by number, never its source. `TrackSpec`'s Debug form shows only an address's scheme and host, or a path's file name (a test in `boundary.rs`).
+- A plugin that stops after a panic, or quits, stops what it plays (after Quit, once it had its chance to note its place). A headless player counts a plugin playing as busy, so it does not exit after 15 minutes under a book.
+- Position events go to the plugin at most four a second while it plays, always; the spec's "only while its mode shows or it asked" is left for later.
+- Measured: 500 local tracks resolved and handed to the player in 10.6 ms (budget 50 ms), the first `Playing` 11.7 ms after the call.
 
 ### Task 9: The download service
 

@@ -378,3 +378,18 @@ fn a_message_over_16_mib_is_refused() {
     assert_eq!(logs.len(), 1, "{logs:?}");
     assert!(logs[0].contains("refused") && logs[0].contains("16 MiB"), "{}", logs[0]);
 }
+
+/// A track's address may carry a token: its Debug form shows the scheme and host, or a path's
+/// file name, and never the rest.
+#[test]
+fn a_tracks_debug_form_never_shows_a_token() {
+    let url = TrackSpec { source: "https://me:pw@abs.example.com/s/ses-1/track/2?token=s3cret".into(), start: 1.0, length: 2.0 };
+    let shown = format!("{url:?}");
+    assert!(shown.contains("https://abs.example.com/...") && shown.contains("start: 1.0"), "{shown}");
+    assert!(!shown.contains("s3cret") && !shown.contains("ses-1") && !shown.contains("pw"), "{shown}");
+    let path = TrackSpec { source: r"C:\Users\me\Books\Part 1.mp3".into(), start: 0.0, length: 0.0 };
+    let shown = format!("{path:?}");
+    assert!(shown.contains("Part 1.mp3") && !shown.contains("Users"), "{shown}");
+    let shown = format!("{:?}", HostCall::Play(PlayRequest { tracks: vec![url], ..PlayRequest::default() }));
+    assert!(!shown.contains("s3cret"), "{shown}");
+}

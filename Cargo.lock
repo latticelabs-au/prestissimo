@@ -1749,6 +1749,7 @@ name = "prestissimo-pluginhost"
 version = "0.2.2"
 dependencies = [
  "libloading",
+ "prestissimo-bookplayer",
  "prestissimo-plugin",
  "prestissimo-plugin-fixture",
  "prestissimo-plugin-fixture-api2",

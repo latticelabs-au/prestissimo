@@ -9,11 +9,12 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use prestissimo_plugin::serde_json::json;
 use prestissimo_plugin::{Body, HostAnswer, HostCall, Line, Screen, Span, Tone};
-use prestissimo_pluginhost::{Bridge, Found, Services};
-use prestissimo_protocol::Command;
+use prestissimo_pluginhost::{AudioOutput, Bridge, Found, NullOutput, Services};
+use prestissimo_protocol::{Command, Event as EngineEvent};
 use prestissimo_tui::app::settings::Item;
 use prestissimo_tui::plugin_bridge::TuiBridge;
 use prestissimo_tui::plugins_dll::{load_plugins, plugins_not_here, start_window_plugins, LoadState, PluginPlaces, Runs};
+use prestissimo_tui::inbox::MediaKey;
 use prestissimo_tui::{inbox, state, ui, App, FakeCatalog, Notifier, RecordingEngine, Saved, View};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -112,7 +113,9 @@ fn player_with(plugins: &Path, off: &[String], built_in: Option<Box<dyn prestiss
     }
     let logs = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&logs);
-    let services = Arc::new(Services::new(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string()))));
+    // The player service plays to a silent output, in real time.
+    let silent = Arc::new(|| Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>);
+    let services = Arc::new(Services::with_output(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string())), silent));
     let taken: Vec<String> = app.plugin_ids().map(str::to_owned).collect();
     let (loaded, status) = load_plugins(plugins, off, &taken, taken.len(), &services, |_, _| {});
     for plugin in loaded {
@@ -153,6 +156,20 @@ impl Player {
             let left = deadline.saturating_duration_since(Instant::now());
             assert!(!left.is_zero(), "the screen never showed {what:?}:\n{}", screen.join("\n"));
             let _ = self.wakes.recv_timeout(left);
+        }
+    }
+
+    /// Handles what comes, as the player's loop does, until `done` holds.
+    fn until(&mut self, within: Duration, done: impl Fn(&Player) -> bool) {
+        let deadline = Instant::now() + within;
+        loop {
+            self.app.poll_inbox();
+            if done(self) {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "it never happened:\n{}", self.screen().join("\n"));
+            let _ = self.wakes.recv_timeout(left.min(Duration::from_millis(20)));
         }
     }
 
@@ -261,6 +278,83 @@ fn a_dll_plugin_is_a_mode_on_zero_and_draws_its_screen() {
     p.key(KeyCode::Char('0'));
     assert!(p.app.open_plugin_screen().is_none());
     p.until_logged(0, r#"event {"kind":"mode_closed"}"#);
+}
+
+/// A WAV file of silence at 8 kHz, mono, 16-bit.
+fn wav(seconds: u32) -> Vec<u8> {
+    let rate = 8000u32;
+    let data = rate * 2 * seconds;
+    let mut v = Vec::new();
+    v.extend(b"RIFF");
+    v.extend((36 + data).to_le_bytes());
+    v.extend(b"WAVEfmt ");
+    v.extend(16u32.to_le_bytes());
+    v.extend(1u16.to_le_bytes());
+    v.extend(1u16.to_le_bytes());
+    v.extend(rate.to_le_bytes());
+    v.extend((rate * 2).to_le_bytes());
+    v.extend(2u16.to_le_bytes());
+    v.extend(16u16.to_le_bytes());
+    v.extend(b"data");
+    v.extend(data.to_le_bytes());
+    v.extend(std::iter::repeat_n(0u8, data as usize));
+    v
+}
+
+#[test]
+fn a_plugin_playing_pauses_apple_music_and_the_media_keys_reach_it() {
+    let folder = Folder::new("plays");
+    folder.plugin("fixture", true);
+    let book = folder.0.join("book.wav");
+    std::fs::write(&book, wav(30)).unwrap();
+    let mut p = player(&folder.plugins(), &[]);
+
+    // Apple Music plays a song.
+    let first = p.app.catalog().all_songs().iter().position(|s| s.catalog_id.is_some()).unwrap();
+    for _ in 0..first {
+        p.key(KeyCode::Char('j'));
+    }
+    p.key(KeyCode::Enter);
+    let id = p.app.now_playing().and_then(|n| n.song.catalog_id).unwrap();
+    p.app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
+    p.app.engine_mut().take_sent();
+
+    // The stand-in plays a book through the player service, from its mode.
+    for (key, value) in [("track", json!(book.to_string_lossy())), ("title", json!("A Book"))] {
+        assert_eq!(p.services.answer(0, HostCall::SetSetting { key: key.into(), value }), HostAnswer::Ok);
+    }
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    p.key(KeyCode::Char('p'));
+    p.until(Duration::from_secs(5), |p| p.app.engine().sent.contains(&Command::Pause));
+    assert_eq!(p.app.engine_mut().take_sent(), [Command::Pause], "Apple Music paused where it was, and nothing else");
+    assert_eq!(p.services.player().holder(), Some(0));
+    // Its mode shows what plays, above the hints, and the mode label marks it.
+    p.until_shown("A Book · Fixture", Duration::from_secs(2));
+    assert!(p.screen()[0].contains("Stand-in fixture ▶"), "{}", p.screen()[0]);
+    assert!(p.app.wants_tick(), "its progress moves while it plays");
+    p.until_logged(0, r#"event {"kind":"player","value":{"kind":"playing","value":{"at":0.0}}}"#);
+
+    // The media keys reach the book, from Apple Music's mode too.
+    p.key(KeyCode::Char('0'));
+    assert!(p.app.open_plugin_screen().is_none());
+    p.app.handle_media_key(MediaKey::PlayPause);
+    assert!(!p.services.player().now().unwrap().1.playing, "the book paused at once");
+    let now = p.app.now_playing().unwrap();
+    assert_eq!((now.song.name.as_str(), now.state.as_str()), ("A Book", "paused"));
+    p.until(Duration::from_secs(2), |p| p.logs.lock().unwrap().iter().any(|(_, l)| l.starts_with(r#"event {"kind":"player","value":{"kind":"paused""#)));
+    assert!(p.app.engine_mut().take_sent().is_empty(), "Apple Music stays paused");
+    p.app.handle_media_key(MediaKey::PlayPause);
+    assert!(p.services.player().now().unwrap().1.playing);
+
+    // Apple Music playing again pauses the book, and takes the media keys back.
+    p.key(KeyCode::Char(' '));
+    assert!(p.app.engine().sent.iter().any(|c| matches!(c, Command::Resume | Command::Play { .. })), "{:?}", p.app.engine().sent);
+    assert!(!p.services.player().now().unwrap().1.playing, "the book paused first");
+    assert_eq!(p.services.player().holder(), Some(0), "and kept its place");
+    p.app.handle_media_key(MediaKey::PlayPause);
+    assert!(!p.services.player().now().unwrap().1.playing, "the media key went to Apple Music");
+    p.services.player().command(0, prestissimo_plugin::PlayerCommand::Stop).unwrap();
 }
 
 #[test]

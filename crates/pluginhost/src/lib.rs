@@ -2,6 +2,9 @@
 //! on its own thread ([`Runner`]) and answers their calls ([`Services`]). The UI's side is a
 //! [`Bridge`]: the host never calls into the UI thread or waits on it.
 //!
+//! The services: the player service ([`PlayerService`]), which plays for whichever plugin played
+//! last, with the usual rules for books.
+//!
 //! - Plugin code: `%LOCALAPPDATA%\prestissimo\plugins\<id>\`, a `manifest.toml` and the DLL
 //!   ([`plugins_dir`]).
 //! - Plugin data: `%APPDATA%\prestissimo\plugin-data\<id>\` ([`data_dir`]).
@@ -11,11 +14,15 @@
 mod calls;
 mod loader;
 mod manifest;
+mod player;
 mod runner;
 
 pub use calls::{Bridge, Services, ACT_LIMIT};
 pub use loader::{discover, load, Found, LoadError, PluginDll};
 pub use manifest::Manifest;
+pub use player::{NowState, OutputFactory, PlayerService, RELEASE_AFTER, RESTART_WITHIN};
+/// The audio outputs the player service plays to: [`NullOutput`] is a silent one, for tests.
+pub use prestissimo_bookplayer::{AudioOutput, NullOutput};
 pub use runner::{RunState, Runner};
 
 use std::ffi::OsString;

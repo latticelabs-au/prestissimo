@@ -158,6 +158,8 @@ impl Runner {
         let ctx: &'static Ctx = Box::leak(Box::new(Ctx { services, plugin: index, stopped: AtomicBool::new(false), why: Mutex::new(None), acts: Acts::new() }));
         let vtable: &'static HostVtable = Box::leak(Box::new(HostVtable { api: API_VERSION, ctx: ctx as *const Ctx as *const c_void, call: host_call }));
         let (events, inbox) = channel::<Event>();
+        // The services' events for it (the player's, say) go to its thread too.
+        ctx.services.attach(index, events.clone());
         let (done_tx, done) = channel::<()>();
         let name = manifest.name.clone();
         let spawned = std::thread::Builder::new().name(format!("plugin-{}", manifest.id)).spawn(move || {
@@ -167,6 +169,8 @@ impl Runner {
                 return;
             };
             if ctx.stop(&why) {
+                // What it plays stops with it.
+                ctx.services.plugin_gone(index);
                 ctx.services.bridge.stopped(index, why);
             }
             // Quitting waits for nothing more from this plugin.
@@ -185,6 +189,16 @@ impl Runner {
 
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// The plugin's number, which the services and the bridge know it by.
+    pub fn index(&self) -> usize {
+        self.ctx.plugin
+    }
+
+    /// The services the plugin is served by.
+    pub fn services(&self) -> &Arc<Services> {
+        &self.ctx.services
     }
 
     /// Queues an event for the plugin's thread and returns at once. Dropped after it stopped.
@@ -228,5 +242,7 @@ impl Runner {
         // Ok never comes: the channel only disconnects, when the plugin is done.
         let _ = self.done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         self.ctx.stop("Prestissimo quit.");
+        // What it played stops, now that it had its chance to note its place.
+        self.ctx.services.plugin_gone(self.ctx.plugin);
     }
 }

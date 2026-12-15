@@ -1,7 +1,9 @@
 //! Answering plugins' calls: [`Services`] and the UI's side, [`Bridge`].
 
+use crate::player::{OutputFactory, PlayerService};
+use prestissimo_bookplayer::{AudioOutput, WasapiOutput};
 use prestissimo_plugin::serde_json::Value;
-use prestissimo_plugin::{ControlAnswer, ControlOp, Form, HostAnswer, HostCall, Screen};
+use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, PlaybackState, PlayerEvent, Playing, Screen};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -21,6 +23,13 @@ pub trait Bridge: Send + Sync {
     fn act(&self, plugin: usize, op: ControlOp, reply: Sender<ControlAnswer>);
     /// The plugin stopped on its own (it panicked, or did not start), and why.
     fn stopped(&self, plugin: usize, why: String);
+    /// What the plugin plays changed: through the player service (it started, paused, moved to
+    /// another track, ended, failed or stopped), or as it reported its own audio. The UI reads
+    /// the new state from [`Services::player`] and [`Services::reported`]. Not called for the
+    /// player's position as it moves.
+    fn audio_changed(&self, plugin: usize) {
+        let _ = plugin;
+    }
 }
 
 /// How long a call acting on the player waits for the UI before giving up.
@@ -71,12 +80,29 @@ impl Acts {
     }
 }
 
+/// Each running plugin's events, by the plugin's number: how the services reach its thread.
+#[derive(Default)]
+struct Inboxes(Mutex<HashMap<usize, Sender<Event>>>);
+
+impl Inboxes {
+    /// Queues `event` for the plugin's thread. Dropped once the plugin is gone.
+    fn send(&self, plugin: usize, event: Event) {
+        if let Some(inbox) = lock(&self.0).get(&plugin) {
+            let _ = inbox.send(event);
+        }
+    }
+}
+
 /// Everything the host offers plugins. Shared by every plugin's thread.
 pub struct Services {
     pub(crate) bridge: Arc<dyn Bridge>,
     log: Box<dyn Fn(usize, &str) + Send + Sync>,
     /// Until settings are kept in each plugin's data folder, they last as long as the process.
     settings: Mutex<HashMap<(usize, String), Value>>,
+    inboxes: Arc<Inboxes>,
+    player: PlayerService,
+    /// What each plugin that plays its own audio last reported.
+    reported: Mutex<HashMap<usize, Playing>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -85,9 +111,69 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Services {
     /// `log` takes the plugin's lines, and the host's own lines about a plugin (each starting
-    /// "Prestissimo").
+    /// "Prestissimo"). The player service plays to Windows' default output.
     pub fn new(bridge: Arc<dyn Bridge>, log: impl Fn(usize, &str) + Send + Sync + 'static) -> Services {
-        Services { bridge, log: Box::new(log), settings: Mutex::new(HashMap::new()) }
+        Services::with_output(bridge, log, Arc::new(|| Box::new(WasapiOutput::new()) as Box<dyn AudioOutput>))
+    }
+
+    /// [`Services::new`], with the player service playing to outputs made by `output` (a silent
+    /// one in tests).
+    pub fn with_output(bridge: Arc<dyn Bridge>, log: impl Fn(usize, &str) + Send + Sync + 'static, output: OutputFactory) -> Services {
+        let inboxes = Arc::new(Inboxes::default());
+        let player = {
+            let (inboxes, bridge) = (Arc::clone(&inboxes), Arc::clone(&bridge));
+            PlayerService::new(output, move |plugin, event| {
+                let changed = !matches!(event, PlayerEvent::Position { .. });
+                inboxes.send(plugin, Event::Player(event));
+                if changed {
+                    bridge.audio_changed(plugin);
+                }
+            })
+        };
+        Services { bridge, log: Box::new(log), settings: Mutex::new(HashMap::new()), inboxes, player, reported: Mutex::new(HashMap::new()) }
+    }
+
+    /// The player service, which plays for whichever plugin played last.
+    pub fn player(&self) -> &PlayerService {
+        &self.player
+    }
+
+    /// What plugin `plugin` last reported playing on its own, when it plays its own audio.
+    pub fn reported(&self, plugin: usize) -> Option<Playing> {
+        lock(&self.reported).get(&plugin).cloned()
+    }
+
+    /// Takes plugin `plugin`'s own audio to be in `state` now: Prestissimo sent it a transport
+    /// command that does that, and its next report will say so.
+    pub fn assume_reported(&self, plugin: usize, state: PlaybackState) {
+        if let Some(playing) = lock(&self.reported).get_mut(&plugin) {
+            playing.state = state;
+        }
+    }
+
+    /// How the services reach plugin `plugin`'s thread.
+    pub(crate) fn attach(&self, plugin: usize, inbox: Sender<Event>) {
+        lock(&self.inboxes.0).insert(plugin, inbox);
+    }
+
+    /// Plugin `plugin` stopped, or quit: what it plays stops, without a word to it.
+    pub(crate) fn plugin_gone(&self, plugin: usize) {
+        let played = self.player.forget(plugin);
+        let reported = lock(&self.reported).remove(&plugin).is_some();
+        if played || reported {
+            self.bridge.audio_changed(plugin);
+        }
+    }
+
+    /// The answer to a call that changed what the plugin plays.
+    fn audio(&self, plugin: usize, done: Result<(), String>) -> HostAnswer {
+        match done {
+            Ok(()) => {
+                self.bridge.audio_changed(plugin);
+                HostAnswer::Ok
+            }
+            Err(why) => HostAnswer::Refused(why),
+        }
     }
 
     /// A line in the log for a plugin.
@@ -131,11 +217,18 @@ impl Services {
                 lock(&self.settings).insert((plugin, key), value);
                 HostAnswer::Ok
             }
-            HostCall::Play(_)
-            | HostCall::Player(_)
-            | HostCall::Position
-            | HostCall::ReportPlaying(_)
-            | HostCall::Download(_)
+            HostCall::Play(request) => self.audio(plugin, self.player.play(plugin, request)),
+            HostCall::Player(command) => self.audio(plugin, self.player.command(plugin, command)),
+            HostCall::Position => HostAnswer::Position(self.player.position(plugin)),
+            HostCall::ReportPlaying(playing) => {
+                match playing {
+                    Some(playing) => lock(&self.reported).insert(plugin, playing),
+                    None => lock(&self.reported).remove(&plugin),
+                };
+                self.bridge.audio_changed(plugin);
+                HostAnswer::Ok
+            }
+            HostCall::Download(_)
             | HostCall::StopDownload { .. }
             | HostCall::RemoveDownload { .. }
             | HostCall::Downloads

@@ -8,8 +8,9 @@ use prestissimo_plugin::{ControlAnswer, ControlOp, Form, Screen};
 use prestissimo_pluginhost::Bridge;
 use std::sync::mpsc::Sender;
 
-/// Posts each call from a plugin to the player's inbox. A plugin's screens, notices and questions
-/// wait one of each at a time: a newer one replaces the one still waiting (see [`Notifier::send`]).
+/// Posts each call from a plugin to the player's inbox. A plugin's screens, notices, questions and
+/// word that what it plays changed wait one of each at a time: a newer one replaces the one still
+/// waiting (see [`Notifier::send`]).
 pub struct TuiBridge {
     notifier: Notifier,
 }
@@ -43,5 +44,9 @@ impl Bridge for TuiBridge {
 
     fn stopped(&self, plugin: usize, why: String) {
         self.notifier.send(Update::PluginStopped { plugin, why });
+    }
+
+    fn audio_changed(&self, plugin: usize) {
+        self.notifier.send(Update::PluginAudio { plugin });
     }
 }

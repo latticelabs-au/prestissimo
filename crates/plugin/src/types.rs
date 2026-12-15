@@ -275,15 +275,42 @@ fn thirty() -> f64 {
 }
 
 /// One file or URL, placed at `start` seconds on the timeline.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
 pub struct TrackSpec {
-    /// A path, or an http or https URL.
+    /// A path, or an http or https URL. An address may carry a token: the Debug form shows only
+    /// its scheme and host, or a path's file name.
     pub source: String,
     #[serde(default)]
     pub start: f64,
     /// Its length in seconds.
     #[serde(default)]
     pub length: f64,
+}
+
+impl std::fmt::Debug for TrackSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrackSpec").field("source", &Shown(&self.source)).field("start", &self.start).field("length", &self.length).finish()
+    }
+}
+
+/// An address or a path as Debug shows it: an address's scheme and host only (no user, path or
+/// query, which may hold a token), or a path's file name.
+pub(crate) struct Shown<'a>(pub(crate) &'a str);
+
+impl std::fmt::Debug for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.split_once("://") {
+            Some((scheme, rest)) => {
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                let host = authority.rsplit('@').next().unwrap_or("");
+                write!(f, "\"{scheme}://{host}/...\"")
+            }
+            None => {
+                let name = self.0.rsplit(['\\', '/']).next().unwrap_or("");
+                write!(f, "\"{name}\"")
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
