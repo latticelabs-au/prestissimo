@@ -8,6 +8,10 @@
 //! exits, its answer reaches the window whole ([`App::hand_over_sent`]); a request that comes
 //! meanwhile is refused, saying why. A player with a window of its own never hands over.
 //!
+//! A hand-over through the pipe comes with a claim ([`App::hand_over_asked`]): the player hands
+//! over only while the pipe server still waits for its answer, so a window that was told the
+//! player is busy never finds it gone quiet afterwards.
+//!
 //! The window plays on from there ([`App::take_handed_over`]).
 //!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
@@ -17,19 +21,13 @@
 
 use super::{song_info, App, Hold, PlayState};
 use crate::catalog::Catalog;
-use crate::control::HandedOver;
+use crate::control::{HandOverClaim, HandedOver, HANDING_OVER, HAS_A_WINDOW, NOT_HANDED_OVER};
 use crate::engine::EngineLink;
 use crate::inbox::Update;
 use prestissimo_apple::Song;
-use prestissimo_protocol::control::{ControlResponse, SongInfo};
+use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// What a headless player that handed over answers a request that comes after.
-pub(super) const HANDING_OVER: &str = "Prestissimo's window is taking over from this player: ask again in a moment.";
-
-/// What a player with a window of its own answers a hand-over.
-const HAS_A_WINDOW: &str = "This Prestissimo has a window of its own, so it keeps remote control and its plugins.";
 
 /// The most songs handed over: the queue of a whole 50,000-song library goes whole. Of a longer
 /// one, the 50,000 songs from [`HAND_OVER_BEFORE`] before the current one go.
@@ -51,6 +49,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Whether this player handed over to a window.
     pub fn handed_over(&self) -> bool {
         self.handing_over.is_some()
+    }
+
+    /// A window's hand-over through the control pipe ([`Update::HandOver`]). Carried out only if
+    /// this loop takes `claim` on, that is while the pipe server still waits for the answer. One
+    /// the server gave up on (this loop came to it after [`crate::control::REPLY_TIMEOUT`]) is
+    /// dropped: the window was told this player is busy and runs without the pipe, so this player
+    /// plays on and keeps it.
+    pub(super) fn hand_over_asked(&mut self, claim: &HandOverClaim) -> ControlResponse {
+        if !claim.take() {
+            return ControlResponse::Error { message: NOT_HANDED_OVER.into() };
+        }
+        self.handle_control(ControlRequest::HandOver)
     }
 
     /// A window asks to take over ([`App::handle_control`] calls this). A headless player
@@ -105,7 +115,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         while let Some(update) = self.inbox.as_ref().and_then(|i| i.try_recv()) {
             match update {
                 Update::HandOverSent => self.hand_over_sent = true,
-                Update::Control { reply, .. } => {
+                Update::Control { reply, .. } | Update::HandOver { reply, .. } => {
                     let _ = reply.send(ControlResponse::Error { message: HANDING_OVER.into() });
                 }
                 _ => {}

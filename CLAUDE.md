@@ -61,7 +61,10 @@ Four executables, all built into `target\release` and expected to sit in one fol
   (`control::take_over`, `hand_over.rs`): the headless player answers `ControlRequest::HandOver`
   with its queue, place and volume, goes quiet, lets its plugins quit and exits; the window then
   serves the pipe, loads the plugins and plays on. A player that does not hand over (one with a
-  window, or an older one) keeps the pipe, and the window runs without it and without plugins.
+  window, an older one, or one whose loop does not come to the request within the pipe server's
+  3 s wait, which then drops it: `HandOverClaim`) keeps the pipe, and the window runs without it
+  and without plugins. A player on its way out answers at once that it is shutting down, and the
+  window waits for its pipe (`HAND_OVER_WAIT`, the longest a headless player's exit takes).
 - **`prestissimo-engine`** (`crates/engine`): the playback process. The TUI drives
   `prestissimo-engine serve` over stdin/stdout, one JSON object per line (`prestissimo_protocol::Command`
   in, `Event` out, stderr is free-form logging). It is a separate process because Windows' PlayReady

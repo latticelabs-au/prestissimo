@@ -18,6 +18,9 @@
 //! answers with what it plays, goes quiet, and its loop ends; it exits once the answer has
 //! reached the window, its plugins quitting meanwhile.
 //!
+//! Once its loop has ended, it takes no more requests: each is told at once that the player is
+//! shutting down, so a window that asks to take over then waits for the pipe to free.
+//!
 //! [`Inbox::take_activity`]: crate::inbox::Inbox::take_activity
 
 use crate::app::{App, PlayState};
@@ -97,12 +100,22 @@ pub fn run_headless<C: Catalog, E: EngineLink>(app: App<C, E>, state_path: Optio
 /// [`LazyMediaKeys::logging`](crate::media_keys::LazyMediaKeys::logging) does for
 /// `prestissimo --headless`.
 pub fn run_headless_with<C: Catalog, E: EngineLink>(
-    mut app: App<C, E>,
+    app: App<C, E>,
     state_path: Option<&Path>,
     media_keys: Option<&mut crate::media_keys::LazyMediaKeys>,
 ) -> Result<()> {
+    run_headless_for(app, state_path, media_keys, IDLE_EXIT)
+}
+
+/// [`run_headless_with`], exiting after `idle_exit` with nothing playing and no request.
+fn run_headless_for<C: Catalog, E: EngineLink>(
+    mut app: App<C, E>,
+    state_path: Option<&Path>,
+    media_keys: Option<&mut crate::media_keys::LazyMediaKeys>,
+    idle_exit: Duration,
+) -> Result<()> {
     let wiring = wire(&mut app);
-    let result = headless_loop(&mut app, &wiring, state_path, IDLE_EXIT, media_keys).map(|_| ());
+    let result = headless_loop(&mut app, &wiring, state_path, idle_exit, media_keys).map(|_| ());
     if let Some(due) = app.hand_over_due() {
         // It handed over to a window: its answer reaches the window whole before the player
         // goes, at most until its limit. Its plugins quit meanwhile.
@@ -118,6 +131,9 @@ pub fn run_headless_with<C: Catalog, E: EngineLink>(
             let _ = wiring.rx.recv_timeout(due - now);
         }
     }
+    // It takes no more requests: one that comes while its plugins quit is told at once that it
+    // is shutting down, so a window asking then waits for the pipe to free.
+    app.close_inbox();
     // The window took over what is kept too: a player that handed over saves nothing.
     if let (Some(path), false) = (state_path, app.handed_over()) {
         let _ = state::save(path, &app.saved());
@@ -492,6 +508,65 @@ mod tests {
         // The overlay costs the loop nothing: one wake per request, no timer.
         assert_eq!((with.wakes, with.ticks), (3, 0), "{with:?}");
         assert_eq!((with.wakes, with.ticks), (without.wakes, without.ticks), "with {with:?}, without {without:?}");
+    }
+
+    /// A compiled-in plugin slow to quit: its drop sleeps for the time it holds.
+    struct SlowToQuit(Duration);
+
+    impl prestissimo_inproc::Plugin for SlowToQuit {
+        fn title(&self) -> &str {
+            "Slow"
+        }
+        fn id(&self) -> &str {
+            "slow"
+        }
+        fn attach(&mut self, _mailbox: prestissimo_inproc::Mailbox) {}
+        fn open(&mut self) {}
+        fn close(&mut self) {}
+        fn holds_audio(&self) -> bool {
+            false
+        }
+        fn key(&mut self, _key: crossterm::event::KeyEvent) -> prestissimo_inproc::Reply {
+            prestissimo_inproc::Reply::Ignored
+        }
+        fn message(&mut self, _message: Box<dyn std::any::Any + Send>) {}
+        fn draw(&self, _buf: &mut ratatui::buffer::Buffer, _area: ratatui::layout::Rect, _now: Instant) {}
+        fn now_playing(&self, _now: Instant) -> Option<prestissimo_inproc::NowPlaying> {
+            None
+        }
+        fn command(&mut self, _command: prestissimo_inproc::Command) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl Drop for SlowToQuit {
+        fn drop(&mut self) {
+            std::thread::sleep(self.0);
+        }
+    }
+
+    /// Once its loop has ended, the player takes no more requests: one that comes while its
+    /// plugins quit is told at once that it is shutting down (a window asking to take over then
+    /// waits for the pipe to free), rather than left waiting for an answer that never comes.
+    #[test]
+    fn a_request_that_comes_as_it_exits_is_told_at_once_that_it_is_shutting_down() {
+        let (mut app, n) = app_with_inbox(10);
+        app.add_plugin(Box::new(SlowToQuit(Duration::from_millis(600))), &n);
+        let client = std::thread::spawn(move || {
+            // The loop idles out at 200 ms; the plugin takes until about 800 ms to quit.
+            std::thread::sleep(Duration::from_millis(400));
+            let (reply, answer) = mpsc::channel();
+            let t = Instant::now();
+            n.send(Update::Control { request: ControlRequest::NowPlaying, reply });
+            (answer.recv_timeout(Duration::from_secs(2)), t.elapsed())
+        });
+        let t = Instant::now();
+        run_headless_for(app, None, None, Duration::from_millis(200)).unwrap();
+        let exited = t.elapsed();
+        let (answered, waited) = client.join().unwrap();
+        assert!(exited >= Duration::from_millis(800), "the plugin held the exit up: {exited:?}");
+        assert!(matches!(answered, Err(RecvTimeoutError::Disconnected)), "{answered:?}");
+        assert!(waited < Duration::from_millis(50), "told at once, while the player was still exiting: {waited:?}");
     }
 
     /// A plugins folder for a test, under the temp folder, with a copy of the stand-in plugin's

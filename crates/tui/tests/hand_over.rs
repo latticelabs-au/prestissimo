@@ -14,6 +14,7 @@ use prestissimo_protocol::{Command, Event as EngineEvent};
 use prestissimo_tui::control::{self, HandedOver, COULD_NOT_HAND_OVER};
 use prestissimo_tui::plugins_dll::{add_dll_plugins, start_window_plugins, PluginPlaces, Runs};
 use prestissimo_tui::{inbox, App, FakeCatalog, RecordingEngine, Saved, Update};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
@@ -167,6 +168,140 @@ fn a_window_takes_the_queue_and_position_from_a_headless_player_and_plugins_load
     took.serving.take().unwrap().stop();
 }
 
+/// Opens the pipe as a client, retrying while every instance is busy.
+fn connect(name: &str) -> std::fs::File {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::OpenOptions::new().read(true).write(true).open(name) {
+            Ok(f) => return f,
+            Err(e) if e.raw_os_error() == Some(231) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+            Err(e) => panic!("connecting to {name}: {e}"),
+        }
+    }
+}
+
+/// One request through the pipe, as prestissimo-mcp sends it, and its answer.
+fn ask(name: &str, request: &ControlRequest) -> ControlResponse {
+    let pipe = connect(name);
+    let mut line = serde_json::to_string(request).unwrap();
+    line.push('\n');
+    (&pipe).write_all(line.as_bytes()).unwrap();
+    let mut answer = String::new();
+    BufReader::new(&pipe).read_line(&mut answer).unwrap();
+    serde_json::from_str(&answer).unwrap_or_else(|e| panic!("{e}: {answer:?}"))
+}
+
+/// A headless player still starting (loading its plugins, say) comes to a window's hand-over
+/// only after its pipe server gave up waiting and told the window it is busy. It drops the
+/// request: the window runs without the pipe, as it was told, and the headless player plays on,
+/// keeps the pipe and its plugins, and hands over when asked again.
+#[test]
+fn a_hand_over_the_headless_player_comes_to_too_late_is_dropped_and_it_plays_on() {
+    let root = folder("too_late");
+    let name = unique_name();
+    let songs = ten_songs();
+    let (ready, is_ready) = channel();
+    let (go, gone) = channel::<()>();
+    let headless = {
+        let (name, root, songs) = (name.clone(), root.clone(), songs.clone());
+        std::thread::spawn(move || {
+            let (n, inbox) = inbox();
+            let serving = control::serve_on(&name, n.clone()).unwrap();
+            let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+            app.set_inbox(inbox);
+            app.set_headless();
+            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), &[], Runs::Headless), Ok(Vec::new()));
+            assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
+            let id = songs[3].catalog_id.clone().unwrap();
+            app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
+            ready.send(()).unwrap();
+            // Its loop starts only once the window has had its answer.
+            gone.recv().unwrap();
+            let result = prestissimo_tui::headless::run_headless(app, None);
+            serving.stop();
+            result
+        })
+    };
+    is_ready.recv_timeout(Duration::from_secs(5)).expect("the headless player started");
+
+    let (n, _window) = inbox();
+    let t = Instant::now();
+    let took = control::take_over_on(&name, &n);
+    let took_for = t.elapsed();
+    assert_eq!(took.off.as_deref(), Some(COULD_NOT_HAND_OVER));
+    assert!(took.handed.is_none() && took.serving.is_none());
+    // Told no once the server stopped waiting, and the window did not wait for the pipe after.
+    assert!(took_for >= control::REPLY_TIMEOUT && took_for < control::REPLY_TIMEOUT + Duration::from_secs(1), "{took_for:?}");
+
+    // The loop runs now and comes to the request: it drops it and plays on.
+    go.send(()).unwrap();
+    match ask(&name, &ControlRequest::NowPlaying) {
+        ControlResponse::NowPlaying { now: Some(now) } => {
+            assert_eq!((now.song.name.as_str(), now.state.as_str()), (songs[3].name.as_str(), "playing"));
+        }
+        other => panic!("{other:?}"),
+    }
+    let quit = r#" fixture: event {"kind":"quit"}"#;
+    assert!(!log(&root).iter().any(|l| l.ends_with(quit)), "its plugin never heard Quit: {:?}", log(&root));
+
+    // Asked again, it hands over what it plays.
+    let (n, _window) = inbox();
+    let mut took = control::take_over_on(&name, &n);
+    assert_eq!(took.off, None, "the window serves the pipe");
+    let handed = took.handed.take().expect("handed over when asked again");
+    assert_eq!((handed.songs, handed.current, handed.playing), (songs, Some(3), true));
+    headless.join().unwrap().unwrap();
+    assert_eq!(log(&root).iter().filter(|l| l.ends_with(quit)).count(), 1);
+    took.serving.take().unwrap().stop();
+}
+
+/// A headless player that handed over exits only once its answer has reached the window whole:
+/// here the window holds off reading it for a while, and the player waits for it, well within
+/// its limit.
+#[test]
+fn a_headless_player_that_handed_over_exits_only_once_the_window_has_read_its_answer() {
+    let name = unique_name();
+    // More than the pipe's buffer holds: much of the answer is still on its way as the window waits.
+    let songs: Vec<SongInfo> = (0..5_000)
+        .map(|i| SongInfo { catalog_id: Some(format!("c{i}")), name: format!("Song number {i} with a longer name"), artist: "An Artist".into(), album: "An Album".into(), duration_ms: 200_000 })
+        .collect();
+    let (ready, is_ready) = channel();
+    let headless = {
+        let name = name.clone();
+        std::thread::spawn(move || {
+            let (n, inbox) = inbox();
+            let serving = control::serve_on(&name, n).unwrap();
+            let mut app = App::new(FakeCatalog::demo(10), RecordingEngine::default(), Saved::default());
+            app.set_inbox(inbox);
+            app.set_headless();
+            assert_eq!(app.handle_control(ControlRequest::Play { songs, start: 0 }), ControlResponse::Ok);
+            ready.send(()).unwrap();
+            let result = prestissimo_tui::headless::run_headless(app, None);
+            // Its process would exit now: the answer must be read by then.
+            let returned = Instant::now();
+            serving.stop();
+            result.map(|_| returned)
+        })
+    };
+    is_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let pipe = connect(&name);
+    let asked = Instant::now();
+    let mut line = serde_json::to_string(&ControlRequest::HandOver).unwrap();
+    line.push('\n');
+    (&pipe).write_all(line.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    let reading = Instant::now();
+    let mut answer = String::new();
+    BufReader::new(&pipe).read_line(&mut answer).unwrap();
+    let returned = headless.join().unwrap().unwrap();
+    match serde_json::from_str::<ControlResponse>(&answer) {
+        Ok(ControlResponse::HandedOver { songs, .. }) => assert_eq!(songs.len(), 5_000),
+        other => panic!("{other:?}"),
+    }
+    assert!(returned >= reading, "the player went {:?} after the ask, before the window began to read at {:?}", returned - asked, reading - asked);
+    assert!(returned - asked < Duration::from_secs(2), "it went once the answer was read, not at its limit: {:?}", returned - asked);
+}
+
 /// An older player answers a request it does not know as its pipe server answers any line it
 /// cannot read: "malformed request", with serde's words. This is the request enum as it was
 /// before the hand-over, to get those words exactly.
@@ -203,22 +338,28 @@ fn a_headless_player_that_does_not_know_hand_over_leaves_the_window_without_plug
         let mut asked = Vec::new();
         while woken.recv_timeout(Duration::from_secs(5)).is_ok() {
             while let Some(update) = older.try_recv() {
-                if let Update::Control { request, reply } = update {
-                    let answer = match request {
-                        ControlRequest::HandOver => ControlResponse::Error { message: format!("malformed request: {words}") },
-                        _ => ControlResponse::Ok,
-                    };
-                    asked.push(request);
-                    let _ = reply.send(answer);
-                    return asked;
-                }
+                let (request, reply) = match update {
+                    Update::Control { request, reply } => (request, reply),
+                    Update::HandOver { reply, .. } => (ControlRequest::HandOver, reply),
+                    _ => continue,
+                };
+                let answer = match request {
+                    ControlRequest::HandOver => ControlResponse::Error { message: format!("malformed request: {words}") },
+                    _ => ControlResponse::Ok,
+                };
+                asked.push(request);
+                let _ = reply.send(answer);
+                return asked;
             }
         }
         asked
     });
 
     let (n, inbox) = inbox();
+    let t = Instant::now();
     let mut took = control::take_over_on(&name, &n);
+    // A no is taken as it is: the window does not wait for the pipe.
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     assert_eq!(answered.join().unwrap(), [ControlRequest::HandOver], "it was asked once");
     assert_eq!(took.off.as_deref(), Some(COULD_NOT_HAND_OVER));
     assert!(took.handed.is_none() && took.serving.is_none());

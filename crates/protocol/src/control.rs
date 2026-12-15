@@ -61,7 +61,9 @@ pub enum ControlRequest {
     /// per user runs plugins, the one that serves the pipe. The headless player answers
     /// [`ControlResponse::HandedOver`], goes quiet, lets its plugins quit and exits, and the
     /// window takes the pipe and plays on. A player with a window of its own refuses with an
-    /// error, and a player too old to know the request answers that it could not read it.
+    /// error, and a player too old to know the request answers that it could not read it. A
+    /// player too busy to come to the request within its server's wait answers that it did not
+    /// hand over, drops the request and plays on.
     HandOver,
 }
 

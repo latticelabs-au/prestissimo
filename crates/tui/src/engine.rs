@@ -107,10 +107,10 @@ impl EngineLink for RecordingEngine {
 const LOG_ROTATE_BYTES: u64 = 4 << 20;
 /// How long an engine with its end of input (or that announced its exit) gets to exit by itself
 /// before it is killed.
-const EXIT_GRACE: Duration = Duration::from_millis(500);
+pub const EXIT_GRACE: Duration = Duration::from_millis(500);
 /// How much longer than [`EXIT_GRACE`] dropping the link waits before it kills the engine itself
 /// (only needed when the process thread is stuck writing to an engine that stopped reading).
-const DROP_MARGIN: Duration = Duration::from_millis(250);
+pub const DROP_MARGIN: Duration = Duration::from_millis(250);
 /// A Play to an engine that has spoken already, and no event at all within this, means a hung
 /// engine. Generous: the engine answers a Play with Loading at once.
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(20);

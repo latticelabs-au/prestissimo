@@ -201,9 +201,9 @@ says so in its mode, and Prestissimo carries on. What plugins log goes to
 `%LOCALAPPDATA%\prestissimo\plugins.log`.
 
 Plugins run in one Prestissimo at a time: the window, or the one an AI client started without a
-window. Opening the window takes over from that one, plugins included. A plugin is native code
-with the run of your PC, as any program you install, so add only plugins you trust. Writing one:
-docs/plugins.md.
+window. Opening the window takes over from that one: its plugins stop there and start again in
+the window. A plugin is native code with the run of your PC, as any program you install, so add
+only plugins you trust. Writing one: docs/plugins.md.
 
 ## AI clients (MCP)
 

@@ -64,6 +64,10 @@ pub enum Update {
     MediaKey(MediaKey),
     /// A remote-control request (from prestissimo-mcp over the control pipe); the answer goes to `reply`.
     Control { request: prestissimo_protocol::control::ControlRequest, reply: std::sync::mpsc::Sender<prestissimo_protocol::control::ControlResponse> },
+    /// A window's hand-over ([`prestissimo_protocol::control::ControlRequest::HandOver`]) from
+    /// the control pipe: carried out only if the loop can take `claim`, that is while the pipe
+    /// server still waits for the answer (see [`crate::control::HandOverClaim`]).
+    HandOver { claim: crate::control::HandOverClaim, reply: std::sync::mpsc::Sender<prestissimo_protocol::control::ControlResponse> },
     /// The answer to a window's hand-over has been read whole by the window (see
     /// [`crate::control`]): the headless player that handed over may go.
     HandOverSent,

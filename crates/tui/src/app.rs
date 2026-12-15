@@ -874,6 +874,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.inbox.as_ref()
     }
 
+    /// The player is going and takes nothing more from its inbox: what waits there is let go,
+    /// and so is what comes after. A request is then told at once that the player is shutting
+    /// down, rather than waiting for an answer that would never come.
+    pub fn close_inbox(&mut self) {
+        self.inbox = None;
+    }
+
     /// Applies background results and asks for lyrics the pane is waiting for. Cheap when
     /// nothing is queued; called once per loop pass.
     ///
@@ -914,6 +921,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 crate::inbox::Update::MediaKey(key) => self.handle_media_key(key),
                 crate::inbox::Update::Control { request, reply } => {
                     let answer = self.handle_control(request);
+                    let _ = reply.send(answer);
+                }
+                crate::inbox::Update::HandOver { claim, reply } => {
+                    let answer = self.hand_over_asked(&claim);
                     let _ = reply.send(answer);
                 }
                 crate::inbox::Update::HandOverSent => self.hand_over_sent = true,
@@ -1038,7 +1049,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         use prestissimo_protocol::control::{ControlRequest as Req, ControlResponse as Resp};
         // Once it handed over to a window, a headless player takes no more requests.
         if self.handing_over.is_some() {
-            return Resp::Error { message: hand_over::HANDING_OVER.into() };
+            return Resp::Error { message: crate::control::HANDING_OVER.into() };
         }
         // As before a key: a long list queued by Enter is completed first.
         self.run_deferred();

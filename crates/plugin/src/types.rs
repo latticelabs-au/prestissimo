@@ -623,6 +623,7 @@ pub enum HostCall {
     StopDownload { job: String },
     RemoveDownload { job: String },
     Downloads,
+    /// A job's id, and the [`DownloadFile`] id (not the name) of one of its files.
     LocalFile { job: String, file: String },
     Watch { on: bool },
     Act(ControlOp),

@@ -15,6 +15,11 @@
 //! over ([`hand_over`]), and once that player has exited and let the pipe go, it serves the pipe
 //! itself. The headless player's answer is flushed to the window before the player goes: the
 //! server tells its loop with [`Update::HandOverSent`].
+//!
+//! A hand-over goes to the loop as [`Update::HandOver`], with a [`HandOverClaim`]: the loop
+//! carries it out only if it comes to it while the server still waits for the answer. One the
+//! server gave up on (the loop was busy for [`REPLY_TIMEOUT`]) is dropped, and the player plays
+//! on and keeps the pipe, as the window was told.
 
 use crate::inbox::{Notifier, Update};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
@@ -23,7 +28,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -48,19 +53,48 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 /// is still in the loop's inbox and runs when the loop gets to it, so the client must not take
 /// this as "nothing happened" and send it again.
 pub const BUSY_MESSAGE: &str = "the player is busy; the request may still take effect";
+/// What a client is told when the player's loop has exited or stopped taking requests: the
+/// player is on its way out.
+pub const SHUTTING_DOWN: &str = "the player is shutting down";
 /// The longest request line taken (a Play of a very large playlist fits easily).
 pub const MAX_LINE: usize = 16 << 20;
 /// Each pipe instance's buffer, each way.
 const PIPE_BUFFER: u32 = 64 << 10;
-/// How long a window waits for a headless player that handed over to exit and let the pipe go.
-pub const HAND_OVER_WAIT: Duration = Duration::from_secs(3);
-/// How long a window waits for a headless player's answer to [`ControlRequest::HandOver`]: the
-/// player's loop answers within [`REPLY_TIMEOUT`], or its server says it is busy.
-const HAND_OVER_ANSWER: Duration = Duration::from_secs(5);
+/// How long a window waits for a headless player on its way out to exit and let the pipe go: the
+/// longest that exit takes, with a second to spare. Its plugins have [`QUIT_LIMIT`] to quit, its
+/// engine link up to [`EXIT_GRACE`] and [`DROP_MARGIN`] to close, and its media keys
+/// [`STOP_WAIT`] to stop.
+///
+/// [`QUIT_LIMIT`]: crate::plugins_dll::QUIT_LIMIT
+/// [`EXIT_GRACE`]: crate::engine::EXIT_GRACE
+/// [`DROP_MARGIN`]: crate::engine::DROP_MARGIN
+/// [`STOP_WAIT`]: crate::media_keys::STOP_WAIT
+pub const HAND_OVER_WAIT: Duration = crate::plugins_dll::QUIT_LIMIT
+    .saturating_add(crate::engine::EXIT_GRACE)
+    .saturating_add(crate::engine::DROP_MARGIN)
+    .saturating_add(crate::media_keys::STOP_WAIT)
+    .saturating_add(Duration::from_secs(1));
+/// How long a window keeps trying to reach the pipe while every instance of it is busy.
+const CONNECT_WAIT: Duration = Duration::from_secs(2);
+/// How long a window waits for a headless player's answer to [`ControlRequest::HandOver`]. The
+/// player's server answers within [`REPLY_TIMEOUT`] of the request, or a moment after when its
+/// loop took the hand-over on just then. This outlasts that and the connecting, with time to
+/// spare, so a window never gives up on an answer still on its way.
+const HAND_OVER_ANSWER: Duration = CONNECT_WAIT.saturating_add(REPLY_TIMEOUT).saturating_add(Duration::from_secs(3));
 /// The longest answer to a hand-over a window reads: a queue of 50,000 songs with long names fits.
 const HAND_OVER_LINE: u64 = 64 << 20;
 /// What the window says when another player has the pipe and did not hand it over.
 pub const COULD_NOT_HAND_OVER: &str = "Another Prestissimo is running and could not hand over, so plugins are off.";
+/// What the window says when a headless player handed over its music but its pipe never freed.
+pub const TOOK_OVER_WITHOUT_PIPE: &str = "Took over from the other Prestissimo, but it kept remote control, so plugins are off.";
+/// What a player with a window of its own answers a hand-over.
+pub const HAS_A_WINDOW: &str = "This Prestissimo has a window of its own, so it keeps remote control and its plugins.";
+/// What a headless player that handed over answers a request that comes after.
+pub const HANDING_OVER: &str = "Prestissimo's window is taking over from this player: ask again in a moment.";
+/// What a window is told when the player's loop did not come to its hand-over within
+/// [`REPLY_TIMEOUT`]. Unlike [`BUSY_MESSAGE`], the request is dropped: the player plays on and
+/// keeps the pipe.
+pub const NOT_HANDED_OVER: &str = "the player is busy and did not hand over";
 
 /// The Windows error for a pipe whose every instance is busy (another client is just connecting).
 const ERROR_PIPE_BUSY: i32 = 231;
@@ -76,6 +110,46 @@ impl std::fmt::Display for Taken {
 }
 
 impl std::error::Error for Taken {}
+
+/// The other player said no to a hand-over, and keeps the pipe: it has a window of its own,
+/// another window is taking over from it, or its loop did not come to the request in time.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// A window's hand-over on its way to the player's loop ([`Update::HandOver`]). Either the loop
+/// takes it on ([`HandOverClaim::take`]) or the pipe server gives up waiting for the answer
+/// ([`HandOverClaim::give_up`]), whichever comes first; the other then finds it gone. So a
+/// headless player goes quiet only while the window still waits for its answer.
+#[derive(Clone, Debug, Default)]
+pub struct HandOverClaim(Arc<AtomicU8>);
+
+impl HandOverClaim {
+    const WAITING: u8 = 0;
+    const TAKEN: u8 = 1;
+    const DROPPED: u8 = 2;
+
+    pub fn new() -> HandOverClaim {
+        HandOverClaim::default()
+    }
+
+    /// The loop takes the hand-over on: true while the server still waits for the answer.
+    pub fn take(&self) -> bool {
+        self.0.compare_exchange(Self::WAITING, Self::TAKEN, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    /// The server stops waiting for the answer: true unless the loop took the hand-over on first.
+    pub fn give_up(&self) -> bool {
+        self.0.compare_exchange(Self::WAITING, Self::DROPPED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+}
 
 /// The pipe as this player serves it. Dropped, it is served on until the process ends, as a
 /// player does; [`Serving::stop`] lets it go sooner (a stand-in player in the tests).
@@ -167,9 +241,10 @@ pub struct HandedOver {
 }
 
 /// Asks the player serving `name` to hand over (see [`ControlRequest::HandOver`]): one line
-/// sent, one read. `Ok(None)` when the player did not know the request (an older one). An error
-/// when it refused (it has a window of its own), did not answer within a few seconds, or could
-/// not be reached.
+/// sent, one read. `Ok(None)` when the player did not know the request (an older one). The error
+/// [`Refused`] when it said no and keeps the pipe (it has a window of its own, another window is
+/// taking over from it, or it was too busy to come to the request). Another error when it is
+/// shutting down, did not answer within a few seconds, or could not be reached or read.
 pub fn hand_over(name: &str) -> Result<Option<HandedOver>> {
     let (tx, rx) = mpsc::channel();
     let name = name.to_owned();
@@ -181,7 +256,7 @@ pub fn hand_over(name: &str) -> Result<Option<HandedOver>> {
 }
 
 fn ask_hand_over(name: &str) -> Result<Option<HandedOver>> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + CONNECT_WAIT;
     let pipe = loop {
         match open_client(name) {
             Ok(pipe) => break pipe,
@@ -202,6 +277,7 @@ fn ask_hand_over(name: &str) -> Result<Option<HandedOver>> {
         ControlResponse::HandedOver { songs, current, position, playing, volume } => Ok(Some(HandedOver { songs, current, position, playing, volume })),
         // An older player's server could not read the request (see `answer`).
         ControlResponse::Error { message } if message.starts_with("malformed request") => Ok(None),
+        ControlResponse::Error { message } if [HAS_A_WINDOW, HANDING_OVER, NOT_HANDED_OVER].contains(&message.as_str()) => Err(Refused(message).into()),
         ControlResponse::Error { message } => Err(anyhow!(message)),
         other => Err(anyhow!("the other player answered {other:?}")),
     }
@@ -228,33 +304,46 @@ pub fn take_over(notifier: &Notifier) -> TakeOver {
 /// over ([`hand_over`]). One that does waits for its answer to reach this window, lets its
 /// plugins quit and exits; this window then serves the pipe, as soon as it is free and within
 /// [`HAND_OVER_WAIT`], so its plugins load only after the other player's have quit. One that
-/// does not (an older player, or one with a window of its own) keeps the pipe, and this window
-/// runs without it, and without plugins.
+/// says no (an older player, one with a window of its own, or one too busy to come to the
+/// request) keeps the pipe, and this window runs without it, and without plugins. When there is
+/// no answer to go by (the other player is shutting down, or could not be reached or read), it
+/// may be on its way out: this window waits for the pipe as after a hand-over.
 pub fn take_over_on(name: &str, notifier: &Notifier) -> TakeOver {
-    let off = |why: String, handed: Option<HandedOver>| TakeOver { off: Some(why), handed, serving: None };
+    take_over_with(name, notifier, HAND_OVER_WAIT)
+}
+
+/// [`take_over_on`], waiting at most `wait` for a player on its way out to let the pipe go.
+fn take_over_with(name: &str, notifier: &Notifier, wait: Duration) -> TakeOver {
+    let off = |why: &str, handed: Option<HandedOver>| TakeOver { off: Some(why.to_owned()), handed, serving: None };
     match serve_on(name, notifier.clone()) {
         Ok(serving) => return TakeOver { off: None, handed: None, serving: Some(serving) },
         Err(e) if e.is::<Taken>() => {}
-        Err(e) => return off(format!("Remote control is off: {e:#}. Plugins are off here too."), None),
+        Err(e) => return off(&format!("Remote control is off: {e:#}. Plugins are off here too."), None),
     }
-    let handed = match hand_over(name) {
-        Ok(Some(handed)) => handed,
-        // The other player may have exited just now (idle, say): the pipe is free then.
-        Ok(None) | Err(_) => {
-            return match serve_on(name, notifier.clone()) {
-                Ok(serving) => TakeOver { off: None, handed: None, serving: Some(serving) },
-                Err(_) => off(COULD_NOT_HAND_OVER.into(), None),
+    // Serves the pipe as soon as it is free, within `wait`: a bounded wait, once, at start. With
+    // no wait, it is one more try.
+    let serve_within = |wait: Duration| {
+        let deadline = Instant::now() + wait;
+        loop {
+            match serve_on(name, notifier.clone()) {
+                Ok(serving) => return Some(serving),
+                Err(e) if e.is::<Taken>() && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => return None,
             }
         }
     };
-    // A bounded wait, once, at start: the other player exits within its plugins' limit to quit.
-    let deadline = Instant::now() + HAND_OVER_WAIT;
-    loop {
-        match serve_on(name, notifier.clone()) {
-            Ok(serving) => return TakeOver { off: None, handed: Some(handed), serving: Some(serving) },
-            Err(e) if e.is::<Taken>() && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => return off(COULD_NOT_HAND_OVER.into(), Some(handed)),
-        }
+    let (handed, wait) = match hand_over(name) {
+        Ok(Some(handed)) => (Some(handed), wait),
+        // It said no and keeps the pipe, unless it exited just now (idle, say).
+        Ok(None) => (None, Duration::ZERO),
+        Err(e) if e.is::<Refused>() => (None, Duration::ZERO),
+        // No answer to go by: it may be on its way out.
+        Err(_) => (None, wait),
+    };
+    match (serve_within(wait), handed) {
+        (Some(serving), handed) => TakeOver { off: None, handed, serving: Some(serving) },
+        (None, Some(handed)) => off(TOOK_OVER_WITHOUT_PIPE, Some(handed)),
+        (None, None) => off(COULD_NOT_HAND_OVER, None),
     }
 }
 
@@ -463,13 +552,26 @@ pub(crate) fn answer(line: &[u8], notifier: &Notifier, timeout: Duration) -> Con
         Err(_) => return ControlResponse::Error { message: "malformed request: not UTF-8".into() },
     };
     let (reply, answer) = mpsc::channel();
-    notifier.send(Update::Control { request, reply });
+    // A hand-over goes with a claim: the loop carries it out only while this still waits.
+    let claim = matches!(request, ControlRequest::HandOver).then(HandOverClaim::new);
+    match &claim {
+        Some(claim) => notifier.send(Update::HandOver { claim: claim.clone(), reply }),
+        None => notifier.send(Update::Control { request, reply }),
+    }
+    let shutting_down = || ControlResponse::Error { message: SHUTTING_DOWN.into() };
     match answer.recv_timeout(timeout) {
         Ok(response) => response,
-        // The request stays queued and still runs: the message says so (see BUSY_MESSAGE).
-        Err(RecvTimeoutError::Timeout) => ControlResponse::Error { message: BUSY_MESSAGE.into() },
-        // The loop has exited (the request was dropped unanswered).
-        Err(RecvTimeoutError::Disconnected) => ControlResponse::Error { message: "the player is shutting down".into() },
+        Err(RecvTimeoutError::Timeout) => match claim {
+            // The request stays queued and still runs: the message says so (see BUSY_MESSAGE).
+            None => ControlResponse::Error { message: BUSY_MESSAGE.into() },
+            // A hand-over the loop has not come to is dropped: the player plays on.
+            Some(claim) if claim.give_up() => ControlResponse::Error { message: NOT_HANDED_OVER.into() },
+            // The loop took it on just now: its answer comes in a moment, and the window waits
+            // for it (see HAND_OVER_ANSWER).
+            Some(_) => answer.recv().unwrap_or_else(|_| shutting_down()),
+        },
+        // The loop has exited, or stopped taking requests (the request was dropped unanswered).
+        Err(RecvTimeoutError::Disconnected) => shutting_down(),
     }
 }
 
@@ -707,6 +809,134 @@ mod tests {
         assert_eq!(c.ask(&ControlRequest::Next), ControlResponse::Ok);
         // Largest plausible abuse: 48 MB through the pipe, read and dropped in bounded memory.
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+
+    /// Stands in for a player's loop that answers each hand-over with `answer`, taking it on as
+    /// the real loop does, and anything else with Ok.
+    fn hand_over_loop(inbox: Inbox, answer: ControlResponse) -> std::thread::JoinHandle<()> {
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        inbox.set_waker(Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
+        std::thread::spawn(move || {
+            while wake_rx.recv_timeout(Duration::from_secs(10)).is_ok() {
+                while let Some(u) = inbox.try_recv() {
+                    match u {
+                        Update::HandOver { claim, reply } if claim.take() => {
+                            let _ = reply.send(answer.clone());
+                        }
+                        Update::Control { reply, .. } => {
+                            let _ = reply.send(ControlResponse::Ok);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+    }
+
+    fn handed_over() -> ControlResponse {
+        let songs = vec![SongInfo { catalog_id: Some("1".into()), name: "Song".into(), ..Default::default() }];
+        ControlResponse::HandedOver { songs, current: Some(0), position: 12.0, playing: true, volume: 40 }
+    }
+
+    /// A hand-over the loop does not come to within the server's wait is dropped: the window
+    /// hears no, and the loop that comes to it later finds it given up, so the player plays on.
+    /// One the loop took on before then is waited for, however long its answer takes.
+    #[test]
+    fn a_hand_over_the_loop_comes_to_too_late_is_dropped_and_one_it_took_on_is_answered() {
+        let name = unique_name();
+        let (n, inbox) = inbox(); // read by hand
+        serve_with(&name, n, Duration::from_millis(100)).unwrap();
+        let mut c = Client::new(&name);
+        let t = Instant::now();
+        assert_eq!(c.ask(&ControlRequest::HandOver), ControlResponse::Error { message: NOT_HANDED_OVER.into() });
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        match inbox.try_recv() {
+            Some(Update::HandOver { claim, .. }) => assert!(!claim.take(), "the loop coming to it late finds it given up"),
+            other => panic!("{other:?}"),
+        }
+        // Taken on in time, answered well after the server's wait: the answer still comes.
+        let late = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(Update::HandOver { claim, reply }) = inbox.try_recv() {
+                    assert!(claim.take());
+                    std::thread::sleep(Duration::from_millis(300));
+                    let _ = reply.send(handed_over());
+                    return;
+                }
+                assert!(Instant::now() < deadline, "the hand-over never reached the loop");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let t = Instant::now();
+        assert_eq!(c.ask(&ControlRequest::HandOver), handed_over());
+        assert!(t.elapsed() >= Duration::from_millis(300), "{:?}", t.elapsed());
+        late.join().unwrap();
+    }
+
+    /// A player on its way out (its loop has ended, so each request is told at once that it is
+    /// shutting down) lets the pipe go in a moment: the window waits for it and serves it.
+    #[test]
+    fn a_window_waits_for_a_player_on_its_way_out_to_let_the_pipe_go() {
+        let name = unique_name();
+        let (n, gone) = inbox();
+        drop(gone);
+        let serving = serve_on(&name, n).unwrap();
+        let exits = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            serving.stop();
+        });
+        let (n, _window) = inbox();
+        let t = Instant::now();
+        let took = take_over_with(&name, &n, Duration::from_secs(5));
+        let took_for = t.elapsed();
+        exits.join().unwrap();
+        assert_eq!(took.off, None, "the window serves the pipe");
+        assert!(took.handed.is_none());
+        assert!(took_for >= Duration::from_millis(500) && took_for < Duration::from_secs(2), "{took_for:?}");
+        took.serving.unwrap().stop();
+    }
+
+    /// A player that says no keeps the pipe: the window tries once more, at once, and does not
+    /// wait for the pipe.
+    #[test]
+    fn a_player_that_says_no_is_not_waited_for() {
+        for no in [HAS_A_WINDOW, HANDING_OVER, NOT_HANDED_OVER] {
+            let name = unique_name();
+            let (n, its) = inbox();
+            let _looper = hand_over_loop(its, ControlResponse::Error { message: no.into() });
+            let _serving = serve_on(&name, n).unwrap();
+            let (n, _window) = inbox();
+            let t = Instant::now();
+            let took = take_over_with(&name, &n, Duration::from_secs(5));
+            assert_eq!(took.off.as_deref(), Some(COULD_NOT_HAND_OVER), "{no}");
+            assert!(took.handed.is_none() && took.serving.is_none());
+            assert!(t.elapsed() < Duration::from_secs(1), "{no}: {:?}", t.elapsed());
+        }
+    }
+
+    /// A player that handed over but never lets the pipe go: the window plays on what it got,
+    /// without the pipe, and says so in its own words. It waits for the pipe as long as the
+    /// slowest exit of a headless player takes.
+    #[test]
+    fn a_hand_over_whose_pipe_never_frees_says_so() {
+        use crate::engine::{DROP_MARGIN, EXIT_GRACE};
+        use crate::media_keys::STOP_WAIT;
+        use crate::plugins_dll::QUIT_LIMIT;
+        assert!(HAND_OVER_WAIT > QUIT_LIMIT + EXIT_GRACE + DROP_MARGIN + STOP_WAIT, "{HAND_OVER_WAIT:?}");
+        let name = unique_name();
+        let (n, its) = inbox();
+        let _looper = hand_over_loop(its, handed_over());
+        let _serving = serve_on(&name, n).unwrap();
+        let (n, _window) = inbox();
+        let t = Instant::now();
+        let took = take_over_with(&name, &n, Duration::from_millis(300));
+        assert!(t.elapsed() >= Duration::from_millis(300), "{:?}", t.elapsed());
+        assert_eq!(took.off.as_deref(), Some(TOOK_OVER_WITHOUT_PIPE));
+        assert!(took.serving.is_none());
+        assert_eq!(took.handed.map(|h| (h.current, h.playing, h.volume)), Some((Some(0), true, 40)));
     }
 
     #[test]

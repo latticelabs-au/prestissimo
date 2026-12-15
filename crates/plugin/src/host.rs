@@ -178,9 +178,10 @@ impl Host {
         }
     }
 
-    /// The path of a file of a job that is wholly on disk.
-    pub fn local_file(&self, job: &str, file: &str) -> Option<PathBuf> {
-        match self.call(&HostCall::LocalFile { job: job.into(), file: file.into() }) {
+    /// The path of the file whose [`DownloadFile`](crate::DownloadFile) id is `file_id` (its id,
+    /// not its name), in job `job_id`, once that job is wholly on disk.
+    pub fn local_file(&self, job_id: &str, file_id: &str) -> Option<PathBuf> {
+        match self.call(&HostCall::LocalFile { job: job_id.into(), file: file_id.into() }) {
             HostAnswer::LocalFile(path) => path,
             _ => None,
         }

@@ -103,6 +103,10 @@ impl Plugin for Hello {
 export!(Hello);
 ```
 
+Hello does its work when its mode opens, so its manifest needs `mode = true`. Only a plugin whose
+manifest says so gets a mode, and with it `Event::ModeOpened`. With `mode = false` it loads, but
+never shows on `0`, and `prestissimo <id>` starts in Apple Music instead.
+
 - `Plugin::new(host)` runs once, on the plugin's own thread, before any event. Keep the `Host`:
   it is how the plugin reaches Prestissimo, from any of its threads (it is `Clone`, `Send` and
   `Sync`).
@@ -118,7 +122,7 @@ A busy or stuck plugin only holds itself up.
 | Event | When |
 |---|---|
 | `Started` | First, once the plugin runs. |
-| `ModeOpened` | Its mode came on screen. Publish a screen with `Host::show`. |
+| `ModeOpened` | Its mode came on screen (only for a plugin whose manifest has `mode = true`). Publish a screen with `Host::show`. |
 | `ModeClosed` | Another mode came on screen. What the plugin plays plays on. |
 | `Row { list, row }` | Enter on a row of a list. |
 | `Action { key, row }` | One of its action keys, with the row under the cursor when the action is `on_row`. |
@@ -165,7 +169,8 @@ The download service:
 - `stop_download(job)`: stops a job; what arrived stays, to carry on or remove.
 - `remove_download(job) -> Result<(), String>`: deletes a job's files.
 - `downloads() -> Vec<DownloadStatus>`: every job it has on disk, under way or waiting.
-- `local_file(job, file) -> Option<PathBuf>`: a file of a job that is whole on disk.
+- `local_file(job_id, file_id) -> Option<PathBuf>`: the path of the file whose `DownloadFile` id
+  is `file_id` (its id, not its name), once its job is whole on disk.
 
 Watching and acting:
 
@@ -222,7 +227,9 @@ pub struct Screen {
 - **`Body::Text(Vec<Line>)`**: styled lines, for anything else. `Line { spans }`, with
   `Span { text, tone }` and `Tone` one of `Normal`, `Muted`, `Dim`, `Accent`, `Warn` and `Bold`.
 - **`Action { key, label, on_row }`**: a key with a label in the hint row (`D download`). With
-  `on_row`, the event carries the id of the row under the cursor.
+  `on_row`, the event carries the id of the row under the cursor. On a form screen, and while a
+  search box is open, actions are neither shown nor sent: their keys are typed as text. Give a
+  form `back` for a way out, and put other choices on a list screen.
 - **`back`**: with it set, Esc sends `Event::Back` (once no search box is open), and so does
   Backspace on a list, a page or text. Without it, neither goes back. A form needs it to have a
   way back.
@@ -232,7 +239,8 @@ Keys, as Prestissimo handles them:
 - Up, Down, PageUp, PageDown, Home and End move the cursor, and so do `j`, `k`, `g` and `G` unless
   the screen has an action on them. The cursor steps over section headings.
 - `/` opens the search box of a list that searches. Esc closes it, the cursor kept on its row.
-- Enter on a row sends `Event::Row`. An action's key sends `Event::Action`.
+- Enter on a row sends `Event::Row`. An action's key sends `Event::Action`, on a list, a page or
+  text with no search box open.
 - In a form, typing goes into the focused field; Tab and Down go to the next field, Shift+Tab and
   Up to the one before; Enter sends `Event::Form` with every field's value. A secret field's
   value is dropped from the screen once sent; the next screen with the form brings back the
@@ -244,7 +252,8 @@ Keys, as Prestissimo handles them:
   AltGr, typing a plain character.
 
 The hint row at the bottom shows the actions, `/ search` on a list that searches, `Esc` with
-where it goes back to, and `0` with the next mode. A notice or a question takes its place. While
+where it goes back to, and `0` with the next mode. On a form it shows `Tab`, `Enter` with the
+submit label, `Esc` and `Alt+0` instead, and with a search box open, the search's own keys. A notice or a question takes its place. While
 the player service plays for the plugin, its now-playing line and progress show above the hints:
 the chapter (or the title), the book (or the author), and the place.
 
@@ -329,8 +338,9 @@ pub struct DownloadFile {
   connection.
 - A file resumes where an earlier try stopped, while the server's file is still the same version.
   Files already whole are not fetched again, those without a size given included.
-- A job is whole once every file is there at its size. `local_file(job, file)` gives a file's path
-  only then, and only while the file on disk still has that size.
+- A job is whole once every file is there at its size. `local_file(job_id, file_id)` gives a
+  file's path only then, and only while the file on disk still has that size. It looks the file
+  up by its `id`, not its `name`: for `{ id: "ino-123", name: "01.mp3" }`, ask for `"ino-123"`.
 - Events come as `Event::Download`: `Progress { job, done, total }` (at most four a second, and at
   the end of each file; a file without a size counts at the size its server gives), then
   `Done { job }`, `Stopped { job }` or `Failed { job, message }`.
@@ -418,8 +428,11 @@ That is the window, or a headless player that an AI client started when no windo
 - A headless player runs the plugins too, so a plugin that watches hears what an AI client plays.
   No mode ever opens there, so every question is answered no at once.
 - When a window starts while a headless player runs, the window takes over. The headless player
-  hands over what it plays, every plugin there hears `Quit`, and it exits. The window then loads
-  the plugins again and plays on. A plugin never runs twice at once.
+  hands over Apple Music's queue, place and volume, and nothing else. Every plugin there hears
+  `Quit`, as at any exit, and what it plays stops. The headless player then exits, and the window
+  loads the plugins again and plays Apple Music on. A plugin never runs twice at once.
+- Nothing a plugin plays crosses over. On `Quit`, note your place and whether you were playing;
+  on `Started` in the window, decide from that whether to play on.
 - A window started while another window runs lists the plugins in Settings without running them.
 - Plugins load once, as Prestissimo starts. Turning one on or off in Settings › Plugins takes
   effect at the next start.

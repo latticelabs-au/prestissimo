@@ -417,8 +417,12 @@ The plan records each change under its task. The ones that change what this docu
 - The development loop is the plugins folder only. Pointing Prestissimo at a build folder is not
   built.
 - The hand-over: a headless player refuses requests that reach it after it handed over, saying
-  why. A player with a window refuses to hand over. The window waits at most 3 seconds for the
-  pipe; the music plays on there even if it never frees, without plugins. A window that does not
-  get the pipe lists the plugins in Settings as not running there.
+  why. A player with a window refuses to hand over. A headless player whose loop comes to the
+  request only after its pipe server stopped waiting (3 seconds) drops it, plays on and keeps the
+  pipe, as the window was told. The window waits for the pipe as long as a headless player's exit
+  can take (4.75 seconds); the music plays on there even if it never frees, without plugins, and
+  the status line says so. A window that does not get the pipe lists the plugins in Settings as
+  not running there. Only Apple Music's queue, place and volume cross over: a plugin playing in
+  the headless player hears Quit, as at any exit.
 - The plugin exception's wording is in PLUGIN-EXCEPTION.md, as the plan gives it, for the owner to
   check before the SDK tag is published.
