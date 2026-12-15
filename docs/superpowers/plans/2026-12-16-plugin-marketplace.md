@@ -375,9 +375,25 @@ Also:
 - Modify: `README.md` (Plugins: browsing, the command line, updates and removal at the next start), `CLAUDE.md` (commands, `templates/`, the `market` module, `tidy`, the new budgets).
 - Modify: the spec, a section "Changed while building (plan 3)"; this plan, each task's deviations under it.
 
-- [ ] **Step 1:** Write them. `rg "\x{2014}" README.md CLAUDE.md docs templates crates/pluginhost crates/tui/src` finds nothing.
-- [ ] **Step 2:** Run `test --release --workspace --no-fail-fast` (`prs-ws`). Expected: 0 failed, the count printed.
-- [ ] **Step 3:** Commit: "Docs: installing and publishing plugins".
+- [x] **Step 1:** Write them. `rg "\x{2014}" README.md CLAUDE.md docs templates crates/pluginhost crates/tui/src` finds nothing.
+- [x] **Step 2:** Run `test --release --workspace --no-fail-fast` (`prs-ws`). Expected: 0 failed, the count printed.
+- [x] **Step 3:** Commit: "Docs: installing and publishing plugins".
+
+**Deviations (Task 7):**
+- `docs/plugins.md` also points at the template at its top, gives the Cargo example a `[lib]
+  name` and `crate-type = ["cdylib", "rlib"]` (the tests link the plugin, as the template's do),
+  and names the template's `install-dev.ps1` in the development loop. "Publishing a plugin" and
+  "Installing plugins" come after the development loop.
+- The README's Plugins section gains the keys Task 4 left for it (`u` and `x` on a plugin's row,
+  the marketplace's `/`, `Enter`, `i`, `u` and `Esc`), and the Settings paragraph names the
+  Plugins section.
+- `CLAUDE.md` also gives the two checks of `templates/` (`templates\check.ps1` and the index's
+  dry run, in Git for Windows' bash with `jq`), `settings_market.rs` and `plugin_cli.rs`, and the
+  user data (`plugin-index.json`, `plugins\.incoming`).
+- The em dash search also covered `crates/plugin` and `plugins`, and found none.
+- The workspace run (2026-12-16): 1,036 passed, 20 ignored, and 1 failed:
+  `twenty_plugins_are_found_and_loaded_within_budget` took 246 ms while the whole workspace ran.
+  Run alone, as the constraints say for that budget, it passed in 24 ms.
 
 ### Task 8: Publish (each step needs the owner's go-ahead)
 

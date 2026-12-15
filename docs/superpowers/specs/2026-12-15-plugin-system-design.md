@@ -466,3 +466,45 @@ ones that change what this document says:
   the player service's position events. A place moved while paused is reported as the book plays
   on.
 - `Delete` no longer removes a download in Audiobooks: `x` does, asked first, as before.
+
+## Changed while building (plan 3, the marketplace, the template and the index)
+
+`docs/superpowers/plans/2026-12-16-plugin-marketplace.md` records each change under its task. The
+ones that change what this document says:
+
+- The plugin list is `market` in `prestissimo-pluginhost`. It is kept in
+  `%LOCALAPPDATA%\prestissimo\plugin-index.json`; a fetch that fails gives the list kept, marked
+  stale, and the marketplace says from when. An entry that is not sound is dropped as it is read
+  (an id the manifest's rules refuse, an address that is not `https`, a repository off GitHub, a
+  short SHA-256, an id already taken, an empty name or version), and control characters in its
+  text become spaces.
+- Installing checks the manifest's id, version and API against the list, and the DLL's SHA-256 as
+  it arrives. Nothing is half placed: downloads go to the plugins folder's `.incoming`, an old
+  DLL is renamed aside (Windows renames a loaded DLL but never overwrites or deletes one), and
+  `tidy`, as the player that runs plugins starts, finishes or undoes what was cut off. A plugin
+  removed while it runs leaves a `removed` file and goes at the next start.
+- `update` takes a plugin the list has from the list alone. One the list lacks is updated from
+  the latest release of the repository its manifest names. When the list cannot be fetched and
+  none is kept, installing and updating by id fail, saying why: they never go around the list.
+- Settings is one page, so the list kept on this PC (never the network) is asked for once, as
+  Settings opens with its Plugins section, for the update marks. Browse plugins fetches it when
+  the kept one is a day old. On a plugin's row `u` updates and `x` removes, asked first. The
+  command line and Settings say the same sentences.
+- The SDK's test kit has the conformance test, `check_rules`: each event within 50 ms; with a
+  mode, a screen within 1 second of `ModeOpened`; no report of playing after `Transport(Pause)`;
+  `Quit` and the plugin's drop within 2 seconds. The template's example and Audiobooks run it.
+- The template's example is "Recently played": it watches what plays and lists the last 50 things
+  heard in its mode. The template's release workflow also checks the id and `api = 1`, that
+  `Cargo.lock` is committed (it builds with `--locked`), and that the build made the DLL the
+  manifest names. Its workflows clone with `git`; the one action used is GitHub's
+  attest-build-provenance, written by GitHub in JavaScript, since nothing else can make an
+  attestation.
+- The index verifies each DLL's attestation with `--repo`, `--source-ref refs/tags/<tag>` and
+  `--deny-self-hosted-runners`: built by the repository's own workflow, from the tag its release
+  names, on GitHub's runners. An id belongs to the earliest repository whose latest release names
+  it, even while that release is left out for another reason, so an id never moves from one
+  plugin to another between hours.
+- The template and the index are authored in this repo, under `templates/`, and checked here:
+  the template against the SDK by path (`templates\check.ps1`), and the index script by a dry run
+  against a fixture with a stub `gh`. Publishing the repos, the SDK tag and the Audiobooks repo
+  waits for the owner's go-ahead (plan 3, Task 8).

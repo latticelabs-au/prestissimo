@@ -4,9 +4,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Prestissimo is a native Apple Music player for Windows that runs in the terminal. It is a Rust
 workspace (`crates/`, and the Audiobooks plugin in `plugins/audiobooks`), plus a Cloudflare Worker
-for claude.ai access (`relay/`), a Worker for the short install link (`install-link/`) and a
-PowerShell installer (`install.ps1`). It builds and runs on Windows only: PlayReady through Media
-Foundation, named pipes, WebView2.
+for claude.ai access (`relay/`), a Worker for the short install link (`install-link/`), a
+PowerShell installer (`install.ps1`), and the content of the plugin template and plugin list
+repos (`templates/`). It builds and runs on Windows only: PlayReady through Media Foundation,
+named pipes, WebView2.
 
 ## Commands
 
@@ -44,6 +45,15 @@ Ignored tests, run by hand only:
 Other suites:
 - Installer: `powershell -NoProfile -ExecutionPolicy Bypass -File tests\install.tests.ps1`. It parses
   `install.ps1` under Windows PowerShell 5.1, so `install.ps1` must stay 5.1 compatible.
+- The plugin template: `powershell -NoProfile -ExecutionPolicy Bypass -File templates\check.ps1`.
+  It copies `templates\prestissimo-plugin` to `%TEMP%\prs-template`, points its SDK dependency at
+  `crates\plugin` by path, runs its tests, builds its DLL, loads it with
+  `crates\pluginhost\examples\probe_plugin.rs` ("loaded example 0.1.0, first screen list"), reads
+  its scripts, and runs `check-release.sh` against fixture manifests with a stub `gh`.
+- The plugin list's script: `bash templates/prestissimo-plugins/test/dry-run.sh`, in Git for
+  Windows' bash (in PowerShell, `bash` may be WSL's), with `jq` on PATH (`scoop install jq`). It
+  runs `scripts/build-index.sh` against `test/fixture` through `test/gh-stub.sh` and compares the
+  list with `test/expected-index.json`. Nothing reaches GitHub.
 - Relay Worker (in `relay/`): `npm ci`, `npm test` (vitest inside workerd), `npx tsc --noEmit`,
   `npx wrangler dev` (needs a `.dev.vars`, see `.dev.vars.example`). After editing `wrangler.jsonc`,
   run `npm run types` to regenerate `worker-configuration.d.ts`.
@@ -126,8 +136,12 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   `Host` (one method per host call), every type that crosses (`Event`, `Screen` and its blocks,
   `PlayRequest`, `DownloadJob`, `Playing`, `ControlOp`, `HostCall` and `HostAnswer`), `export!`,
   and the C boundary (`abi.rs`: two C tables, JSON both ways, panics caught at every entry, at
-  most 16 MiB a message). Feature `testkit` is a stand-in host for a plugin's own tests; feature
-  `host` is the host's side (`LoadedPlugin`). `API_VERSION = 1`: within a version, fields may only
+  most 16 MiB a message). Feature `testkit` is a stand-in host for a plugin's own tests
+  (`TestHost`, `drive`, and `check_rules`, the conformance check: events within 50 ms, a screen
+  within 1 s of the mode opening, a Pause reflected at once, Quit within 2 s); feature
+  `host` is the host's side (`LoadedPlugin`). `tests/guide.rs` holds
+  `templates/prestissimo-plugin/GUIDE.md` byte for byte equal to `docs/plugins.md`: copy one
+  over the other when the guide changes. `API_VERSION = 1`: within a version, fields may only
   be added (optional, `#[serde(default)]`); enums are `{"kind": ..., "value": ...}`.
 - `prestissimo-pluginhost` (`crates/pluginhost`): finds plugins (`discover`, `manifest.rs`), loads
   their DLLs (`load`, which asks the DLL's API version before resolving its start), runs each on a
@@ -139,6 +153,15 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   `private_file.rs`) and acting (searches and playlists on the plugin's own thread through
   `prestissimo-sources`, the rest to the UI). The UI's side is the `Bridge` trait: the host never
   calls into the UI thread or waits on it.
+- The marketplace's side of the host, `crates/pluginhost/src/market/`: the plugin list
+  (`mod.rs`: `index.json` from the index repo, fetched only when asked, kept a day in
+  `plugin-index.json`, every entry checked as it is read and an unsound one dropped) and
+  `install.rs` (install from the list, with the manifest, API and SHA-256 checked, or by
+  `owner/repo`; update; remove). A download goes to `plugins\.incoming` and is placed so a
+  running Prestissimo's loaded DLL is never overwritten: the old DLL is renamed `.old`, and
+  `manifest.toml.new` is renamed over the manifest. `tidy` finishes what was left, as the player
+  that runs plugins starts, before any loads. Everything there blocks: workers only. Prestissimo
+  never calls GitHub's API, only the list and the releases' files, all `https`.
 - `prestissimo-plugin-fixture` (`crates/plugin-fixture`, MIT): the stand-in plugin, built as a DLL
   beside the test programs, which load it like any plugin; its crate docs list what each action
   and setting does. `prestissimo-plugin-fixture-api2`: a DLL that reports API version 2, for the
@@ -163,7 +186,11 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   the plugins log), `plugin_bridge.rs` (`TuiBridge`: what plugins send arrives through the inbox,
   one screen, notice, question, audio change and settings page waiting per plugin), `blocks.rs` and
   `blocks_ui.rs` (building blocks: lists, pages, forms and text, drawn in the player's look),
-  `settings_plugins.rs` (Settings › Plugins and each plugin's page) and `hand_over.rs`.
+  `settings_plugins.rs` (Settings › Plugins and each plugin's page), `settings_market.rs`
+  (Settings › Plugins › Marketplace, `crate::app::settings::market`: the list asked for only by
+  Browse plugins, and the kept one once for the update marks; installs, updates and removals on
+  the settings worker), `plugin_cli.rs` (`prestissimo plugin list | install | update |
+  remove`, branched off in `main.rs`; Settings says the same sentences) and `hand_over.rs`.
   `crates/tui/tests/dll_plugins.rs` and `hand_over.rs` load the stand-in's DLL.
 - How plugins load: only the player that serves the control pipe runs DLL plugins, so none runs
   twice. That is the window or a headless player (no mode opens there; a question is answered no
@@ -176,7 +203,9 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   redrawn screen within 16 ms; a watch event reaches 20 watchers within 16 ms; a downloaded book
   of 500 files resolves within 50 ms; a search of a 50,000-song library through the host within
   100 ms; a plugin's queue request over a 50,000-song queue within 16 ms; a 50,000-song queue
-  handed over within 500 ms.
+  handed over within 500 ms; a plugin list of 2,000 plugins read within 50 ms, and searched in the
+  marketplace within 16 ms per key, frame included; a 32 MB plugin installed from localhost
+  within 2 s; start with 20 plugins, `tidy` included, within 150 ms.
 - `prestissimo-audiobooks` (`plugins/audiobooks`, MIT, lib `audiobooks`, built as
   `audiobooks.dll` and an rlib for its tests): the Audiobooks plugin, made as anyone's plugin
   would be, through the SDK alone. It stays a workspace member until it moves to a repo of its
@@ -192,6 +221,17 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
 - `prestissimo-bookplayer` (`crates/bookplayer`): Media Foundation decoding, a Sonic port for
   pitch-kept speed, WASAPI output, under the player service; `examples/probe.rs` opens any path or
   URL and times it.
+- `templates/`: the content of two repos, authored and checked here and published by hand.
+  `prestissimo-plugin/` is the template repo (`latticelabs-au/prestissimo-plugin`): README,
+  AGENTS.md, GUIDE.md (a copy of `docs/plugins.md`), the example plugin "Recently played" with
+  its tests, `manifest.toml`, `install-dev.ps1`, and two workflows (tests; a release on a `v*`
+  tag, checked by `.github/scripts/check-release.sh`, built on GitHub's Windows runner and
+  attested). Its SDK dependency is the `plugin-api-v1` tag of this repo. `prestissimo-plugins/`
+  is the plugin list repo (`latticelabs-au/prestissimo-plugins`): `index.json`, and an hourly
+  workflow running `scripts/build-index.sh` (bash, `gh`, `jq`), which lists a plugin only when
+  its repo was made from the template, has the topic `prestissimo-plugin`, and its release's DLL
+  is attested; the earliest repo claiming an id keeps it. No JavaScript is written anywhere:
+  the workflows clone with `git`, and the one action used is GitHub's attest-build-provenance.
 
 Inside the TUI:
 
@@ -210,7 +250,8 @@ User data: `%APPDATA%\prestissimo\` holds `user-token.txt` (readable only by the
 (`settings.json`, the owner-only `secrets.json`, and `downloads\`: Audiobooks' downloaded books,
 one folder per book). The old compiled-in Audiobooks' `audiobookshelf.json` and `audiobooks.json`
 there are carried over once by the plugin and removed. `%LOCALAPPDATA%\prestissimo\` holds
-`library.db`, `headless.log`, `relay.log`, `plugins.log` and `plugins\` (the plugins); its old
+`library.db`, `headless.log`, `relay.log`, `plugins.log`, `plugin-index.json` (the plugin list,
+kept a day) and `plugins\` (the plugins, with `.incoming\` for downloads under way); its old
 `audiobooks\` folder is no longer read.
 
 ## Conventions

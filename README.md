@@ -141,7 +141,8 @@ setting, and its sound settings). Library: when it last synced, how many songs, 
 Auto sync every 1, 6 or 24 hours. AI assistants: Claude Code, Codex, Claude Desktop and claude.ai,
 connected or not; `Enter` connects or disconnects one (claude.ai is set up in a terminal: `Enter`
 copies the command). Interface: the sidebar, and the screen Prestissimo opens on (Home, Search,
-Songs or the last screen). About and help: the version, Check for updates (asked of GitHub when
+Songs or the last screen). Plugins: each plugin installed, and Browse plugins (see Plugins
+below). About and help: the version, Check for updates (asked of GitHub when
 you pick it or reach the section), Copy the update command, every key, and the README. Your
 choices are saved.
 
@@ -208,14 +209,36 @@ skip, `n` / `p` move by chapter, `[` / `]` change the speed and `+` / `-` the vo
 Settings › Plugins lists each plugin with its version and author, and why one did not load.
 `Space` turns a plugin on or off, from the next start. `Enter` opens a plugin's own settings page
 when it has one (otherwise it turns the plugin on or off too), and on the folder's row opens the
-plugins folder. A plugin that fails stops alone,
+plugins folder. `u` updates a plugin when the plugin list has a newer version (its row says so),
+and `x` removes it, asked first (`y` removes). A plugin that fails stops alone,
 says so in its mode, and Prestissimo carries on. What plugins log goes to
 `%LOCALAPPDATA%\prestissimo\plugins.log`.
+
+Browse plugins, under the plugins, opens the marketplace: every plugin in the plugin
+list, with "installed" or "update <version>" beside the ones you have. `/` searches it as you
+type, `Enter` shows a plugin's description, author, repository and versions, `i` installs the
+plugin under the cursor, `u` updates it, and `Esc` goes back. The command line does the same:
+
+```powershell
+prestissimo plugin list                  # what is installed, on or off, and newer versions known
+prestissimo plugin install audiobooks    # from the plugin list
+prestissimo plugin install owner/repo    # the latest release of any plugin's GitHub repository
+prestissimo plugin update                # every plugin, or one: prestissimo plugin update <id>
+prestissimo plugin remove audiobooks     # its files; its settings stay
+```
+
+A plugin installed, updated or removed takes effect the next time Prestissimo starts: one that
+runs is swapped or removed then, before any plugin loads. Installing checks the plugin's API
+version, and that its DLL is the one the plugin list names (its SHA-256). The list holds only
+plugins built and attested by their own repository's release workflow; `owner/repo` installs
+check the manifest and the API version alone. The list is fetched only when the marketplace
+opens or a command needs it, and kept for a day. Making a plugin starts with "Use this template"
+on [latticelabs-au/prestissimo-plugin](https://github.com/latticelabs-au/prestissimo-plugin).
 
 Plugins run in one Prestissimo at a time: the window, or the one an AI client started without a
 window. Opening the window takes over from that one: its plugins stop there and start again in
 the window, and a plugin that was playing is told to play on. A plugin is native code with the run of your PC, as any program you install, so add
-only plugins you trust. Writing one: docs/plugins.md.
+only plugins you trust. Writing and publishing one: docs/plugins.md.
 
 ## AI clients (MCP)
 

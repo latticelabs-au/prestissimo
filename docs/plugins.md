@@ -11,6 +11,11 @@ You build against the SDK, the `prestissimo-plugin` crate (`crates/plugin` in Pr
 repository). The SDK is MIT, and Prestissimo's licence carries a plugin exception
 (PLUGIN-EXCEPTION.md), so your plugin may use any licence you like, closed source included.
 
+Make yours with "Use this template" on
+[latticelabs-au/prestissimo-plugin](https://github.com/latticelabs-au/prestissimo-plugin): a
+working example with its tests, a manifest to fill in, and the workflows that test and release it
+([Publishing a plugin](#publishing-a-plugin)). That is also how the plugin list finds it.
+
 Prestissimo has no plugin built in. The Audiobooks plugin (`plugins/audiobooks`, MIT) is made
 the way yours would be, through the SDK alone, and shows most of what follows at work: a mode
 from building blocks, books through the player service, downloads, a secret, and tests against
@@ -74,7 +79,8 @@ version = "1.0.0"
 edition = "2021"
 
 [lib]
-crate-type = ["cdylib"]
+name = "scrobbler"                  # cargo makes scrobbler.dll from it: the plugin's id
+crate-type = ["cdylib", "rlib"]     # the DLL, and an rlib so the tests can link the plugin
 
 [dependencies]
 prestissimo-plugin = { git = "https://github.com/latticelabs-au/prestissimo", tag = "plugin-api-v1" }
@@ -464,6 +470,8 @@ That is the window, or a headless player that an AI client started when no windo
 2. Make the folder `%LOCALAPPDATA%\prestissimo\plugins\<id>\` and copy `manifest.toml` and
    `target\release\<id>.dll` into it. Cargo names the DLL after the crate, with `-` as `_`: name
    the crate so the DLL is `<id>.dll`, or rename it as you copy it, or set `dll` in the manifest.
+   The template's `install-dev.ps1` builds the plugin and does this, and refuses while a
+   Prestissimo runs.
 3. Start Prestissimo (or quit it and start it again: a loaded DLL stays loaded, and Windows keeps
    it locked, until Prestissimo exits). `prestissimo <id>` starts in the plugin's mode.
 4. Settings › Plugins says whether it loaded, and why not. What it logs, and its panics, are in
@@ -479,7 +487,7 @@ false once `limit` passed. `drive` builds the plugin through the same C boundary
 Prestissimo uses.
 
 ```rust
-use prestissimo_plugin::testkit::{drive, TestHost};
+use prestissimo_plugin::testkit::{check_rules, drive, TestHost};
 use prestissimo_plugin::{Event, HostCall, Plugin};
 
 #[test]
@@ -489,7 +497,99 @@ fn its_mode_shows_a_screen() {
     plugin.event(Event::ModeOpened);
     assert!(matches!(host.calls().as_slice(), [HostCall::Show(_)]));
 }
+
+#[test]
+fn it_keeps_the_rules() {
+    assert_eq!(check_rules::<Hello>(&TestHost::new(), true), Ok(()));
+}
 ```
+
+`check_rules::<P>(&host, mode)` holds a plugin to [the rules](#the-rules) Prestissimo holds every
+plugin to, and says in one sentence which it broke first. It builds the plugin as `drive` does,
+then sends `Started`; with `mode` (the manifest's `mode = true`) `ModeOpened` and `ModeClosed`;
+`Transport(Pause)`; and `Quit`.
+
+- Each event returns within 50 ms (`EVENT_LIMIT`).
+- With a mode, `ModeOpened` brings a `Host::show` within 1 second (`SCREEN_LIMIT`).
+- After `Transport(Pause)`, no `report_playing` says playing. A report stamped (`at_ms`) before
+  the Pause was sent is let be, as Prestissimo lets it be.
+- `Quit` and the plugin's drop take at most 2 seconds (`QUIT_LIMIT`). Quit is sent after a failed
+  check too, so the plugin's threads stop.
+- A panic fails it, and none of the plugin's code runs afterwards, its drop included.
+
+The template's example keeps a test that calls it. Keep one in yours.
+
+## Publishing a plugin
+
+Make the plugin's repository with GitHub's "Use this template" on
+[latticelabs-au/prestissimo-plugin](https://github.com/latticelabs-au/prestissimo-plugin). It
+holds this guide (`GUIDE.md`), a `README.md` for people, an `AGENTS.md` for AI assistants, the
+example plugin "Recently played" with its tests, a `manifest.toml` to fill in, `install-dev.ps1`,
+and two workflows:
+
+- The test workflow runs `cargo test --release` on GitHub's Windows runner, for each push and
+  pull request.
+- The release workflow runs when a tag `v<version>` is pushed. It checks that the tag is the
+  manifest's version, that the id is one Prestissimo takes, that `api = 1`, that `Cargo.lock` is
+  committed and that the repository has the topic `prestissimo-plugin`, each failure saying how
+  to fix it. Then it builds the DLL with `cargo build --release --locked`, attests how it was
+  built with GitHub's artifact attestations, and publishes a release with `manifest.toml` and
+  the DLL.
+
+To publish a version:
+
+1. Add the topic `prestissimo-plugin` to the repository, once. That is how the plugin list finds
+   it.
+2. Set the version in `manifest.toml` (and `Cargo.toml`), and commit with `Cargo.lock`.
+3. Push the tag: `git tag v1.0.0`, then `git push origin v1.0.0`.
+
+The plugin list is `index.json` in
+[latticelabs-au/prestissimo-plugins](https://github.com/latticelabs-au/prestissimo-plugins),
+which a workflow rebuilds every hour. Within the hour, it lists the plugin when:
+
+- its repository has the topic, was made from the template, and is not archived;
+- its latest release has `manifest.toml` and the DLL;
+- the manifest has an id Prestissimo takes, a name, `api = 1`, and the version its tag names;
+- the DLL has an attestation that the repository's own workflow built it from that tag, on
+  GitHub's runners. A DLL uploaded by hand, or built anywhere else, is never listed.
+
+The list holds each plugin's latest release, with its DLL's SHA-256. The workflow's log says why
+it left a repository out.
+
+One id belongs to one plugin. When two repositories claim an id, the one made earlier keeps it,
+even while its own release is left out for another reason, and the later one is left out. So an
+id never moves from one plugin to another. Choose an id nobody has.
+
+## Installing plugins
+
+- Settings › Plugins › Browse plugins opens the marketplace: every plugin in the list, searched
+  as you type with `/`. `Enter` shows a plugin's description, author, repository and versions,
+  `i` installs it and `u` updates it.
+- On an installed plugin's row in Settings › Plugins, `u` updates it when the list has a newer
+  version (the row says so), and `x` removes it, asked first.
+- The command line does the same:
+  - `prestissimo plugin list`: each plugin installed, on or off, and a newer version when the
+    list kept on this PC has one. It never reaches the network.
+  - `prestissimo plugin install <id>`: from the plugin list.
+  - `prestissimo plugin install <owner>/<repo>`: the latest release of any GitHub repository,
+    for a plugin not (yet) in the list. Only the manifest and the API version are checked: the
+    list alone requires an attested build.
+  - `prestissimo plugin update [<id>]`: one plugin, or every one installed.
+  - `prestissimo plugin remove <id>`: its files. Its data folder, and whether it is on, stay.
+
+Installing downloads the release's `manifest.toml` and DLL. The manifest's id, version and API
+must be the list's, and the DLL's SHA-256 the list's, or nothing is installed. A download goes to
+the plugins folder's `.incoming` folder first, and comes in whole or not at all.
+
+Plugins load once, as Prestissimo starts, so what is installed, updated or removed takes effect
+at the next start, and Settings says so. Windows keeps a loaded DLL locked, so a plugin updated
+or removed while Prestissimo runs is finished as the next one starts, before any plugin loads.
+
+The list is fetched only when the marketplace opens or a command needs it, never in the
+background, and kept for a day in `%LOCALAPPDATA%\prestissimo\plugin-index.json`. When a fetch
+fails, the list kept is used, and the marketplace says from when. Prestissimo reads only the
+list itself and the releases' files, never GitHub's API, so it never meets GitHub's rate limits.
+Every address is `https`.
 
 ## What crosses the boundary
 
