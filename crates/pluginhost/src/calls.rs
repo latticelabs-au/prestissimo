@@ -2,10 +2,10 @@
 
 use crate::downloads::Downloads;
 use crate::player::{OutputFactory, PlayerService};
+use crate::storage::Storage;
 use crate::watch::{self, WatchHub};
 use prestissimo_apple::Song;
 use prestissimo_bookplayer::{AudioOutput, WasapiOutput};
-use prestissimo_plugin::serde_json::Value;
 use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, PlaybackState, PlayerEvent, Playing, Screen, SongRef};
 use prestissimo_sources::{pick_playlist, Catalogue, Library};
 use std::collections::HashMap;
@@ -36,6 +36,9 @@ pub trait Bridge: Send + Sync {
         let _ = plugin;
     }
 }
+
+/// Why a plugin has no data folder: it has no settings, secrets or downloads then.
+const NO_FOLDER: &str = "Prestissimo has no data folder for this plugin, as %APPDATA% is not set to a full path.";
 
 /// How long a call acting on the player waits for the UI before giving up.
 pub const ACT_LIMIT: Duration = Duration::from_secs(5);
@@ -134,8 +137,8 @@ impl Inboxes {
 pub struct Services {
     pub(crate) bridge: Arc<dyn Bridge>,
     log: Box<dyn Fn(usize, &str) + Send + Sync>,
-    /// Until settings are kept in each plugin's data folder, they last as long as the process.
-    settings: Mutex<HashMap<(usize, String), Value>>,
+    /// Each plugin's settings and secrets, in its data folder, made at its first call to them.
+    storage: Mutex<HashMap<usize, Arc<Mutex<Storage>>>>,
     inboxes: Arc<Inboxes>,
     player: PlayerService,
     /// What each plugin that plays its own audio last reported.
@@ -202,7 +205,7 @@ impl Services {
         Services {
             bridge,
             log: Box::new(log),
-            settings: Mutex::new(HashMap::new()),
+            storage: Mutex::new(HashMap::new()),
             inboxes,
             player,
             reported: Mutex::new(HashMap::new()),
@@ -240,13 +243,43 @@ impl Services {
         }
     }
 
+    /// Plugin `plugin`'s settings and secrets, in its data folder, made at the first call.
+    fn storage(&self, plugin: usize) -> Result<Arc<Mutex<Storage>>, String> {
+        let mut all = lock(&self.storage);
+        if let Some(storage) = all.get(&plugin) {
+            return Ok(Arc::clone(storage));
+        }
+        let folder = self.data_dir(plugin).ok_or(NO_FOLDER)?;
+        let storage = Arc::new(Mutex::new(Storage::new(folder)));
+        all.insert(plugin, Arc::clone(&storage));
+        Ok(storage)
+    }
+
+    /// Runs `f` on plugin `plugin`'s storage, and logs what the storage has to say, once.
+    fn with_storage<T>(&self, plugin: usize, f: impl FnOnce(&mut Storage) -> Result<T, String>) -> Result<T, String> {
+        let storage = self.storage(plugin)?;
+        let mut storage = lock(&storage);
+        let done = f(&mut storage);
+        if let Some(note) = storage.take_note() {
+            self.log(plugin, &note);
+        }
+        done
+    }
+
+    /// Plugin `plugin`'s data folder, made now.
+    fn made_data_dir(&self, plugin: usize) -> Result<PathBuf, String> {
+        let folder = self.data_dir(plugin).ok_or(NO_FOLDER)?;
+        std::fs::create_dir_all(&folder).map_err(|e| format!("Prestissimo could not make the plugin's data folder: {e}."))?;
+        Ok(folder)
+    }
+
     /// Plugin `plugin`'s downloads, in `<its data folder>\downloads`, made at the first call.
     fn downloads(&self, plugin: usize) -> Result<Arc<Downloads>, String> {
         let mut all = lock(&self.downloads);
         if let Some(downloads) = all.get(&plugin) {
             return Ok(Arc::clone(downloads));
         }
-        let folder = self.data_dir(plugin).ok_or("Downloads are off: Prestissimo has no data folder for this plugin, as %APPDATA% is not set to a full path.")?;
+        let folder = self.data_dir(plugin).ok_or(NO_FOLDER)?;
         let inboxes = Arc::clone(&self.inboxes);
         let downloads = Arc::new(Downloads::new(folder.join("downloads"), move |plugin, event| inboxes.send(plugin, Event::Download(event))));
         all.insert(plugin, Arc::clone(&downloads));
@@ -336,6 +369,12 @@ impl Services {
         }
     }
 
+    /// Queues `event` for plugin `plugin`'s thread, and returns at once: a submitted settings
+    /// page, say. Dropped once the plugin is gone.
+    pub fn send(&self, plugin: usize, event: Event) {
+        self.inboxes.send(plugin, event);
+    }
+
     /// A line in the log for a plugin.
     pub fn log(&self, plugin: usize, line: &str) {
         (self.log)(plugin, line);
@@ -372,11 +411,20 @@ impl Services {
                 self.log(plugin, &line);
                 HostAnswer::Ok
             }
-            HostCall::Setting { key } => HostAnswer::Setting(lock(&self.settings).get(&(plugin, key)).cloned()),
-            HostCall::SetSetting { key, value } => {
-                lock(&self.settings).insert((plugin, key), value);
-                HostAnswer::Ok
-            }
+            HostCall::DataDir => match self.made_data_dir(plugin) {
+                Ok(folder) => HostAnswer::DataDir(folder),
+                Err(why) => HostAnswer::Refused(why),
+            },
+            HostCall::Setting { key } => HostAnswer::Setting(self.with_storage(plugin, |s| s.setting(&key)).ok().flatten()),
+            HostCall::SetSetting { key, value } => match self.with_storage(plugin, |s| s.set_setting(&key, value)) {
+                Ok(()) => HostAnswer::Ok,
+                Err(why) => HostAnswer::Refused(why),
+            },
+            HostCall::Secret { key } => HostAnswer::Secret(self.with_storage(plugin, |s| s.secret(&key)).ok().flatten()),
+            HostCall::SetSecret { key, value } => match self.with_storage(plugin, |s| s.set_secret(&key, value)) {
+                Ok(()) => HostAnswer::Ok,
+                Err(why) => HostAnswer::Refused(why),
+            },
             HostCall::Play(request) => self.audio(plugin, self.player.play(plugin, request)),
             HostCall::Player(command) => self.audio(plugin, self.player.command(plugin, command)),
             HostCall::Position => HostAnswer::Position(self.player.position(plugin)),
@@ -408,9 +456,6 @@ impl Services {
             },
             HostCall::Downloads => HostAnswer::Downloads(self.downloads(plugin).map(|d| d.status(plugin)).unwrap_or_default()),
             HostCall::LocalFile { job, file } => HostAnswer::LocalFile(self.downloads(plugin).ok().and_then(|d| d.local_file(plugin, &job, &file))),
-            HostCall::DataDir
-            | HostCall::Secret { .. }
-            | HostCall::SetSecret { .. } => HostAnswer::Refused("not yet".into()),
         }
     }
 
@@ -484,5 +529,13 @@ impl Services {
             acts.leave(ticket);
         }
         HostAnswer::Control(answered)
+    }
+}
+
+impl std::fmt::Debug for Services {
+    /// The plugins it knows, and which watch: never a setting, a secret or a track's source.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ids: std::collections::BTreeMap<usize, String> = lock(&self.ids).iter().map(|(i, id)| (*i, id.clone())).collect();
+        f.debug_struct("Services").field("plugins", &ids).field("watch", &*self.watch).field("player", &self.player).finish()
     }
 }

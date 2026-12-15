@@ -1762,6 +1762,7 @@ dependencies = [
  "serde_json",
  "toml",
  "ureq",
+ "windows",
 ]
 
 [[package]]

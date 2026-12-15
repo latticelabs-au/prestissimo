@@ -519,13 +519,25 @@ Built as planned, with these differences:
 - Modify: `crates/tui/src/settings_plugins.rs`: Enter on a loaded plugin opens Settings › Plugins › <name> with its form (`BlockView` in form mode); submitting sends `Event::Settings`.
 - Test: `crates/pluginhost/tests/storage.rs`; add to `crates/tui/tests/dll_plugins.rs`
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `settings_round_trip_and_secrets_are_owner_only` (host): after `set_secret`, `private_file::is_owner_only(secrets.json) == true`; the secret's value never appears in any `log` output or `Debug` string.
   - `a_plugin_settings_page_shows_its_form_and_sends_the_values` (TUI).
-- [ ] **Step 2:** Run. Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run. Expected: PASS.
-- [ ] **Step 5:** Commit: "Plugins get a data folder, settings, owner-only secrets and a settings page".
+- [x] **Step 2:** Run. Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run. Expected: PASS.
+- [x] **Step 5:** Commit: "Plugins get a data folder, settings, owner-only secrets and a settings page".
+
+Built as planned, with these differences:
+
+- `settings.json` is read at the first call and kept; each change writes the whole file to a new file beside it, then renames that over it. A `null` value removes a setting. A file that is not JSON (edited by hand, say) is moved aside to `.bad`, the store starts empty, and the plugins' log says so once.
+- `secrets.json` is rewritten the same way, through a new file made owner-only with `private_file::create_new`, so it is owner-only from the moment it exists, each rewrite included. `None` removes a secret.
+- `DataDir` makes the folder when asked. Nothing is made on disk before something is stored or the folder is asked for. A plugin with no data folder (`%APPDATA%` not a full path) has no settings: a read gives nothing, a write is refused with a sentence. Settings were kept in memory before; a host test that needs a setting as its plugin starts (`panic_in_new`, `drop_report`) now writes it into the plugin's `settings.json` first.
+- Every host test that starts plugins has a data folder of its own, never `%APPDATA%`, since settings are files now. The TUI's tests that load plugins through `add_dll_plugins` (the headless ones and one start test) still look in `%APPDATA%` for the stand-in's settings, and never write there. `quit.rs` finds its plugin by name, as its data folder sits beside it.
+- `Storage` is public, and its Debug form shows only how many settings and secrets it keeps. `Services` gains `send(plugin, event)`, which the settings page sends through, and a Debug form that shows only the plugins' ids, the watchers and what plays.
+- The settings page: Enter on a loaded plugin opens Settings › Plugins › <name> only when the plugin has given a page (`Host::settings_form`); without one, Enter turns it on or off as before. Space, Left and Right always do. The page shows the form under the plugin's version and author, and takes every key but Ctrl and Alt ones, so `q`, digits and `,` type. Enter sends `Event::Settings` with the values, and Esc goes back to the section. Its keys are on its own last line, where the footer's Settings hint makes way, and they name no mode (a `BlockView` told no next mode names none). The form waits one per plugin in the inbox, as screens do (`Update::PluginSettingsForm`). A plugin that stops loses its page.
+- The stand-in shows its page as it starts when its setting `settings_form` is true. Submitted, it keeps `password` as a secret and the rest as settings, logs `settings <the field ids>` (never the event, which holds the secret), and shows its page again with "Saved.".
+- Added: `a_plugin_without_an_app_data_folder_keeps_no_settings_and_says_why`, `a_thousand_settings_read_and_write_within_budget`, and two unit tests of the storage (a file that is not JSON, and nothing made before something is stored).
+- Measured: a setting written with up to 1,000 kept, p95 4.90 ms (budget 25 ms) and worst 26.3 ms; a setting read, the worst of 10,000 0.097 ms (budget 5 ms).
 
 ### Task 13: The window takes over from a headless player
 

@@ -26,8 +26,9 @@ fn fixture_dll() -> PathBuf {
     dll
 }
 
-/// A plugins folder of its own for one test. The DLLs in it stay loaded until the test program
-/// exits, so the folder is emptied when the next run starts.
+/// A folder of its own for one test: the plugins in `plugins`, their data in `data`, never in
+/// %APPDATA%. The DLLs in it stay loaded until the test program exits, so the folder is emptied
+/// when the next run starts.
 struct Plugins(PathBuf);
 
 impl Plugins {
@@ -38,8 +39,9 @@ impl Plugins {
         if dir.exists() {
             // Another run still holds a DLL in it.
             dir = root.join(format!("{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
         }
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
         Plugins(dir)
     }
 
@@ -47,16 +49,32 @@ impl Plugins {
         &self.0
     }
 
+    /// Where the plugins' data folders are.
+    fn data(&self) -> PathBuf {
+        self.0.join("data")
+    }
+
+    /// A setting plugin `id` starts with, as an earlier run left it in its data folder.
+    fn preset(&self, id: &str, key: &str, value: serde_json::Value) {
+        let dir = self.data().join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let mut settings: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        settings.insert(key.into(), value);
+        std::fs::write(file, serde_json::Value::Object(settings).to_string()).unwrap();
+    }
+
     /// A copy of the stand-in under this id, loaded and started as plugin `index`.
     fn start(&self, id: &str, index: usize, services: &Arc<Services>) -> Runner {
-        let dir = self.0.join(id);
+        let plugins = self.0.join("plugins");
+        let dir = plugins.join(id);
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = format!(
             "id = \"{id}\"\nname = \"Stand-in {id}\"\nversion = \"1.0.0\"\napi = 1\nauthor = \"latticelabs-au\"\ndescription = \"A stand-in\"\nrepository = \"https://github.com/latticelabs-au/prestissimo\"\nmode = true\n"
         );
         std::fs::write(dir.join("manifest.toml"), manifest).unwrap();
         std::fs::copy(fixture_dll(), dir.join(format!("{id}.dll"))).unwrap();
-        let found = discover(&self.0).into_iter().find(|f| f.dir.ends_with(id)).unwrap();
+        let found = discover(&plugins).into_iter().find(|f| f.dir.ends_with(id)).unwrap();
         Runner::start(index, load(&found).unwrap(), Arc::clone(services))
     }
 }
@@ -114,23 +132,23 @@ impl Recorder {
     }
 }
 
-fn services() -> (Arc<Services>, Recorder) {
-    services_with(false)
+fn services(plugins: &Plugins) -> (Arc<Services>, Recorder) {
+    services_with(plugins, false)
 }
 
-fn services_with(hold_acts: bool) -> (Arc<Services>, Recorder) {
-    services_made(hold_acts, |services| services)
+fn services_with(plugins: &Plugins, hold_acts: bool) -> (Arc<Services>, Recorder) {
+    services_made(plugins, hold_acts, |services| services)
 }
 
 /// The services as [`services_with`] makes them, then given to `finish` (to add the library, say).
-fn services_made(hold_acts: bool, finish: impl FnOnce(Services) -> Services) -> (Arc<Services>, Recorder) {
+fn services_made(plugins: &Plugins, hold_acts: bool, finish: impl FnOnce(Services) -> Services) -> (Arc<Services>, Recorder) {
     let (screens_tx, screens) = channel();
     let (stopped_tx, stopped) = channel();
     let (acts_tx, acts) = channel();
     let logs = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&logs);
     let bridge = Arc::new(RecordingBridge { screens: screens_tx, stopped: stopped_tx, acts: acts_tx, hold_acts, held: Mutex::new(Vec::new()) });
-    let services = Services::new(bridge, move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string())));
+    let services = Services::new(bridge, move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string()))).with_data_root(plugins.data());
     (Arc::new(finish(services)), Recorder { screens, stopped, acts, logs })
 }
 
@@ -169,7 +187,7 @@ const QUIT: Duration = Duration::from_secs(2);
 #[test]
 fn a_mode_opening_shows_the_stand_ins_screen() {
     let plugins = Plugins::new("mode");
-    let (services, recorder) = services();
+    let (services, recorder) = services(&plugins);
     let runner = plugins.start("mode", 0, &services);
 
     runner.send(Event::ModeOpened);
@@ -189,7 +207,7 @@ fn a_mode_opening_shows_the_stand_ins_screen() {
 #[test]
 fn a_panic_stops_only_that_plugin() {
     let plugins = Plugins::new("panic");
-    let (services, recorder) = services();
+    let (services, recorder) = services(&plugins);
     let panics = plugins.start("panics", 0, &services);
     let carries_on = plugins.start("carries_on", 1, &services);
 
@@ -230,7 +248,7 @@ fn a_plugins_panic_goes_to_its_log_and_never_to_the_console() {
     const NAME: &str = "a_plugins_panic_goes_to_its_log_and_never_to_the_console";
     if std::env::var_os(PANIC_CHILD).is_some() {
         let plugins = Plugins::new("panic_console");
-        let (services, recorder) = services();
+        let (services, recorder) = services(&plugins);
         let runner = plugins.start("console", 0, &services);
         runner.send(Event::Action { key: '!', row: None });
         recorder.stopped.recv_timeout(Duration::from_secs(2)).expect("the plugin did not stop");
@@ -268,18 +286,17 @@ fn appears(file: &Path, within: Duration) -> bool {
     }
 }
 
-/// The stand-in's thread-local value reports its drop to `report` (see the fixture).
-fn report_drops(services: &Services, plugin: usize, report: &Path) {
-    let call = HostCall::SetSetting { key: "drop_report".into(), value: json!(report.display().to_string()) };
-    assert_eq!(services.answer(plugin, call), HostAnswer::Ok);
+/// The stand-in `id`'s thread-local value reports its drop to `report` (see the fixture).
+fn report_drops(plugins: &Plugins, id: &str, report: &Path) {
+    plugins.preset(id, "drop_report", json!(report.display().to_string()));
 }
 
 #[test]
 fn a_plugin_that_quits_runs_its_thread_local_drops() {
     let plugins = Plugins::new("drops_on_quit");
-    let (services, _recorder) = services();
+    let (services, _recorder) = services(&plugins);
     let report = plugins.path().join("dropped.txt");
-    report_drops(&services, 0, &report);
+    report_drops(&plugins, "quits", &report);
     let runner = plugins.start("quits", 0, &services);
 
     runner.quit(QUIT);
@@ -289,9 +306,9 @@ fn a_plugin_that_quits_runs_its_thread_local_drops() {
 #[test]
 fn a_plugin_that_panics_runs_no_thread_local_drop() {
     let plugins = Plugins::new("no_drop_on_panic");
-    let (services, recorder) = services();
+    let (services, recorder) = services(&plugins);
     let report = plugins.path().join("dropped.txt");
-    report_drops(&services, 0, &report);
+    report_drops(&plugins, "panics", &report);
     let runner = plugins.start("panics", 0, &services);
 
     // The stand-in sets its thread-local value, then panics.
@@ -308,10 +325,10 @@ fn a_plugin_that_panics_runs_no_thread_local_drop() {
 #[test]
 fn a_plugin_that_panics_as_it_starts_runs_no_thread_local_drop() {
     let plugins = Plugins::new("no_drop_on_bad_start");
-    let (services, recorder) = services();
+    let (services, recorder) = services(&plugins);
     let report = plugins.path().join("dropped.txt");
-    report_drops(&services, 0, &report);
-    assert_eq!(services.answer(0, HostCall::SetSetting { key: "panic_in_new".into(), value: json!(true) }), HostAnswer::Ok);
+    report_drops(&plugins, "bad_start", &report);
+    plugins.preset("bad_start", "panic_in_new", json!(true));
     let runner = plugins.start("bad_start", 0, &services);
 
     let (plugin, why) = recorder.stopped.recv_timeout(Duration::from_secs(2)).expect("the plugin did not stop");
@@ -329,7 +346,7 @@ fn a_plugin_that_panics_as_it_starts_runs_no_thread_local_drop() {
 #[test]
 fn calls_after_a_stop_fail_at_once_and_never_deadlock() {
     let plugins = Plugins::new("probe");
-    let (services, recorder) = services();
+    let (services, recorder) = services(&plugins);
     let runner = plugins.start("probe", 0, &services);
     let probe = plugins.path().join("probe.txt");
 
@@ -365,7 +382,7 @@ fn calls_after_a_stop_fail_at_once_and_never_deadlock() {
 #[test]
 fn quitting_a_plugin_that_hangs_takes_at_most_its_limit() {
     let plugins = Plugins::new("hang");
-    let (services, _recorder) = services();
+    let (services, _recorder) = services(&plugins);
     let runner = plugins.start("hangs", 0, &services);
     let vtable = runner.host_vtable();
     assert_eq!(call(vtable, &HostCall::SetSetting { key: "hang".into(), value: json!(true) }), HostAnswer::Ok);
@@ -387,7 +404,7 @@ fn quitting_a_plugin_that_hangs_takes_at_most_its_limit() {
 #[test]
 fn a_malformed_or_oversized_message_is_refused_without_a_crash() {
     let plugins = Plugins::new("malformed");
-    let (services, recorder) = services();
+    let (services, recorder) = services(&plugins);
     let runner = plugins.start("malformed", 0, &services);
     let vtable = runner.host_vtable();
 
@@ -430,7 +447,7 @@ fn micros(line: &str) -> u64 {
 #[test]
 fn an_act_waiting_on_the_ui_is_answered_when_quitting_starts() {
     let plugins = Plugins::new("act_waiting");
-    let (services, recorder) = services_with(true);
+    let (services, recorder) = services_with(&plugins, true);
     let runner = plugins.start("acting", 0, &services);
 
     // The plugin's own thread acts on the player, and the UI never answers.
@@ -451,7 +468,7 @@ fn an_act_waiting_on_the_ui_is_answered_when_quitting_starts() {
 #[test]
 fn an_act_the_ui_never_answers_gives_up_after_its_limit() {
     let plugins = Plugins::new("act_limit");
-    let (services, recorder) = services_with(true);
+    let (services, recorder) = services_with(&plugins, true);
     let runner = plugins.start("unanswered", 0, &services);
 
     // The UI keeps the reply and never answers, and nothing quits.
@@ -482,7 +499,7 @@ fn an_act_the_ui_never_answers_gives_up_after_its_limit() {
 #[test]
 fn a_call_acting_on_the_player_during_quit_is_answered_at_once() {
     let plugins = Plugins::new("act_on_quit");
-    let (services, recorder) = services_with(true);
+    let (services, recorder) = services_with(&plugins, true);
     let runner = plugins.start("quitting", 0, &services);
     assert_eq!(call(runner.host_vtable(), &HostCall::SetSetting { key: "act_on_quit".into(), value: json!(true) }), HostAnswer::Ok);
 
@@ -560,7 +577,7 @@ fn a_plugin_searching_the_library_gets_songs_without_the_ui_thread() {
     let library = plugins.path().join("library.db");
     synced_library(&library, 50_000);
     let path = library.clone();
-    let (services, recorder) = services_made(false, move |s| s.with_sources(LocalLibrary::new(path), NoCatalogue));
+    let (services, recorder) = services_made(&plugins, false, move |s| s.with_sources(LocalLibrary::new(path), NoCatalogue));
     let runner = plugins.start("searches", 0, &services);
     let vtable = runner.host_vtable();
 
@@ -600,7 +617,7 @@ fn a_plugin_searching_the_library_gets_songs_without_the_ui_thread() {
 fn a_key_to_a_new_screen_takes_well_under_a_frame() {
     let _budget = budget_lock();
     let plugins = Plugins::new("keys");
-    let (services, recorder) = services();
+    let (services, recorder) = services(&plugins);
     let runner = plugins.start("keys", 0, &services);
     runner.send(Event::ModeOpened);
     recorder.screens.recv_timeout(Duration::from_secs(1)).expect("no first screen");

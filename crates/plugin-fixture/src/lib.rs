@@ -18,6 +18,11 @@
 //! - Any other action shows the list again, headed `key <the key>`.
 //! - Enter on a row shows the list again, headed `row <the row's id>`.
 //! - A watch event logs `watched <title>`.
+//! - With the setting `settings_form` true, it shows its settings page as it starts (a field
+//!   `server`, from the setting of that name, and a secret field `password`), then logs
+//!   `settings form shown`. The page submitted, it keeps `password` as a secret and the rest as
+//!   settings, logs `settings <the field ids>` (never their values: the event itself is not
+//!   logged), and shows the page again with the message `Saved.`.
 //! - On quit, in this order:
 //!   - with the setting `act_on_quit` true, it pauses the player and logs
 //!     `act on quit answered <the answer's JSON> in <microseconds> us`;
@@ -30,7 +35,8 @@
 //!   the file named by `drop_report`, then sleeps `linger_ms` milliseconds.
 
 use prestissimo_plugin::serde_json::Value;
-use prestissimo_plugin::{export, Action, Body, ControlOp, DownloadJob, Event, Host, HostAnswer, HostCall, List, PlayRequest, Plugin, Row, Screen, Search, Section, TrackSpec};
+use prestissimo_plugin::{export, Action, Body, ControlOp, DownloadJob, Event, Field, Form, Host, HostAnswer, HostCall, List, PlayRequest, Plugin, Row, Screen, Search, Section, TrackSpec};
+use std::collections::BTreeMap;
 use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
@@ -165,6 +171,30 @@ impl Fixture {
         self.host.log(&format!("{label} answered {json} in {took} us"));
     }
 
+    /// Its page under Settings › Plugins, with `message` under the fields.
+    fn settings_form(&self, message: Option<String>) {
+        let server = self.host.setting("server").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        let fields = vec![
+            Field { id: "server".into(), label: "Server".into(), value: server, secret: false },
+            Field { id: "password".into(), label: "Password".into(), value: String::new(), secret: true },
+        ];
+        self.host.settings_form(Form { id: "settings".into(), title: "Stand-in settings".into(), fields, submit: "Save".into(), message, busy: false });
+    }
+
+    /// Its settings page was submitted: the password is a secret, the rest are settings.
+    fn settings(&self, values: BTreeMap<String, String>) {
+        for (key, value) in &values {
+            if key == "password" {
+                self.host.set_secret(key, Some(value));
+            } else {
+                self.host.set_setting(key, Value::String(value.clone()));
+            }
+        }
+        let ids: Vec<&str> = values.keys().map(String::as_str).collect();
+        self.host.log(&format!("settings {}", ids.join(",")));
+        self.settings_form(Some("Saved.".into()));
+    }
+
     fn quit(&self) {
         if self.host.setting("act_on_quit") == Some(Value::Bool(true)) {
             self.act("act on quit", ControlOp::Pause);
@@ -188,9 +218,17 @@ impl Plugin for Fixture {
     }
 
     fn event(&mut self, event: Event) {
-        let json = prestissimo_plugin::serde_json::to_string(&event).unwrap_or_default();
-        self.host.log(&format!("event {json}"));
+        // A submitted settings page may hold a secret: its values are never logged.
+        if !matches!(event, Event::Settings { .. }) {
+            let json = prestissimo_plugin::serde_json::to_string(&event).unwrap_or_default();
+            self.host.log(&format!("event {json}"));
+        }
         match event {
+            Event::Started if self.host.setting("settings_form") == Some(Value::Bool(true)) => {
+                self.settings_form(None);
+                self.host.log("settings form shown");
+            }
+            Event::Settings { values } => self.settings(values),
             Event::ModeOpened => self.host.show(self.screen("fixture".into(), self.rows())),
             Event::Action { key: '!', .. } => {
                 arm_linger(&self.host);

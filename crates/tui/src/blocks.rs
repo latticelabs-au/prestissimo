@@ -133,7 +133,8 @@ impl BlockView {
         BlockView { screen: Screen::default(), list: ListState::default(), form: FormState::default(), question: None, notice: None, next_mode: "Apple Music".into() }
     }
 
-    /// The title of the mode `0` moves to, named in the hints. Apple Music until told otherwise.
+    /// The title of the mode `0` moves to, named in the hints. Apple Music until told otherwise;
+    /// empty names none (a plugin's settings page, which is no mode).
     pub fn set_next_mode(&mut self, title: &str) {
         if self.next_mode != title {
             self.next_mode = title.to_owned();

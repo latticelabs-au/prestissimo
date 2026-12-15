@@ -8,17 +8,27 @@
 //! then, so two windows never undo each other's changes. Then the plugins folder, which Enter
 //! opens.
 //!
+//! A plugin running here may give a settings page (a form block, see prestissimo_plugin's
+//! `Host::settings_form`). Enter on it then opens Settings › Plugins › <its name>, where the form
+//! is typed into as in a plugin's mode, and every key goes to it but Ctrl and Alt ones. Enter
+//! there sends the values to the plugin as its settings, on its own thread, and Esc goes back to
+//! the section. Space, Left and Right still turn such a plugin on or off.
+//!
 //! The section shows once the player has told Settings what it found ([`App::set_plugin_status`]),
 //! before About and help. A child module of settings (declared there), so it works on Settings'
 //! state and the app's.
 
 use super::{Item, Row, Section, Tone, ROWS};
+use crate::app::blocks::{BlockView, KeyOutcome};
 use crate::app::App;
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::plugins_dll::{plugin_key, LoadState};
 use crate::state::{load_plugins_off, save_plugins_off};
+use crossterm::event::KeyEvent;
+use prestissimo_plugin::{Body, Event, Form, Screen};
 use prestissimo_pluginhost::Found;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 /// A plugin found in the plugins folder, as Settings lists it.
@@ -38,6 +48,16 @@ pub struct PluginEntry {
     pub stopped: Option<String>,
 }
 
+/// A plugin's page under Settings › Plugins, while it is open.
+pub struct PluginPage {
+    /// The player's number for the plugin.
+    pub plugin: usize,
+    /// Its row in the section.
+    pub entry: usize,
+    /// Its form, as typed into.
+    pub view: BlockView,
+}
+
 /// What Settings knows of plugins.
 #[derive(Default)]
 pub struct PluginsInfo {
@@ -49,6 +69,18 @@ pub struct PluginsInfo {
     pub folder: Option<PathBuf>,
     /// Whether the section shows: the player told Settings about plugins.
     shown: bool,
+    /// Each running plugin's settings page, as it last gave it, by the player's number for it.
+    forms: HashMap<usize, Form>,
+    /// The plugin page open, if one is.
+    pub page: Option<PluginPage>,
+}
+
+/// A plugin's settings page as the player draws it: its form, under a line with its version and
+/// author, and Esc back to the section.
+fn page_screen(entry: &PluginEntry, form: Form) -> Screen {
+    let about: Vec<&str> = [entry.version.as_str(), entry.author.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+    let header = (!about.is_empty()).then(|| about.join(" · "));
+    Screen { header, body: Body::Form(form), actions: Vec::new(), back: Some("Plugins".into()) }
 }
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
@@ -108,8 +140,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// Plugin number `plugin` of the player stopped on its own: its row says so until the next
-    /// start.
+    /// start, and its settings page is gone.
     pub(crate) fn settings_plugin_stopped(&mut self, plugin: usize, why: &str) {
+        self.settings.plugins.forms.remove(&plugin);
+        if self.settings.plugins.page.as_ref().is_some_and(|p| p.plugin == plugin) {
+            self.settings.plugins.page = None;
+            self.dirty = true;
+        }
         let Some(id) = self.plugins.get(plugin).map(|p| p.id().to_owned()) else { return };
         let entries = &mut self.settings.plugins.entries;
         // Only a plugin loaded from its folder: a compiled-in one may have the same id.
@@ -117,6 +154,82 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             e.stopped = Some(why.to_owned());
             self.dirty = true;
         }
+    }
+
+    /// The player's number for plugin `i` of the section, when it loaded here.
+    fn plugin_number(&self, i: usize) -> Option<usize> {
+        let e = self.plugin_entry(i).filter(|e| e.state == LoadState::Loaded)?;
+        self.plugins.iter().position(|p| p.id().eq_ignore_ascii_case(&e.key))
+    }
+
+    /// Plugin `i`'s settings page, when it runs here and gave one.
+    fn plugin_form(&self, i: usize) -> Option<&Form> {
+        if self.plugin_entry(i)?.stopped.is_some() {
+            return None;
+        }
+        self.settings.plugins.forms.get(&self.plugin_number(i)?)
+    }
+
+    /// DLL plugin number `plugin` gave its settings page: kept, and shown at once when its page
+    /// is open (what was typed there stays, as in a plugin's mode).
+    pub(crate) fn settings_plugin_form(&mut self, plugin: usize, form: Form) {
+        let info = &mut self.settings.plugins;
+        if let Some(page) = info.page.as_mut().filter(|p| p.plugin == plugin) {
+            if let Some(entry) = info.entries.get(page.entry) {
+                page.view.set(page_screen(entry, form.clone()));
+            }
+        }
+        info.forms.insert(plugin, form);
+        if self.settings.open {
+            self.dirty = true;
+        }
+    }
+
+    /// Opens plugin `i`'s settings page. False when it has none.
+    pub(super) fn open_plugin_page(&mut self, i: usize) -> bool {
+        let (Some(plugin), Some(form)) = (self.plugin_number(i), self.plugin_form(i).cloned()) else { return false };
+        let Some(entry) = self.plugin_entry(i) else { return false };
+        let mut view = BlockView::new();
+        // Its hints name no mode: Settings is not one.
+        view.set_next_mode("");
+        view.set(page_screen(entry, form));
+        self.settings.plugins.page = Some(PluginPage { plugin, entry: i, view });
+        self.dirty = true;
+        true
+    }
+
+    /// Whether a plugin's settings page is open.
+    pub fn plugin_page_open(&self) -> bool {
+        self.settings.open && self.settings.plugins.page.is_some()
+    }
+
+    /// The title row while a plugin's settings page is open: "Settings › Plugins › <its name>".
+    pub fn plugin_page_title(&self) -> Option<String> {
+        let page = self.settings.plugins.page.as_ref().filter(|_| self.settings.open)?;
+        Some(format!("Settings › Plugins › {}", self.plugin_label(page.entry)))
+    }
+
+    /// A key while a plugin's settings page is open: its form takes it, as in a plugin's mode.
+    /// Enter sends the values to the plugin as [`Event::Settings`], and Esc goes back to the
+    /// section. False when no page is open, or for a Ctrl or Alt key, which is Settings' own.
+    pub(crate) fn plugin_page_key(&mut self, key: KeyEvent) -> bool {
+        if !self.settings.open {
+            return false;
+        }
+        let Some(page) = self.settings.plugins.page.as_mut() else { return false };
+        let plugin = page.plugin;
+        match page.view.key(key) {
+            KeyOutcome::Ignored => return false,
+            KeyOutcome::Send(Event::Back) => self.settings.plugins.page = None,
+            KeyOutcome::Send(Event::Form { values, .. }) => {
+                if !self.send_to_plugin(plugin, Event::Settings { values }) {
+                    self.status = Some("The plugin could not be reached.".into());
+                }
+            }
+            KeyOutcome::Handled | KeyOutcome::Send(_) => {}
+        }
+        self.dirty = true;
+        true
     }
 
     fn plugin_off(&self, key: &str) -> bool {
@@ -165,6 +278,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             (LoadState::Loaded, Some(why)) if !off => format!("{why} It starts again the next time Prestissimo starts. Enter turns it off."),
             (LoadState::NotHere, _) => {
                 "Plugins run in the Prestissimo that has remote control, and another one has it. Enter turns this one on or off from the next start".into()
+            }
+            _ if self.plugin_form(i).is_some() => {
+                let keys = "Enter opens its settings; Space turns it on or off from the next start";
+                match e.description.trim().trim_end_matches('.') {
+                    "" => keys.into(),
+                    what => format!("{what}. {keys}"),
+                }
             }
             _ if e.description.trim().is_empty() => Item::Plugin(i).about().into(),
             _ => format!("{}. Enter turns it on or off from the next start", e.description.trim().trim_end_matches('.')),

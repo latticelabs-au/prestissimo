@@ -83,10 +83,15 @@ fn hints(buf: &mut Buffer, r: Rect, view: &BlockView) {
             if let Some(back) = &view.screen.back {
                 let _ = write!(line, "Esc {back}   ");
             }
-            let _ = write!(line, "Alt+0 {next}");
+            if !next.is_empty() {
+                let _ = write!(line, "Alt+0 {next}");
+            }
         }
         _ if view.list.query.is_some() => {
-            let _ = write!(line, "type to search   ↑/↓ choose   Enter open   Esc clear   Alt+0 {next}");
+            let _ = write!(line, "type to search   ↑/↓ choose   Enter open   Esc clear");
+            if !next.is_empty() {
+                let _ = write!(line, "   Alt+0 {next}");
+            }
         }
         _ => {
             for action in &view.screen.actions {
@@ -98,7 +103,9 @@ fn hints(buf: &mut Buffer, r: Rect, view: &BlockView) {
             if let Some(back) = &view.screen.back {
                 let _ = write!(line, "Esc {back}   ");
             }
-            let _ = write!(line, "0 {next}");
+            if !next.is_empty() {
+                let _ = write!(line, "0 {next}");
+            }
         }
     }
     put(buf, r.x, r.y, &line, r.width, Style::new().fg(MUTED));

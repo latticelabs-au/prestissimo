@@ -908,7 +908,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 | crate::inbox::Update::PluginAsk { .. }
                 | crate::inbox::Update::PluginStopped { .. }
                 | crate::inbox::Update::PluginAct { .. }
-                | crate::inbox::Update::PluginAudio { .. }) => self.dll_plugin_update(u),
+                | crate::inbox::Update::PluginAudio { .. }
+                | crate::inbox::Update::PluginSettingsForm { .. }) => self.dll_plugin_update(u),
             }
         }
         let wanted = self.lyrics_wanted().map(str::to_owned);
@@ -1438,6 +1439,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
         // An open actions menu or dialog takes every key until it closes.
         if self.actions_key(key.code, ctrl, alt) {
+            return;
+        }
+        // A plugin's page in Settings takes every key but Ctrl and Alt ones (see [`settings`]).
+        if self.plugin_page_key(key) {
             return;
         }
         // Settings (`,`), the keys overlay (`?`) and their questions (see [`settings`]).

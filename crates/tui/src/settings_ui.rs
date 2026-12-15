@@ -1,7 +1,8 @@
 //! Drawing Settings (SETTINGS track, see crate::app::settings): its title row, its page of
 //! sections (each item's name on the left and where it stands on the right, the selected one
-//! marked), the line under the page that says what the selected item does, and the boxes over
-//! the screen: every key (`?`), and the question before signing out or unlinking claude.ai.
+//! marked), the line under the page that says what the selected item does, a plugin's settings
+//! page in its place when one is open, and the boxes over the screen: every key (`?`), and the
+//! question before signing out or unlinking claude.ai.
 //!
 //! A child module of crate::ui (declared there), so it draws with the helpers there. Only the
 //! rows on screen are touched.
@@ -20,9 +21,11 @@ const GOOD: Color = Color::Green;
 /// The widest box.
 const MAX_W: u16 = 76;
 
-/// The title row: "Settings", and the version on the right.
-pub(super) fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, _app: &App<C, E>) {
-    let x = put(buf, r.x + 1, r.y, "Settings", r.width.saturating_sub(1), Style::new().add_modifier(Modifier::BOLD));
+/// The title row: "Settings" (or "Settings › Plugins › <name>" on a plugin's page), and the
+/// version on the right.
+pub(super) fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
+    let title = app.plugin_page_title();
+    let x = put(buf, r.x + 1, r.y, title.as_deref().unwrap_or("Settings"), r.width.saturating_sub(1), Style::new().add_modifier(Modifier::BOLD));
     let version = format!("Prestissimo {VERSION}");
     put_right(buf, r.right().saturating_sub(1), r.y, &version, x + 2, Style::new().fg(MUTED));
 }
@@ -40,9 +43,14 @@ fn tone_style(tone: Tone) -> Style {
 }
 
 /// The page in `area` (the view's body): its rows from the first one shown, then, on the last
-/// line, what the selected item does.
+/// line, what the selected item does. Or a plugin's settings page, drawn as a form block, with
+/// its keys on the last line.
 pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>) {
     if area.height == 0 || area.width < 12 {
+        return;
+    }
+    if let Some(page) = app.settings().plugins.page.as_ref() {
+        crate::app::blocks_ui::draw(buf, area, &page.view, None);
         return;
     }
     let list = Rect { height: area.height.saturating_sub(1), ..area };

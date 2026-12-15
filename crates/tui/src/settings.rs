@@ -187,7 +187,7 @@ impl Item {
             Item::CopyUpdateCommand => "Puts the one-line update on the clipboard: paste it into PowerShell",
             Item::Keys => "Every key, also with ? from anywhere",
             Item::Help => "Opens Prestissimo's README in your browser",
-            Item::Plugin(_) => "Enter turns it on or off; changes take effect at the next start",
+            Item::Plugin(_) => "Enter or Space turns it on or off; changes take effect at the next start",
             Item::PluginsFolder => "Each plugin is a folder here, named after its id, with its manifest.toml and DLL; enter opens it",
             Item::PluginsNote => "Plugins load when Prestissimo starts",
         }
@@ -840,6 +840,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     fn close_settings(&mut self) {
         self.settings.open = false;
         self.settings.confirm = None;
+        self.settings.plugins.page = None;
         self.dirty = true;
         // The sidebar's cursor goes back to the view, unless the user is choosing in it, and the
         // view's page is brought up to date (Hide explicit songs may have changed).
@@ -934,7 +935,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             KeyCode::PageDown => self.settings_nav(Nav::PageDown),
             KeyCode::Home | KeyCode::Char('g') if plain => self.settings_nav(Nav::Top),
             KeyCode::End | KeyCode::Char('G') if plain => self.settings_nav(Nav::Bottom),
-            KeyCode::Enter => self.run_selected(0),
+            // Enter on a plugin with a settings page opens it; Space turns the plugin on or off.
+            KeyCode::Enter => {
+                if !self.open_selected_page() {
+                    self.run_selected(0);
+                }
+            }
             KeyCode::Char(' ') if plain => self.run_selected(0),
             KeyCode::Right => self.run_selected(1),
             KeyCode::Left => self.run_selected(-1),
@@ -989,6 +995,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             lead += 1;
         }
         s.cursor.top = s.cursor.top.min(selected - lead);
+    }
+
+    /// Enter on a plugin that gave a settings page: the page opens. False otherwise.
+    fn open_selected_page(&mut self) -> bool {
+        match self.settings.item_at(self.settings.cursor.selected) {
+            Some(Item::Plugin(i)) => self.open_plugin_page(i),
+            _ => false,
+        }
     }
 
     /// The selected item's action: `step` 0 for Enter and Space, 1 for Right, -1 for Left.

@@ -24,6 +24,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 
+[target.'cfg(windows)'.dependencies]
+# Secrets in files only the user's account can open (private_file.rs).
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
 [dev-dependencies]
 # A library synced as the player syncs it, for the searches plugins make.
 prestissimo-library = { path = "../library" }

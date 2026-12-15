@@ -63,8 +63,9 @@ fn quitting_returns_once_the_plugin_is_done_even_while_its_thread_lingers() {
 
     let logs = Arc::new(Mutex::new(Vec::<String>::new()));
     let sink = Arc::clone(&logs);
-    let services = Arc::new(Services::new(Arc::new(NoUi), move |_, line: &str| sink.lock().unwrap().push(line.to_string())));
-    let found = discover(&dir).into_iter().next().unwrap();
+    // Its data folder is beside it, never in %APPDATA%.
+    let services = Arc::new(Services::new(Arc::new(NoUi), move |_, line: &str| sink.lock().unwrap().push(line.to_string())).with_data_root(dir.join("data")));
+    let found = discover(&dir).into_iter().find(|f| f.dir.ends_with("linger")).unwrap();
     let runner = Runner::start(0, load(&found).unwrap(), services);
 
     // Its thread lingers 2.5 s as it ends: longer than the quit limit.

@@ -30,7 +30,7 @@ use crate::inbox::{MediaKey, Notifier, Update};
 use crate::plugins_dll::Payload;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply};
-use prestissimo_plugin::{ControlAnswer, ControlOp, PlaybackState, Playing, SongRef};
+use prestissimo_plugin::{ControlAnswer, ControlOp, Event, PlaybackState, Playing, SongRef};
 use prestissimo_pluginhost::{changed, now_ms, Services, APPLE_MUSIC};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
 use std::any::Any;
@@ -72,6 +72,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// reaches the plugins that watch through it, from now on.
     pub fn set_plugin_host(&mut self, services: Arc<Services>) {
         self.plugin_host = Some(PluginHost { services, told: None });
+    }
+
+    /// Hands DLL plugin `plugin` an event on its own thread (its submitted settings page), and
+    /// returns at once. False when no DLL plugins run here.
+    pub(crate) fn send_to_plugin(&self, plugin: usize, event: Event) -> bool {
+        let Some(host) = &self.plugin_host else { return false };
+        host.services.send(plugin, event);
+        true
     }
 
     /// What Apple Music plays, as watchers hear it: Some(None) when nothing is current, and None
@@ -333,6 +341,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.plugin_message(plugin, Box::new(Payload::Stopped(why)));
             }
             Update::PluginAudio { plugin } => self.plugin_audio(plugin),
+            Update::PluginSettingsForm { plugin, form } => self.settings_plugin_form(plugin, form),
             Update::PluginAct { op, reply, .. } => {
                 let answer = self.plugin_act(op);
                 let _ = reply.send(answer);

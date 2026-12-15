@@ -75,6 +75,13 @@ impl Folder {
         let dir = self.manifest(id, &manifest(id, 1, mode));
         std::fs::copy(fixture_dll(), dir.join(format!("{id}.dll"))).unwrap();
     }
+
+    /// The settings plugin `id` starts with, as an earlier run left them in its data folder.
+    fn preset(&self, id: &str, settings: prestissimo_plugin::serde_json::Value) {
+        let dir = self.0.join("data").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+    }
 }
 
 fn manifest(id: &str, api: u32, mode: bool) -> String {
@@ -486,6 +493,54 @@ fn a_plugin_can_play_queue_and_pause_apple_music() {
     }
     // What cannot be done says why.
     assert!(matches!(act(&mut p, ControlOp::Volume(101)), ControlAnswer::Error(_)));
+}
+
+#[test]
+fn a_plugin_settings_page_shows_its_form_and_sends_the_values() {
+    let folder = Folder::new("settings_page");
+    folder.plugin("fixture", true);
+    // As an earlier run left it: its settings page on, with a server.
+    folder.preset("fixture", json!({"settings_form": true, "server": "https://abs.example"}));
+    let mut p = player(&folder.plugins(), &[]);
+    p.app.set_plugins_state(folder.state());
+    p.until_logged(0, "settings form shown");
+    p.app.poll_inbox();
+
+    // Settings › Plugins: Enter opens its page, under the plugin's name.
+    p.select(Item::Plugin(0));
+    p.line_with("Enter opens its settings");
+    p.key(KeyCode::Enter);
+    p.line_with("Settings › Plugins › Stand-in fixture");
+    p.line_with("Stand-in settings");
+    assert!(p.line_with("Server").contains("https://abs.example"), "{}", p.line_with("Server"));
+    assert!(p.screen().iter().any(|l| l.contains("Enter Save") && l.contains("Esc Plugins")), "{}", p.screen().join("\n"));
+
+    // Every key types here, the player's own included, and a secret shows as dots.
+    p.key(KeyCode::Tab);
+    for c in "q0,hunter".chars() {
+        p.key(KeyCode::Char(c));
+    }
+    assert!(!p.app.should_quit() && p.app.settings_open());
+    assert!(p.line_with("Password").contains("•••••••••"), "{}", p.line_with("Password"));
+    assert!(!p.screen().iter().any(|l| l.contains("hunter")));
+
+    // Enter sends the values to the plugin as its settings, and its new page comes back.
+    p.key(KeyCode::Enter);
+    p.until_logged(0, "settings password,server");
+    p.until_shown("Saved.", Duration::from_secs(2));
+    assert_eq!(p.services.answer(0, HostCall::Secret { key: "password".into() }), HostAnswer::Secret(Some(prestissimo_plugin::Hidden("q0,hunter".into()))));
+    assert_eq!(p.services.answer(0, HostCall::Setting { key: "server".into() }), HostAnswer::Setting(Some(json!("https://abs.example"))));
+    assert!(!p.screen().iter().any(|l| l.contains("hunter")), "the secret sent is gone from the page");
+    assert!(p.logs.lock().unwrap().iter().all(|(_, l)| !l.contains("hunter")), "a secret reached the log");
+
+    // Esc goes back to the plugins, where Space still turns it off from the next start.
+    p.key(KeyCode::Esc);
+    assert!(p.app.settings_open());
+    assert_eq!(p.app.settings_selected(), Some(Item::Plugin(0)));
+    p.key(KeyCode::Char(' '));
+    assert_eq!(state::load_plugins_off(&folder.state()), ["fixture"]);
+    p.key(KeyCode::Esc);
+    assert!(!p.app.settings_open());
 }
 
 #[test]

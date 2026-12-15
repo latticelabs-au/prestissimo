@@ -789,6 +789,8 @@ fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>)
         put(buf, r.x + 1, y3, msg, r.width - 1, Style::new());
     } else if p.state == PlayState::Loading {
         put(buf, r.x + 1, y3, "Loading…", r.width - 1, muted);
+    } else if app.plugin_page_open() {
+        // A plugin's settings page has its keys on its own last line.
     } else if app.settings_open() {
         put(buf, r.x + 1, y3, crate::app::settings::HINT, r.width - 1, dim);
     } else {
