@@ -3,7 +3,7 @@
 use crate::calls::{Acts, Services};
 use crate::loader::PluginDll;
 use crate::manifest::Manifest;
-use prestissimo_plugin::abi::{HostVtable, LoadedPlugin, WriteFn, CALL_OK, CALL_REFUSED};
+use prestissimo_plugin::abi::{HostVtable, LoadedPlugin, StartFn, WriteFn, CALL_OK, CALL_REFUSED};
 use prestissimo_plugin::{Event, HostAnswer, HostCall, API_VERSION, MAX_MESSAGE};
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -112,8 +112,40 @@ pub struct Runner {
     vtable: &'static HostVtable,
     /// Disconnects once the plugin's thread has run the last of the plugin's work: its drop, or
     /// its panic. The thread itself is never joined: as it ends, Windows still runs the DLL's
-    /// thread-local drops, which may wait on anything.
+    /// thread-local drops, which may wait on anything. After a stop on its own, it never ends.
     done: Receiver<()>,
+}
+
+/// Runs the plugin on its own thread, from its start to its quit, and drops it there. `Err` says
+/// why it stopped on its own: it did not start, or it panicked. Either way the inbox is dropped
+/// on return, so later events are dropped too.
+fn run(start: StartFn, vtable: &'static HostVtable, inbox: Receiver<Event>, name: &str) -> Result<(), String> {
+    // SAFETY: `load` checked the DLL's API version, and the DLL is never unloaded.
+    let mut plugin = unsafe { LoadedPlugin::start(start, vtable) }?;
+    // The thread sleeps on its inbox between events.
+    for event in std::iter::once(Event::Started).chain(inbox) {
+        let quit = event == Event::Quit;
+        if plugin.event(&event).is_err() {
+            // None of its code runs again: `LoadedPlugin` skips its drop after a panic.
+            return Err(format!("{name} stopped after an error in its code."));
+        }
+        if quit {
+            break;
+        }
+    }
+    drop(plugin);
+    Ok(())
+}
+
+/// Keeps a stopped plugin's thread from ending, until the process exits. Ending would run the
+/// DLL's thread-local drops on it, and a plugin that stopped runs none of its code again: its
+/// state may be half changed, and a drop could wait on something that never comes. Windows may
+/// even run those drops under its loader lock, where a wait stops every thread in the process
+/// from starting or ending. A parked thread takes no CPU.
+fn park_forever() -> ! {
+    loop {
+        std::thread::park();
+    }
 }
 
 impl Runner {
@@ -129,34 +161,17 @@ impl Runner {
         let (done_tx, done) = channel::<()>();
         let name = manifest.name.clone();
         let spawned = std::thread::Builder::new().name(format!("plugin-{}", manifest.id)).spawn(move || {
-            let _done = done_tx;
-            // SAFETY: `load` checked the DLL's API version, and the DLL is never unloaded.
-            let mut plugin = match unsafe { LoadedPlugin::start(start, vtable) } {
-                Ok(plugin) => plugin,
-                Err(why) => {
-                    if ctx.stop(&why) {
-                        ctx.services.bridge.stopped(index, why);
-                    }
-                    return;
-                }
+            let Err(why) = run(start, vtable, inbox, &name) else {
+                // It quit: `done` disconnects now, after its drop, and the thread ends.
+                drop(done_tx);
+                return;
             };
-            // The thread sleeps on its inbox between events.
-            for event in std::iter::once(Event::Started).chain(inbox) {
-                let quit = event == Event::Quit;
-                if plugin.event(&event).is_err() {
-                    // None of its code runs again: `LoadedPlugin` skips its drop after a panic.
-                    drop(plugin);
-                    let why = format!("{name} stopped after an error in its code.");
-                    if ctx.stop(&why) {
-                        ctx.services.bridge.stopped(index, why);
-                    }
-                    return;
-                }
-                if quit {
-                    break;
-                }
+            if ctx.stop(&why) {
+                ctx.services.bridge.stopped(index, why);
             }
-            drop(plugin);
+            // Quitting waits for nothing more from this plugin.
+            drop(done_tx);
+            park_forever();
         });
         // The handle is dropped, so the thread runs detached.
         if let Err(e) = spawned {

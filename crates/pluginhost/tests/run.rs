@@ -1,6 +1,7 @@
-//! Running plugins: each on its own thread, calls to the host, a panic that stops one plugin,
-//! malformed and oversized calls, a plugin that hangs when asked to quit, calls acting on the
-//! player while it quits, and the time from a key to the plugin's new screen.
+//! Running plugins: each on its own thread, calls to the host, a panic that stops one plugin and
+//! runs none of its code again (its thread-local drops included), malformed and oversized calls, a plugin that hangs when asked to quit, calls acting on the
+//! player that the UI never answers or that wait while it quits, and the time from a key to the
+//! plugin's new screen.
 //!
 //! Each test loads its own copies of the stand-in plugin's DLL, which cargo builds beside this
 //! test binary. The copies go under cargo's target folder, so `cargo clean` removes them.
@@ -8,7 +9,7 @@
 use prestissimo_plugin::abi::HostVtable;
 use prestissimo_plugin::serde_json::{self, json};
 use prestissimo_plugin::{Body, ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, Screen};
-use prestissimo_pluginhost::{discover, load, Bridge, RunState, Runner, Services};
+use prestissimo_pluginhost::{discover, load, Bridge, RunState, Runner, Services, ACT_LIMIT};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -203,6 +204,78 @@ fn a_panic_stops_only_that_plugin() {
     carries_on.quit(QUIT);
 }
 
+/// Whether `file` appears within `within`.
+fn appears(file: &Path, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if file.exists() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The stand-in's thread-local value reports its drop to `report` (see the fixture).
+fn report_drops(services: &Services, plugin: usize, report: &Path) {
+    let call = HostCall::SetSetting { key: "drop_report".into(), value: json!(report.display().to_string()) };
+    assert_eq!(services.answer(plugin, call), HostAnswer::Ok);
+}
+
+#[test]
+fn a_plugin_that_quits_runs_its_thread_local_drops() {
+    let plugins = Plugins::new("drops_on_quit");
+    let (services, _recorder) = services();
+    let report = plugins.path().join("dropped.txt");
+    report_drops(&services, 0, &report);
+    let runner = plugins.start("quits", 0, &services);
+
+    runner.quit(QUIT);
+    assert!(appears(&report, Duration::from_secs(2)), "the thread-local value of a plugin that quit was never dropped");
+}
+
+#[test]
+fn a_plugin_that_panics_runs_no_thread_local_drop() {
+    let plugins = Plugins::new("no_drop_on_panic");
+    let (services, recorder) = services();
+    let report = plugins.path().join("dropped.txt");
+    report_drops(&services, 0, &report);
+    let runner = plugins.start("panics", 0, &services);
+
+    // The stand-in sets its thread-local value, then panics.
+    runner.send(Event::Action { key: '!', row: None });
+    recorder.stopped.recv_timeout(Duration::from_secs(2)).expect("the plugin did not stop");
+    assert!(!appears(&report, Duration::from_millis(500)), "the plugin's code ran after it panicked: a thread-local drop");
+
+    let started = Instant::now();
+    runner.quit(QUIT);
+    assert!(started.elapsed() < Duration::from_millis(100), "quitting a stopped plugin waited {:?}", started.elapsed());
+    assert!(!appears(&report, Duration::from_millis(100)), "the plugin's code ran after quit");
+}
+
+#[test]
+fn a_plugin_that_panics_as_it_starts_runs_no_thread_local_drop() {
+    let plugins = Plugins::new("no_drop_on_bad_start");
+    let (services, recorder) = services();
+    let report = plugins.path().join("dropped.txt");
+    report_drops(&services, 0, &report);
+    assert_eq!(services.answer(0, HostCall::SetSetting { key: "panic_in_new".into(), value: json!(true) }), HostAnswer::Ok);
+    let runner = plugins.start("bad_start", 0, &services);
+
+    let (plugin, why) = recorder.stopped.recv_timeout(Duration::from_secs(2)).expect("the plugin did not stop");
+    assert_eq!(plugin, 0);
+    assert_eq!(runner.state(), RunState::Stopped(why.clone()));
+    assert!(why.contains("did not start"), "{why}");
+    assert!(!appears(&report, Duration::from_millis(500)), "the plugin's code ran after it panicked: a thread-local drop");
+
+    let started = Instant::now();
+    runner.quit(QUIT);
+    assert!(started.elapsed() < Duration::from_millis(100), "quitting a stopped plugin waited {:?}", started.elapsed());
+    assert!(!recorder.logs().iter().any(|(_, line)| line.starts_with("event ")), "a plugin that did not start heard an event: {:?}", recorder.logs());
+}
+
 #[test]
 fn calls_after_a_stop_fail_at_once_and_never_deadlock() {
     let plugins = Plugins::new("probe");
@@ -323,6 +396,37 @@ fn an_act_waiting_on_the_ui_is_answered_when_quitting_starts() {
     let answered = recorder.log_starting("act answered ").expect("the act never returned");
     assert!(answered.contains("Prestissimo is quitting"), "{answered}");
     assert!(recorder.logs().iter().any(|(_, line)| line == r#"event {"kind":"quit"}"#), "the plugin never heard Quit: {:?}", recorder.logs());
+}
+
+#[test]
+fn an_act_the_ui_never_answers_gives_up_after_its_limit() {
+    let plugins = Plugins::new("act_limit");
+    let (services, recorder) = services_with(true);
+    let runner = plugins.start("unanswered", 0, &services);
+
+    // The UI keeps the reply and never answers, and nothing quits.
+    runner.send(Event::Action { key: 'A', row: None });
+    assert_eq!(recorder.acts.recv_timeout(Duration::from_secs(1)).expect("the act never reached the UI"), ControlOp::NowPlaying);
+
+    let deadline = Instant::now() + ACT_LIMIT + Duration::from_secs(3);
+    let answered = loop {
+        if let Some(line) = recorder.log_starting("act answered ") {
+            break line;
+        }
+        assert!(Instant::now() < deadline, "the act never returned");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    println!("an act the UI never answers: {answered}");
+    let json = answered.strip_prefix("act answered ").and_then(|rest| rest.rsplit_once(" in ")).map(|(json, _)| json).unwrap_or_else(|| panic!("{answered}"));
+    let answer: ControlAnswer = serde_json::from_str(json).unwrap_or_else(|e| panic!("{answered}: {e}"));
+    assert_eq!(answer, ControlAnswer::Error("the player is busy".into()));
+    let took = Duration::from_micros(micros(&answered));
+    assert_eq!(ACT_LIMIT, Duration::from_secs(5), "the plan's limit for an act");
+    assert!(took >= ACT_LIMIT, "the act gave up early: {took:?}");
+    assert!(took < ACT_LIMIT + Duration::from_millis(500), "the act waited {took:?}");
+
+    assert_eq!(runner.state(), RunState::Running);
+    runner.quit(QUIT);
 }
 
 #[test]
