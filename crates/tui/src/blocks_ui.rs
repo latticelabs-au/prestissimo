@@ -4,8 +4,9 @@
 //! - the screen's header on the first row and a rule on the second,
 //! - the body: a list (with its search box), a page, a form or text,
 //! - what the plugin plays, with its progress, when it plays something,
-//! - on the last row the hints (the actions, `/ search`, `Esc` and where it goes back to, and `0`
-//!   with the next mode's title), or in their place the notice or the open question.
+//! - on the last row the hints (the actions, the player's keys while it plays something, `/ search`,
+//!   `Esc` and where it goes back to, and `0` with the next mode's title), or in their place the
+//!   notice or the open question.
 //!
 //! Only the rows on screen are drawn, and rows are drawn with no heap formatting, so a list of
 //! thousands of rows draws as fast as one of ten.
@@ -29,6 +30,8 @@ pub struct NowLine {
     /// Seconds into `length`.
     pub position: f64,
     pub length: f64,
+    /// What plays has chapters, so `n` and `p` move between them.
+    pub chapters: bool,
 }
 
 /// Draws `view` into `area`, with what plays above the hints when `now_playing` is set.
@@ -61,11 +64,12 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView, now_playing: Option<
     if let Some(now) = now {
         now_line(buf, Rect::new(area.x, hints_y - 2, area.width, 2), now);
     }
-    hints(buf, Rect::new(x, hints_y, w, 1), view);
+    hints(buf, Rect::new(x, hints_y, w, 1), view, now_playing);
 }
 
-/// The hint row: the question, the notice, or the keys.
-fn hints(buf: &mut Buffer, r: Rect, view: &BlockView) {
+/// The hint row: the question, the notice, or the keys. While the plugin plays something
+/// (`now_playing`), the player's keys for it come after the actions.
+fn hints(buf: &mut Buffer, r: Rect, view: &BlockView, now_playing: Option<&NowLine>) {
     if let Some((_, question)) = &view.question {
         let end = put(buf, r.x, r.y, question, r.width, Style::new().fg(WARN).add_modifier(Modifier::BOLD));
         put(buf, end, r.y, "  y yes, any other key no", r.right().saturating_sub(end), Style::new().fg(WARN));
@@ -96,6 +100,14 @@ fn hints(buf: &mut Buffer, r: Rect, view: &BlockView) {
         _ => {
             for action in &view.screen.actions {
                 let _ = write!(line, "{} {}   ", action.key, action.label);
+            }
+            if let Some(now) = now_playing {
+                line.push_str(if now.playing { "Space pause   " } else { "Space play   " });
+                line.push_str("←/→ skip   ");
+                if now.chapters {
+                    line.push_str("n/p chapter   ");
+                }
+                line.push_str("[ ] speed   +/- volume   ");
             }
             if list_of(&view.screen).is_some_and(|l| l.search != Search::Off) {
                 line.push_str("/ search   ");

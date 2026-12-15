@@ -22,9 +22,9 @@ use crate::engine::EngineLink;
 use crate::inbox::{Notifier, Update};
 use crate::plugin_bridge::TuiBridge;
 use crate::signin::Trigger;
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply, SongInfo};
-use prestissimo_plugin::{Body, Event, Line, PlaybackState, Screen, Span, Tone, TransportCommand};
+use prestissimo_plugin::{Body, Event, Line, PlaybackState, PlayerCommand, Screen, Span, Tone, TransportCommand};
 use prestissimo_pluginhost::{discover, load, Found, Manifest, Runner, Services};
 use prestissimo_sources::{AppleCatalogue, LocalLibrary};
 use ratatui::buffer::Buffer;
@@ -40,6 +40,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// How long quitting waits for the plugins to finish before Prestissimo exits anyway. They all
 /// hear Quit at once and share this limit.
 pub const QUIT_LIMIT: Duration = Duration::from_secs(2);
+
+/// The speeds `[` and `]` step through, in tenths: the player service's range.
+const SLOWEST_TENTHS: f64 = 5.0;
+const FASTEST_TENTHS: f64 = 30.0;
+/// What `+` and `-` change the volume by.
+const VOLUME_STEP: u8 = 5;
 
 /// What a DLL plugin sent the player, from the inbox: the player hands it to the plugin as its
 /// message.
@@ -96,12 +102,53 @@ impl DllPlugin {
     /// author), and the place in the chapter (or the whole).
     fn now_line(&self) -> Option<NowLine> {
         let now = self.service_now()?;
+        let chapters = now.chapter.is_some();
         let (title, detail) = match now.chapter {
             Some(chapter) => (chapter, now.title),
             None => (now.title, now.author),
         };
         let position = (now.position - now.chapter_start).clamp(0.0, now.chapter_length.max(0.0));
-        Some(NowLine { title, detail, playing: now.playing, position, length: now.chapter_length })
+        Some(NowLine { title, detail, playing: now.playing, position, length: now.chapter_length, chapters })
+    }
+
+    /// A key its screen did not use, while the player service holds what it plays: the player's
+    /// keys for books. Space plays or pauses (not on a repeat), Left and Right skip back and
+    /// forward, `n` and `p` go to the next and previous chapter, `[` and `]` change the speed by
+    /// a tenth, and `+` (or `=`) and `-` (or `_`) the volume by 5. Speed and volume go as the
+    /// plugin's own commands would, so it hears them. None for any other key, or when the service
+    /// plays nothing for it.
+    fn player_key(&self, key: KeyEvent) -> Option<Reply> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Ctrl or Alt alone are the player's; both together are AltGr typing a plain character.
+        if ctrl != alt || key.kind == KeyEventKind::Release {
+            return None;
+        }
+        let (KeyCode::Char(_) | KeyCode::Left | KeyCode::Right) = key.code else { return None };
+        let now = self.service_now()?;
+        let player = self.services.player();
+        let transport = |command| {
+            let _ = player.transport(command);
+        };
+        match key.code {
+            KeyCode::Char(' ') if key.kind == KeyEventKind::Repeat => {}
+            KeyCode::Char(' ') => transport(TransportCommand::PlayPause),
+            KeyCode::Left => transport(TransportCommand::Back),
+            KeyCode::Right => transport(TransportCommand::Forward),
+            KeyCode::Char('n') => transport(TransportCommand::Next),
+            KeyCode::Char('p') => transport(TransportCommand::Previous),
+            KeyCode::Char(c @ ('[' | ']')) => {
+                let step = if c == ']' { 1.0 } else { -1.0 };
+                let tenths = ((now.speed * 10.0).round() + step).clamp(SLOWEST_TENTHS, FASTEST_TENTHS);
+                let _ = player.command(self.index, PlayerCommand::Speed(tenths / 10.0));
+            }
+            KeyCode::Char(c @ ('+' | '=' | '-' | '_')) => {
+                let volume = if matches!(c, '+' | '=') { now.volume.saturating_add(VOLUME_STEP).min(100) } else { now.volume.saturating_sub(VOLUME_STEP) };
+                let _ = player.command(self.index, PlayerCommand::Volume(volume));
+            }
+            _ => return None,
+        }
+        Some(Reply::Handled)
     }
 
     /// It runs in a headless player: no mode ever opens there, so each question it asks is
@@ -171,10 +218,12 @@ impl Plugin for DllPlugin {
         self.services.player().holder() == Some(self.index) || self.reported().is_some()
     }
 
+    /// The view's first; a key it did not use may be one of the player's keys for books (see
+    /// [`DllPlugin::player_key`]).
     fn key(&mut self, key: KeyEvent) -> Reply {
         match self.view.key(key) {
             KeyOutcome::Handled => Reply::Handled,
-            KeyOutcome::Ignored => Reply::Ignored,
+            KeyOutcome::Ignored => self.player_key(key).unwrap_or(Reply::Ignored),
             KeyOutcome::Send(event) => {
                 self.send(event);
                 Reply::Handled

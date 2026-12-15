@@ -370,6 +370,67 @@ fn a_plugin_playing_pauses_apple_music_and_the_media_keys_reach_it() {
     p.services.player().command(0, prestissimo_plugin::PlayerCommand::Stop).unwrap();
 }
 
+/// In a plugin's mode, the player's keys reach the book the player service plays for it, when
+/// its screen does not use them: Space, the skips, the speed and the volume. A key the screen has
+/// as an action stays the plugin's.
+#[test]
+fn in_a_plugins_mode_the_player_keys_reach_its_book_when_the_screen_does_not_use_them() {
+    let folder = Folder::new("player_keys");
+    folder.plugin("fixture", true);
+    let book = folder.0.join("book.wav");
+    std::fs::write(&book, wav(120)).unwrap();
+    let mut p = player(&folder.plugins(), &[]);
+    for (key, value) in [("track", json!(book.to_string_lossy())), ("title", json!("A Book")), ("length", json!(120.0))] {
+        assert_eq!(p.services.answer(0, HostCall::SetSetting { key: key.into(), value }), HostAnswer::Ok);
+    }
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    p.key(KeyCode::Char('p'));
+    p.until(Duration::from_secs(5), |p| p.services.player().now().is_some_and(|(_, now)| now.playing));
+    p.until_logged(0, r#"event {"kind":"player","value":{"kind":"playing","value":{"at":0.0}}}"#);
+    let now = |p: &Player| p.services.player().now().unwrap().1;
+
+    // Space pauses, a held Space does nothing more, and Space again plays on.
+    p.key(KeyCode::Char(' '));
+    assert!(!now(&p).playing, "Space paused the book");
+    p.app.handle_key(KeyEvent::new_with_kind(KeyCode::Char(' '), KeyModifiers::NONE, crossterm::event::KeyEventKind::Repeat));
+    assert!(!now(&p).playing, "a held Space toggles nothing");
+    p.key(KeyCode::Char(' '));
+    assert!(now(&p).playing, "Space again plays on");
+    p.key(KeyCode::Char(' '));
+    assert!(!now(&p).playing);
+
+    // Right moves on what the request skips forward (30 s), Left back what it skips back (10 s).
+    let at = now(&p).position;
+    p.key(KeyCode::Right);
+    assert!((now(&p).position - (at + 30.0)).abs() < 0.5, "{at} then {}", now(&p).position);
+    p.key(KeyCode::Left);
+    assert!((now(&p).position - (at + 20.0)).abs() < 0.5, "{at} then {}", now(&p).position);
+
+    // ] is a tenth faster, and the plugin hears the speed; [ a tenth slower.
+    p.key(KeyCode::Char(']'));
+    assert_eq!(now(&p).speed, 1.1);
+    p.until_logged(0, r#"event {"kind":"player","value":{"kind":"speed","value":{"speed":1.1}}}"#);
+    p.key(KeyCode::Char('['));
+    assert_eq!(now(&p).speed, 1.0);
+    // - and _ are 5 quieter, + and = 5 louder.
+    p.key(KeyCode::Char('-'));
+    p.key(KeyCode::Char('_'));
+    assert_eq!(now(&p).volume, 90);
+    p.until_logged(0, r#"event {"kind":"player","value":{"kind":"volume","value":{"volume":90}}}"#);
+    p.key(KeyCode::Char('='));
+    p.key(KeyCode::Char('+'));
+    p.key(KeyCode::Char('+'));
+    assert_eq!(now(&p).volume, 100, "never past 100");
+
+    // p is the stand-in's own action (play), never the player's Previous: it hears it again.
+    let actions = |p: &Player| p.logs.lock().unwrap().iter().filter(|(_, l)| l.starts_with(r#"event {"kind":"action","value":{"key":"p""#)).count();
+    assert_eq!(actions(&p), 1);
+    p.key(KeyCode::Char('p'));
+    p.until(Duration::from_secs(2), |p| actions(p) == 2);
+    p.services.player().command(0, prestissimo_plugin::PlayerCommand::Stop).unwrap();
+}
+
 /// What [`Speaker`] plays and was told.
 #[derive(Default)]
 struct Sound {

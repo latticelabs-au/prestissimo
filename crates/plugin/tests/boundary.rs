@@ -155,6 +155,8 @@ fn every_type_round_trips_as_json() {
         Event::Player(PlayerEvent::Ended),
         Event::Player(PlayerEvent::Error { message: "no device".into(), fatal: true }),
         Event::Player(PlayerEvent::Stopped { at: 5.5 }),
+        Event::Player(PlayerEvent::Speed { speed: 1.5 }),
+        Event::Player(PlayerEvent::Volume { volume: 40 }),
         Event::Download(DownloadEvent::Progress { job: "b1".into(), done: 10, total: 20 }),
         Event::Download(DownloadEvent::Done { job: "b1".into() }),
         Event::Download(DownloadEvent::Stopped { job: "b1".into() }),

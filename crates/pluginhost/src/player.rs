@@ -18,6 +18,9 @@
 //! - After [`RELEASE_AFTER`] paused, the device stream closes (no device, no threads, no CPU), and
 //!   it opens again on resume, at the same place. The plugin hears nothing of it. Paused, the
 //!   service waits on nothing but that deadline: no polling.
+//! - A change of speed or volume, by the plugin's command or the transport, is told to the plugin
+//!   once ([`PlayerEvent::Speed`], [`PlayerEvent::Volume`]), clamped. Asking for what it is
+//!   already is no change.
 //! - Watchers ([`PlayerService::watched_by`]) are told what plays after each event but the place
 //!   as it moves, and after each call that may change it (a play, a command, the transport, a
 //!   stop), so a pause or a seek reaches them at once. Whoever is told decides what is news. The
@@ -298,21 +301,33 @@ impl Session {
         }
     }
 
-    fn set_speed(&mut self, speed: f64) {
+    /// Sets the speed, clamped. The event to tell the plugin when it changed.
+    fn set_speed(&mut self, speed: f64) -> Option<PlayerEvent> {
         if !speed.is_finite() {
-            return;
+            return None;
         }
-        self.speed = speed.clamp(MIN_SPEED, MAX_SPEED);
+        let speed = speed.clamp(MIN_SPEED, MAX_SPEED);
+        if speed == self.speed {
+            return None;
+        }
+        self.speed = speed;
         if let Some(player) = &self.player {
             player.set_speed(self.speed);
         }
+        Some(PlayerEvent::Speed { speed })
     }
 
-    fn set_volume(&mut self, volume: u8) {
-        self.volume = volume.min(100);
+    /// Sets the volume, clamped. The event to tell the plugin when it changed.
+    fn set_volume(&mut self, volume: u8) -> Option<PlayerEvent> {
+        let volume = volume.min(100);
+        if volume == self.volume {
+            return None;
+        }
+        self.volume = volume;
         if let Some(player) = &self.player {
             player.set_volume(self.volume);
         }
+        Some(PlayerEvent::Volume { volume })
     }
 }
 
@@ -607,17 +622,27 @@ impl PlayerService {
                 Ok(())
             }
             PlayerCommand::Speed(speed) => {
-                s.set_speed(speed);
+                let changed = s.set_speed(speed);
+                self.say_change(plugin, changed);
                 Ok(())
             }
             PlayerCommand::Volume(volume) => {
-                s.set_volume(volume);
+                let changed = s.set_volume(volume);
+                self.say_change(plugin, changed);
                 Ok(())
             }
             PlayerCommand::Stop => Ok(()),
         };
         self.tell_now(&mut st);
         done
+    }
+
+    /// Tells plugin `plugin` of a change of speed or volume, when there was one. Called with the
+    /// state locked.
+    fn say_change(&self, plugin: usize, changed: Option<PlayerEvent>) {
+        if let Some(event) = changed {
+            self.shared.say(plugin, event, false);
+        }
     }
 
     /// Tells the watchers what the session plays now. Called with the state locked.
@@ -667,7 +692,10 @@ impl PlayerService {
                 let base = chapter_at(&s.chapters, position).map_or(0.0, |c| c.start);
                 s.seek(base + secs);
             }
-            TransportCommand::Volume(volume) => s.set_volume(volume),
+            TransportCommand::Volume(volume) => {
+                let changed = s.set_volume(volume);
+                self.say_change(s.plugin, changed);
+            }
         }
         Ok(())
     }

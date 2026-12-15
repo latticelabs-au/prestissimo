@@ -191,7 +191,9 @@ library's "Audiobooks only" setting when ebooks sit next to the audio.
 Plugins add to Prestissimo without changing it: a mode of its own on `0`, something that hears
 everything you play, or anything else. Each one is a folder in
 `%LOCALAPPDATA%\prestissimo\plugins\` holding its `manifest.toml` and its DLL, and Prestissimo
-loads the ones that are on as it starts.
+loads the ones that are on as it starts. In a plugin's mode, while Prestissimo's player plays a
+book for it, the keys its screen leaves free are the player's: `Space` pauses, `Left` / `Right`
+skip, `n` / `p` move by chapter, `[` / `]` change the speed and `+` / `-` the volume.
 
 Settings › Plugins lists each plugin with its version and author, and why one did not load.
 `Space` turns a plugin on or off, from the next start. `Enter` opens a plugin's own settings page

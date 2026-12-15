@@ -411,6 +411,12 @@ pub enum PlayerEvent {
     },
     /// Another source took the speakers, or the plugin stopped.
     Stopped { at: f64 },
+    /// The speed changed, to this (0.5 to 3.0): by the plugin's own command, or by the user (a key
+    /// in its mode). Told once per change.
+    Speed { speed: f64 },
+    /// The volume changed, to this (0 to 100): by the plugin's own command, or by the user (a key
+    /// in its mode, a media key, an AI client). Told once per change.
+    Volume { volume: u8 },
 }
 
 /// A media key or an AI client's transport command.

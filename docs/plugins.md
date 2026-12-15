@@ -247,6 +247,11 @@ Keys, as Prestissimo handles them:
   value is dropped from the screen once sent; the next screen with the form brings back the
   plugin's value for it, unless something new was typed there meanwhile.
 - With a question open, `y` answers yes and any other key no.
+- While the player service plays for the plugin (playing or paused), a key the screen does not
+  use is the player's for books: Space plays or pauses, Left and Right skip back and forward
+  (`back_secs`, `forward_secs`), `n` and `p` go to the next and previous chapter, `[` and `]`
+  change the speed by a tenth (0.5 to 3.0), and `+` (or `=`) and `-` (or `_`) the volume by 5. An
+  action on one of these keys keeps it for the plugin.
 - A key the screen does not use goes to Prestissimo: `q` quits and `0` moves to the next mode, so
   keep actions off them. Typed into a form or a search box, they are text. Ctrl and Alt keys are
   Prestissimo's (`Alt+0` moves to the next mode even while typing); Ctrl and Alt together are
@@ -256,7 +261,9 @@ The hint row at the bottom shows the actions, `/ search` on a list that searches
 where it goes back to, and `0` with the next mode. On a form it shows `Tab`, `Enter` with the
 submit label, `Esc` and `Alt+0` instead, and with a search box open, the search's own keys. A notice or a question takes its place. While
 the player service plays for the plugin, its now-playing line and progress show above the hints:
-the chapter (or the title), the book (or the author), and the place.
+the chapter (or the title), the book (or the author), and the place. The hints then name the
+player's keys after the actions: `Space pause` (or `play`), `←/→ skip`, `n/p chapter` (with
+chapters), `[ ] speed` and `+/- volume`.
 
 A question waits in the mode until the user answers it; while another mode is on screen, a notice
 there says the plugin asks. A newer question replaces one still waiting, which then gets no
@@ -293,7 +300,10 @@ pub struct PlayRequest {
 
 Events come back as `Event::Player`: `Playing { at }`, `Paused { at }`, `Position { at }` (at most
 four a second while it plays), `Track { index }` (when it moves to another track), `Ended`,
-`Error { message, fatal }` and `Stopped { at }`. Speed and volume changes have no event. After 10
+`Error { message, fatal }`, `Stopped { at }`, and `Speed { speed }` and `Volume { volume }` once
+for each change of speed or volume, whoever made it (the plugin's own command, a key in its mode,
+a media key or an AI client), clamped to the range. Asking for what it is already is no change.
+After 10
 minutes paused, the service lets go of the audio device and opens it again on resume; the plugin
 hears nothing of it.
 

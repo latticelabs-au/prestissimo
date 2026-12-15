@@ -78,15 +78,21 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
 - Modify: `crates/tui/src/blocks_ui.rs`: `NowLine` gains `chapters: bool`; with a now line, the hints add `Space pause` (or `play`), `←/→ skip`, `n/p chapter` (with chapters), `[ ] speed`, `+/- volume`.
 - Modify: `docs/plugins.md`, the SDK's crate docs.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `every_type_round_trips_as_json` (boundary.rs) gains both variants.
   - `speed_and_volume_changes_send_their_events_whoever_made_them` (pluginhost player.rs): `Speed(1.5)` by command and `Volume(40)` by transport are told; `Speed(1.5)` again is not; `Speed(9.0)` is told as 3.0.
   - `in_a_plugins_mode_the_player_keys_reach_its_book_when_the_screen_does_not_use_them` (dll_plugins.rs): the stand-in plays a WAV with `p`; Space pauses, Right moves on 30 s, `]` gives 1.1 (the stand-in logs the `speed` event); `p` stays the stand-in's action.
   - `the_hints_name_the_player_keys_while_the_service_plays_for_the_plugin` (blocks_tests.rs).
-- [ ] **Step 2:** Run `test --release -p prestissimo-plugin --all-features` (`prs-sdk`), `-p prestissimo-pluginhost --test player` (`prs-player`), `-p prestissimo-tui --test dll_plugins` (`prs-dll`), `-p prestissimo-tui --lib blocks` (`prs-blocks`). Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run all four. Expected: PASS.
-- [ ] **Step 5:** Commit: "Books played for a plugin answer the player keys in its mode, and it hears speed and volume".
+- [x] **Step 2:** Run `test --release -p prestissimo-plugin --all-features` (`prs-sdk`), `-p prestissimo-pluginhost --test player` (`prs-player`), `-p prestissimo-tui --test dll_plugins` (`prs-dll`), `-p prestissimo-tui --lib blocks` (`prs-blocks`). Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run all four. Expected: PASS.
+- [x] **Step 5:** Commit: "Books played for a plugin answer the player keys in its mode, and it hears speed and volume".
+
+**Deviations:**
+- The stand-in's `p` gives its track a length from a new setting `length` (none when unset, as before). Without a length the player service cannot seek, so Right would do nothing and the test could not see the skip.
+- The keys go to the service only while it holds what this plugin plays (playing or paused), so Space also plays a paused book on. A held Space toggles nothing; the other keys repeat.
+- The hints name the player's keys after the actions, from the now line the mode draws (not only when it has room to show). `n/p chapter` shows only for a book with chapters.
+- The README's Plugins section names the player's keys in a plugin's mode, as CLAUDE.md keeps the README's keys in sync with the TUI. The pluginhost test that said "Speed and volume have no event" now says where their events are tested.
 
 ### Task 4: The plugin crate, with the Audiobookshelf client moved in
 

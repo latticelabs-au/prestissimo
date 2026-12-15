@@ -383,7 +383,7 @@ fn every_body_draws_in_the_smallest_area() {
     let page = Page { title: "The Way of Kites".into(), byline: Some("Brandon Marlow".into()), info: vec!["45 h 37 min".into(), "Read by Michael Carver".into()], status: Some("Chapter 3 of 80".into()), list: books.clone() };
     let lines = vec![Line { spans: vec![Span { text: "Signed in as ".into(), tone: Tone::Muted }, Span { text: "me".into(), tone: Tone::Bold }] }; 12];
     let bodies = [Body::List(books), Body::Page(page), sign_in(false, Some("Wrong password.")).body, Body::Text(lines)];
-    let now = NowLine { title: "Chapter 3".into(), detail: "The Way of Kites".into(), playing: true, position: 61.0, length: 1800.0 };
+    let now = NowLine { title: "Chapter 3".into(), detail: "The Way of Kites".into(), playing: true, position: 61.0, length: 1800.0, chapters: true };
     let (w, h) = prestissimo_inproc::MIN_AREA;
     for body in bodies {
         for now in [None, Some(&now)] {
@@ -426,7 +426,7 @@ fn five_thousand_rows_scroll_and_search_within_a_frame() {
     view.set(list_screen(list("books", sections, Search::Local, None)));
     let area = Rect::new(0, 0, 200, 60);
     let mut buf = Buffer::empty(area);
-    let now = NowLine { title: "Book 0001".into(), detail: "Author 1".into(), playing: true, position: 10.0, length: 100.0 };
+    let now = NowLine { title: "Book 0001".into(), detail: "Author 1".into(), playing: true, position: 10.0, length: 100.0, chapters: true };
     let _budget = crate::budget_lock();
     let mut frame = |view: &mut BlockView, code: KeyCode| {
         let started = Instant::now();
@@ -542,4 +542,34 @@ fn the_hints_name_the_mode_that_0_moves_to() {
     assert!(hints(&view).contains("Esc clear   Alt+0 Stand-in b"), "{}", hints(&view));
     view.set(sign_in(false, None));
     assert!(hints(&view).contains("Enter Sign in   Alt+0 Stand-in b"), "{}", hints(&view));
+}
+
+/// While the player service plays for the plugin (there is a now line), the hints name the
+/// player's keys in its mode: Space, the skips, the chapters when the book has them, the speed
+/// and the volume. Where keys are typed (a form, the search box), none is named.
+#[test]
+fn the_hints_name_the_player_keys_while_the_service_plays_for_the_plugin() {
+    let mut view = BlockView::new();
+    let mut screen = list_screen(list("books", vec![Section { title: None, rows: rows(&["b1"]) }], Search::Local, None));
+    screen.actions = vec![Action { key: 'P', label: "play".into(), on_row: true }];
+    view.set(screen);
+    let hints = |view: &BlockView, now: Option<&NowLine>| line(&drawn(view, 160, 12, now), 11);
+    let quiet = hints(&view, None);
+    assert!(quiet.contains("P play   / search   0 Apple Music"), "{quiet}");
+    assert!(!quiet.contains("Space") && !quiet.contains("speed"), "nothing plays: {quiet}");
+
+    let mut now = NowLine { title: "Chapter 3".into(), detail: "Dusk".into(), playing: true, position: 61.0, length: 1800.0, chapters: true };
+    let playing = hints(&view, Some(&now));
+    assert!(playing.contains("P play   Space pause   ←/→ skip   n/p chapter   [ ] speed   +/- volume   / search   0 Apple Music"), "{playing}");
+    now.playing = false;
+    now.chapters = false;
+    let paused = hints(&view, Some(&now));
+    assert!(paused.contains("P play   Space play   ←/→ skip   [ ] speed   +/- volume   / search"), "{paused}");
+    assert!(!paused.contains("chapter"), "no chapters, no chapter keys: {paused}");
+
+    // Typing takes the keys in the search box and in a form.
+    key(&mut view, KeyCode::Char('/'));
+    assert!(!hints(&view, Some(&now)).contains("Space"), "{}", hints(&view, Some(&now)));
+    view.set(sign_in(false, None));
+    assert!(!hints(&view, Some(&now)).contains("Space"), "{}", hints(&view, Some(&now)));
 }

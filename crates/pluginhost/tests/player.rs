@@ -146,7 +146,7 @@ fn play_pause_resume_seek_speed_and_volume_send_their_events() {
     let PlayerEvent::Position { at } = heard.until(0, Duration::from_secs(2), |e| matches!(e, PlayerEvent::Position { at } if *at >= 4.9)) else { unreachable!() };
     assert!(near(at, 5.0, 1.0), "{at}");
 
-    // Speed and volume have no event of their own: the state says them.
+    // Speed and volume are in the state as soon as the command returns (their events are below).
     player.command(0, PlayerCommand::Speed(1.5)).unwrap();
     player.command(0, PlayerCommand::Volume(40)).unwrap();
     let (_, now) = player.now().unwrap();
@@ -163,6 +163,38 @@ fn play_pause_resume_seek_speed_and_volume_send_their_events() {
     assert_eq!(player.holder(), None);
     assert!(player.now().is_none());
     assert!(player.command(0, PlayerCommand::Resume).is_err(), "nothing to resume");
+}
+
+/// The plugin hears each change of speed or volume once, clamped, whether it asked for it or the
+/// transport made it (a key in its mode, a media key, an AI client).
+#[test]
+fn speed_and_volume_changes_send_their_events_whoever_made_them() {
+    let dir = folder("speed_volume_events");
+    let (player, mut heard) = service(paced());
+    player.play(0, request(tracks(&dir, 1, 10), "A Book")).unwrap();
+    heard.until(0, Duration::from_secs(5), |e| matches!(e, PlayerEvent::Playing { .. }));
+    player.command(0, PlayerCommand::Pause).unwrap();
+    heard.until(0, Duration::from_secs(2), |e| matches!(e, PlayerEvent::Paused { .. }));
+
+    player.command(0, PlayerCommand::Speed(1.5)).unwrap();
+    player.transport(TransportCommand::Volume(40)).unwrap();
+    // No change: nothing to tell.
+    player.command(0, PlayerCommand::Speed(1.5)).unwrap();
+    player.transport(TransportCommand::Volume(40)).unwrap();
+    player.command(0, PlayerCommand::Volume(40)).unwrap();
+    // Past the fastest: told as the fastest.
+    player.command(0, PlayerCommand::Speed(9.0)).unwrap();
+    player.command(0, PlayerCommand::Speed(3.0)).unwrap();
+    player.command(0, PlayerCommand::Volume(100)).unwrap();
+    player.command(0, PlayerCommand::Volume(250)).unwrap();
+    let told: Vec<PlayerEvent> = heard.for_a_while(Duration::from_millis(300)).into_iter().map(|(_, e)| e).filter(|e| matches!(e, PlayerEvent::Speed { .. } | PlayerEvent::Volume { .. })).collect();
+    assert_eq!(
+        told,
+        [PlayerEvent::Speed { speed: 1.5 }, PlayerEvent::Volume { volume: 40 }, PlayerEvent::Speed { speed: 3.0 }, PlayerEvent::Volume { volume: 100 }],
+        "each change once, clamped"
+    );
+    assert!(heard.1.iter().all(|(p, _)| *p == 0));
+    player.command(0, PlayerCommand::Stop).unwrap();
 }
 
 #[test]

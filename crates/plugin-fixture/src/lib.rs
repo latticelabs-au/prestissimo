@@ -7,7 +7,8 @@
 //! - When its mode opens, it shows a list of `rows` rows (a setting, 3 when unset).
 //! - Action `!` panics. Action `s` shows 10,000 screens in a loop, headed `screen 1` to
 //!   `screen 10000`, then logs `storm done`. Action `w` turns watching on, then logs `watching`.
-//!   Action `p` plays the file in the setting `track`, titled by the setting `title`. Action `d`
+//!   Action `p` plays the file in the setting `track`, titled by the setting `title`, with the
+//!   length in seconds in the setting `length` (none when unset, so it cannot skip). Action `d`
 //!   downloads the job in the setting `download`.
 //! - Action `t`, with a file path as its row, starts a probe thread. Action `!` wakes it before
 //!   panicking. The probe then calls the host until a call is refused and writes how long that
@@ -117,7 +118,8 @@ impl Fixture {
             return;
         };
         let title = self.host.setting("title").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| "Fixture track".into());
-        let request = PlayRequest { tracks: vec![TrackSpec { source: track, start: 0.0, length: 0.0 }], title, author: "Fixture".into(), ..PlayRequest::default() };
+        let length = self.host.setting("length").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let request = PlayRequest { tracks: vec![TrackSpec { source: track, start: 0.0, length }], title, author: "Fixture".into(), ..PlayRequest::default() };
         if let Err(e) = self.host.play(request) {
             self.host.log(&format!("play failed: {e}"));
         }
