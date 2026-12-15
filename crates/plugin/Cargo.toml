@@ -11,6 +11,10 @@ description = "The SDK for Prestissimo plugins: the Plugin trait, the host API, 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[dev-dependencies]
+# The SDK's own tests use both sides of the boundary, in any run, the workspace's included.
+prestissimo-plugin = { path = ".", features = ["testkit", "host"] }
+
 [features]
 # A stand-in host for a plugin's own tests: TestHost and drive.
 testkit = []

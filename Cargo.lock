@@ -1727,6 +1727,7 @@ dependencies = [
 name = "prestissimo-plugin"
 version = "0.2.2"
 dependencies = [
+ "prestissimo-plugin",
  "serde",
  "serde_json",
 ]
