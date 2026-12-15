@@ -27,6 +27,8 @@ audiobooks = ["dep:prestissimo-audiobooks"]
 prestissimo-apple = { path = "../apple" }
 prestissimo-library = { path = "../library" }
 prestissimo-inproc = { path = "../inproc" }
+# The SDK's types for DLL plugins' screens and events (crates/plugin).
+prestissimo-plugin = { path = "../plugin" }
 prestissimo-audiobooks = { path = "../audiobooks", optional = true }
 prestissimo-protocol = { path = "../protocol" }
 anyhow = "1"

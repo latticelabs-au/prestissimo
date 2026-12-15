@@ -1,0 +1,480 @@
+//! Building blocks: the screens a DLL plugin publishes (see prestissimo_plugin), held and driven
+//! by the player on its own thread.
+//!
+//! A plugin publishes a whole [`Screen`] (a list, a page, a form or text, with a header and
+//! single-key actions), and the player does the rest: the cursor, scrolling, typing into fields,
+//! searching a list as the user types, and the yes or no question the plugin asked. The plugin
+//! hears only what matters ([`KeyOutcome::Send`]): Enter on a row, an action key, a submitted
+//! form, a remote search query and the answer to its question.
+//!
+//! Keys:
+//!
+//! - Up, Down, PageUp, PageDown, Home and End move the cursor (and `j`, `k`, `g` and `G` unless
+//!   the screen has an action on them). The cursor steps over section headings.
+//! - `/` opens the search box of a list that searches. A local search keeps the rows in which
+//!   every word of the query appears, case and accents aside (folded as the library folds). A
+//!   remote one sends each change of the query, and the plugin publishes the results.
+//! - Esc clears the search; otherwise it is the player's. Enter on a row sends it.
+//! - An action's key sends it, with the row under the cursor when the action is on a row.
+//! - In a form, typing goes into the focused field; Tab and Down go to the next field, Shift+Tab
+//!   and Up to the one before; Enter sends every field's value. A secret field's value is dropped
+//!   from the screen once sent.
+//! - With a question open, `y` answers yes and any other key no.
+//! - Ctrl or Alt alone are the player's (Alt+0 moves to the next mode); both together are AltGr
+//!   typing a plain character.
+//!
+//! A child module of crate::app (declared there), like plugins.rs. [`super::blocks_ui`] draws it,
+//! touching only the rows on screen.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use prestissimo_library::fold;
+use prestissimo_plugin::{Body, Event, List, Screen, Search};
+use std::cell::Cell;
+
+#[cfg(test)]
+#[path = "blocks_tests.rs"]
+mod tests;
+
+/// Rows PageUp and PageDown move before the list has been drawn once.
+const PAGE: usize = 20;
+/// The longest value a form field takes, in characters.
+const FIELD_MAX: usize = 512;
+/// The longest search query, in characters.
+const QUERY_MAX: usize = 200;
+/// The widest mark column, in cells.
+const MARK_MAX: u16 = 8;
+
+/// What a key did.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyOutcome {
+    /// The view took it.
+    Handled,
+    /// The player's own keys apply: `q` quits, `0` moves to the next mode.
+    Ignored,
+    /// The view took it, and the plugin hears this.
+    Send(Event),
+}
+
+/// A line of a list as shown: a section's heading, or a row, by their places in the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Entry {
+    Heading(usize),
+    Row(usize, usize),
+}
+
+/// The list of the screen (a list, or a page's), as shown.
+#[derive(Default)]
+pub(super) struct ListState {
+    /// The headings and rows shown, after a local search.
+    pub(super) shown: Vec<Entry>,
+    /// Into `shown`, always on a row when there is one. For a text body, the first line shown.
+    pub(super) cursor: usize,
+    /// The first entry (or line) drawn last time.
+    pub(super) top: Cell<usize>,
+    /// The rows the list had on screen last time, for PageUp and PageDown.
+    pub(super) page: Cell<usize>,
+    /// The search box's query, while it is open.
+    pub(super) query: Option<String>,
+    /// Each row's folded search text, per section; made by the first local search of a screen.
+    folded: Option<Vec<Vec<String>>>,
+    /// The mark column's width in cells; 0 when no row has a mark.
+    pub(super) mark_width: u16,
+}
+
+/// The form of the screen, as typed into.
+#[derive(Default)]
+pub(super) struct FormState {
+    id: Option<String>,
+    /// Each field's value, in the form's order.
+    pub(super) values: Vec<String>,
+    /// Each field's id and value as the plugin last published them.
+    published: Vec<(String, String)>,
+    /// The field typing goes into.
+    pub(super) focus: usize,
+}
+
+/// A published screen, with the cursor, the search, the typing and the open question.
+pub struct BlockView {
+    pub(super) screen: Screen,
+    pub(super) list: ListState,
+    pub(super) form: FormState,
+    /// The open question: its id and its text.
+    pub(super) question: Option<(String, String)>,
+    /// A one-line notice, shown until the next key.
+    pub(super) notice: Option<String>,
+}
+
+impl Default for BlockView {
+    fn default() -> Self {
+        BlockView::new()
+    }
+}
+
+/// The list a screen has: its own, or its page's.
+pub(super) fn list_of(screen: &Screen) -> Option<&List> {
+    match &screen.body {
+        Body::List(list) => Some(list),
+        Body::Page(page) => Some(&page.list),
+        Body::Form(_) | Body::Text(_) => None,
+    }
+}
+
+impl BlockView {
+    /// An empty screen, until the plugin publishes one.
+    pub fn new() -> BlockView {
+        BlockView { screen: Screen::default(), list: ListState::default(), form: FormState::default(), question: None, notice: None }
+    }
+
+    /// The screen as published.
+    pub fn screen(&self) -> &Screen {
+        &self.screen
+    }
+
+    /// The id of the row under the cursor.
+    pub fn selected_row(&self) -> Option<&str> {
+        let list = list_of(&self.screen)?;
+        match self.list.shown.get(self.list.cursor)? {
+            Entry::Row(s, r) => Some(list.sections[*s].rows[*r].id.as_str()),
+            Entry::Heading(_) => None,
+        }
+    }
+
+    /// The search box's query, while it is open.
+    pub fn query(&self) -> Option<&str> {
+        self.list.query.as_deref()
+    }
+
+    /// The open question's text.
+    pub fn question(&self) -> Option<&str> {
+        self.question.as_ref().map(|(_, text)| text.as_str())
+    }
+
+    /// Takes the plugin's new screen. The cursor stays on its row when the list is the same one
+    /// and the row is still there; otherwise it goes to the list's own cursor, else the first
+    /// row. A search stays open on the same list. A form keeps what was typed into it, except
+    /// in a field whose value the plugin changed.
+    pub fn set(&mut self, screen: Screen) {
+        let old_list = list_of(&self.screen).map(|l| l.id.clone());
+        let old_row = self.selected_row().map(str::to_owned);
+        let was_text = matches!(self.screen.body, Body::Text(_));
+        self.screen = screen;
+
+        match list_of(&self.screen) {
+            Some(list) => {
+                let same = old_list.as_deref() == Some(list.id.as_str());
+                let state = &mut self.list;
+                if !same || list.search == Search::Off {
+                    state.query = None;
+                }
+                state.folded = None;
+                state.mark_width = list.sections.iter().flat_map(|s| &s.rows).filter_map(|r| r.mark.as_deref()).map(|m| prestissimo_inproc::look::width(m) as u16).max().unwrap_or(0).min(MARK_MAX);
+                refilter(list, state);
+                let kept = old_row.filter(|_| same).and_then(|id| find(list, state, &id));
+                state.cursor = kept.or_else(|| list.cursor.as_deref().and_then(|id| find(list, state, id))).unwrap_or_else(|| first_row(state));
+                if !same {
+                    state.top.set(0);
+                }
+            }
+            None => {
+                let text = matches!(self.screen.body, Body::Text(_));
+                if !(text && was_text) {
+                    self.list = ListState::default();
+                }
+            }
+        }
+
+        if let Body::Form(form) = &self.screen.body {
+            let state = &mut self.form;
+            let same = state.id.as_deref() == Some(form.id.as_str());
+            let focused = same.then(|| state.published.get(state.focus).map(|(id, _)| id.clone())).flatten();
+            let mut values = Vec::with_capacity(form.fields.len());
+            for field in &form.fields {
+                let before = state.published.iter().position(|(id, _)| *id == field.id).filter(|_| same);
+                let value = match before {
+                    // The plugin changed it: its value. Otherwise what was typed stays.
+                    Some(i) if state.published[i].1 == field.value => state.values[i].clone(),
+                    _ => field.value.clone(),
+                };
+                values.push(value);
+            }
+            state.values = values;
+            state.published = form.fields.iter().map(|f| (f.id.clone(), f.value.clone())).collect();
+            state.focus = focused.and_then(|id| form.fields.iter().position(|f| f.id == id)).unwrap_or(0);
+            state.id = Some(form.id.clone());
+        } else {
+            self.form = FormState::default();
+        }
+    }
+
+    /// A one-line notice in place of the hints, until the next key.
+    pub fn notice(&mut self, text: String) {
+        self.notice = Some(text);
+    }
+
+    /// A yes or no question in place of the hints; the next key answers it.
+    pub fn ask(&mut self, id: String, question: String) {
+        self.question = Some((id, question));
+    }
+
+    /// A key, on the player's thread. See the module's documentation for the keys.
+    pub fn key(&mut self, key: KeyEvent) -> KeyOutcome {
+        if key.kind == KeyEventKind::Release {
+            return KeyOutcome::Handled;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl != alt {
+            return KeyOutcome::Ignored;
+        }
+        let repeat = key.kind == KeyEventKind::Repeat;
+        if self.question.is_some() {
+            // A key held down from before the question came answers nothing.
+            if repeat {
+                return KeyOutcome::Handled;
+            }
+            let (id, _) = self.question.take().unwrap_or_default();
+            return KeyOutcome::Send(Event::Answer { id, yes: matches!(key.code, KeyCode::Char('y' | 'Y')) });
+        }
+        self.notice = None;
+        match self.screen.body {
+            Body::Form(_) => self.form_key(key.code, repeat),
+            Body::Text(_) => self.text_key(key.code, repeat),
+            Body::List(_) | Body::Page(_) if self.list.query.is_some() => self.search_key(key.code, repeat),
+            Body::List(_) | Body::Page(_) => self.list_key(key.code, repeat),
+        }
+    }
+
+    /// The action on `c`, sent with the row under the cursor when it is on a row.
+    fn action(&self, c: char, repeat: bool) -> Option<KeyOutcome> {
+        let action = self.screen.actions.iter().find(|a| a.key == c)?;
+        if repeat {
+            return Some(KeyOutcome::Handled);
+        }
+        let row = if action.on_row { self.selected_row().map(str::to_owned) } else { None };
+        Some(KeyOutcome::Send(Event::Action { key: c, row }))
+    }
+
+    fn page(&self) -> usize {
+        match self.list.page.get() {
+            0 => PAGE,
+            n => n,
+        }
+    }
+
+    /// Enter: the row under the cursor.
+    fn enter(&self, repeat: bool) -> KeyOutcome {
+        match (list_of(&self.screen), self.selected_row()) {
+            (Some(list), Some(row)) if !repeat => KeyOutcome::Send(Event::Row { list: list.id.clone(), row: row.to_owned() }),
+            _ => KeyOutcome::Handled,
+        }
+    }
+
+    fn list_key(&mut self, code: KeyCode, repeat: bool) -> KeyOutcome {
+        let page = self.page() as isize;
+        match code {
+            KeyCode::Up => self.step(-1),
+            KeyCode::Down => self.step(1),
+            KeyCode::PageUp => self.step(-page),
+            KeyCode::PageDown => self.step(page),
+            KeyCode::Home => self.list.cursor = first_row(&self.list),
+            KeyCode::End => self.list.cursor = last_row(&self.list),
+            KeyCode::Enter => return self.enter(repeat),
+            KeyCode::Char(c) => {
+                if let Some(outcome) = self.action(c, repeat) {
+                    return outcome;
+                }
+                match c {
+                    '/' if list_of(&self.screen).is_some_and(|l| l.search != Search::Off) => {
+                        self.list.query = Some(String::new());
+                    }
+                    'k' => self.step(-1),
+                    'j' => self.step(1),
+                    'g' => self.list.cursor = first_row(&self.list),
+                    'G' => self.list.cursor = last_row(&self.list),
+                    _ => return KeyOutcome::Ignored,
+                }
+            }
+            _ => return KeyOutcome::Ignored,
+        }
+        KeyOutcome::Handled
+    }
+
+    fn search_key(&mut self, code: KeyCode, repeat: bool) -> KeyOutcome {
+        let page = self.page() as isize;
+        let Some(query) = self.list.query.as_mut() else { return KeyOutcome::Ignored };
+        match code {
+            KeyCode::Esc => {
+                let had = !query.is_empty();
+                self.list.query = None;
+                return self.query_changed(had);
+            }
+            KeyCode::Enter => return self.enter(repeat),
+            KeyCode::Backspace => {
+                if query.pop().is_none() {
+                    return KeyOutcome::Handled;
+                }
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                if query.chars().count() >= QUERY_MAX {
+                    return KeyOutcome::Handled;
+                }
+                query.push(c);
+            }
+            KeyCode::Up => self.step(-1),
+            KeyCode::Down => self.step(1),
+            KeyCode::PageUp => self.step(-page),
+            KeyCode::PageDown => self.step(page),
+            KeyCode::Home => self.list.cursor = first_row(&self.list),
+            KeyCode::End => self.list.cursor = last_row(&self.list),
+            _ => {}
+        }
+        match code {
+            KeyCode::Backspace | KeyCode::Char(_) => self.query_changed(true),
+            _ => KeyOutcome::Handled,
+        }
+    }
+
+    /// After the query changed (`changed`) or the box closed: a local search filters the rows
+    /// again, from the first match; a remote one sends the query.
+    fn query_changed(&mut self, changed: bool) -> KeyOutcome {
+        let Some(list) = list_of(&self.screen) else { return KeyOutcome::Handled };
+        if list.search == Search::Remote {
+            if !changed {
+                return KeyOutcome::Handled;
+            }
+            return KeyOutcome::Send(Event::Search { list: list.id.clone(), query: self.list.query.clone().unwrap_or_default() });
+        }
+        refilter(list, &mut self.list);
+        self.list.cursor = first_row(&self.list);
+        self.list.top.set(0);
+        KeyOutcome::Handled
+    }
+
+    /// Moves the cursor `by` rows (headings are stepped over), within the list.
+    fn step(&mut self, by: isize) {
+        let shown = &self.list.shown;
+        let len = shown.len();
+        if len == 0 {
+            return;
+        }
+        let to = (self.list.cursor as isize + by).clamp(0, len as isize - 1) as usize;
+        let is_row = |i: &usize| matches!(shown[*i], Entry::Row(..));
+        let ahead = || (to..len).find(is_row);
+        let behind = || (0..=to).rev().find(is_row);
+        let found = if by >= 0 { ahead().or_else(behind) } else { behind().or_else(ahead) };
+        if let Some(i) = found {
+            self.list.cursor = i;
+        }
+    }
+
+    fn form_key(&mut self, code: KeyCode, repeat: bool) -> KeyOutcome {
+        let Body::Form(form) = &self.screen.body else { return KeyOutcome::Ignored };
+        let state = &mut self.form;
+        let fields = form.fields.len();
+        match code {
+            KeyCode::Esc => return KeyOutcome::Ignored,
+            KeyCode::Tab | KeyCode::Down if fields > 0 => state.focus = (state.focus + 1) % fields,
+            KeyCode::BackTab | KeyCode::Up if fields > 0 => state.focus = (state.focus + fields - 1) % fields,
+            KeyCode::Backspace => {
+                if let Some(value) = state.values.get_mut(state.focus) {
+                    value.pop();
+                }
+            }
+            KeyCode::Enter if repeat || form.busy => {}
+            KeyCode::Enter => {
+                let values = form.fields.iter().zip(&state.values).map(|(f, v)| (f.id.clone(), v.clone())).collect();
+                // A secret is not kept on screen once sent.
+                for (field, value) in form.fields.iter().zip(state.values.iter_mut()) {
+                    if field.secret {
+                        value.clear();
+                    }
+                }
+                return KeyOutcome::Send(Event::Form { form: form.id.clone(), values });
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                if let Some(value) = state.values.get_mut(state.focus) {
+                    if value.chars().count() < FIELD_MAX {
+                        value.push(c);
+                    }
+                }
+            }
+            _ => {}
+        }
+        KeyOutcome::Handled
+    }
+
+    fn text_key(&mut self, code: KeyCode, repeat: bool) -> KeyOutcome {
+        let Body::Text(lines) = &self.screen.body else { return KeyOutcome::Ignored };
+        let page = self.page();
+        let last = lines.len().saturating_sub(page);
+        let top = &mut self.list.cursor;
+        match code {
+            KeyCode::Up => *top = top.saturating_sub(1),
+            KeyCode::Down => *top = (*top + 1).min(last),
+            KeyCode::PageUp => *top = top.saturating_sub(page),
+            KeyCode::PageDown => *top = (*top + page).min(last),
+            KeyCode::Home => *top = 0,
+            KeyCode::End => *top = last,
+            KeyCode::Char(c) => {
+                if let Some(outcome) = self.action(c, repeat) {
+                    return outcome;
+                }
+                let top = &mut self.list.cursor;
+                match c {
+                    'k' => *top = top.saturating_sub(1),
+                    'j' => *top = (*top + 1).min(last),
+                    'g' => *top = 0,
+                    'G' => *top = last,
+                    _ => return KeyOutcome::Ignored,
+                }
+            }
+            _ => return KeyOutcome::Ignored,
+        }
+        KeyOutcome::Handled
+    }
+}
+
+/// Lists the entries to show: every heading and row, or with a local search's query, the rows
+/// in which every word of it appears (under their headings).
+fn refilter(list: &List, state: &mut ListState) {
+    state.shown.clear();
+    let words: Vec<String> = match (&state.query, list.search) {
+        (Some(query), Search::Local) => fold(query).split_whitespace().map(str::to_owned).collect(),
+        _ => Vec::new(),
+    };
+    if words.is_empty() {
+        for (s, section) in list.sections.iter().enumerate() {
+            if section.title.is_some() {
+                state.shown.push(Entry::Heading(s));
+            }
+            state.shown.extend((0..section.rows.len()).map(|r| Entry::Row(s, r)));
+        }
+        return;
+    }
+    let folded = state.folded.get_or_insert_with(|| list.sections.iter().map(|s| s.rows.iter().map(|r| fold(r.search.as_deref().unwrap_or(&r.text))).collect()).collect());
+    for (s, section) in list.sections.iter().enumerate() {
+        let start = state.shown.len();
+        if section.title.is_some() {
+            state.shown.push(Entry::Heading(s));
+        }
+        let before = state.shown.len();
+        state.shown.extend((0..section.rows.len()).filter(|&r| words.iter().all(|w| folded[s][r].contains(w.as_str()))).map(|r| Entry::Row(s, r)));
+        if state.shown.len() == before {
+            // No match in this section: no heading either.
+            state.shown.truncate(start);
+        }
+    }
+}
+
+/// The entry of the row with this id, among those shown.
+fn find(list: &List, state: &ListState, id: &str) -> Option<usize> {
+    state.shown.iter().position(|e| matches!(*e, Entry::Row(s, r) if list.sections[s].rows[r].id == id))
+}
+
+fn first_row(state: &ListState) -> usize {
+    state.shown.iter().position(|e| matches!(e, Entry::Row(..))).unwrap_or(0)
+}
+
+fn last_row(state: &ListState) -> usize {
+    state.shown.iter().rposition(|e| matches!(e, Entry::Row(..))).unwrap_or(0)
+}

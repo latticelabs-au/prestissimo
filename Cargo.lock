@@ -1774,6 +1774,7 @@ dependencies = [
  "prestissimo-audiobooks",
  "prestissimo-inproc",
  "prestissimo-library",
+ "prestissimo-plugin",
  "prestissimo-protocol",
  "ratatui",
  "serde_json",

@@ -39,6 +39,15 @@ pub mod settings;
 #[path = "plugins.rs"]
 pub mod plugins;
 
+/// Building blocks: the screens a DLL plugin publishes (lists, pages, forms and text), their
+/// cursor, search, typing and questions. Drawn by [`blocks_ui`].
+#[path = "blocks.rs"]
+pub mod blocks;
+
+/// Drawing building blocks in the player's look.
+#[path = "blocks_ui.rs"]
+pub mod blocks_ui;
+
 /// Most search results shown for one query.
 pub const SEARCH_LIMIT: usize = 500;
 /// Most library albums the search view's "Albums" section shows for one query.

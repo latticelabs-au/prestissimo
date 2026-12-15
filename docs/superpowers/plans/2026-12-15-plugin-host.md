@@ -284,7 +284,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
     - the notice or question replacing the hints.
   - `pub struct NowLine { pub title: String, pub detail: String, pub playing: bool, pub position: f64, pub length: f64 }`, filled in by Task 8.
 
-- [ ] **Step 1: Write the failing tests** in `blocks_tests.rs`:
+- [x] **Step 1: Write the failing tests** in `blocks_tests.rs`:
   - `a_list_moves_searches_locally_and_sends_the_row_on_enter`: two sections; `/`, then type `bran`; Enter gives `Event::Row` with the id of the only folded match ("Brandon").
   - `the_cursor_stays_on_its_row_when_a_new_screen_arrives`.
   - `a_form_types_hides_secrets_and_sends_its_values`: a secret field draws as dots and never shows its text in the buffer.
@@ -292,10 +292,10 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
   - `a_question_takes_the_next_key`.
   - `every_body_draws_in_the_smallest_area` (24 by 7).
   - `five_thousand_rows_scroll_and_search_within_a_frame`: 5,000 rows; 1,000 Down and Up keys plus 200 search keystrokes, each with a full draw at 200 by 60; worst under 16 ms, printed.
-- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-tui --lib blocks`. Expected: FAIL.
-- [ ] **Step 3:** Implement with the signatures above. Draw only visible rows.
-- [ ] **Step 4:** Run the same command. Expected: PASS, 7 tests.
-- [ ] **Step 5:** Commit: "Building blocks: lists, pages, forms and text drawn by the player".
+- [x] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-tui --lib blocks`. Expected: FAIL.
+- [x] **Step 3:** Implement with the signatures above. Draw only visible rows.
+- [x] **Step 4:** Run the same command. Expected: PASS, 7 tests.
+- [x] **Step 5:** Commit: "Building blocks: lists, pages, forms and text drawn by the player".
 
 ### Task 6: A shared lookups crate for library and catalogue search
 
