@@ -99,6 +99,12 @@ impl PluginDll {
     pub fn start_fn(&self) -> StartFn {
         self.start
     }
+
+    /// The manifest, the library (which must stay loaded while the plugin runs) and its start
+    /// function.
+    pub(crate) fn into_parts(self) -> (Manifest, libloading::Library, StartFn) {
+        (self.manifest, self.lib, self.start)
+    }
 }
 
 /// Loads a found plugin's DLL. It checks, in order: the manifest, that the folder is named after

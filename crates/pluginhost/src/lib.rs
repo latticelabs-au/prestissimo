@@ -1,5 +1,6 @@
 //! Prestissimo's plugin host: it finds plugins in the plugins folder, loads their DLLs, runs each
-//! on its own thread and serves their calls.
+//! on its own thread ([`Runner`]) and answers their calls ([`Services`]). The UI's side is a
+//! [`Bridge`]: the host never calls into the UI thread or waits on it.
 //!
 //! - Plugin code: `%LOCALAPPDATA%\prestissimo\plugins\<id>\`, a `manifest.toml` and the DLL
 //!   ([`plugins_dir`]).
@@ -7,11 +8,15 @@
 //!
 //! The plugin's side of the boundary is the SDK, `prestissimo-plugin`.
 
+mod calls;
 mod loader;
 mod manifest;
+mod runner;
 
+pub use calls::{Bridge, Services, ACT_LIMIT};
 pub use loader::{discover, load, Found, LoadError, PluginDll};
 pub use manifest::Manifest;
+pub use runner::{RunState, Runner};
 
 use std::path::PathBuf;
 

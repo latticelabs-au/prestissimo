@@ -234,17 +234,17 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
     - `pub fn quit(self, limit: Duration)`, which sends `Event::Quit` and waits up to `limit`, then returns regardless
   - `act` waits on its reply channel for at most 5 s, then answers `ControlAnswer::Error("the player is busy")`.
 
-- [ ] **Step 1: Write the failing tests** in `crates/pluginhost/tests/run.rs` with a `RecordingBridge`:
+- [x] **Step 1: Write the failing tests** in `crates/pluginhost/tests/run.rs` with a `RecordingBridge`:
   - `a_mode_opening_shows_the_stand_ins_screen`: `send(ModeOpened)`; the bridge receives one `Screen` with 3 rows within 1 s.
   - `a_panic_stops_only_that_plugin` (part of Review Focus 5): `send(Action '!')`; `state()` becomes `Stopped(..)`, `bridge.stopped` is called once, and a second runner keeps answering.
   - `calls_after_a_stop_fail_at_once_and_never_deadlock` (Review Focus 5): after the panic, a host call from a thread the plugin spawned earlier returns `HostAnswer::Refused` within 10 ms.
   - `quitting_a_plugin_that_hangs_takes_at_most_its_limit` (Review Focus 1): fixture with `hang = true`; `quit(Duration::from_secs(2))` returns within 2.2 s.
   - `a_malformed_or_oversized_message_is_refused_without_a_crash` (Review Focus 3): call `HostVtable::call` directly with invalid JSON and then with a 17 MiB buffer; both return status 1, and the runner keeps running.
   - `a_key_to_a_new_screen_takes_well_under_a_frame`: 1,000 `Action` round trips through the fixture to `bridge.screen`; the worst one is under 16 ms, printed.
-- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-pluginhost --test run`. Expected: FAIL.
-- [ ] **Step 3:** Implement `Runner`, `Services::answer` and the `extern "C"` call trampoline (`ctx` is `Arc<Services>` plus the plugin index, leaked once per plugin). Refuse requests over 16 MiB before parsing.
-- [ ] **Step 4:** Run the same command. Expected: PASS, 6 tests.
-- [ ] **Step 5:** Commit: "Plugin host: a thread per plugin, host calls, panics stop one plugin, bounded quit".
+- [x] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-pluginhost --test run`. Expected: FAIL.
+- [x] **Step 3:** Implement `Runner`, `Services::answer` and the `extern "C"` call trampoline (`ctx` is `Arc<Services>` plus the plugin index, leaked once per plugin). Refuse requests over 16 MiB before parsing.
+- [x] **Step 4:** Run the same command. Expected: PASS, 6 tests.
+- [x] **Step 5:** Commit: "Plugin host: a thread per plugin, host calls, panics stop one plugin, bounded quit".
 
 ### Task 5: Building blocks in the TUI
 
