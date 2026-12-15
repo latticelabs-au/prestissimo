@@ -574,14 +574,28 @@ Built as planned, with these differences:
   - Plugins load only after the pipe is served.
 - Test: `crates/tui/tests/hand_over.rs` (a stand-in headless serving a test pipe name through `control::serve_on`)
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `a_window_takes_the_queue_and_position_from_a_headless_player_and_plugins_load_once`.
   - `a_headless_player_that_does_not_know_hand_over_leaves_the_window_without_plugins`.
   - `requests_and_responses_round_trip`: extend the test in `crates/protocol/src/control.rs` with the new variants.
-- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-tui --test hand_over` and `-p prestissimo-protocol`. Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run. Expected: PASS.
-- [ ] **Step 5:** Commit: "The window takes over from a headless player: queue, place and plugins".
+- [x] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-tui --test hand_over` and `-p prestissimo-protocol`. Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run. Expected: PASS.
+- [x] **Step 5:** Commit: "The window takes over from a headless player: queue, place and plugins".
+
+Built as planned, with these differences:
+
+- Consistent with Task 7: the headless player runs the folder's plugins as the player serving the pipe, and the window loads them only once it serves the pipe itself, so after the headless player's plugins have quit. Nothing loads a plugin twice at once.
+- The window's side is a library function, so the test runs it: `control::take_over(notifier) -> TakeOver { off, handed, serving }` (and `take_over_on(name, ...)`). `main.rs` serves, loads plugins when `off` is None, plays on with `App::take_handed_over`, and puts `off` on the status line. `hand_over` and `HandedOver` (a struct with the response's fields) are in `crate::control`. `hand_over` runs its one exchange on a thread of its own and gives up after 5 s, so a player that never answers cannot hold the window.
+- `serve` and `serve_on` return `Serving`. Dropped, the pipe is served until the process ends, as before; `Serving::stop` lets it go, which the test's stand-in headless player does where its process would exit. A taken pipe is the error `Taken`, so the window tells it from other failures.
+- The headless side (`crates/tui/src/hand_over.rs`, a child module of `app`): `App::set_headless` marks the player; a window's player refuses `HandOver` with an error (the user is in it), which the window treats as "could not hand over". The answer is the queue in the order it plays (at most 50,000 songs; of a longer queue, the 50,000 from 1,000 before the current song), the current index, the place (the engine's last report moved on by the clock), whether it plays (a song still loading counts) and the volume.
+- After answering, the headless player goes quiet at once (its engine shuts down, so the music never plays in two players), and every plugin hears Quit at once. They share the 2 s limit, as at any quit (`Plugin::quitting`, then the drop's `finish_quit`), rather than `Runner::quit` with 2 s each in turn (Review Focus 1). Its loop ends; it exits once the answer has reached the window: the pipe server flushes the answer (`FlushFileBuffers` waits until the window has read it) and sends `Update::HandOverSent`, waited for at most 2 s. A request that comes meanwhile is refused with a sentence. A player that handed over saves no state: the window keeps it now.
+- `hand_over` gives `Ok(None)` for an error answer that starts "malformed request", which is what an older player's server says to a line it cannot read. When the ask fails, the window tries to serve once more, as the other player may have just exited.
+- After a hand-over, the window waits for the pipe in steps of 10 ms, up to 3 s. If it never frees, the window still plays on what was handed over, without the pipe and plugins, with the same status line.
+- The window takes the queue in the order heard (shuffle off), on the current song, at the volume handed over. A song that was playing plays on from its place; one that was paused waits paused there, and Space plays it from there. It is applied before the warm-up, so the engine starts once.
+- `prestissimo_tui::Inbox::try_recv` is public, so the test's older player can read its inbox. The TUI gains `serde` as a dev-dependency: the test reads the request with the request enum as it was before, to get an older player's words exactly.
+- Added: `only_a_headless_player_hands_over_and_once_it_has_it_takes_no_more_requests`, `a_paused_song_handed_over_waits_paused_and_space_plays_it_from_its_place`, `a_queue_of_fifty_thousand_songs_hands_over_within_budget` (budgets 500 ms for the answer through the pipe, 100 ms to play on) and, in `control.rs`, `a_second_server_on_the_same_name_is_refused_until_the_first_lets_it_go`.
+- Measured: a window took over from a headless player with the stand-in plugin in 10.8 ms. 50,000 songs were handed over through the pipe in 71.7 ms and played on in 7.5 ms.
 
 ### Task 14: Licensing and documentation
 

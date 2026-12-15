@@ -1,0 +1,327 @@
+//! The window taking over from a headless player. One player per user runs plugins: the one that
+//! serves the control pipe. A window that starts while a headless player (started by an AI
+//! client) has the pipe asks it to hand over: the headless player answers with what it plays,
+//! goes quiet, lets its plugins quit and exits, and the window takes the pipe, loads the plugins
+//! and plays on from where the headless player was. A player too old to know the request is left
+//! alone, and the window runs without the pipe and without plugins.
+//!
+//! The headless player here is the real one's loop on a thread of the test, with a
+//! `FakeCatalog`, a `RecordingEngine` and the stand-in plugin's DLL, serving a pipe name of the
+//! test's own. When its loop ends, it lets the pipe go, as its process would by exiting.
+
+use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
+use prestissimo_protocol::{Command, Event as EngineEvent};
+use prestissimo_tui::control::{self, HandedOver, COULD_NOT_HAND_OVER};
+use prestissimo_tui::plugins_dll::{add_dll_plugins, start_window_plugins, PluginPlaces, Runs};
+use prestissimo_tui::{inbox, App, FakeCatalog, RecordingEngine, Saved, Update};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
+
+type TestApp = App<FakeCatalog, RecordingEngine>;
+
+fn unique_name() -> String {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    format!(r"\\.\pipe\prestissimo-hand-over-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// A test's own folder, with a plugins folder holding a copy of the stand-in plugin (with a
+/// mode). The DLL stays loaded until the test program exits, so a folder an earlier run left is
+/// emptied first, or another one taken.
+fn folder(name: &str) -> PathBuf {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tui-hand-over");
+    let mut root = base.join(name);
+    let _ = std::fs::remove_dir_all(&root);
+    if root.exists() {
+        root = base.join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    let dir = root.join("plugins").join("fixture");
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = "id = \"fixture\"\nname = \"Stand-in fixture\"\nversion = \"1.0.0\"\napi = 1\nauthor = \"latticelabs-au\"\ndescription = \"A stand-in\"\nrepository = \"https://github.com/latticelabs-au/prestissimo\"\nmode = true\n";
+    std::fs::write(dir.join("manifest.toml"), manifest).unwrap();
+    let dll = std::env::current_exe().unwrap().parent().unwrap().join("prestissimo_plugin_fixture.dll");
+    std::fs::copy(dll, dir.join("fixture.dll")).unwrap();
+    root
+}
+
+fn places(root: &Path) -> PluginPlaces {
+    PluginPlaces { folder: Some(root.join("plugins")), state: root.join("state.json"), log: root.join("plugins.log") }
+}
+
+/// The plugins' log, line by line.
+fn log(root: &Path) -> Vec<String> {
+    std::fs::read_to_string(root.join("plugins.log")).unwrap_or_default().lines().map(str::to_owned).collect()
+}
+
+/// The first ten playable songs of the catalogue the players here have.
+fn ten_songs() -> Vec<SongInfo> {
+    FakeCatalog::demo(100)
+        .all_songs()
+        .iter()
+        .filter(|s| s.catalog_id.is_some())
+        .take(10)
+        .map(|s| SongInfo { catalog_id: s.catalog_id.clone(), name: s.name.clone(), artist: s.artist.clone(), album: s.album.clone(), duration_ms: s.duration_ms })
+        .collect()
+}
+
+/// A window, as `main.rs` builds one: with the folder's plugins when it serves the pipe, or only
+/// their list when it does not; then what was handed over, and why plugins are off when they are.
+fn window(root: &Path, notifier: &prestissimo_tui::Notifier, inbox: prestissimo_tui::Inbox, took: &mut control::TakeOver) -> TestApp {
+    let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+    app.resize(200, 60);
+    app.set_inbox(inbox);
+    let runs = if took.off.is_none() { Runs::Window } else { Runs::Elsewhere };
+    start_window_plugins(&mut app, notifier, &places(root), &[], runs, None);
+    if let Some(handed) = took.handed.take() {
+        app.take_handed_over(handed);
+    }
+    if let Some(off) = &took.off {
+        app.note(off.clone());
+    }
+    app
+}
+
+#[test]
+fn a_window_takes_the_queue_and_position_from_a_headless_player_and_plugins_load_once() {
+    let root = folder("takes_over");
+    let name = unique_name();
+    let songs = ten_songs();
+    // The headless player: plays the ten songs from the fourth, at 42 s, at 35 percent, with the
+    // folder's plugin running.
+    let (ready, is_ready) = channel();
+    let headless = {
+        let (name, root, songs) = (name.clone(), root.clone(), songs.clone());
+        std::thread::spawn(move || {
+            let (n, inbox) = inbox();
+            let serving = control::serve_on(&name, n.clone()).unwrap();
+            let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+            app.set_inbox(inbox);
+            app.set_headless();
+            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), &[], Runs::Headless), Ok(Vec::new()));
+            assert_eq!(app.handle_control(ControlRequest::SetVolume { percent: 35 }), ControlResponse::Ok);
+            assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
+            let id = songs[3].catalog_id.clone().unwrap();
+            app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
+            ready.send(()).unwrap();
+            let result = prestissimo_tui::headless::run_headless(app, None);
+            // Its process would exit now, and the pipe with it.
+            serving.stop();
+            result
+        })
+    };
+    is_ready.recv_timeout(Duration::from_secs(5)).expect("the headless player started");
+    let started = Instant::now();
+    while !log(&root).iter().any(|l| l.ends_with(r#" fixture: event {"kind":"started"}"#)) {
+        assert!(started.elapsed() < Duration::from_secs(5), "the headless player's plugin never started: {:?}", log(&root));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // The window starts: the pipe is taken, so it asks for it.
+    let (n, inbox) = inbox();
+    let t = Instant::now();
+    let mut took = control::take_over_on(&name, &n);
+    let took_for = t.elapsed();
+    eprintln!("the window took over in {took_for:?}");
+    assert_eq!(took.off, None, "the window serves the pipe");
+    assert!(took.serving.is_some());
+    let handed: &HandedOver = took.handed.as_ref().expect("the headless player handed over");
+    assert_eq!(handed.songs, songs, "the queue, in the order it plays");
+    assert_eq!(handed.current, Some(3));
+    assert!(handed.playing);
+    assert_eq!(handed.volume, 35);
+    assert!((42.0..44.0).contains(&handed.position), "{}", handed.position);
+    let position = handed.position;
+    assert!(took_for < Duration::from_secs(3), "{took_for:?}");
+    // The headless player has exited, and its plugin quit before the window's loads.
+    headless.join().unwrap().unwrap();
+    let before = log(&root);
+    assert_eq!(before.iter().filter(|l| l.ends_with(r#" fixture: event {"kind":"quit"}"#)).count(), 1, "{before:?}");
+
+    let app = window(&root, &n, inbox, &mut took);
+    assert_eq!(app.plugin_ids().collect::<Vec<_>>(), ["fixture"], "the window runs the plugin now");
+    // The queue and the place: the fourth song plays on from where it was, at its volume.
+    assert_eq!(app.queue().len(), 10);
+    assert_eq!(app.queue().pos(), Some(3));
+    assert_eq!(app.volume_percent(), 35);
+    let id = songs[3].catalog_id.clone().unwrap();
+    assert!(app.engine().sent.contains(&Command::Play { catalog_id: id, position: Some(position) }), "{:?}", app.engine().sent);
+    // Loaded once at a time: the headless player's plugin quit before the window's started.
+    let started = Instant::now();
+    loop {
+        let lines = log(&root);
+        let starts: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.ends_with(r#" fixture: event {"kind":"started"}"#)).map(|(i, _)| i).collect();
+        let quit = lines.iter().position(|l| l.ends_with(r#" fixture: event {"kind":"quit"}"#)).unwrap();
+        if starts.len() == 2 {
+            assert!(starts[0] < quit && quit < starts[1], "{lines:?}");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "the window's plugin never started: {lines:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // And remote control reaches the window now.
+    let pipe = std::fs::OpenOptions::new().read(true).write(true).open(&name).expect("the window serves the pipe");
+    drop(pipe);
+    drop(app);
+    took.serving.take().unwrap().stop();
+}
+
+/// An older player answers a request it does not know as its pipe server answers any line it
+/// cannot read: "malformed request", with serde's words. This is the request enum as it was
+/// before the hand-over, to get those words exactly.
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+#[allow(dead_code)]
+enum OlderRequest {
+    NowPlaying,
+    Play { songs: Vec<SongInfo>, start: usize },
+    Enqueue { songs: Vec<SongInfo>, next: bool },
+    Pause,
+    Resume,
+    TogglePause,
+    Next,
+    Previous,
+    Seek { seconds: f64 },
+    SetVolume { percent: u8 },
+    Queue { limit: usize },
+}
+
+#[test]
+fn a_headless_player_that_does_not_know_hand_over_leaves_the_window_without_plugins() {
+    let root = folder("older");
+    let name = unique_name();
+    // The older player: its loop answers what it can; the hand-over it could not read.
+    let (n, older) = inbox();
+    let _serving = control::serve_on(&name, n).unwrap();
+    let words = prestissimo_protocol::decode::<OlderRequest>(&serde_json::to_string(&ControlRequest::HandOver).unwrap()).unwrap_err().to_string();
+    let answered = std::thread::spawn(move || {
+        let (wake, woken) = channel::<()>();
+        older.set_waker(std::sync::Arc::new(move || {
+            let _ = wake.send(());
+        }));
+        let mut asked = Vec::new();
+        while woken.recv_timeout(Duration::from_secs(5)).is_ok() {
+            while let Some(update) = older.try_recv() {
+                if let Update::Control { request, reply } = update {
+                    let answer = match request {
+                        ControlRequest::HandOver => ControlResponse::Error { message: format!("malformed request: {words}") },
+                        _ => ControlResponse::Ok,
+                    };
+                    asked.push(request);
+                    let _ = reply.send(answer);
+                    return asked;
+                }
+            }
+        }
+        asked
+    });
+
+    let (n, inbox) = inbox();
+    let mut took = control::take_over_on(&name, &n);
+    assert_eq!(answered.join().unwrap(), [ControlRequest::HandOver], "it was asked once");
+    assert_eq!(took.off.as_deref(), Some(COULD_NOT_HAND_OVER));
+    assert!(took.handed.is_none() && took.serving.is_none());
+    let app = window(&root, &n, inbox, &mut took);
+    assert_eq!(app.plugin_ids().count(), 0, "no plugin runs in the window");
+    assert_eq!(app.status(), Some(COULD_NOT_HAND_OVER), "the status line says why");
+    assert!(log(&root).is_empty(), "nothing loaded the plugin: {:?}", log(&root));
+    assert!(app.queue().is_empty() && app.engine().sent.iter().all(|c| !matches!(c, Command::Play { .. })));
+}
+
+/// A player with a window of its own never hands over: it keeps remote control and its plugins.
+/// A headless player that handed over refuses what comes after, saying why, and goes quiet at
+/// once.
+#[test]
+fn only_a_headless_player_hands_over_and_once_it_has_it_takes_no_more_requests() {
+    let songs = ten_songs();
+    let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+    assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 0 }), ControlResponse::Ok);
+    match app.handle_control(ControlRequest::HandOver) {
+        ControlResponse::Error { message } => assert!(message.contains("window"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!app.should_quit());
+    assert!(!app.engine().sent.contains(&Command::Shutdown));
+
+    let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+    app.set_headless();
+    assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 1 }), ControlResponse::Ok);
+    match app.handle_control(ControlRequest::HandOver) {
+        ControlResponse::HandedOver { songs: handed, current, playing, .. } => {
+            assert_eq!((handed, current, playing), (songs, Some(1), true), "a song still loading counts as playing");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(app.should_quit());
+    assert_eq!(app.engine().sent.last(), Some(&Command::Shutdown), "quiet at once");
+    for request in [ControlRequest::Pause, ControlRequest::NowPlaying, ControlRequest::HandOver] {
+        match app.handle_control(request) {
+            ControlResponse::Error { message } => assert!(message.contains("window"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// The largest plausible queue, a whole 50,000-song library, hands over within budget: the
+/// answer is made, sent through the pipe, read and played on.
+#[test]
+fn a_queue_of_fifty_thousand_songs_hands_over_within_budget() {
+    let name = unique_name();
+    let songs: Vec<SongInfo> = (0..50_000)
+        .map(|i| SongInfo { catalog_id: Some(format!("c{i}")), name: format!("Song number {i} with a longer name"), artist: "An Artist".into(), album: "An Album".into(), duration_ms: 200_000 })
+        .collect();
+    let (ready, is_ready) = channel();
+    let headless = {
+        let (name, songs) = (name.clone(), songs.clone());
+        std::thread::spawn(move || {
+            let (n, inbox) = inbox();
+            let serving = control::serve_on(&name, n).unwrap();
+            let mut app = App::new(FakeCatalog::demo(10), RecordingEngine::default(), Saved::default());
+            app.set_inbox(inbox);
+            app.set_headless();
+            assert_eq!(app.handle_control(ControlRequest::Play { songs, start: 25_000 }), ControlResponse::Ok);
+            ready.send(()).unwrap();
+            let result = prestissimo_tui::headless::run_headless(app, None);
+            serving.stop();
+            result
+        })
+    };
+    is_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (n, inbox) = inbox();
+    let t = Instant::now();
+    let handed = control::hand_over(&name).unwrap().expect("handed over");
+    let answered = t.elapsed();
+    assert_eq!(handed.songs.len(), 50_000);
+    assert_eq!(handed.current, Some(25_000));
+    let mut app = App::new(FakeCatalog::demo(10), RecordingEngine::default(), Saved::default());
+    app.set_inbox(inbox);
+    let t = Instant::now();
+    app.take_handed_over(handed);
+    let played = t.elapsed();
+    eprintln!("50,000 songs handed over in {answered:?}, played on in {played:?}");
+    assert_eq!((app.queue().len(), app.queue().pos()), (50_000, Some(25_000)));
+    assert!(answered < Duration::from_millis(500), "{answered:?}");
+    assert!(played < Duration::from_millis(100), "{played:?}");
+    headless.join().unwrap().unwrap();
+    drop(n);
+}
+
+/// What a headless player had paused waits paused in the window, on its song and place: nothing
+/// plays until Space, which plays it from there.
+#[test]
+fn a_paused_song_handed_over_waits_paused_and_space_plays_it_from_its_place() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let songs = ten_songs();
+    let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+    app.resize(200, 60);
+    app.engine_mut().take_sent();
+    app.take_handed_over(HandedOver { songs: songs.clone(), current: Some(2), position: 30.5, playing: false, volume: 50 });
+    assert_eq!((app.queue().len(), app.queue().pos()), (10, Some(2)));
+    assert!(app.engine().sent.iter().all(|c| !matches!(c, Command::Play { .. })), "{:?}", app.engine().sent);
+    let now = app.now_playing().unwrap();
+    assert_eq!((now.song.name.as_str(), now.state.as_str(), now.position), (songs[2].name.as_str(), "paused", 30.5));
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+    let id = songs[2].catalog_id.clone().unwrap();
+    assert!(app.engine().sent.contains(&Command::Play { catalog_id: id, position: Some(30.5) }), "{:?}", app.engine().sent);
+}

@@ -48,6 +48,11 @@ pub mod blocks;
 #[path = "blocks_ui.rs"]
 pub mod blocks_ui;
 
+/// The window taking over from a headless player, both sides: the headless player's answer and
+/// the window's playing on.
+#[path = "hand_over.rs"]
+mod hand_over;
+
 /// Most search results shown for one query.
 pub const SEARCH_LIMIT: usize = 500;
 /// Most library albums the search view's "Albums" section shows for one query.
@@ -411,6 +416,12 @@ pub struct App<C, E> {
     rows: usize,
     dirty: bool,
     quit: bool,
+    /// This player runs headless: a window that starts may take over from it ([`hand_over`]).
+    headless: bool,
+    /// It handed over to a window: until when it waits for the answer to reach the window.
+    handing_over: Option<Instant>,
+    /// The answer to the hand-over has reached the window.
+    hand_over_sent: bool,
     last_prefetch: Option<Vec<String>>,
     /// The link's process generation when we last played: a change means a fresh engine process
     /// that has not seen our prefetch.
@@ -510,6 +521,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             rows: 20,
             dirty: true,
             quit: false,
+            headless: false,
+            handing_over: None,
+            hand_over_sent: false,
             last_prefetch: None,
             engine_generation,
             pending_fill: None,
@@ -902,6 +916,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     let answer = self.handle_control(request);
                     let _ = reply.send(answer);
                 }
+                crate::inbox::Update::HandOverSent => self.hand_over_sent = true,
                 crate::inbox::Update::Settings(outcome) => self.settings_outcome(outcome),
                 crate::inbox::Update::Plugin { plugin, message } => self.plugin_message(plugin, message),
                 u @ (crate::inbox::Update::PluginScreen { .. }
@@ -1021,11 +1036,16 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// song, as the shuffle key does; turning shuffle off restores the list's order.
     pub fn handle_control(&mut self, request: prestissimo_protocol::control::ControlRequest) -> prestissimo_protocol::control::ControlResponse {
         use prestissimo_protocol::control::{ControlRequest as Req, ControlResponse as Resp};
+        // Once it handed over to a window, a headless player takes no more requests.
+        if self.handing_over.is_some() {
+            return Resp::Error { message: hand_over::HANDING_OVER.into() };
+        }
         // As before a key: a long list queued by Enter is completed first.
         self.run_deferred();
         match request {
             Req::NowPlaying => return Resp::NowPlaying { now: self.now_playing() },
             Req::Queue { limit } => return self.control_queue(limit),
+            Req::HandOver => return self.hand_over(),
             _ if self.plugin_takes(&request) => return self.plugin_control(request),
             _ => {}
         }
@@ -1076,7 +1096,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     Ok(())
                 }
             }
-            Req::NowPlaying | Req::Queue { .. } => Ok(()),
+            Req::NowPlaying | Req::Queue { .. } | Req::HandOver => Ok(()),
         };
         self.maybe_autoplay();
         match done {

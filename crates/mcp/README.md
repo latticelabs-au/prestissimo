@@ -17,7 +17,9 @@ mobile), `prestissimo-relay` serves the same tools through a relay in your own C
   without a window), found next to `prestissimo-mcp.exe` or at the path in the `PRESTISSIMO_PLAYER` environment
   variable. It keeps playing after the AI client closes, and exits by itself after 15 minutes
   with nothing playing and no request. Its startup failures go to
-  `%LOCALAPPDATA%\prestissimo\headless.log`.
+  `%LOCALAPPDATA%\prestissimo\headless.log`. Opening `prestissimo` while it runs takes over: the
+  headless player hands over its queue and place, and exits, and the window plays on and serves
+  the pipe. A request that reaches the headless player in that moment is refused, saying so.
 - Searches never go through the player: the local library (`%LOCALAPPDATA%\prestissimo\library.db`,
   synced by `prestissimo`) is read directly, and the catalogue is asked directly.
 - Nothing is touched at startup. The handshake is answered in milliseconds; the library is

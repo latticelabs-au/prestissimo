@@ -446,6 +446,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             ControlResponse::NowPlaying { now } => ControlAnswer::NowPlaying(now.map(|now| self.watched_now(now))),
             ControlResponse::Queue { current, songs } => ControlAnswer::Songs { current, songs: songs.into_iter().map(song_ref).collect() },
             ControlResponse::Error { message } => ControlAnswer::Error(message),
+            // Only a window's hand-over gets this, and no plugin asks for one.
+            ControlResponse::HandedOver { .. } => ControlAnswer::Error("The player answered something a plugin never asks for.".into()),
         }
     }
 

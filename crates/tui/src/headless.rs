@@ -14,6 +14,10 @@
 //! a plugin that publishes without end would otherwise keep it running for good. They hear Quit
 //! as it exits.
 //!
+//! A window that starts takes over from it (see [`crate::control::take_over`]): the player
+//! answers with what it plays, goes quiet, and its loop ends; it exits once the answer has
+//! reached the window, its plugins quitting meanwhile.
+//!
 //! [`Inbox::take_activity`]: crate::inbox::Inbox::take_activity
 
 use crate::app::{App, PlayState};
@@ -99,10 +103,27 @@ pub fn run_headless_with<C: Catalog, E: EngineLink>(
 ) -> Result<()> {
     let wiring = wire(&mut app);
     let result = headless_loop(&mut app, &wiring, state_path, IDLE_EXIT, media_keys).map(|_| ());
-    if let Some(path) = state_path {
+    if let Some(due) = app.hand_over_due() {
+        // It handed over to a window: its answer reaches the window whole before the player
+        // goes, at most until its limit. Its plugins quit meanwhile.
+        loop {
+            wiring.pending.store(false, Ordering::Release);
+            if app.hand_over_sent() {
+                break;
+            }
+            let now = Instant::now();
+            if now >= due {
+                break;
+            }
+            let _ = wiring.rx.recv_timeout(due - now);
+        }
+    }
+    // The window took over what is kept too: a player that handed over saves nothing.
+    if let (Some(path), false) = (state_path, app.handed_over()) {
         let _ = state::save(path, &app.saved());
     }
-    // Dropping the app drops the engine link, which shuts the engine down.
+    // Dropping the app drops the engine link, which shuts the engine down, and lets each plugin
+    // finish within its limit.
     result
 }
 

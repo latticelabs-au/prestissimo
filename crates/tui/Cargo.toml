@@ -51,3 +51,5 @@ webview2-com = "0.39"
 [dev-dependencies]
 # The stand-in plugin, built as a DLL beside the test programs, which load it like any plugin.
 prestissimo-plugin-fixture = { path = "../plugin-fixture" }
+# tests/hand_over.rs reads a request as an older player would, with the request enum it had.
+serde = { version = "1", features = ["derive"] }

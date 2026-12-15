@@ -190,7 +190,8 @@ library's "Audiobooks only" setting when ebooks sit next to the audio.
 
 `prestissimo-mcp` (crates/mcp) lets Claude Code, Codex and Claude Desktop play, search and queue music:
 "play something from my Chill playlist", "what's playing?", "skip this". If the player is not
-open, it starts one without a window. Measured: handshake 3 ms, library search 3 ms, next song
+open, it starts one without a window. Opening Prestissimo then takes over from that one: the queue
+plays on in the window from where it was, after a short gap. Measured: handshake 3 ms, library search 3 ms, next song
 42 ms. Lyrics are never exposed to AI clients. Setup: `prestissimo connect claude-code` (or `codex`,
 `claude-desktop`); details in crates/mcp/README.md. Access from claude.ai
 (web and mobile) is experimental: `prestissimo connect claude-web`, see docs/remote-mcp.md.

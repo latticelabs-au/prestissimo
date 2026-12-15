@@ -64,6 +64,9 @@ pub enum Update {
     MediaKey(MediaKey),
     /// A remote-control request (from prestissimo-mcp over the control pipe); the answer goes to `reply`.
     Control { request: prestissimo_protocol::control::ControlRequest, reply: std::sync::mpsc::Sender<prestissimo_protocol::control::ControlResponse> },
+    /// The answer to a window's hand-over has been read whole by the window (see
+    /// [`crate::control`]): the headless player that handed over may go.
+    HandOverSent,
     /// An answer from the settings worker (SETTINGS track): the account, the AI assistants, the
     /// update check, a copy or an open (see [`crate::settings`]).
     Settings(crate::app::settings::Outcome),
@@ -218,7 +221,7 @@ impl Inbox {
     }
 
     /// The next update, if one waits.
-    pub(crate) fn try_recv(&self) -> Option<Update> {
+    pub fn try_recv(&self) -> Option<Update> {
         loop {
             let message = self.rx.try_recv().ok()?;
             self.queued.fetch_sub(1, Ordering::SeqCst);

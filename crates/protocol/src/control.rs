@@ -57,6 +57,12 @@ pub enum ControlRequest {
     SetVolume { percent: u8 },
     /// The queue from the current song on, at most `limit` songs.
     Queue { limit: usize },
+    /// A window that starts asks the headless player serving the pipe to hand over: one player
+    /// per user runs plugins, the one that serves the pipe. The headless player answers
+    /// [`ControlResponse::HandedOver`], goes quiet, lets its plugins quit and exits, and the
+    /// window takes the pipe and plays on. A player with a window of its own refuses with an
+    /// error, and a player too old to know the request answers that it could not read it.
+    HandOver,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -67,6 +73,10 @@ pub enum ControlResponse {
     /// `current` indexes `songs` (the queue from the current song on starts at 0).
     Queue { current: Option<usize>, songs: Vec<SongInfo> },
     Error { message: String },
+    /// What a headless player played as it handed over ([`ControlRequest::HandOver`]): its queue
+    /// in the order it plays, the current song's index in `songs`, the place in that song in
+    /// seconds, whether it was playing (a song still loading counts), and the volume in percent.
+    HandedOver { songs: Vec<SongInfo>, current: Option<usize>, position: f64, playing: bool, volume: u8 },
 }
 
 #[cfg(test)]
@@ -82,5 +92,14 @@ mod tests {
         let e = ControlResponse::Error { message: "x".into() };
         assert_eq!(serde_json::from_str::<ControlResponse>(&serde_json::to_string(&e).unwrap()).unwrap(), e);
         assert!(pipe_name().starts_with(r"\\.\pipe\prestissimo-control-"));
+        // The window taking over from a headless player.
+        let line = serde_json::to_string(&ControlRequest::HandOver).unwrap();
+        assert_eq!(line, r#"{"op":"hand_over"}"#);
+        assert_eq!(serde_json::from_str::<ControlRequest>(&line).unwrap(), ControlRequest::HandOver);
+        let songs = vec![SongInfo { catalog_id: Some("1".into()), name: "A".into(), duration_ms: 200_000, ..Default::default() }, SongInfo::default()];
+        let h = ControlResponse::HandedOver { songs, current: Some(1), position: 42.5, playing: true, volume: 35 };
+        let line = serde_json::to_string(&h).unwrap();
+        assert!(line.starts_with(r#"{"kind":"handed_over""#), "{line}");
+        assert_eq!(serde_json::from_str::<ControlResponse>(&line).unwrap(), h);
     }
 }
