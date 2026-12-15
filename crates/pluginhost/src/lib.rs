@@ -3,8 +3,9 @@
 //! [`Bridge`]: the host never calls into the UI thread or waits on it.
 //!
 //! The services: the player service ([`PlayerService`]), which plays for whichever plugin played
-//! last, with the usual rules for books; and the download service ([`Downloads`]), which fetches
-//! a plugin's files into its own data folder.
+//! last, with the usual rules for books; the download service ([`Downloads`]), which fetches a
+//! plugin's files into its own data folder; and watching ([`WatchHub`]), which tells the plugins
+//! that watch each change of what plays, from every source.
 //!
 //! - Plugin code: `%LOCALAPPDATA%\prestissimo\plugins\<id>\`, a `manifest.toml` and the DLL
 //!   ([`plugins_dir`]).
@@ -18,6 +19,7 @@ mod loader;
 mod manifest;
 mod player;
 mod runner;
+mod watch;
 
 pub use calls::{Bridge, Services, ACT_LIMIT};
 pub use downloads::{Downloads, STALL_AFTER};
@@ -27,6 +29,7 @@ pub use player::{NowState, OutputFactory, PlayerService, RELEASE_AFTER, RESTART_
 /// The audio outputs the player service plays to: [`NullOutput`] is a silent one, for tests.
 pub use prestissimo_bookplayer::{AudioOutput, NullOutput};
 pub use runner::{RunState, Runner};
+pub use watch::{changed, now_ms, WatchHub, APPLE_MUSIC, SEEK_SLACK};
 
 use std::ffi::OsString;
 use std::path::PathBuf;

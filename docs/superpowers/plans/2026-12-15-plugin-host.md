@@ -460,13 +460,23 @@ Built as planned, with these differences:
 **Interfaces:**
 - Produces: `pub struct WatchHub` with `pub fn set(&self, plugin: usize, on: bool)` and `pub fn publish(&self, playing: Playing)`, which sends `Event::Watch` to every plugin that is on, including the one playing.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `a_watcher_sees_apple_music_and_another_plugins_book` (in `dll_plugins.rs`): two fixture copies; one turns watching on with `w`; Apple Music plays a song, then the other copy plays a WAV; the watcher logs `watched <song>` then `watched <book title>`. Neither event carries a token or lyrics; assert the JSON has no `token` or `lyrics` field.
   - `twenty_watchers_hear_an_event_within_a_frame` (in `watch.rs`): under 16 ms, printed.
-- [ ] **Step 2:** Run both. Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run both. Expected: PASS.
-- [ ] **Step 5:** Commit: "Plugins can watch what plays, from Apple Music and every plugin".
+- [x] **Step 2:** Run both. Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run both. Expected: PASS.
+- [x] **Step 5:** Commit: "Plugins can watch what plays, from Apple Music and every plugin".
+
+Built as planned, with these differences:
+
+- The player publishes Apple Music through `App::publish_playing()`, which both loops call after each pass, beside the media overlay: the window's (`lib.rs`) and the headless one's, since a headless player runs plugins too. It compares Apple Music's own state, not `app.now_playing()` (that is the plugin's while a plugin has the transport): what plugins play the host publishes itself. A song still loading is said once it plays or fails, and with nothing current the watchers hear the last song stopped. Its place while playing is the engine's last report moved on by the clock, not the progress bar, which moves only with the tick. `App::set_plugin_host(services)` wires it; `add_dll_plugins` calls it.
+- One rule decides what is news, for every source: `prestissimo_pluginhost::changed` (another source, title, artist, album or length, another state, or a place more than `SEEK_SLACK` = 2 s from where the last one would be by now). The host keeps what the watchers last heard of each plugin and passes on only changes. So `WatchHub::publish` itself always sends, as planned.
+- The player service tells the host after each event but `Position`, and also after each play, command, transport call and stop (`PlayerService::watched_by`), so a pause or a seek reaches watchers at once rather than at the next event. A book with chapters is heard as the media overlay shows it: the chapter as the title, the book as the album, the author as the artist, the place in the chapter.
+- A report (`ReportPlaying`) is named by the plugin's id whatever its `source` says, stamped now when its `at_ms` is 0, and passed on only when it is news, so a plugin that reports each second does not flood watchers. `None` is heard as the last report stopped.
+- A plugin that stops or quits watches no more, and watchers hear what it played stopped.
+- The stand-in logs `watching` after it turns watching on, so a test knows the call was made. `watch.rs` also checks that a plugin that never turned watching on, or turned it off, hears nothing.
+- Measured: a change reached 20 watchers in at worst 0.331 ms over 200 changes (budget 16 ms).
 
 ### Task 11: Acting on the player
 

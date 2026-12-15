@@ -113,14 +113,18 @@ fn player_with(plugins: &Path, off: &[String], built_in: Option<Box<dyn prestiss
     }
     let logs = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&logs);
-    // The player service plays to a silent output, in real time.
+    // The player service plays to a silent output, in real time. The plugins' data folders are
+    // beside the plugins folder, never in %APPDATA%.
     let silent = Arc::new(|| Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>);
-    let services = Arc::new(Services::with_output(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string())), silent));
+    let data = plugins.parent().unwrap().join("data");
+    let services = Arc::new(Services::with_output(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string())), silent).with_data_root(data));
     let taken: Vec<String> = app.plugin_ids().map(str::to_owned).collect();
     let (loaded, status) = load_plugins(plugins, off, &taken, taken.len(), &services, |_, _| {});
     for plugin in loaded {
         app.add_plugin(Box::new(plugin), &notifier);
     }
+    // As add_dll_plugins does: what plays reaches the plugins that watch.
+    app.set_plugin_host(Arc::clone(&services));
     app.set_plugins_folder(plugins.to_path_buf());
     app.set_plugin_status(status.clone());
     Player { app, wakes, logs, services, status, _notifier: notifier }
@@ -355,6 +359,78 @@ fn a_plugin_playing_pauses_apple_music_and_the_media_keys_reach_it() {
     p.app.handle_media_key(MediaKey::PlayPause);
     assert!(!p.services.player().now().unwrap().1.playing, "the media key went to Apple Music");
     p.services.player().command(0, prestissimo_plugin::PlayerCommand::Stop).unwrap();
+}
+
+/// The lines plugin `plugin` logged, in order.
+fn logged(p: &Player, plugin: usize) -> Vec<String> {
+    p.logs.lock().unwrap().iter().filter(|(i, _)| *i == plugin).map(|(_, l)| l.clone()).collect()
+}
+
+#[test]
+fn a_watcher_sees_apple_music_and_another_plugins_book() {
+    let folder = Folder::new("watch");
+    folder.plugin("listens", true);
+    folder.plugin("plays", true);
+    let book = folder.0.join("book.wav");
+    std::fs::write(&book, wav(30)).unwrap();
+    let mut p = player(&folder.plugins(), &[]);
+
+    // The first copy watches, from its mode.
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    p.key(KeyCode::Char('w'));
+    p.until_logged(0, "watching");
+
+    // Apple Music plays a song, and the player tells the watchers after the pass, as its loop does.
+    p.key(KeyCode::Char('0'));
+    p.key(KeyCode::Char('0'));
+    assert!(p.app.open_plugin_screen().is_none());
+    let first = p.app.catalog().all_songs().iter().position(|s| s.catalog_id.is_some()).unwrap();
+    for _ in 0..first {
+        p.key(KeyCode::Char('j'));
+    }
+    p.key(KeyCode::Enter);
+    let now = p.app.now_playing().unwrap();
+    let (song, id) = (now.song.name.clone(), now.song.catalog_id.clone().unwrap());
+    p.app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
+    p.app.publish_playing();
+    p.until_logged(0, &format!("watched {song}"));
+    // Nothing new: nothing more is said.
+    p.app.publish_playing();
+
+    // The other copy plays a book through the player service, from its mode.
+    for (key, value) in [("track", json!(book.to_string_lossy())), ("title", json!("A Book"))] {
+        assert_eq!(p.services.answer(1, HostCall::SetSetting { key: key.into(), value }), HostAnswer::Ok);
+    }
+    p.key(KeyCode::Char('0'));
+    p.key(KeyCode::Char('0'));
+    assert_eq!(p.app.open_plugin_screen().map(|s| s.title()), Some("Stand-in plays"));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    p.key(KeyCode::Char('p'));
+    p.until(Duration::from_secs(5), |p| logged(p, 0).iter().any(|l| l == "watched A Book"));
+    // Apple Music paused for the book (the player took the plugin's word that it plays), and the
+    // watcher hears that too after the pass.
+    p.until(Duration::from_secs(2), |p| p.app.engine().sent.contains(&Command::Pause));
+    p.app.publish_playing();
+    let apple_paused = |l: &String| l.starts_with(r#"event {"kind":"watch""#) && l.contains(r#""source":"apple-music""#) && l.contains(r#""state":{"kind":"paused"}"#);
+    p.until(Duration::from_secs(2), |p| logged(p, 0).iter().any(apple_paused));
+
+    // The watcher heard the song first, then the book.
+    let lines = logged(&p, 0);
+    let watched: Vec<&String> = lines.iter().filter(|l| l.starts_with("watched ")).collect();
+    assert_eq!(watched[0], &format!("watched {song}"), "{watched:?}");
+    assert!(watched.iter().position(|l| *l == "watched A Book").is_some_and(|at| at > 0), "{watched:?}");
+    // Each source is named, and no event carries a token or lyrics.
+    let events: Vec<&String> = lines.iter().filter(|l| l.starts_with(r#"event {"kind":"watch""#)).collect();
+    assert!(events.iter().any(|e| e.contains(r#""source":"apple-music""#) && e.contains(&format!(r#""title":"{song}""#)) && e.contains(r#""state":{"kind":"playing"}"#)), "{events:?}");
+    assert!(events.iter().any(|e| e.contains(r#""source":"plays""#) && e.contains(r#""title":"A Book""#) && e.contains(r#""state":{"kind":"playing"}"#)), "{events:?}");
+    for e in &events {
+        assert!(!e.contains("token") && !e.contains("lyrics"), "{e}");
+    }
+    // The song was heard playing once: the pass with nothing new said nothing.
+    let song_playing = events.iter().filter(|e| e.contains(r#""source":"apple-music""#) && e.contains(r#""state":{"kind":"playing"}"#)).count();
+    assert_eq!(song_playing, 1, "{events:?}");
+    p.services.player().command(1, prestissimo_plugin::PlayerCommand::Stop).unwrap();
 }
 
 #[test]

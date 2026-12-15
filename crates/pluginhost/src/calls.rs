@@ -2,6 +2,7 @@
 
 use crate::downloads::Downloads;
 use crate::player::{OutputFactory, PlayerService};
+use crate::watch::{self, WatchHub};
 use prestissimo_bookplayer::{AudioOutput, WasapiOutput};
 use prestissimo_plugin::serde_json::Value;
 use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, PlaybackState, PlayerEvent, Playing, Screen};
@@ -84,11 +85,11 @@ impl Acts {
 
 /// Each running plugin's events, by the plugin's number: how the services reach its thread.
 #[derive(Default)]
-struct Inboxes(Mutex<HashMap<usize, Sender<Event>>>);
+pub(crate) struct Inboxes(Mutex<HashMap<usize, Sender<Event>>>);
 
 impl Inboxes {
     /// Queues `event` for the plugin's thread. Dropped once the plugin is gone.
-    fn send(&self, plugin: usize, event: Event) {
+    pub(crate) fn send(&self, plugin: usize, event: Event) {
         if let Some(inbox) = lock(&self.0).get(&plugin) {
             let _ = inbox.send(event);
         }
@@ -106,7 +107,11 @@ pub struct Services {
     /// What each plugin that plays its own audio last reported.
     reported: Mutex<HashMap<usize, Playing>>,
     /// Each plugin's id, by its number.
-    ids: Mutex<HashMap<usize, String>>,
+    ids: Arc<Mutex<HashMap<usize, String>>>,
+    /// The plugins that watch what plays.
+    watch: Arc<WatchHub>,
+    /// What the watchers last heard of what each plugin plays, so they hear only changes.
+    watched: Arc<Mutex<HashMap<usize, Playing>>>,
     /// Where the plugins' data folders are, when not in `%APPDATA%` (tests).
     data_root: Option<PathBuf>,
     /// Each plugin's downloads, made at its first call to them.
@@ -115,6 +120,18 @@ pub struct Services {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tells the watchers what plugin `plugin` plays, when it is news to them (see
+/// [`watch::changed`]).
+fn tell_watchers(hub: &WatchHub, watched: &Mutex<HashMap<usize, Playing>>, plugin: usize, playing: Playing) {
+    let mut last = lock(watched);
+    if last.get(&plugin).is_some_and(|l| !watch::changed(l, &playing)) {
+        return;
+    }
+    last.insert(plugin, playing.clone());
+    drop(last);
+    hub.publish(playing);
 }
 
 impl Services {
@@ -128,14 +145,22 @@ impl Services {
     /// one in tests).
     pub fn with_output(bridge: Arc<dyn Bridge>, log: impl Fn(usize, &str) + Send + Sync + 'static, output: OutputFactory) -> Services {
         let inboxes = Arc::new(Inboxes::default());
+        let watch = Arc::new(WatchHub::new(Arc::clone(&inboxes)));
+        let ids: Arc<Mutex<HashMap<usize, String>>> = Arc::default();
+        let watched: Arc<Mutex<HashMap<usize, Playing>>> = Arc::default();
         let player = {
             let (inboxes, bridge) = (Arc::clone(&inboxes), Arc::clone(&bridge));
+            let (watch, ids, watched) = (Arc::clone(&watch), Arc::clone(&ids), Arc::clone(&watched));
             PlayerService::new(output, move |plugin, event| {
                 let changed = !matches!(event, PlayerEvent::Position { .. });
                 inboxes.send(plugin, Event::Player(event));
                 if changed {
                     bridge.audio_changed(plugin);
                 }
+            })
+            .watched_by(move |plugin, now, state| {
+                let source = lock(&ids).get(&plugin).cloned().unwrap_or_default();
+                tell_watchers(&watch, &watched, plugin, watch::from_service(source, &now, state));
             })
         };
         Services {
@@ -145,7 +170,9 @@ impl Services {
             inboxes,
             player,
             reported: Mutex::new(HashMap::new()),
-            ids: Mutex::new(HashMap::new()),
+            ids,
+            watch,
+            watched,
             data_root: None,
             downloads: Mutex::new(HashMap::new()),
         }
@@ -186,6 +213,11 @@ impl Services {
         &self.player
     }
 
+    /// The plugins that watch what plays. The player publishes Apple Music's changes here.
+    pub fn watch(&self) -> &WatchHub {
+        &self.watch
+    }
+
     /// What plugin `plugin` last reported playing on its own, when it plays its own audio.
     pub fn reported(&self, plugin: usize) -> Option<Playing> {
         lock(&self.reported).get(&plugin).cloned()
@@ -205,15 +237,46 @@ impl Services {
         lock(&self.inboxes.0).insert(plugin, inbox);
     }
 
-    /// Plugin `plugin` stopped, or quit: what it plays and downloads stops, without a word to it.
+    /// Plugin `plugin` stopped, or quit: what it plays and downloads stops, without a word to it,
+    /// and it watches no more. Watchers hear that what it played stopped.
     pub(crate) fn plugin_gone(&self, plugin: usize) {
+        self.watch.set(plugin, false);
         if let Some(downloads) = lock(&self.downloads).get(&plugin) {
             downloads.stop_all(plugin);
         }
         let played = self.player.forget(plugin);
-        let reported = lock(&self.reported).remove(&plugin).is_some();
-        if played || reported {
+        let reported = lock(&self.reported).remove(&plugin);
+        if let Some(mut last) = reported.clone() {
+            last.state = PlaybackState::Stopped;
+            last.at_ms = watch::now_ms();
+            tell_watchers(&self.watch, &self.watched, plugin, last);
+        }
+        if played || reported.is_some() {
             self.bridge.audio_changed(plugin);
+        }
+    }
+
+    /// What plugin `plugin` reported of its own audio: kept, and told to the watchers when it is
+    /// news. Named by the plugin's id whatever it says, and stamped now when it has no time.
+    fn report(&self, plugin: usize, playing: Option<Playing>) {
+        let source = lock(&self.ids).get(&plugin).cloned().unwrap_or_default();
+        let told = match playing {
+            Some(mut playing) => {
+                playing.source = source;
+                if playing.at_ms == 0 {
+                    playing.at_ms = watch::now_ms();
+                }
+                lock(&self.reported).insert(plugin, playing.clone());
+                Some(playing)
+            }
+            None => lock(&self.reported).remove(&plugin).map(|mut last| {
+                last.state = PlaybackState::Stopped;
+                last.at_ms = watch::now_ms();
+                last
+            }),
+        };
+        if let Some(playing) = told {
+            tell_watchers(&self.watch, &self.watched, plugin, playing);
         }
     }
 
@@ -273,11 +336,12 @@ impl Services {
             HostCall::Player(command) => self.audio(plugin, self.player.command(plugin, command)),
             HostCall::Position => HostAnswer::Position(self.player.position(plugin)),
             HostCall::ReportPlaying(playing) => {
-                match playing {
-                    Some(playing) => lock(&self.reported).insert(plugin, playing),
-                    None => lock(&self.reported).remove(&plugin),
-                };
+                self.report(plugin, playing);
                 self.bridge.audio_changed(plugin);
+                HostAnswer::Ok
+            }
+            HostCall::Watch { on } => {
+                self.watch.set(plugin, on);
                 HostAnswer::Ok
             }
             HostCall::Download(job) => match self.downloads(plugin) {
@@ -299,8 +363,7 @@ impl Services {
             },
             HostCall::Downloads => HostAnswer::Downloads(self.downloads(plugin).map(|d| d.status(plugin)).unwrap_or_default()),
             HostCall::LocalFile { job, file } => HostAnswer::LocalFile(self.downloads(plugin).ok().and_then(|d| d.local_file(plugin, &job, &file))),
-            HostCall::Watch { .. }
-            | HostCall::DataDir
+            HostCall::DataDir
             | HostCall::Secret { .. }
             | HostCall::SetSecret { .. } => HostAnswer::Refused("not yet".into()),
         }

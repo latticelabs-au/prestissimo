@@ -388,6 +388,9 @@ pub struct App<C, E> {
     /// The plugin that last started playing, which has the transport while it holds the
     /// speakers; None while Apple Music has it.
     pub(crate) transport_plugin: Option<usize>,
+    /// The DLL plugins' host, once they run here: what Apple Music plays reaches the plugins that
+    /// watch through it ([`App::publish_playing`]).
+    pub(crate) plugin_host: Option<plugins::PluginHost>,
     pub(crate) search: SearchState,
     pub(crate) songs: SongsState,
     pub(crate) albums: Collection<Album>,
@@ -490,6 +493,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             plugin: None,
             plugin_sounding: None,
             transport_plugin: None,
+            plugin_host: None,
             search: SearchState::default(),
             songs: SongsState::default(),
             albums: Collection::default(),
@@ -922,6 +926,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if self.plugin_has_transport() {
             return self.plugin_now_playing();
         }
+        self.apple_music_now_playing()
+    }
+
+    /// What Apple Music plays, whichever source has the transport.
+    pub(crate) fn apple_music_now_playing(&self) -> Option<prestissimo_protocol::control::NowPlaying> {
         let song = self.queue.current()?;
         let state = match self.player.state {
             PlayState::Playing => "playing",

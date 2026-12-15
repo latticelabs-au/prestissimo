@@ -16,6 +16,10 @@
 //! A plugin without a mode ([`Plugin::has_mode`], a DLL plugin whose manifest declares none)
 //! still runs, but is left out of the mode label and of `0`.
 //!
+//! DLL plugins that watch what plays hear Apple Music from the player itself: after each pass of
+//! its loop, next to the media overlay, the player tells the plugin host what Apple Music plays
+//! when that changed ([`App::publish_playing`]). What plugins play, the host tells them itself.
+//!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's private state the way app.rs itself does.
 
@@ -26,10 +30,19 @@ use crate::inbox::{MediaKey, Notifier, Update};
 use crate::plugins_dll::Payload;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply};
-use prestissimo_plugin::ControlAnswer;
+use prestissimo_plugin::{ControlAnswer, PlaybackState, Playing};
+use prestissimo_pluginhost::{changed, now_ms, Services, APPLE_MUSIC};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse};
 use std::any::Any;
+use std::sync::Arc;
 use std::time::Instant;
+
+/// The DLL plugins' host, as the player keeps it: the services, and what the plugins that watch
+/// last heard of Apple Music.
+pub struct PluginHost {
+    services: Arc<Services>,
+    told: Option<Playing>,
+}
 
 #[cfg(test)]
 #[path = "plugins_tests.rs"]
@@ -43,6 +56,66 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let notifier = notifier.clone();
         plugin.attach(Mailbox::new(move |message| notifier.send(Update::Plugin { plugin: index, message })));
         self.plugins.push(plugin);
+    }
+
+    /// The host of the DLL plugins running here (see crate::plugins_dll): what Apple Music plays
+    /// reaches the plugins that watch through it, from now on.
+    pub fn set_plugin_host(&mut self, services: Arc<Services>) {
+        self.plugin_host = Some(PluginHost { services, told: None });
+    }
+
+    /// What Apple Music plays, as watchers hear it: Some(None) when nothing is current, and None
+    /// while a song loads, which is said once it plays, or fails.
+    fn apple_music_watched(&self, at_ms: u64) -> Option<Option<Playing>> {
+        let Some(song) = self.queue.current() else { return Some(None) };
+        let state = match self.player.state {
+            PlayState::Playing => PlaybackState::Playing,
+            PlayState::Paused => PlaybackState::Paused,
+            PlayState::Stopped => PlaybackState::Stopped,
+            PlayState::Loading => return None,
+        };
+        // Playing, the place is the engine's last report moved on by the time since, as the
+        // clock moves it; the progress bar's moves only with the tick.
+        let p = &self.player;
+        let position = match (state, p.at) {
+            (PlaybackState::Playing, Some(at)) => {
+                let moved = p.position + at.elapsed().as_secs_f64();
+                if p.duration > 0.0 { moved.min(p.duration) } else { moved }
+            }
+            _ => p.shown,
+        };
+        Some(Some(Playing {
+            source: APPLE_MUSIC.into(),
+            title: song.name.clone(),
+            artist: song.artist.clone(),
+            album: song.album.clone(),
+            length: p.duration,
+            position,
+            state,
+            at_ms,
+        }))
+    }
+
+    /// Tells the plugins that watch what Apple Music plays, when it changed since they last
+    /// heard: another song, another state, or a seek of more than 2 seconds. Never the Apple
+    /// token or lyrics. The loop calls it after each pass, next to the media overlay; it is cheap
+    /// when nothing changed, and sets no timer.
+    pub fn publish_playing(&mut self) {
+        if self.plugin_host.is_none() {
+            return;
+        }
+        let at_ms = now_ms();
+        let Some(next) = self.apple_music_watched(at_ms) else { return };
+        let Some(host) = self.plugin_host.as_mut() else { return };
+        let told = match (next, host.told.as_ref()) {
+            (Some(next), Some(last)) if !changed(last, &next) => return,
+            (Some(next), _) => next,
+            // Nothing is current any more: what was heard stopped.
+            (None, Some(last)) if last.state != PlaybackState::Stopped => Playing { state: PlaybackState::Stopped, at_ms, ..last.clone() },
+            (None, _) => return,
+        };
+        host.told = Some(told.clone());
+        host.services.watch().publish(told);
     }
 
     /// The plugins' titles, in the order they were added, those without a mode included.

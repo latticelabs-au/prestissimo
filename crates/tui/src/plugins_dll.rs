@@ -405,6 +405,8 @@ pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier:
         }
         app.add_plugin(Box::new(plugin), notifier);
     }
+    // What Apple Music plays reaches the plugins that watch.
+    app.set_plugin_host(services);
     let failed = status
         .iter()
         .filter_map(|(found, state)| match state {

@@ -5,7 +5,8 @@
 //! engine link wakes it from its reader thread). While a song plays it also ticks at 4 Hz for the
 //! progress bar, and a second after the volume or view last changed it wakes once to save them;
 //! otherwise, idle, there is no timer at all. It redraws only when the state changed, and draws
-//! only the visible rows of any list.
+//! only the visible rows of any list. After each pass it tells the media overlay, and the plugins
+//! that watch, what plays when that changed.
 
 pub mod app;
 pub mod autoplay;
@@ -190,6 +191,8 @@ where
                 app.set_status(format!("Media keys are off: {e:#}"));
             }
         }
+        // And to the plugins that watch what plays, when Apple Music's song, state or place changed.
+        app.publish_playing();
         if app.take_dirty() {
             terminal.draw(|f| ui::render(f, app))?;
             stats.frames += 1;

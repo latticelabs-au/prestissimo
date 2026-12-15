@@ -18,9 +18,12 @@
 //! - After [`RELEASE_AFTER`] paused, the device stream closes (no device, no threads, no CPU), and
 //!   it opens again on resume, at the same place. The plugin hears nothing of it. Paused, the
 //!   service waits on nothing but that deadline: no polling.
+//! - Watchers ([`PlayerService::watched_by`]) are told what plays after each event but the place
+//!   as it moves, and after each call that may change it (a play, a command, the transport, a
+//!   stop), so a pause or a seek reaches them at once. Whoever is told decides what is news.
 
 use prestissimo_bookplayer::{AudioOutput, Event as BookEvent, Player, Track, MAX_SPEED, MIN_SPEED};
-use prestissimo_plugin::{ChapterSpec, PlayRequest, PlayerCommand, PlayerEvent, TransportCommand};
+use prestissimo_plugin::{ChapterSpec, PlaybackState, PlayRequest, PlayerCommand, PlayerEvent, TransportCommand};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,6 +31,9 @@ use std::time::{Duration, Instant};
 
 /// Makes the audio output for each player: Windows' default output, or a silent one in tests.
 pub type OutputFactory = Arc<dyn Fn() -> Box<dyn AudioOutput> + Send + Sync>;
+
+/// Told what plays for a plugin, and in which state (see [`PlayerService::watched_by`]).
+type WatchFn = Box<dyn Fn(usize, NowState, PlaybackState) + Send + Sync>;
 
 /// After this long paused, the service lets go of the device; resuming opens it again.
 pub const RELEASE_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -76,6 +82,8 @@ struct Shared {
     /// Called with the state locked, so a plugin never hears of a player after it was stopped.
     /// It must return at once and never call the service.
     events: Box<dyn Fn(usize, PlayerEvent) + Send + Sync>,
+    /// Told what plays after each change, with the state locked, like `events`.
+    watch: Option<WatchFn>,
     release_after: Duration,
     state: Mutex<State>,
 }
@@ -234,6 +242,15 @@ impl Session {
         }
     }
 
+    /// Its state for watchers: playing, or paused (after its end too, ready to play again).
+    fn watch_state(&self) -> PlaybackState {
+        if self.playing() {
+            PlaybackState::Playing
+        } else {
+            PlaybackState::Paused
+        }
+    }
+
     fn pause(&mut self) {
         if let Some(player) = &self.player {
             player.pause();
@@ -273,6 +290,13 @@ impl Session {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
+    }
+
+    /// Tells the watchers what `s` plays, in `state`. Called with the state locked.
+    fn tell(&self, s: &Session, state: PlaybackState) {
+        if let Some(watch) = &self.watch {
+            watch(s.plugin, s.now(), state);
+        }
     }
 
     /// When the player numbered `generation` is to be let go: paused for the limit.
@@ -340,7 +364,11 @@ impl Shared {
             BookEvent::Error { message, fatal } => Some(PlayerEvent::Error { message, fatal }),
         };
         if let Some(event) = out {
+            let moving = matches!(event, PlayerEvent::Position { .. });
             (self.events)(s.plugin, event);
+            if !moving {
+                self.tell(s, s.watch_state());
+            }
         }
     }
 
@@ -377,7 +405,18 @@ impl PlayerService {
     /// service's state locked, so a plugin never hears of a player after it was stopped: it must
     /// return at once and never call the service.
     pub fn new(output: OutputFactory, events: impl Fn(usize, PlayerEvent) + Send + Sync + 'static) -> PlayerService {
-        PlayerService { shared: Arc::new(Shared { output, events: Box::new(events), release_after: RELEASE_AFTER, state: Mutex::new(State::default()) }) }
+        PlayerService { shared: Arc::new(Shared { output, events: Box::new(events), watch: None, release_after: RELEASE_AFTER, state: Mutex::new(State::default()) }) }
+    }
+
+    /// Tells `watch` what plays for which plugin, and whether it plays, after each event but the
+    /// place as it moves, and after each call that may change it. Like `events`, it is called
+    /// with the service's state locked: it must return at once and never call the service.
+    pub fn watched_by(mut self, watch: impl Fn(usize, NowState, PlaybackState) + Send + Sync + 'static) -> PlayerService {
+        match Arc::get_mut(&mut self.shared) {
+            Some(shared) => shared.watch = Some(Box::new(watch)),
+            None => unreachable!("no player runs before the service is built"),
+        }
+        self
     }
 
     /// Lets go of the device after `limit` paused rather than [`RELEASE_AFTER`], for tests.
@@ -440,7 +479,12 @@ impl PlayerService {
             }
             if old.plugin != plugin {
                 (self.shared.events)(old.plugin, PlayerEvent::Stopped { at });
+                old.position = at;
+                self.shared.tell(&old, PlaybackState::Stopped);
             }
+        }
+        if let Some(s) = st.session.as_ref() {
+            self.shared.tell(s, PlaybackState::Playing);
         }
         Ok(())
     }
@@ -479,6 +523,9 @@ impl PlayerService {
         if tell {
             (self.shared.events)(plugin, PlayerEvent::Stopped { at });
         }
+        // Watchers hear it stopped either way, a plugin that stopped or quit included.
+        s.position = at;
+        self.shared.tell(&s, PlaybackState::Stopped);
         true
     }
 
@@ -490,26 +537,53 @@ impl PlayerService {
         }
         let mut st = self.shared.lock();
         let Some(s) = st.session.as_mut().filter(|s| s.plugin == plugin) else { return refused() };
-        match command {
-            PlayerCommand::Pause => s.pause(),
-            PlayerCommand::Resume => return self.resume(&mut st),
-            PlayerCommand::Seek(to) => s.seek(to),
-            PlayerCommand::Speed(speed) => s.set_speed(speed),
-            PlayerCommand::Volume(volume) => s.set_volume(volume),
-            PlayerCommand::Stop => {}
+        let done = match command {
+            PlayerCommand::Pause => {
+                s.pause();
+                Ok(())
+            }
+            PlayerCommand::Resume => self.resume(&mut st),
+            PlayerCommand::Seek(to) => {
+                s.seek(to);
+                Ok(())
+            }
+            PlayerCommand::Speed(speed) => {
+                s.set_speed(speed);
+                Ok(())
+            }
+            PlayerCommand::Volume(volume) => {
+                s.set_volume(volume);
+                Ok(())
+            }
+            PlayerCommand::Stop => Ok(()),
+        };
+        self.tell_now(&st);
+        done
+    }
+
+    /// Tells the watchers what the session plays now. Called with the state locked.
+    fn tell_now(&self, st: &State) {
+        if let Some(s) = st.session.as_ref() {
+            self.shared.tell(s, s.watch_state());
         }
-        Ok(())
     }
 
     /// A media key, the media overlay or an AI client's transport, for whichever plugin holds the
     /// service. Refused when nothing plays here.
     pub fn transport(&self, command: TransportCommand) -> Result<(), String> {
         let mut st = self.shared.lock();
+        let done = self.transport_locked(&mut st, command);
+        self.tell_now(&st);
+        done
+    }
+
+    /// [`PlayerService::transport`], with the state locked.
+    fn transport_locked(&self, st: &mut State, command: TransportCommand) -> Result<(), String> {
         let Some(s) = st.session.as_mut() else { return Err("Nothing plays through the player service.".into()) };
         let position = s.position();
         match command {
-            TransportCommand::Play => return self.resume(&mut st),
-            TransportCommand::PlayPause if !s.playing() => return self.resume(&mut st),
+            TransportCommand::Play => return self.resume(st),
+            TransportCommand::PlayPause if !s.playing() => return self.resume(st),
             TransportCommand::Pause | TransportCommand::PlayPause => s.pause(),
             TransportCommand::Next => {
                 if let Some(start) = next_chapter(&s.chapters, position) {

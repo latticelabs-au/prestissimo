@@ -6,9 +6,9 @@
 //! - It logs every event with [`Host::log`], as `event <the event's JSON>`.
 //! - When its mode opens, it shows a list of `rows` rows (a setting, 3 when unset).
 //! - Action `!` panics. Action `s` shows 10,000 screens in a loop, headed `screen 1` to
-//!   `screen 10000`, then logs `storm done`. Action `w` turns watching on. Action `p` plays the
-//!   file in the setting `track`, titled by the setting `title`. Action `d` downloads the job in
-//!   the setting `download`.
+//!   `screen 10000`, then logs `storm done`. Action `w` turns watching on, then logs `watching`.
+//!   Action `p` plays the file in the setting `track`, titled by the setting `title`. Action `d`
+//!   downloads the job in the setting `download`.
 //! - Action `t`, with a file path as its row, starts a probe thread. Action `!` wakes it before
 //!   panicking. The probe then calls the host until a call is refused and writes how long that
 //!   call took to the file: `refused in <microseconds> us, ...`.
@@ -204,7 +204,10 @@ impl Plugin for Fixture {
                 }
                 self.host.log("storm done");
             }
-            Event::Action { key: 'w', .. } => self.host.watch(true),
+            Event::Action { key: 'w', .. } => {
+                self.host.watch(true);
+                self.host.log("watching");
+            }
             Event::Action { key: 'p', .. } => self.play(),
             Event::Action { key: 'd', .. } => self.download(),
             Event::Action { key: 't', row: Some(report) } => self.start_probe(report),

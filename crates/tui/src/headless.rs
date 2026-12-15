@@ -130,6 +130,8 @@ fn headless_loop<C: Catalog, E: EngineLink>(
         if let Some(keys) = media_keys.as_deref_mut() {
             let _ = keys.update(app.now_playing().as_ref());
         }
+        // And to the plugins that watch what plays (an AI client's songs too).
+        app.publish_playing();
         // Nothing is drawn: the dirty flag is only reset.
         let _ = app.take_dirty();
         if app.should_quit() {
