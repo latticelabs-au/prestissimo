@@ -15,12 +15,13 @@
 
 use crate::abs::{AbsError, Book, Client, Credentials, Progress};
 use crate::carry_over::{carry_over, CREDENTIALS};
+use crate::downloads::DownloadsView;
 use crate::playback::Playback;
-use crate::screens::{self, OnThisPc, Shelf, SignIn};
+use crate::screens::{self, Shelf, SignIn};
 use crate::settings::{Settings, DEFAULT_SPEED, DEFAULT_VOLUME};
 use crate::{Config, Shared};
-use prestissimo_plugin::{Event, Host, Screen};
-use std::collections::BTreeMap;
+use prestissimo_plugin::{DownloadJob, Event, Host, Screen};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
@@ -47,6 +48,10 @@ pub(crate) enum Work {
     /// The server's place read after a long pause: where another app moved the book on to, if it
     /// did.
     Rechecked { generation: u64, elsewhere: Option<f64> },
+    /// A download ready to hand to the service, with each file's length (ino, seconds).
+    DownloadReady { gen: u64, job: DownloadJob, lengths: Vec<(String, f64)> },
+    /// A renewed token for a download refused as not signed in.
+    DownloadRenewed { gen: u64, job: String, token: String },
 }
 
 /// The screen the mode shows.
@@ -62,8 +67,10 @@ enum View {
 
 /// A question the plugin asked and is waiting on.
 #[derive(Clone, Debug, PartialEq)]
-enum Question {
+pub(crate) enum Question {
     SignOut,
+    /// Removing a book's download, by the book's id.
+    Remove(String),
 }
 
 pub(crate) struct Worker {
@@ -75,13 +82,13 @@ pub(crate) struct Worker {
     pub(crate) client: Option<Arc<Client>>,
     /// Raised on every sign-in adopted, sign out and sign-in lost: what a thread brings back for
     /// an older one is dropped.
-    client_gen: u64,
+    pub(crate) client_gen: u64,
     view: View,
     form: SignIn,
     shelf: Option<Shelf>,
     /// The book of the page open, once read.
     book: Option<Box<Book>>,
-    question: Option<Question>,
+    pub(crate) question: Option<Question>,
     /// The plugin's mode is on screen: only then is a screen shown.
     mode_open: bool,
     /// The kept sign-in has been tried (the mode opened, or a book played on).
@@ -92,6 +99,12 @@ pub(crate) struct Worker {
     pub(crate) generation: u64,
     /// Stops the player service took whose `Stopped` has not come yet.
     pub(crate) pending_stops: usize,
+    /// What of each book is on this PC.
+    pub(crate) downloads: DownloadsView,
+    /// The jobs handed to the download service, by book id, to start again with a renewed token.
+    pub(crate) jobs: HashMap<String, DownloadJob>,
+    /// The jobs started again after a 401 since the user last started them.
+    pub(crate) renewed: HashSet<String>,
 }
 
 /// Runs `work` on a short thread of its own.
@@ -137,6 +150,9 @@ impl Worker {
             playback: None,
             generation: 0,
             pending_stops: 0,
+            downloads: DownloadsView::default(),
+            jobs: HashMap::new(),
+            renewed: HashSet::new(),
         }
     }
 
@@ -157,6 +173,9 @@ impl Worker {
                 Work::Adopt { .. } | Work::SignInFailed { .. } | Work::Loaded { .. } | Work::BookLoaded { .. } | Work::Failed { .. } => {}
                 Work::Baseline { generation, place } => self.baseline(generation, place),
                 Work::Rechecked { generation, elsewhere } => self.rechecked(generation, elsewhere),
+                Work::DownloadReady { gen, job, lengths } if gen == self.client_gen => self.download_ready(job, lengths),
+                Work::DownloadRenewed { gen, job, token } if gen == self.client_gen => self.download_renewed(&job, &token),
+                Work::DownloadReady { .. } | Work::DownloadRenewed { .. } => {}
             }
         }
     }
@@ -192,6 +211,18 @@ impl Worker {
                 }
             }
             Event::Player(event) => self.player_event(event),
+            // D and x on a book's page.
+            Event::Action { key: 'D', .. } => {
+                if let View::Book(id) = self.view.clone() {
+                    self.download_key(&id);
+                }
+            }
+            Event::Action { key: 'x', .. } => {
+                if let View::Book(id) = self.view.clone() {
+                    self.ask_remove(&id);
+                }
+            }
+            Event::Download(event) => self.download_event(event),
             Event::Action { key: 'r', .. } => self.reload(),
             Event::Action { key: 'X', .. } => self.ask_sign_out(),
             Event::Answer { id, yes } => self.answer(&id, yes),
@@ -202,12 +233,14 @@ impl Worker {
 
     // ---- starting ----
 
-    /// The plugin runs: the old sign-in and settings carried over (once), the settings read, and
-    /// what plays watched. Nothing reaches the network until the mode opens.
+    /// The plugin runs: the old sign-in and settings carried over (once), the settings read, what
+    /// plays watched, and what is on this PC listed. Nothing reaches the network until the mode
+    /// opens.
     fn started(&mut self) {
         carry_over(&self.host);
         self.settings = Settings::load(&self.host);
         self.host.watch(true);
+        self.refresh_downloads();
     }
 
     /// The first time, the kept sign-in, then the library; later, the library again (places may
@@ -308,9 +341,10 @@ impl Worker {
     }
 
     /// Signs out on the server (on a short thread) and on this PC. A book held stops first, its
-    /// place reported by the rules.
+    /// place reported by the rules, and downloads stop (what arrived stays on this PC).
     fn sign_out(&mut self) {
         self.finish_playback(false, false);
+        self.stop_downloads();
         self.client_gen += 1;
         if let Some(client) = self.client.take() {
             spawn("audiobooks-sign-out", move || {
@@ -326,7 +360,7 @@ impl Worker {
 
     /// The sign-in stopped working: back to the form, with the server and username, and the
     /// question left open forgotten, so a late yes does nothing.
-    fn lost_sign_in(&mut self, message: &str) {
+    pub(crate) fn lost_sign_in(&mut self, message: &str) {
         let (server, username) = self.client.as_ref().map(|c| (c.server().to_owned(), c.username())).unwrap_or_default();
         self.client = None;
         self.client_gen += 1;
@@ -345,6 +379,7 @@ impl Worker {
     fn answer(&mut self, id: &str, yes: bool) {
         match self.question.take() {
             Some(Question::SignOut) if id == "sign-out" && yes => self.sign_out(),
+            Some(Question::Remove(book)) if id == "remove" && yes => self.remove_download(&book),
             _ => {}
         }
     }
@@ -432,11 +467,11 @@ impl Worker {
             View::SignIn => screens::sign_in(&self.form),
             View::Library => match &self.shelf {
                 None => screens::library_loading(self.header()),
-                Some(shelf) => screens::library(&self.header().unwrap_or_default(), shelf, self.playing_book(), |_| None),
+                Some(shelf) => screens::library(&self.header().unwrap_or_default(), shelf, self.playing_book(), |id| self.downloads.here(id).mark()),
             },
             View::Book(id) => match &self.book {
                 None => screens::text(self.header(), "Opening the book...", Vec::new(), Some("library")),
-                Some(book) => screens::book_page(self.header(), book, self.playing_at(id), OnThisPc::Nothing),
+                Some(book) => screens::book_page(self.header(), book, self.playing_at(id), self.downloads.here(id)),
             },
         }
     }
@@ -447,6 +482,16 @@ impl Worker {
         if self.mode_open {
             self.host.show(self.screen());
         }
+    }
+
+    /// Whether the page of book `id` is on screen.
+    pub(crate) fn page_of(&self, id: &str) -> bool {
+        self.mode_open && matches!(&self.view, View::Book(open) if open == id)
+    }
+
+    /// Whether the library is on screen.
+    pub(crate) fn on_library(&self) -> bool {
+        self.mode_open && self.view == View::Library
     }
 
     /// Shows the page of the book held again, when it is on screen: its place line changed.

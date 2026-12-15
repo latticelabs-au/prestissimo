@@ -7,7 +7,9 @@ use crate::support::*;
 use audiobooks::{Audiobooks, Config};
 use prestissimo_plugin::serde_json::{json, Value};
 use prestissimo_plugin::testkit::TestHost;
-use prestissimo_plugin::{Body, HostAnswer, HostCall, List, Page, PlayRequest, PlayerCommand, Plugin, Screen};
+use prestissimo_plugin::{Body, DownloadJob, DownloadState, DownloadStatus, HostAnswer, HostCall, List, Page, PlayRequest, PlayerCommand, Plugin, Screen};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -146,9 +148,37 @@ pub fn value_of(test: &TestHost, key: &str) -> Option<Value> {
 /// is taken while it holds something (a seek moves the place), and the place is what the test
 /// sets. Returns the place, for the test to move as playing would.
 pub fn answer_as_player(test: &TestHost) -> Arc<Mutex<Option<f64>>> {
+    answer_as_services(test).0
+}
+
+/// The download service as these tests run it: what each job is, by its id, and each whole job's
+/// files on this PC by their ids. The test moves jobs on as the service would, and sends the
+/// events itself.
+#[derive(Default)]
+pub struct Store {
+    pub jobs: BTreeMap<String, DownloadStatus>,
+    pub files: HashMap<(String, String), PathBuf>,
+}
+
+impl Store {
+    pub fn set(&mut self, job: &str, state: DownloadState, done: u64, total: u64) {
+        self.jobs.insert(job.into(), DownloadStatus { job: job.into(), state, done, total });
+    }
+
+    pub fn state(&self, job: &str) -> Option<DownloadState> {
+        self.jobs.get(job).map(|s| s.state)
+    }
+}
+
+/// The player service (see [`answer_as_player`]) and the download service (see [`Store`]).
+pub fn answer_as_services(test: &TestHost) -> (Arc<Mutex<Option<f64>>>, Arc<Mutex<Store>>) {
     let place = Arc::new(Mutex::new(None));
-    let held = place.clone();
+    let store = Arc::new(Mutex::new(Store::default()));
+    let (held, kept) = (place.clone(), store.clone());
     test.answer_some(move |call| {
+        if let Some(answer) = download_answer(&mut kept.lock().unwrap(), call) {
+            return Some(answer);
+        }
         let mut at = held.lock().unwrap();
         match call {
             HostCall::Play(request) => {
@@ -169,7 +199,43 @@ pub fn answer_as_player(test: &TestHost) -> Arc<Mutex<Option<f64>>> {
             _ => None,
         }
     });
-    place
+    (place, store)
+}
+
+/// The download service's answers: a job starts (or waits behind the one under way), stops
+/// (what arrived stays), or goes.
+fn download_answer(store: &mut Store, call: &HostCall) -> Option<HostAnswer> {
+    match call {
+        HostCall::Download(job) => {
+            let total = job.files.iter().filter_map(|f| f.size).sum();
+            let busy = store.jobs.values().any(|s| s.state == DownloadState::Active && s.job != job.id);
+            let done = store.jobs.get(&job.id).map_or(0, |s| s.done);
+            store.set(&job.id, if busy { DownloadState::Waiting } else { DownloadState::Active }, done, total);
+            Some(HostAnswer::Ok)
+        }
+        HostCall::StopDownload { job } => {
+            if let Some(s) = store.jobs.get_mut(job).filter(|s| matches!(s.state, DownloadState::Active | DownloadState::Waiting)) {
+                s.state = DownloadState::Partial;
+            }
+            Some(HostAnswer::Ok)
+        }
+        HostCall::RemoveDownload { job } => {
+            store.jobs.remove(job);
+            store.files.retain(|(j, _), _| j != job);
+            Some(HostAnswer::Ok)
+        }
+        HostCall::Downloads => Some(HostAnswer::Downloads(store.jobs.values().cloned().collect())),
+        HostCall::LocalFile { job, file } => {
+            let whole = store.state(job) == Some(DownloadState::Whole);
+            Some(HostAnswer::LocalFile(store.files.get(&(job.clone(), file.clone())).filter(|_| whole).cloned()))
+        }
+        _ => None,
+    }
+}
+
+/// Every download asked for.
+pub fn downloads_asked(test: &TestHost) -> Vec<DownloadJob> {
+    test.calls().into_iter().filter_map(|c| if let HostCall::Download(j) = c { Some(j) } else { None }).collect()
 }
 
 /// Every play asked of the player service.

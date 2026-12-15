@@ -56,6 +56,8 @@ pub(crate) struct Playback {
     ours: Ours,
     /// The server no longer knows this session (it restarted, say): playing on opens a new one.
     lost: bool,
+    /// Some of it plays from its download on this PC (its files are open while it plays).
+    pub(crate) local: bool,
     /// Playing on after a long pause: the server's place is being read, and reports wait.
     rechecking: bool,
     /// The place the last report sent: a place moved from it (a skip while paused) is a move.
@@ -101,11 +103,11 @@ pub(crate) fn moved_elsewhere(client: &Client, item: &str, ours: &Ours, here: f6
     ours.elsewhere(place.current_time, place.last_update_ms, here).then_some(place.current_time)
 }
 
-/// The player service's request for a session: its tracks (the session's own addresses, which
-/// need no token while it is open), chapters, the plugin's speed and volume, and the skips.
-fn request(client: &Client, session: &PlaybackSession, at: f64, speed: f64, volume: u8) -> PlayRequest {
+/// The player service's request for a session: its tracks, chapters, the plugin's speed and
+/// volume, and the skips.
+fn request(session: &PlaybackSession, tracks: Vec<TrackSpec>, at: f64, speed: f64, volume: u8) -> PlayRequest {
     PlayRequest {
-        tracks: session.audio_tracks.iter().map(|t| TrackSpec { source: client.session_track_url(&session.id, t.index), start: t.start_offset, length: t.duration }).collect(),
+        tracks,
         at,
         speed,
         volume,
@@ -181,7 +183,10 @@ impl Worker {
         }
         let finished = session.duration > 0.0 && session.current_time >= session.duration - 1.0;
         let start = at.unwrap_or(if finished { 0.0 } else { session.current_time }).clamp(0.0, session.duration.max(0.0));
-        if let Err(message) = self.host.play(request(&client, &session, start, self.settings.speed, self.settings.volume)) {
+        // From this PC for a book downloaded whole; otherwise the session's own addresses, which
+        // need no token while it is open.
+        let (tracks, local) = self.tracks_for(&session, |index| client.session_track_url(&session.id, index));
+        if let Err(message) = self.host.play(request(&session, tracks, start, self.settings.speed, self.settings.volume)) {
             let _ = client.close_without_report(&session.id);
             self.host.notice(&message);
             return self.show();
@@ -201,6 +206,7 @@ impl Worker {
             dirty: at.is_some(),
             ours: Ours::opened(session_start),
             lost: false,
+            local,
             rechecking: false,
             sent: session_start,
             generation: self.generation,

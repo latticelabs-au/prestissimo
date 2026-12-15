@@ -629,6 +629,17 @@ impl Client {
         Ok(self.token(RENEW_BEFORE_STREAM)?.0)
     }
 
+    /// A new access token after the server refused `refused` (a download's 401): renewed, unless
+    /// another call renewed it meanwhile (blocking). With an API key, which is never renewed,
+    /// [`AbsError::SignInNeeded`]. Never log or show it.
+    pub fn renewed_access_token(&self, refused: &str) -> anyhow::Result<String> {
+        if matches!(lock(&self.inner.state).auth, AuthState::Key(_)) {
+            return Err(AbsError::SignInNeeded.into());
+        }
+        self.renew(Some(refused))?;
+        Ok(self.token(0)?.0)
+    }
+
     /// The address of one of a book's audio files, by its inode number (`ino`):
     /// `<server>/api/items/<item>/file/<ino>`. It carries no token: a download sends
     /// [`Client::access_token`] in its header. No network.

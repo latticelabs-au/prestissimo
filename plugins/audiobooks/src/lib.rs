@@ -11,6 +11,7 @@
 
 pub mod abs;
 pub mod carry_over;
+pub mod downloads;
 mod places;
 mod playback;
 pub mod screens;

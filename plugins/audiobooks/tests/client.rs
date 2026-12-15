@@ -716,3 +716,20 @@ fn an_access_token_is_renewed_near_its_expiry_and_a_file_url_carries_none() {
     assert_eq!(url, format!("{}/api/items/li-00001/file/ino-5", abs.url()));
     assert!(!url.contains("token") && !url.contains(&token), "{url}");
 }
+
+/// A download's 401: the token it carried is renewed, unless another call renewed it already.
+#[test]
+fn a_token_refused_for_a_download_is_renewed_unless_renewed_already() {
+    let abs = FakeAbs::start();
+    let client = signed_in(&abs);
+    let first = client.access_token().unwrap();
+    let renewed = client.renewed_access_token(&first).unwrap();
+    assert_ne!(renewed, first);
+    assert_eq!(abs.refresh_calls(), 1);
+    assert_eq!(client.renewed_access_token(&first).unwrap(), renewed, "renewed already: the new one");
+    assert_eq!(abs.refresh_calls(), 1);
+    // An API key is never renewed: a refused one is a sign-in to make again.
+    let key = abs.add_api_key();
+    let with_key = Client::sign_in_with_api_key(abs.url(), &key).unwrap();
+    assert_eq!(cause(&with_key.renewed_access_token(&key).unwrap_err()), AbsError::SignInNeeded);
+}

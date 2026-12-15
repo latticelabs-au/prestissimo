@@ -231,17 +231,25 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
 - `tracks(session, local: impl Fn(&str) -> Option<PathBuf>, remote: impl Fn(u32) -> String) -> (Vec<TrackSpec>, bool)`: from this PC when `Host::local_file(<book id>, <ino>)` gives a path and its kept length is the session's within 1 s; a file replaced on the server since streams.
 - Removing, answered yes: a book playing from its files gets `PlayerCommand::Stop` first, then `remove_download`; one that streams plays on.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `d_downloads_a_book_with_its_sign_in_header_and_d_again_stops_it`; `the_library_and_the_page_show_whole_partial_waiting_and_downloading`.
   - `a_download_refused_as_not_signed_in_renews_once_then_asks_to_sign_in` (Review Focus 5).
   - `a_downloaded_book_plays_from_this_pc_and_the_server_still_holds_the_session`; `a_file_replaced_on_the_server_since_streams`.
   - `removing_the_download_of_the_book_playing_from_it_stops_it_first_and_one_that_streams_plays_on`.
   - `no_token_reaches_a_log_a_screen_or_a_debug_form` (Review Focus 4): after a sign-in, a play and a download, no token or address in any `Log`, `Show` or Debug form.
   - `a_downloaded_book_of_500_files_resolves_its_tracks_within_budget`: 500 `local_file` calls and the request, under 50 ms, printed.
-- [ ] **Step 2:** Run `test --release -p prestissimo-audiobooks --test downloads` (`prs-ab-dl`). Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run the same, then `-p prestissimo-audiobooks` (`prs-ab`). Expected: PASS.
-- [ ] **Step 5:** Commit: "Audiobooks plugin: downloads through the download service".
+- [x] **Step 2:** Run `test --release -p prestissimo-audiobooks --test downloads` (`prs-ab-dl`). Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run the same, then `-p prestissimo-audiobooks` (`prs-ab`). Expected: PASS.
+- [x] **Step 5:** Commit: "Audiobooks plugin: downloads through the download service".
+
+**Deviations:**
+- The client gains `renewed_access_token(refused)` (with a client test): a 401 means the server refused that token, whatever this PC's clock says, and `access_token` alone would hand the same one back. It renews unless another call renewed it meanwhile; an API key is a sign-in to make again.
+- `tracks` takes `local: impl Fn(&str) -> Option<(PathBuf, f64)>`: the file's path and the length kept for it (0 when none was kept, which plays it, as before), so the length rule is in `tracks` itself.
+- `downloads` is public (`DownloadsView`, `job`, `tracks`, `ino_of`, `local_name`, `LENGTHS`) for the 500-file budget test, which resolves the tracks through the boundary and asks to play, the worst of 5 (about 3 ms).
+- The view is the service's list (`downloads()`), read at Started (moved here from Task 6) and again after a job is started, ends, stops, fails or goes; `Progress` updates it in place. A partial job with no bytes yet shows as nothing here.
+- `x` asks to remove only while something of the book is here. Signing out stops the downloads under way or waiting, as before.
+- The test kit gains a stand-in download service (`Store`, `answer_as_services`) that the tests move on themselves.
 
 ### Task 9: The live tests, and the plugin as a whole
 
