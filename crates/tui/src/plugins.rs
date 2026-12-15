@@ -87,8 +87,16 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
         self.sidebar.focused = false;
         self.plugin = Some(index);
+        // For its hints: the mode `0` moves to from there.
+        let next = self.mode_title(self.mode_after()).to_owned();
+        self.plugins[index].next_mode(&next);
         self.plugins[index].open();
         self.after_plugin();
+    }
+
+    /// A mode's title: Apple Music's (None) or a plugin's.
+    fn mode_title(&self, mode: Option<usize>) -> &str {
+        mode.and_then(|i| self.plugins.get(i)).map_or("Apple Music", |p| p.title())
     }
 
     /// Whether a plugin's mode is on screen (not Apple Music's).
@@ -207,14 +215,26 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// What a DLL plugin sent through the inbox (see crate::plugin_bridge), for the plugin at its
-    /// index. A notice from a plugin whose mode is not on screen goes to the status line.
+    /// index. Only the mode on screen redraws for it: a screen or a question from a plugin whose
+    /// mode is not on screen waits, unseen, in its view. A notice from one goes to the status
+    /// line, and so does word that it asks a question or stopped.
     pub(super) fn dll_plugin_update(&mut self, update: Update) {
         match update {
-            Update::PluginScreen { plugin, screen } => self.plugin_message(plugin, Box::new(Payload::Screen(screen))),
+            Update::PluginScreen { plugin, screen } => self.dll_payload(plugin, Payload::Screen(screen)),
             Update::PluginNotice { plugin, text } if self.plugin != Some(plugin) => self.background_status(text),
-            Update::PluginNotice { plugin, text } => self.plugin_message(plugin, Box::new(Payload::Notice(text))),
-            Update::PluginAsk { plugin, id, question } => self.plugin_message(plugin, Box::new(Payload::Ask { id, question })),
+            Update::PluginNotice { plugin, text } => self.dll_payload(plugin, Payload::Notice(text)),
+            Update::PluginAsk { plugin, id, question } => {
+                // A plugin without a mode hears no at once (see DllPlugin), with nothing to say.
+                if self.plugin != Some(plugin) {
+                    if let Some(p) = self.plugins.get(plugin).filter(|p| p.has_mode()) {
+                        let note = format!("{} asks a question in its mode: {}", p.title(), question.trim());
+                        self.background_status(note);
+                    }
+                }
+                self.dll_payload(plugin, Payload::Ask { id, question });
+            }
             Update::PluginStopped { plugin, why } => {
+                self.settings_plugin_stopped(plugin, &why);
                 if self.plugin != Some(plugin) {
                     self.background_status(why.clone());
                 }
@@ -225,6 +245,16 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 let _ = reply.send(ControlAnswer::Error("Prestissimo does not act on the player for plugins yet.".into()));
             }
             _ => {}
+        }
+    }
+
+    /// Hands a DLL plugin what it sent: through [`App::plugin_message`] for the mode on screen,
+    /// and with no redraw for any other.
+    fn dll_payload(&mut self, plugin: usize, payload: Payload) {
+        if self.plugin == Some(plugin) {
+            self.plugin_message(plugin, Box::new(payload));
+        } else if let Some(p) = self.plugins.get_mut(plugin) {
+            p.message(Box::new(payload));
         }
     }
 

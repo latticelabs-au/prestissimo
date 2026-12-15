@@ -17,7 +17,7 @@
 //! - A plugin with a mode publishes its screen with [`Host::show`], built from blocks (lists,
 //!   pages, forms and text). Prestissimo draws it in its own look and handles the cursor,
 //!   scrolling, typing and local search; the plugin hears only what matters (Enter on a row, an
-//!   action key, a submitted form, a remote search).
+//!   action key, a submitted form, a remote search, going back).
 //! - A Pause, from [`Event::Transport`] or [`Event::Player`], is reflected at once.
 //! - On [`Event::Quit`], finish quickly. Prestissimo waits at most 2 seconds, then exits anyway.
 //! - A panic in plugin code stops that plugin, and Prestissimo carries on. The panic's message
@@ -43,7 +43,7 @@
 //!     fn event(&mut self, event: Event) {
 //!         if event == Event::ModeOpened {
 //!             let line = Line { spans: vec![Span { text: "Hello from a plugin".into(), tone: Tone::Accent }] };
-//!             self.host.show(Screen { header: None, body: Body::Text(vec![line]), actions: Vec::new() });
+//!             self.host.show(Screen { header: None, body: Body::Text(vec![line]), actions: Vec::new(), back: None });
 //!         }
 //!     }
 //! }

@@ -1,6 +1,8 @@
 //! Settings' Plugins section (see crate::app::settings): each plugin found in the plugins folder
 //! with its version and author, on or off, and why one did not load (a dim row, with the whole
-//! reason on the line under the page). Turning one on or off is saved at once
+//! reason on the line under the page). A plugin that stopped after an error says so until the
+//! next start. In a player that does not run plugins (another Prestissimo has remote control),
+//! each says it does not run here. Turning one on or off is saved at once
 //! ([`App::set_plugins_off`]) and takes effect at the next start, since plugins load once, as
 //! Prestissimo starts; the section says so. Then the plugins folder, which Enter opens.
 //!
@@ -12,7 +14,7 @@ use super::{Item, Row, Section, Tone, ROWS};
 use crate::app::App;
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
-use crate::plugins_dll::plugin_key;
+use crate::plugins_dll::{plugin_key, LoadState};
 use prestissimo_pluginhost::Found;
 use std::path::PathBuf;
 
@@ -27,8 +29,10 @@ pub struct PluginEntry {
     pub version: String,
     pub author: String,
     pub description: String,
-    /// Why it did not load; None when it loaded or is off.
-    pub error: Option<String>,
+    /// What became of it as the player started.
+    pub state: LoadState,
+    /// Why it stopped since, on its own (after an error in its code).
+    pub stopped: Option<String>,
 }
 
 /// What Settings knows of plugins.
@@ -45,16 +49,16 @@ pub struct PluginsInfo {
 }
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
-    /// What the player found in the plugins folder as it started: each folder, with why its plugin
-    /// did not load (None when it loaded or is off). The Plugins section shows from now on.
-    pub fn set_plugin_status(&mut self, found: Vec<(Found, Option<String>)>) {
+    /// What the player found in the plugins folder as it started: each folder, with what became
+    /// of it. The Plugins section shows from now on.
+    pub fn set_plugin_status(&mut self, found: Vec<(Found, LoadState)>) {
         self.settings.plugins.entries = found
             .into_iter()
-            .map(|(found, error)| {
+            .map(|(found, state)| {
                 let key = plugin_key(&found);
                 match &found.manifest {
-                    Ok(m) => PluginEntry { key, name: m.name.clone(), version: m.version.clone(), author: m.author.clone(), description: m.description.clone(), error },
-                    Err(_) => PluginEntry { name: key.clone(), key, version: String::new(), author: String::new(), description: String::new(), error },
+                    Ok(m) => PluginEntry { key, name: m.name.clone(), version: m.version.clone(), author: m.author.clone(), description: m.description.clone(), state, stopped: None },
+                    Err(_) => PluginEntry { name: key.clone(), key, version: String::new(), author: String::new(), description: String::new(), state, stopped: None },
                 }
             })
             .collect();
@@ -100,9 +104,16 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.settings.plugins.entries.get(i)
     }
 
-    /// Whether the player runs the plugin whose folder is `key`.
-    fn plugin_running(&self, key: &str) -> bool {
-        self.plugins.iter().any(|p| p.id().eq_ignore_ascii_case(key))
+    /// Plugin number `plugin` of the player stopped on its own: its row says so until the next
+    /// start.
+    pub(crate) fn settings_plugin_stopped(&mut self, plugin: usize, why: &str) {
+        let Some(id) = self.plugins.get(plugin).map(|p| p.id().to_owned()) else { return };
+        let entries = &mut self.settings.plugins.entries;
+        // Only a plugin loaded from its folder: a compiled-in one may have the same id.
+        if let Some(e) = entries.iter_mut().find(|e| e.state == LoadState::Loaded && e.key.eq_ignore_ascii_case(&id)) {
+            e.stopped = Some(why.to_owned());
+            self.dirty = true;
+        }
     }
 
     fn plugin_off(&self, key: &str) -> bool {
@@ -115,7 +126,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Whether plugin `i` tried to load and could not.
     pub(super) fn plugin_failed(&self, i: usize) -> bool {
-        self.plugin_entry(i).is_some_and(|e| e.error.is_some())
+        self.plugin_entry(i).is_some_and(|e| matches!(e.state, LoadState::Failed(_)))
     }
 
     /// Where plugin `i` stands: on or off now and from the next start, with its version and
@@ -130,20 +141,28 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             text
         };
-        match (self.plugin_off(&e.key), self.plugin_running(&e.key), &e.error) {
-            (true, true, _) => ("Off at the next start".into(), Tone::Warn),
-            (true, false, _) => (with_details("Off"), Tone::Off),
-            (false, _, Some(why)) => (format!("Could not load: {why}"), Tone::Muted),
-            (false, true, None) => (with_details("On"), Tone::On),
-            (false, false, None) => ("On at the next start".into(), Tone::On),
+        match (self.plugin_off(&e.key), &e.state) {
+            (false, LoadState::Failed(why)) => (format!("Could not load: {why}"), Tone::Muted),
+            (true, LoadState::Loaded) => ("Off at the next start".into(), Tone::Warn),
+            (true, _) => (with_details("Off"), Tone::Off),
+            (false, LoadState::Loaded) if e.stopped.is_some() => (with_details("Stopped"), Tone::Warn),
+            (false, LoadState::Loaded) => (with_details("On"), Tone::On),
+            (false, LoadState::Off) => ("On at the next start".into(), Tone::On),
+            (false, LoadState::NotHere) => (with_details("Not running here"), Tone::Muted),
         }
     }
 
-    /// The line under the page for plugin `i`: why it did not load, or what it is.
+    /// The line under the page for plugin `i`: why it did not load, why it stopped, why it does
+    /// not run here, or what it is.
     pub(super) fn plugin_about(&self, i: usize) -> String {
         let Some(e) = self.plugin_entry(i) else { return String::new() };
-        match &e.error {
-            Some(why) if !self.plugin_off(&e.key) => format!("{why} Enter turns it off."),
+        let off = self.plugin_off(&e.key);
+        match (&e.state, &e.stopped) {
+            (LoadState::Failed(why), _) if !off => format!("{why} Enter turns it off."),
+            (LoadState::Loaded, Some(why)) if !off => format!("{why} It starts again the next time Prestissimo starts. Enter turns it off."),
+            (LoadState::NotHere, _) => {
+                "Plugins run in the Prestissimo that has remote control, and another one has it. Enter turns this one on or off from the next start".into()
+            }
             _ if e.description.trim().is_empty() => Item::Plugin(i).about().into(),
             _ => format!("{}. Enter turns it on or off from the next start", e.description.trim().trim_end_matches('.')),
         }
@@ -175,7 +194,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Enter on the plugins folder: Explorer opens it, made first if it is not there yet.
     pub(super) fn open_plugins_folder(&mut self) {
         let Some(folder) = self.settings.plugins.folder.clone() else {
-            self.status = Some("The plugins folder is not known: %LOCALAPPDATA% is not set".into());
+            self.status = Some("The plugins folder is not known: %LOCALAPPDATA% is not set to a full path".into());
             return;
         };
         if let Err(e) = std::fs::create_dir_all(&folder) {

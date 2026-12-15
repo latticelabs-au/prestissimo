@@ -280,6 +280,8 @@ pub struct Audiobooks {
     pub(crate) downloads: DownloadsView,
     /// A book whose download waits for `y` to be removed.
     pub(crate) confirm_remove: Option<String>,
+    /// The title of the mode `0` moves to, for the hints.
+    pub(crate) next_mode: String,
 }
 
 impl Default for Audiobooks {
@@ -313,6 +315,7 @@ impl Audiobooks {
             confirm_sign_out: false,
             downloads: DownloadsView::default(),
             confirm_remove: None,
+            next_mode: "Apple Music".into(),
         }
     }
 
@@ -534,6 +537,12 @@ impl Audiobooks {
 impl Plugin for Audiobooks {
     fn title(&self) -> &str {
         "Audiobooks"
+    }
+
+    fn next_mode(&mut self, title: &str) {
+        if self.next_mode != title {
+            self.next_mode = title.to_owned();
+        }
     }
 
     fn id(&self) -> &str {

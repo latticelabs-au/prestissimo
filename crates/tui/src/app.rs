@@ -468,6 +468,16 @@ pub struct App<C, E> {
     pub(crate) settings: settings::Settings,
 }
 
+/// Quitting: every plugin hears it first ([`prestissimo_inproc::Plugin::quitting`]), then the
+/// fields drop, the plugins with them, so their waits to finish run side by side.
+impl<C, E> Drop for App<C, E> {
+    fn drop(&mut self) {
+        for plugin in &mut self.plugins {
+            plugin.quitting();
+        }
+    }
+}
+
 impl<C: Catalog, E: EngineLink> App<C, E> {
     pub fn new(catalog: C, engine: E, saved: Saved) -> Self {
         let volume = (saved.volume.clamp(0.0, 1.0) * 100.0).round() as u8;
@@ -847,8 +857,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Applies background results and asks for lyrics the pane is waiting for. Cheap when
     /// nothing is queued; called once per loop pass.
+    ///
+    /// It takes what was queued as it started, and no more. A plugin that publishes without a
+    /// pause queues again as soon as its last update is taken; that one waits for the next pass,
+    /// which its wake brings, so keys and frames always come between.
     pub fn poll_inbox(&mut self) {
-        while let Some(u) = self.inbox.as_ref().and_then(|i| i.try_recv()) {
+        let mut left = self.inbox.as_ref().map_or(0, |i| i.queued());
+        while left > 0 {
+            let Some(u) = self.inbox.as_ref().and_then(|i| i.try_recv()) else { break };
+            left -= 1;
             // Hide explicit songs: they never reach search, pages, Autoplay or stations.
             let u = self.hide_explicit_in(u);
             match u {

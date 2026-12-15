@@ -24,7 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// How long quitting waits for each plugin to finish before Prestissimo exits anyway.
+/// How long quitting waits for the plugins to finish before Prestissimo exits anyway. They all
+/// hear Quit at once and share this limit.
 pub const QUIT_LIMIT: Duration = Duration::from_secs(2);
 
 /// What a DLL plugin sent the player, from the inbox: the player hands it to the plugin as its
@@ -45,6 +46,8 @@ pub struct DllPlugin {
     runner: Option<Runner>,
     view: BlockView,
     stopped: bool,
+    /// Once it heard Quit: when its drop stops waiting for it.
+    quit_by: Option<Instant>,
 }
 
 fn line(text: &str, tone: Tone) -> Line {
@@ -55,8 +58,8 @@ impl DllPlugin {
     /// A plugin running on `runner`. Until it publishes a screen, its mode says it is opening.
     pub fn new(manifest: Manifest, runner: Runner) -> DllPlugin {
         let mut view = BlockView::new();
-        view.set(Screen { header: None, body: Body::Text(vec![line(&format!("Opening {}...", manifest.name), Tone::Muted)]), actions: Vec::new() });
-        DllPlugin { manifest, runner: Some(runner), view, stopped: false }
+        view.set(Screen { header: None, body: Body::Text(vec![line(&format!("Opening {}...", manifest.name), Tone::Muted)]), actions: Vec::new(), back: None });
+        DllPlugin { manifest, runner: Some(runner), view, stopped: false, quit_by: None }
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -76,13 +79,15 @@ impl DllPlugin {
             Payload::Screen(_) | Payload::Ask { .. } if self.stopped => {}
             Payload::Screen(screen) => self.view.set(screen),
             Payload::Notice(text) => self.view.notice(text),
+            // Without a mode, nobody would ever see it: no, at once.
+            Payload::Ask { id, .. } if !self.manifest.mode => self.send(Event::Answer { id, yes: false }),
             Payload::Ask { id, question } => self.view.ask(id, question),
             Payload::Stopped(why) => {
                 self.stopped = true;
                 let header = self.view.screen().header.clone();
                 self.view.clear();
                 let body = Body::Text(vec![line(&why, Tone::Warn), line("It starts again the next time Prestissimo starts.", Tone::Muted)]);
-                self.view.set(Screen { header, body, actions: Vec::new() });
+                self.view.set(Screen { header, body, actions: Vec::new(), back: None });
             }
         }
     }
@@ -150,15 +155,44 @@ impl Plugin for DllPlugin {
     fn notice(&mut self, message: String) {
         self.view.notice(message);
     }
+
+    fn next_mode(&mut self, title: &str) {
+        self.view.set_next_mode(title);
+    }
+
+    /// The plugin hears Quit now, and its drop waits for it until [`QUIT_LIMIT`] from now.
+    fn quitting(&mut self) {
+        if let (Some(runner), None) = (&self.runner, self.quit_by) {
+            runner.begin_quit();
+            self.quit_by = Some(Instant::now() + QUIT_LIMIT);
+        }
+    }
 }
 
 impl Drop for DllPlugin {
-    /// Quitting Prestissimo: the plugin hears Quit and gets [`QUIT_LIMIT`] to finish, and no more.
+    /// Quitting Prestissimo: the plugin gets [`QUIT_LIMIT`] from when it heard Quit to finish,
+    /// and no more. One dropped without [`Plugin::quitting`] hears Quit now.
     fn drop(&mut self) {
         if let Some(runner) = self.runner.take() {
-            runner.quit(QUIT_LIMIT);
+            match self.quit_by {
+                Some(deadline) => runner.finish_quit(deadline),
+                None => runner.quit(QUIT_LIMIT),
+            }
         }
     }
+}
+
+/// What became of a plugin's folder as the player started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadState {
+    /// Its plugin runs in this player.
+    Loaded,
+    /// It is turned off in Settings.
+    Off,
+    /// It could not load, and why.
+    Failed(String),
+    /// Plugins do not run in this player: another Prestissimo has remote control.
+    NotHere,
 }
 
 /// The name a plugin's folder goes by in the list of plugins turned off: its folder's name, which
@@ -171,20 +205,19 @@ pub fn plugin_key(found: &Found) -> String {
 /// in `off`), in the folders' order. `taken` holds the ids of the plugins the player has already
 /// (compiled in): a plugin with one of them is skipped, and the ones that load are the player's
 /// plugins number `taken.len()`, the one after, and on. `starting` hears each one's number and
-/// manifest just before it starts. Returns them, and every folder found with why its plugin did
-/// not load: None when it loaded or is off.
-pub fn load_plugins(root: &Path, off: &[String], taken: &[String], services: &Arc<Services>, mut starting: impl FnMut(usize, &Manifest)) -> (Vec<DllPlugin>, Vec<(Found, Option<String>)>) {
+/// manifest just before it starts. Returns them, and every folder found with what became of it.
+pub fn load_plugins(root: &Path, off: &[String], taken: &[String], services: &Arc<Services>, mut starting: impl FnMut(usize, &Manifest)) -> (Vec<DllPlugin>, Vec<(Found, LoadState)>) {
     let mut plugins = Vec::new();
     let mut status = Vec::new();
     for found in discover(root) {
         let key = plugin_key(&found);
         if off.iter().any(|o| o.eq_ignore_ascii_case(&key)) {
-            status.push((found, None));
+            status.push((found, LoadState::Off));
             continue;
         }
         if let Some(id) = found.manifest.as_ref().ok().map(|m| &m.id).filter(|id| taken.iter().any(|t| t.eq_ignore_ascii_case(id))) {
             let why = format!("Prestissimo already has a plugin with the id {id}, so this one was skipped.");
-            status.push((found, Some(why)));
+            status.push((found, LoadState::Failed(why)));
             continue;
         }
         let first = taken.len();
@@ -194,17 +227,23 @@ pub fn load_plugins(root: &Path, off: &[String], taken: &[String], services: &Ar
                 let manifest = dll.manifest.clone();
                 starting(index, &manifest);
                 plugins.push(DllPlugin::new(manifest, Runner::start(index, dll, Arc::clone(services))));
-                status.push((found, None));
+                status.push((found, LoadState::Loaded));
             }
-            Err(e) => status.push((found, Some(e.to_string()))),
+            Err(e) => status.push((found, LoadState::Failed(e.to_string()))),
         }
     }
     (plugins, status)
 }
 
+/// The plugins in `root`, for Settings, in a player that does not run them (another Prestissimo
+/// has remote control): found, and nothing loaded.
+pub fn plugins_not_here(root: &Path) -> Vec<(Found, LoadState)> {
+    discover(root).into_iter().map(|found| (found, LoadState::NotHere)).collect()
+}
+
 /// The longest line the plugins' log keeps, in characters.
 const LOG_LINE_MAX: usize = 2_000;
-/// A log over this many bytes is moved aside when it opens.
+/// The log is moved aside when a line would take it over this many bytes.
 const LOG_MAX: u64 = 4 << 20;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -213,17 +252,39 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// The plugins' log (`%LOCALAPPDATA%\prestissimo\plugins.log`): each line a plugin logs, its
 /// panics included, stamped with the time and the plugin's id, and the host's own lines about a
-/// plugin. Written on the plugin's own thread, never the UI's. The file opens at the first line,
-/// and one over 4 MB is moved aside to `plugins.log.old` first.
+/// plugin. Written on the plugin's own thread, never the UI's. The file opens at the first line.
+/// Whenever a line would take it over 4 MB, it is moved aside to `plugins.log.old` (replacing the
+/// one before) and a new one starts, so however long Prestissimo runs, the two hold 8 MB at most.
+/// Should the move fail, later lines are dropped until the next start.
 pub struct PluginLog {
     path: PathBuf,
-    file: Mutex<Option<File>>,
+    max: u64,
+    file: Mutex<LogFile>,
     names: Mutex<HashMap<usize, String>>,
+}
+
+/// The log's file, once open, and how many bytes it holds.
+#[derive(Default)]
+struct LogFile {
+    file: Option<File>,
+    len: u64,
+    /// The file could not be moved aside or opened: lines are dropped.
+    shut: bool,
 }
 
 impl PluginLog {
     pub fn new(path: PathBuf) -> PluginLog {
-        PluginLog { path, file: Mutex::new(None), names: Mutex::new(HashMap::new()) }
+        PluginLog::with_limit(path, LOG_MAX)
+    }
+
+    /// A log moved aside at `max` bytes rather than 4 MB, for tests.
+    pub fn with_limit(path: PathBuf, max: u64) -> PluginLog {
+        PluginLog { path, max, file: Mutex::new(LogFile::default()), names: Mutex::new(HashMap::new()) }
+    }
+
+    /// Moves the full log aside to `.log.old`. False when it could not be.
+    fn move_aside(&self) -> bool {
+        std::fs::rename(&self.path, self.path.with_extension("log.old")).is_ok()
     }
 
     /// Names plugin number `plugin` in its lines.
@@ -237,18 +298,38 @@ impl PluginLog {
         let name = lock(&self.names).get(&plugin).cloned().unwrap_or_else(|| format!("plugin {plugin}"));
         let text: String = line.chars().take(LOG_LINE_MAX).map(|c| if c.is_control() { ' ' } else { c }).collect();
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let mut file = lock(&self.file);
-        if file.is_none() {
+        // Written whole, in one call.
+        let entry = format!("{secs} {name}: {text}\n");
+        let size = entry.len() as u64;
+        let mut log = lock(&self.file);
+        if log.shut {
+            return;
+        }
+        if log.file.is_none() {
             if let Some(dir) = self.path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            if std::fs::metadata(&self.path).is_ok_and(|m| m.len() > LOG_MAX) {
-                let _ = std::fs::rename(&self.path, self.path.with_extension("log.old"));
-            }
-            *file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).ok();
+            log.len = std::fs::metadata(&self.path).map_or(0, |m| m.len());
         }
-        if let Some(file) = file.as_mut() {
-            let _ = writeln!(file, "{secs} {name}: {text}");
+        if log.len > 0 && log.len + size > self.max {
+            log.file = None;
+            if !self.move_aside() {
+                log.shut = true;
+                return;
+            }
+            log.len = 0;
+        }
+        if log.file.is_none() {
+            log.file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).ok();
+            if log.file.is_none() {
+                log.shut = true;
+                return;
+            }
+        }
+        if let Some(file) = log.file.as_mut() {
+            if file.write_all(entry.as_bytes()).is_ok() {
+                log.len += size;
+            }
         }
     }
 }
@@ -271,6 +352,34 @@ mod tests {
         assert_eq!(lines.len(), 2, "{text}");
         assert!(lines[0].ends_with(" fixture: two lines"), "{}", lines[0]);
         assert!(lines[1].ends_with(&format!(" plugin 2: {}", "x".repeat(LOG_LINE_MAX))), "a long line is cut");
+        drop(log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_plugins_log_is_moved_aside_whenever_it_fills_so_it_never_grows_past_its_limit() {
+        let dir = std::env::temp_dir().join(format!("prestissimo-plugins-log-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plugins.log");
+        let old = dir.join("plugins.log.old");
+        // A log left over a limit by an earlier run.
+        std::fs::write(&path, "x".repeat(5_000)).unwrap();
+        let log = PluginLog::with_limit(path.clone(), 1_000);
+        log.name(1, "chatty");
+        log.write(1, "first");
+        assert_eq!(std::fs::metadata(&old).unwrap().len(), 5_000, "the earlier run's log moved aside");
+        assert!(std::fs::read_to_string(&path).unwrap().ends_with(" chatty: first\n"));
+        // A plugin that logs without end, in one long session.
+        for i in 0..2_000 {
+            log.write(1, &format!("line {i} {}", "y".repeat(40)));
+        }
+        let len = std::fs::metadata(&path).unwrap().len();
+        let old_len = std::fs::metadata(&old).unwrap().len();
+        assert!(len <= 1_000 && old_len <= 1_000, "{len} and {old_len} bytes");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with(&format!("line 1999 {}\n", "y".repeat(40))), "the newest line is kept: {text}");
+        assert!(text.lines().all(|l| l.contains(" chatty: ")), "whole lines only: {text}");
         drop(log);
         let _ = std::fs::remove_dir_all(&dir);
     }

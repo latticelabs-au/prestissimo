@@ -36,6 +36,8 @@ pub enum Event {
     Search { list: String, query: String },
     /// The answer to [`crate::Host::ask`].
     Answer { id: String, yes: bool },
+    /// Esc, or Backspace on a list, a page or text, on a screen with [`Screen::back`] set.
+    Back,
     /// What the player service is doing for this plugin.
     Player(PlayerEvent),
     /// What the download service is doing for this plugin.
@@ -63,6 +65,11 @@ pub struct Screen {
     /// Single keys shown in the hint row.
     #[serde(default)]
     pub actions: Vec<Action>,
+    /// Where going back leads, named in the hint row as `Esc <back>` ("library"). With it set,
+    /// Esc sends [`Event::Back`] when no search box is open, and so does Backspace on a list, a
+    /// page or text. Without it, neither goes back.
+    #[serde(default)]
+    pub back: Option<String>,
 }
 
 /// The building block a screen is made of.

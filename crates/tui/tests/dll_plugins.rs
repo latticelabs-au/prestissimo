@@ -8,12 +8,12 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use prestissimo_plugin::serde_json::json;
-use prestissimo_plugin::{HostAnswer, HostCall};
-use prestissimo_pluginhost::{Found, Services};
+use prestissimo_plugin::{Body, HostAnswer, HostCall, Line, Screen, Span, Tone};
+use prestissimo_pluginhost::{Bridge, Found, Services};
 use prestissimo_protocol::Command;
 use prestissimo_tui::app::settings::Item;
 use prestissimo_tui::plugin_bridge::TuiBridge;
-use prestissimo_tui::plugins_dll::load_plugins;
+use prestissimo_tui::plugins_dll::{load_plugins, plugins_not_here, LoadState};
 use prestissimo_tui::{inbox, state, ui, App, FakeCatalog, Notifier, RecordingEngine, Saved, View};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -89,11 +89,16 @@ struct Player {
     wakes: Receiver<()>,
     logs: Arc<Mutex<Vec<(usize, String)>>>,
     services: Arc<Services>,
-    status: Vec<(Found, Option<String>)>,
+    status: Vec<(Found, LoadState)>,
     _notifier: Notifier,
 }
 
 fn player(plugins: &Path, off: &[String]) -> Player {
+    player_with(plugins, off, None)
+}
+
+/// [`player`], with a compiled-in plugin added first when given.
+fn player_with(plugins: &Path, off: &[String], built_in: Option<Box<dyn prestissimo_inproc::Plugin>>) -> Player {
     let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved { view: View::Songs, sidebar: false, ..Saved::default() });
     app.resize(W, H);
     let (notifier, inbox) = inbox();
@@ -102,6 +107,9 @@ fn player(plugins: &Path, off: &[String]) -> Player {
         let _ = wake.send(());
     }));
     app.set_inbox(inbox);
+    if let Some(plugin) = built_in {
+        app.add_plugin(plugin, &notifier);
+    }
     let logs = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&logs);
     let services = Arc::new(Services::new(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string()))));
@@ -176,6 +184,53 @@ impl Player {
     fn line_with(&self, what: &str) -> String {
         self.screen().into_iter().skip(1).find(|l| l.contains(what)).unwrap_or_else(|| panic!("no line with {what:?}:\n{}", self.screen().join("\n")))
     }
+
+    /// The hint row at the bottom.
+    fn hints(&self) -> String {
+        self.screen()[H as usize - 1].clone()
+    }
+}
+
+/// A plugin compiled into the player, with this id and no mode.
+struct BuiltIn(&'static str);
+
+impl prestissimo_inproc::Plugin for BuiltIn {
+    fn title(&self) -> &str {
+        "Built in"
+    }
+    fn id(&self) -> &str {
+        self.0
+    }
+    fn attach(&mut self, _mailbox: prestissimo_inproc::Mailbox) {}
+    fn has_mode(&self) -> bool {
+        false
+    }
+    fn open(&mut self) {}
+    fn close(&mut self) {}
+    fn holds_audio(&self) -> bool {
+        false
+    }
+    fn key(&mut self, _key: KeyEvent) -> prestissimo_inproc::Reply {
+        prestissimo_inproc::Reply::Ignored
+    }
+    fn message(&mut self, _message: Box<dyn std::any::Any + Send>) {}
+    fn draw(&self, _buf: &mut Buffer, _area: Rect, _now: Instant) {}
+    fn now_playing(&self, _now: Instant) -> Option<prestissimo_inproc::NowPlaying> {
+        None
+    }
+    fn command(&mut self, _command: prestissimo_inproc::Command) -> Result<(), String> {
+        Err("Nothing plays.".into())
+    }
+}
+
+fn text_screen(header: &str) -> Screen {
+    Screen { header: Some(header.into()), body: Body::Text(vec![Line { spans: vec![Span { text: "Body".into(), tone: Tone::Normal }] }]), actions: Vec::new(), back: None }
+}
+
+/// Held by the tests that measure time, so none of them shares the CPU with another.
+fn budget_lock() -> std::sync::MutexGuard<'static, ()> {
+    static BUDGET: Mutex<()> = Mutex::new(());
+    BUDGET.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn line(buf: &Buffer, y: u16) -> String {
@@ -188,7 +243,7 @@ fn a_dll_plugin_is_a_mode_on_zero_and_draws_its_screen() {
     folder.plugin("fixture", true);
     let mut p = player(&folder.plugins(), &[]);
     assert_eq!(p.status.len(), 1);
-    assert_eq!(p.status[0].1, None, "it loaded");
+    assert_eq!(p.status[0].1, LoadState::Loaded);
     assert_eq!(p.app.plugin_titles().collect::<Vec<_>>(), ["Stand-in fixture"]);
     assert!(p.screen()[0].contains("0 Stand-in fixture"), "the mode label names it: {}", p.screen()[0]);
 
@@ -248,7 +303,7 @@ fn turning_a_plugin_off_is_saved_and_it_is_not_loaded_next_start() {
     let mut next = player(&folder.plugins(), &state::load_plugins_off(&path));
     assert_eq!(next.app.plugin_titles().count(), 0);
     assert_eq!(next.status.len(), 1);
-    assert_eq!(next.status[0].1, None, "off is no error");
+    assert_eq!(next.status[0].1, LoadState::Off);
     let store = path.clone();
     next.app.set_plugins_off(state::load_plugins_off(&path), move |off: &[String]| state::save_plugins_off(&store, off).unwrap());
     next.select(Item::Plugin(0));
@@ -266,10 +321,10 @@ fn a_plugin_that_failed_to_load_is_listed_with_its_reason() {
     folder.manifest("future", &manifest("future", 2, true));
     std::fs::create_dir_all(folder.plugins().join("empty")).unwrap();
     let mut p = player(&folder.plugins(), &[]);
-    let reasons: Vec<(String, Option<String>)> = p.status.iter().map(|(f, why)| (f.dir.file_name().unwrap().to_string_lossy().into_owned(), why.clone())).collect();
-    assert_eq!(reasons[0], ("empty".into(), Some("The folder has no manifest.toml.".into())));
-    assert_eq!(reasons[1], ("fixture".into(), None));
-    assert_eq!(reasons[2], ("future".into(), Some("The plugin was built for plugin API version 2, and this Prestissimo runs version 1.".into())));
+    let reasons: Vec<(String, LoadState)> = p.status.iter().map(|(f, state)| (f.dir.file_name().unwrap().to_string_lossy().into_owned(), state.clone())).collect();
+    assert_eq!(reasons[0], ("empty".into(), LoadState::Failed("The folder has no manifest.toml.".into())));
+    assert_eq!(reasons[1], ("fixture".into(), LoadState::Loaded));
+    assert_eq!(reasons[2], ("future".into(), LoadState::Failed("The plugin was built for plugin API version 2, and this Prestissimo runs version 1.".into())));
     // The player carries on with the one that loaded.
     assert_eq!(p.app.plugin_titles().collect::<Vec<_>>(), ["Stand-in fixture"]);
 
@@ -294,7 +349,58 @@ fn a_plugin_that_failed_to_load_is_listed_with_its_reason() {
     let taken = ["fixture".to_string()];
     let (loaded, status) = load_plugins(&folder.plugins(), &[], &taken, &p.services, |_, _| {});
     assert!(loaded.is_empty());
-    assert_eq!(status[1].1.as_deref(), Some("Prestissimo already has a plugin with the id fixture, so this one was skipped."));
+    assert_eq!(status[1].1, LoadState::Failed("Prestissimo already has a plugin with the id fixture, so this one was skipped.".into()));
+}
+
+#[test]
+fn a_folder_skipped_for_a_compiled_in_plugins_id_shows_off_once_turned_off() {
+    let folder = Folder::new("taken");
+    folder.plugin("fixture", true);
+    let path = folder.state();
+    let start = |off: &[String]| {
+        let mut p = player_with(&folder.plugins(), off, Some(Box::new(BuiltIn("fixture"))));
+        let store = path.clone();
+        p.app.set_plugins_off(state::load_plugins_off(&path), move |off: &[String]| state::save_plugins_off(&store, off).unwrap());
+        p
+    };
+    let mut p = start(&[]);
+    assert!(matches!(&p.status[0].1, LoadState::Failed(why) if why.contains("already has a plugin with the id fixture")));
+    p.select(Item::Plugin(0));
+    assert!(p.line_with("Stand-in fixture").contains("Could not load"));
+    // Turned off: it is off, not "off at the next start", though a plugin with its id runs.
+    p.key(KeyCode::Enter);
+    assert_eq!(state::load_plugins_off(&path), ["fixture"]);
+    let row = p.line_with("Stand-in fixture");
+    assert!(row.contains("Off · 1.0.0") && !row.contains("next start"), "{row}");
+    drop(p);
+    // And after the next start too.
+    let mut next = start(&state::load_plugins_off(&path));
+    assert_eq!(next.status[0].1, LoadState::Off);
+    next.select(Item::Plugin(0));
+    let row = next.line_with("Stand-in fixture");
+    assert!(row.contains("Off · 1.0.0") && !row.contains("next start"), "{row}");
+}
+
+#[test]
+fn a_player_that_does_not_run_plugins_still_lists_them_and_saves_on_and_off() {
+    let folder = Folder::new("not_here");
+    folder.plugin("fixture", true);
+    folder.plugin("other", false);
+    let path = folder.state();
+    let mut p = player(&folder.plugins(), &[]);
+    // As main.rs does when another Prestissimo has remote control: found, and nothing loaded.
+    p.app.set_plugin_status(plugins_not_here(&folder.plugins()));
+    let store = path.clone();
+    p.app.set_plugins_off(Vec::new(), move |off: &[String]| state::save_plugins_off(&store, off).unwrap());
+    p.select(Item::Plugin(0));
+    let row = p.line_with("Stand-in fixture");
+    assert!(row.contains("Not running here · 1.0.0 · latticelabs-au"), "{row}");
+    p.line_with("another one has it");
+    assert!(p.line_with("Stand-in other").contains("Not running here"));
+    // Turning one off is saved, for the next start.
+    p.key(KeyCode::Enter);
+    assert_eq!(state::load_plugins_off(&path), ["fixture"]);
+    assert!(p.line_with("Stand-in fixture").contains("Off · 1.0.0"));
 }
 
 #[test]
@@ -321,6 +427,14 @@ fn a_plugin_that_panics_shows_it_stopped_and_the_player_carries_on() {
     p.key(KeyCode::Enter);
     assert!(p.app.engine().sent.iter().any(|c| matches!(c, Command::Play { .. })), "{:?}", p.app.engine().sent);
 
+    // Settings says it stopped, and why.
+    p.select(Item::Plugin(0));
+    let row = p.line_with("Stand-in fixture");
+    assert!(row.contains("Stopped · 1.0.0") && !row.contains("On"), "{row}");
+    p.line_with("Stand-in fixture stopped after an error in its code. It starts again the next time Prestissimo starts.");
+    p.key(KeyCode::Esc);
+    assert!(!p.app.settings_open());
+
     // Its mode still says it stopped.
     p.key(KeyCode::Char('0'));
     p.until_shown("stopped after an error", Duration::from_secs(1));
@@ -328,6 +442,7 @@ fn a_plugin_that_panics_shows_it_stopped_and_the_player_carries_on() {
 
 #[test]
 fn screens_published_in_a_tight_loop_keep_only_the_latest() {
+    let _budget = budget_lock();
     let folder = Folder::new("storm");
     folder.plugin("fixture", true);
     let mut p = player(&folder.plugins(), &[]);
@@ -336,15 +451,30 @@ fn screens_published_in_a_tight_loop_keep_only_the_latest() {
     let _ = p.app.take_dirty();
     while p.wakes.try_recv().is_ok() {}
 
-    // `s`: the stand-in publishes 10,000 screens, headed "screen 1" to "screen 10000".
+    // `s`: the stand-in publishes 10,000 screens, headed "screen 1" to "screen 10000". While the
+    // player is busy (it takes nothing from the inbox), one screen waits: the first woke the
+    // player, and each one after replaced the one waiting.
+    p.key(KeyCode::Char('s'));
+    let _ = p.app.take_dirty();
+    p.until_logged(0, "storm done");
+    assert_eq!(p.wakes.try_iter().count(), 1, "the player woke once for 10,000 screens");
+    p.app.poll_inbox();
+    assert!(p.app.take_dirty());
+    assert!(p.screen()[1].contains("screen 10000"), "{}", p.screen()[1]);
+    p.app.poll_inbox();
+    assert!(!p.app.take_dirty(), "nothing else waited");
+
+    // Again, with the player taking what comes, as its loop does.
     let started = Instant::now();
     p.key(KeyCode::Char('s'));
     let deadline = started + Duration::from_secs(1);
-    let (mut batches, mut frames) = (0u32, 0u32);
+    let (mut batches, mut frames, mut wakes) = (0u32, 0u32, 0usize);
     loop {
         // As the player's loop: a wake, then everything queued, then at most one frame.
-        let _ = p.wakes.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-        while p.wakes.try_recv().is_ok() {}
+        if p.wakes.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok() {
+            wakes += 1;
+        }
+        wakes += p.wakes.try_iter().count();
         batches += 1;
         p.app.poll_inbox();
         if p.app.take_dirty() {
@@ -356,9 +486,9 @@ fn screens_published_in_a_tight_loop_keep_only_the_latest() {
         assert!(Instant::now() < deadline, "the last screen was not drawn within 1 s: {frames} frames in {batches} batches\n{}", p.screen()[1]);
     }
     let took = started.elapsed();
-    println!("10,000 screens: the last drawn {:.1} ms after the key, in {frames} frames over {batches} batches", took.as_secs_f64() * 1000.0);
-    assert!(frames <= batches);
-    assert!(frames < 1_000, "{frames} frames: screens were not replaced while waiting");
+    println!("10,000 screens: the last drawn {:.1} ms after the key, in {frames} frames over {batches} batches, {wakes} wakes", took.as_secs_f64() * 1000.0);
+    // Each wake is a screen the player took: the rest were replaced while they waited.
+    assert!(wakes < 5_000, "{wakes} wakes: screens were not replaced while waiting");
     // Nothing is left waiting: the view holds the last screen.
     p.app.poll_inbox();
     assert!(!p.app.take_dirty());
@@ -367,6 +497,7 @@ fn screens_published_in_a_tight_loop_keep_only_the_latest() {
 
 #[test]
 fn a_key_in_a_dll_plugins_mode_redraws_within_a_frame() {
+    let _budget = budget_lock();
     let folder = Folder::new("keys");
     folder.plugin("fixture", true);
     let mut p = player(&folder.plugins(), &[]);
@@ -408,6 +539,7 @@ fn a_key_in_a_dll_plugins_mode_redraws_within_a_frame() {
 
 #[test]
 fn twenty_plugins_start_within_budget() {
+    let _budget = budget_lock();
     let folder = Folder::new("twenty");
     for i in 0..20 {
         folder.plugin(&format!("p{i:02}"), true);
@@ -417,7 +549,7 @@ fn twenty_plugins_start_within_budget() {
     let took = started.elapsed();
     println!("the player with 20 plugins found, loaded and started: {:.1} ms", took.as_secs_f64() * 1000.0);
     assert_eq!(p.app.plugin_titles().count(), 20);
-    assert!(p.status.iter().all(|(_, why)| why.is_none()));
+    assert!(p.status.iter().all(|(_, state)| *state == LoadState::Loaded));
     // The player alone, for comparison.
     let empty = Folder::new("none");
     let started = Instant::now();
@@ -428,5 +560,208 @@ fn twenty_plugins_start_within_budget() {
     assert!(took < without + Duration::from_millis(150), "{took:?} against {without:?}");
     for i in 0..20 {
         p.until_logged(i, r#"event {"kind":"started"}"#);
+    }
+}
+
+#[test]
+fn a_plugin_out_of_sight_publishes_without_a_redraw_and_its_questions_wait_or_get_no() {
+    let folder = Folder::new("out_of_sight");
+    folder.plugin("fixture", true);
+    folder.plugin("quiet", false);
+    let mut p = player(&folder.plugins(), &[]);
+    p.until_logged(0, r#"event {"kind":"started"}"#);
+    p.until_logged(1, r#"event {"kind":"started"}"#);
+    p.app.poll_inbox();
+    let _ = p.app.take_dirty();
+
+    // Apple Music is on screen: screens from a plugin whose mode is closed, and from one with no
+    // mode, change nothing in sight.
+    for i in 0..20 {
+        assert_eq!(p.services.answer(0, HostCall::Show(text_screen(&format!("hidden {i}")))), HostAnswer::Ok);
+        assert_eq!(p.services.answer(1, HostCall::Show(text_screen("never seen"))), HostAnswer::Ok);
+        p.app.poll_inbox();
+        assert!(!p.app.take_dirty(), "a screen out of sight redrew the player");
+    }
+
+    // A plugin without a mode hears no at once, and nothing shows.
+    assert_eq!(p.services.answer(1, HostCall::Ask { id: "scrobble".into(), question: "Send plays to Last.fm?".into() }), HostAnswer::Ok);
+    p.app.poll_inbox();
+    assert!(!p.app.take_dirty());
+    p.until_logged(1, r#"event {"kind":"answer","value":{"id":"scrobble","yes":false}}"#);
+
+    // A plugin with a mode: the question waits in its mode, and the status line says so.
+    assert_eq!(p.services.answer(0, HostCall::Ask { id: "remove".into(), question: "Remove this book?".into() }), HostAnswer::Ok);
+    p.app.poll_inbox();
+    assert!(p.app.take_dirty());
+    p.line_with("Stand-in fixture asks a question in its mode: Remove this book?");
+
+    // Its mode opens on the last screen it published, with the question.
+    p.key(KeyCode::Char('0'));
+    let screen = p.screen();
+    assert!(screen[1].contains("hidden 19"), "{}", screen.join("\n"));
+    assert!(screen[H as usize - 1].contains("Remove this book?"), "{}", screen[H as usize - 1]);
+    p.key(KeyCode::Char('y'));
+    p.until_logged(0, r#"event {"kind":"answer","value":{"id":"remove","yes":true}}"#);
+}
+
+#[test]
+fn the_hints_name_the_mode_that_0_moves_to() {
+    let folder = Folder::new("next_mode");
+    folder.plugin("a", true);
+    folder.plugin("b", false);
+    folder.plugin("c", true);
+    let mut p = player(&folder.plugins(), &[]);
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    // From the first mode, 0 moves to the next plugin with a mode, not Apple Music.
+    assert!(p.screen()[0].contains("0 Stand-in c"), "{}", p.screen()[0]);
+    assert!(p.hints().contains("/ search   0 Stand-in c") && !p.hints().contains("Apple Music"), "{}", p.hints());
+    // The last mode leads back to Apple Music, even before its screen comes.
+    p.key(KeyCode::Char('0'));
+    assert_eq!(p.app.open_plugin_screen().map(|s| s.title()), Some("Stand-in c"));
+    assert!(p.hints().contains("0 Apple Music"), "{}", p.hints());
+    p.until_shown("Row 3", Duration::from_secs(2));
+    assert!(p.hints().contains("/ search   0 Apple Music"), "{}", p.hints());
+}
+
+#[test]
+fn plugins_quit_side_by_side_within_one_limit() {
+    let _budget = budget_lock();
+    let folder = Folder::new("quit");
+    for id in ["h1", "h2", "h3"] {
+        folder.plugin(id, true);
+    }
+    let p = player(&folder.plugins(), &[]);
+    for i in 0..3 {
+        p.until_logged(i, r#"event {"kind":"started"}"#);
+        // Each hangs as it hears Quit.
+        assert_eq!(p.services.answer(i, HostCall::SetSetting { key: "hang".into(), value: json!(true) }), HostAnswer::Ok);
+    }
+    let logs = Arc::clone(&p.logs);
+    let started = Instant::now();
+    drop(p);
+    let took = started.elapsed();
+    println!("three plugins that hang on quit: the player let go after {:.0} ms", took.as_secs_f64() * 1000.0);
+    for i in 0..3 {
+        assert!(logs.lock().unwrap().iter().any(|(p, l)| *p == i && l == r#"event {"kind":"quit"}"#), "plugin {i} heard Quit");
+    }
+    assert!(took >= Duration::from_millis(1_900), "{took:?}: it did not wait for them");
+    assert!(took < Duration::from_millis(2_600), "{took:?}: they quit one after another");
+}
+
+#[test]
+fn plugins_flooding_the_inbox_never_hold_up_the_player() {
+    let folder = Folder::new("flood");
+    folder.plugin("fixture", true);
+    let mut p = player(&folder.plugins(), &[]);
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+
+    // Three plugins' threads publish screens and notices without a pause for half a second,
+    // through the bridge, as plugins' calls do. Plugin 0's mode is on screen; 1 and 2 are out of
+    // sight (no such plugins here).
+    let _budget = budget_lock();
+    let bridge = Arc::new(TuiBridge::new(p._notifier.clone()));
+    let started = Instant::now();
+    let until = started + Duration::from_millis(500);
+    let floods: Vec<_> = (0..3usize)
+        .map(|plugin| {
+            let bridge = Arc::clone(&bridge);
+            std::thread::spawn(move || {
+                let mut n = 0u64;
+                while Instant::now() < until {
+                    n += 1;
+                    bridge.screen(plugin, text_screen(&format!("flood {n}")));
+                    bridge.notice(plugin, format!("notice {n}"));
+                }
+                n
+            })
+        })
+        .collect();
+
+    // As the player's loop: each pass takes what is queued and draws once. It must come back
+    // within a frame, so keys are read while the flood goes on.
+    let (mut passes, mut worst) = (0u32, Duration::ZERO);
+    while Instant::now() < until {
+        let pass = Instant::now();
+        p.app.poll_inbox();
+        if p.app.take_dirty() {
+            let _ = p.buffer();
+        }
+        worst = worst.max(pass.elapsed());
+        passes += 1;
+        let _ = p.wakes.recv_timeout(Duration::from_millis(5));
+    }
+    let sent: u64 = floods.into_iter().map(|t| t.join().unwrap()).sum();
+    println!("{sent} screens and notices from three plugins in 0.5 s: {passes} passes, the worst {:.3} ms", worst.as_secs_f64() * 1000.0);
+    assert!(passes > 10, "{passes} passes: the player was held up");
+    assert!(worst < Duration::from_millis(16), "{worst:?}");
+    // Afterwards one pass takes what is left: one screen and one notice per plugin at most.
+    p.app.poll_inbox();
+    let _ = p.app.take_dirty();
+    assert!(p.screen()[1].contains("flood"), "{}", p.screen()[1]);
+    p.app.poll_inbox();
+    assert!(!p.app.take_dirty(), "something was left for a later pass");
+}
+
+/// A compiled-in plugin that sends itself a message as it attaches, and another each time it
+/// hears one, up to a thousand: as a plugin publishing again as soon as the player took its last.
+struct Echo {
+    mailbox: Option<prestissimo_inproc::Mailbox>,
+    heard: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl prestissimo_inproc::Plugin for Echo {
+    fn title(&self) -> &str {
+        "Echo"
+    }
+    fn id(&self) -> &str {
+        "echo"
+    }
+    fn attach(&mut self, mailbox: prestissimo_inproc::Mailbox) {
+        mailbox.send(());
+        self.mailbox = Some(mailbox);
+    }
+    fn has_mode(&self) -> bool {
+        false
+    }
+    fn open(&mut self) {}
+    fn close(&mut self) {}
+    fn holds_audio(&self) -> bool {
+        false
+    }
+    fn key(&mut self, _key: KeyEvent) -> prestissimo_inproc::Reply {
+        prestissimo_inproc::Reply::Ignored
+    }
+    fn message(&mut self, _message: Box<dyn std::any::Any + Send>) {
+        if self.heard.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 1_000 {
+            if let Some(mailbox) = &self.mailbox {
+                mailbox.send(());
+            }
+        }
+    }
+    fn draw(&self, _buf: &mut Buffer, _area: Rect, _now: Instant) {}
+    fn now_playing(&self, _now: Instant) -> Option<prestissimo_inproc::NowPlaying> {
+        None
+    }
+    fn command(&mut self, _command: prestissimo_inproc::Command) -> Result<(), String> {
+        Err("Nothing plays.".into())
+    }
+}
+
+#[test]
+fn a_pass_takes_only_what_was_queued_as_it_started() {
+    let folder = Folder::new("echo");
+    let heard = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let echo = Echo { mailbox: None, heard: Arc::clone(&heard) };
+    let mut p = player_with(&folder.plugins(), &[], Some(Box::new(echo)));
+    let heard = || heard.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(p.wakes.try_iter().count(), 1, "its first message woke the player");
+    // Each pass hands it one message: the one it sends meanwhile waits for the next pass, and
+    // wakes the player for it, so keys and frames come between.
+    for pass in 1..=3 {
+        p.app.poll_inbox();
+        assert_eq!(heard(), pass, "pass {pass}");
+        assert_eq!(p.wakes.try_iter().count(), 1, "pass {pass} left one waiting, with a wake");
     }
 }

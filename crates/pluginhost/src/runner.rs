@@ -10,7 +10,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Whether a plugin runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,11 +206,27 @@ impl Runner {
     ///
     /// First, the plugin's calls acting on the player are answered with an error, and later ones
     /// refused: the UI that would answer them is busy here, quitting the plugin.
+    ///
+    /// To quit several plugins within one limit, call [`Runner::begin_quit`] on each, then
+    /// [`Runner::finish_quit`] on each with one deadline.
     pub fn quit(self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        self.begin_quit();
+        self.finish_quit(deadline);
+    }
+
+    /// The first half of [`Runner::quit`]: the plugin's calls acting on the player are answered
+    /// with an error and later ones refused, and the plugin hears [`Event::Quit`]. Returns at once.
+    pub fn begin_quit(&self) {
         self.ctx.acts.close("Prestissimo is quitting.");
         self.send(Event::Quit);
+    }
+
+    /// The second half of [`Runner::quit`]: waits for the plugin to finish, until `deadline` at
+    /// the latest. Then every later call from the plugin is refused.
+    pub fn finish_quit(self, deadline: Instant) {
         // Ok never comes: the channel only disconnects, when the plugin is done.
-        let _ = self.done.recv_timeout(limit);
+        let _ = self.done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         self.ctx.stop("Prestissimo quit.");
     }
 }

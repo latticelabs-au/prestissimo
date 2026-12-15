@@ -4,8 +4,8 @@
 //! - the screen's header on the first row and a rule on the second,
 //! - the body: a list (with its search box), a page, a form or text,
 //! - what the plugin plays, with its progress, when it plays something,
-//! - on the last row the hints (the actions, `/ search` and `0 Apple Music`), or in their place
-//!   the notice or the open question.
+//! - on the last row the hints (the actions, `/ search`, `Esc` and where it goes back to, and `0`
+//!   with the next mode's title), or in their place the notice or the open question.
 //!
 //! Only the rows on screen are drawn, and rows are drawn with no heap formatting, so a list of
 //! thousands of rows draws as fast as one of ten.
@@ -76,11 +76,18 @@ fn hints(buf: &mut Buffer, r: Rect, view: &BlockView) {
         return;
     }
     let mut line = String::new();
+    let next = &view.next_mode;
     match &view.screen.body {
         Body::Form(form) => {
-            let _ = write!(line, "Tab next field   Enter {}   Alt+0 Apple Music", form.submit);
+            let _ = write!(line, "Tab next field   Enter {}   ", form.submit);
+            if let Some(back) = &view.screen.back {
+                let _ = write!(line, "Esc {back}   ");
+            }
+            let _ = write!(line, "Alt+0 {next}");
         }
-        _ if view.list.query.is_some() => line.push_str("type to search   ↑/↓ choose   Enter open   Esc clear   Alt+0 Apple Music"),
+        _ if view.list.query.is_some() => {
+            let _ = write!(line, "type to search   ↑/↓ choose   Enter open   Esc clear   Alt+0 {next}");
+        }
         _ => {
             for action in &view.screen.actions {
                 let _ = write!(line, "{} {}   ", action.key, action.label);
@@ -88,7 +95,10 @@ fn hints(buf: &mut Buffer, r: Rect, view: &BlockView) {
             if list_of(&view.screen).is_some_and(|l| l.search != Search::Off) {
                 line.push_str("/ search   ");
             }
-            line.push_str("0 Apple Music");
+            if let Some(back) = &view.screen.back {
+                let _ = write!(line, "Esc {back}   ");
+            }
+            let _ = write!(line, "0 {next}");
         }
     }
     put(buf, r.x, r.y, &line, r.width, Style::new().fg(MUTED));

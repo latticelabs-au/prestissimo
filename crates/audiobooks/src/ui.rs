@@ -34,14 +34,17 @@ pub(crate) fn draw(buf: &mut Buffer, area: Rect, app: &Audiobooks) {
     if app.now.is_some() {
         now_playing(buf, Rect::new(area.x, area.bottom() - 3, area.width, 2), app);
     }
+    // `0` names the mode it moves to.
+    let next = &app.next_mode;
     let hints = match app.screen {
-        Screen::SignIn => "Tab next field   Enter sign in   Alt+0 Apple Music",
-        Screen::Library if app.shelf.search.is_some() => "type to search   ↑/↓ choose   Enter open   Esc clear   Alt+0 Apple Music",
-        Screen::Library if app.now.is_some() => "Enter open   P play   Space pause   ←/→ 15 s / 30 s   n/p chapter   [ ] speed   / search   0 Apple Music",
-        Screen::Library => "Enter open   P play   / search   r refresh   X sign out   0 Apple Music",
-        Screen::Book => "Enter play from chapter   P resume   D download   Space pause   [ ] speed   Esc library",
-        Screen::Starting => "0 Apple Music",
+        Screen::SignIn => format!("Tab next field   Enter sign in   Alt+0 {next}"),
+        Screen::Library if app.shelf.search.is_some() => format!("type to search   ↑/↓ choose   Enter open   Esc clear   Alt+0 {next}"),
+        Screen::Library if app.now.is_some() => format!("Enter open   P play   Space pause   ←/→ 15 s / 30 s   n/p chapter   [ ] speed   / search   0 {next}"),
+        Screen::Library => format!("Enter open   P play   / search   r refresh   X sign out   0 {next}"),
+        Screen::Book => "Enter play from chapter   P resume   D download   Space pause   [ ] speed   Esc library".to_string(),
+        Screen::Starting => format!("0 {next}"),
     };
+    let hints = hints.as_str();
     let (line, style) = match (&app.notice, app.confirm_sign_out) {
         (_, true) => ("Sign out of Audiobookshelf? y signs out, any other key keeps you signed in.", Style::new().fg(WARN)),
         _ if app.confirm_remove.is_some() => ("Remove this book's download from this PC? y removes it, any other key keeps it.", Style::new().fg(WARN)),

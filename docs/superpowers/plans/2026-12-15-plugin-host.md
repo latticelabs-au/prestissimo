@@ -44,7 +44,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
 
 ## Review Focus
 
-1. **A plugin that blocks its thread forever when Prestissimo quits.** Quitting must still finish: the host waits at most 2 s per plugin, then exits anyway. Test in Task 4.
+1. **A plugin that blocks its thread forever when Prestissimo quits.** Quitting must still finish: the host waits at most 2 s per plugin, then exits anyway. Every plugin hears Quit at once, so the 2 s are shared, not added up. Tests in Tasks 4 and 7.
 2. **A plugin publishing screens in a tight loop.** The UI keeps only the latest screen per plugin and redraws at most once per input batch; memory stays flat. Test in Task 7.
 3. **A plugin sending a malformed or oversized message** (bad JSON, over 16 MiB). The call fails with an error the plugin sees, the host logs once, and nothing crashes. Test in Task 4.
 4. **Two folders whose manifests claim one id, or a folder name that differs from its manifest id.** The folder whose name matches loads; the other is skipped with a notice naming both. Test in Task 3.
@@ -129,10 +129,10 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
       - `Action { key: char, row: Option<String> }`
       - `Form { form: String, values: BTreeMap<String, String> }`
       - `Search { list: String, query: String }`
-      - `Answer { id: String, yes: bool }`
+      - `Answer { id: String, yes: bool }`, `Back`
       - `Player(PlayerEvent)`, `Download(DownloadEvent)`, `Watch(Playing)`
       - `Transport(TransportCommand)`, `Settings { values: BTreeMap<String, String> }`, `Quit`
-    - `Screen { header: Option<String>, body: Body, actions: Vec<Action> }`; `Body`: `List(List)`, `Page(Page)`, `Form(Form)`, `Text(Vec<Line>)`
+    - `Screen { header: Option<String>, body: Body, actions: Vec<Action>, back: Option<String> }` (`back` names where Esc goes back to; added in the phase 2 review, since a form needs a way back); `Body`: `List(List)`, `Page(Page)`, `Form(Form)`, `Text(Vec<Line>)`
     - `Action { key: char, label: String, on_row: bool }`
     - `List { id: String, sections: Vec<Section>, search: Search, cursor: Option<String> }`
     - `Search`: `Off`, `Local`, `Remote`
@@ -236,6 +236,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
     - `pub fn send(&self, event: Event)`
     - `pub fn state(&self) -> RunState` (`Running`, `Stopped(String)`)
     - `pub fn quit(self, limit: Duration)`, which answers the plugin's waiting acts with an error and refuses later ones, sends `Event::Quit` and waits up to `limit` for the plugin to finish (never for its thread to end), then returns regardless
+    - its two halves, for quitting every plugin within one limit: `pub fn begin_quit(&self)` and `pub fn finish_quit(self, deadline: Instant)`
   - `act` waits on its reply channel for at most 5 s, then answers `ControlAnswer::Error("the player is busy")`.
 
 - [x] **Step 1: Write the failing tests** in `crates/pluginhost/tests/run.rs` with a `RecordingBridge`:
@@ -272,7 +273,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
   - Keys:
     - Up, Down, PageUp, PageDown, Home and End move the cursor.
     - `/` opens a `Search::Local` or `Search::Remote` box. Local filtering matches every query word against `fold(row.search.unwrap_or(row.text))`. Remote sends `Event::Search` on each change.
-    - Esc clears the search, else gives `Ignored`. Enter on a row gives `Send(Event::Row)`.
+    - Esc closes the search box, the cursor kept on its row. Otherwise, with `Screen::back` set, Esc gives `Send(Event::Back)`, and so does Backspace outside a form; without it, `Ignored`. Enter on a row gives `Send(Event::Row)`.
     - An action key gives `Send(Event::Action { key, row })`, with `row` set when `on_row`.
     - In a form: typed text, Backspace, Tab and Shift+Tab; Enter gives `Send(Event::Form)`.
     - With a question open, `y` gives `Send(Event::Answer { yes: true })` and any other key `yes: false`.
@@ -280,7 +281,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
   - `pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView, now_playing: Option<&NowLine>)`:
     - the header on row 0, a rule on row 1, the body,
     - the now-playing line and progress above the hints when `now_playing` is set,
-    - the hints row built from the actions plus `/ search` and `0 Apple Music`,
+    - the hints row built from the actions plus `/ search`, `Esc <back>` and `0 <the next mode>` (the player gives each plugin the next mode's title as its mode opens),
     - the notice or question replacing the hints.
   - `pub struct NowLine { pub title: String, pub detail: String, pub playing: bool, pub position: f64, pub length: f64 }`, filled in by Task 8.
 
@@ -335,7 +336,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
     - `draw()` calls `blocks_ui::draw`
     - `message()` applies `Update::Plugin*` payloads to its `BlockView`
   - Settings stores the on/off list in the settings file under `plugins_off: Vec<String>` (plugins are on unless listed).
-  - `App::set_plugin_status(found: Vec<(Found, Option<String>)>)` feeds the Settings section: the error text, or `None` when loaded.
+  - `App::set_plugin_status(found: Vec<(Found, LoadState)>)` feeds the Settings section, with `LoadState` one of `Loaded`, `Off`, `Failed(why)` and `NotHere` (a player without the control pipe lists the plugins without loading them).
 
 - [x] **Step 1: Write the failing tests** in `crates/tui/tests/dll_plugins.rs`:
   - `a_dll_plugin_is_a_mode_on_zero_and_draws_its_screen`: `0`, then the screen shows the fixture's 3 rows under the player's top row, and the mode label names the fixture.
@@ -344,7 +345,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
   - `a_plugin_that_panics_shows_it_stopped_and_the_player_carries_on`.
   - `screens_published_in_a_tight_loop_keep_only_the_latest` (Review Focus 2): fixture action `s` publishes 10,000 screens; after the inbox drains, the view holds the last one, at most one redraw per batch, and the time from the first to the drawn last is under 1 s.
 - [x] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-tui --test dll_plugins`. Expected: FAIL.
-- [x] **Step 3:** Implement with the interfaces above. The inbox keeps one pending `PluginScreen` per plugin, replacing an older one in place.
+- [x] **Step 3:** Implement with the interfaces above. The inbox keeps one pending `PluginScreen` per plugin, replacing an older one in place (and, since the phase 2 review, one `PluginNotice` and one `PluginAsk`; each pass of the loop takes only what was queued as it started).
 - [x] **Step 4:** Run the same command, then `.\build.ps1 test --release -p prestissimo-tui`. Expected: PASS, and the existing tests are unchanged.
 - [x] **Step 5:** Commit: "DLL plugins load at start as modes, with a Plugins section in Settings".
 

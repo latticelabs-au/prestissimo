@@ -758,7 +758,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Item::PluginsNote => text("takes effect at the next start", Tone::Muted),
             Item::PluginsFolder => match &s.plugins.folder {
                 Some(folder) => (folder.display().to_string(), Tone::Muted),
-                None => text("Not known: %LOCALAPPDATA% is not set", Tone::Warn),
+                None => text("Not known: %LOCALAPPDATA% is not set to a full path", Tone::Warn),
             },
             Item::Version => text(VERSION, Tone::Plain),
             Item::CheckUpdates => match &s.update {

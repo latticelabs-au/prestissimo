@@ -985,3 +985,16 @@ fn a_downloaded_book_plays_from_this_pc_and_the_server_still_holds_the_session()
     drop(p);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn the_hints_name_the_mode_that_0_moves_to() {
+    let (mut p, _rx) = plugin();
+    library(&mut p);
+    assert!(text(&p, 120, 20).contains("X sign out   0 Apple Music"));
+    // A mode after this one: 0 goes there, and the hints say so.
+    p.next_mode("Stand-in");
+    let s = text(&p, 120, 20);
+    assert!(s.contains("X sign out   0 Stand-in") && !s.contains("Apple Music"), "{s}");
+    press(&mut p, KeyCode::Char('/'));
+    assert!(text(&p, 120, 20).contains("Esc clear   Alt+0 Stand-in"));
+}

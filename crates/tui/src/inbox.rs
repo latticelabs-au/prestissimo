@@ -5,14 +5,18 @@
 //! event-driven (no polling timer for background work). The app drains its [`Inbox`] once per
 //! loop pass ([`crate::App::poll_inbox`]).
 //!
-//! A DLL plugin's screens ([`Notifier::send_screen`]) are kept one per plugin: a newer screen
-//! replaces the one still waiting, in place, so a plugin publishing in a tight loop costs the
-//! player one screen per pass and no memory beyond it.
+//! Of a DLL plugin's screens, notices and questions only the latest counts, so each waits one
+//! per plugin: a newer one replaces the one still waiting, in place. A plugin publishing in a
+//! tight loop costs the player at most one of each per pass, and no memory beyond it. A pass
+//! takes only what was queued as it started ([`Inbox::queued`]), so a plugin that publishes
+//! again as soon as the player has taken its last one never keeps the player from its keys and
+//! frames.
 
 use crate::engine::Waker;
 use prestissimo_apple::LyricLine;
 use prestissimo_plugin::{ControlAnswer, ControlOp, Screen};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -61,12 +65,13 @@ pub enum Update {
     /// A message from a plugin's own threads, for the plugin at this index (see
     /// [`crate::app::plugins`]).
     Plugin { plugin: usize, message: Box<dyn std::any::Any + Send> },
-    /// The latest screen a DLL plugin published. Sent only through [`Notifier::send_screen`],
-    /// which keeps one waiting per plugin.
+    /// The latest screen a DLL plugin published. One waits per plugin: a newer one replaces it.
     PluginScreen { plugin: usize, screen: Screen },
-    /// A DLL plugin's one-line notice: in its mode, or on Apple Music's status line.
+    /// A DLL plugin's one-line notice: in its mode, or on Apple Music's status line. One waits
+    /// per plugin, as screens do.
     PluginNotice { plugin: usize, text: String },
-    /// A DLL plugin's yes or no question, for its mode.
+    /// A DLL plugin's yes or no question, for its mode. One waits per plugin, as screens do: a
+    /// newer question replaces an older one in its mode anyway.
     PluginAsk { plugin: usize, id: String, question: String },
     /// A DLL plugin stopped on its own (it panicked, or did not start), and why.
     PluginStopped { plugin: usize, why: String },
@@ -85,8 +90,35 @@ pub enum MediaKey {
 }
 
 type WakeSlot = Arc<Mutex<Option<Waker>>>;
-/// The screen each DLL plugin published last and the player has not taken yet.
-type Screens = Arc<Mutex<HashMap<usize, Screen>>>;
+
+/// The kinds of a DLL plugin's updates of which only the latest counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Latest {
+    Screen,
+    Notice,
+    Ask,
+}
+
+impl Update {
+    /// The plugin and kind of an update of which only the latest counts.
+    fn latest(&self) -> Option<(usize, Latest)> {
+        match self {
+            Update::PluginScreen { plugin, .. } => Some((*plugin, Latest::Screen)),
+            Update::PluginNotice { plugin, .. } => Some((*plugin, Latest::Notice)),
+            Update::PluginAsk { plugin, .. } => Some((*plugin, Latest::Ask)),
+            _ => None,
+        }
+    }
+}
+
+/// What the channel carries: an update, or word that one of a plugin's latest waits in its slot.
+enum Message {
+    Update(Update),
+    Latest(usize, Latest),
+}
+
+/// Each plugin's latest updates of each kind that the player has not taken yet.
+type Slots = Arc<Mutex<HashMap<(usize, Latest), Update>>>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -94,37 +126,49 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[derive(Clone)]
 pub struct Notifier {
-    tx: Sender<Update>,
+    tx: Sender<Message>,
     wake: WakeSlot,
-    screens: Screens,
+    slots: Slots,
+    /// Messages sent and not yet taken.
+    queued: Arc<AtomicUsize>,
 }
 
 impl Notifier {
     /// Queues an update and wakes the UI loop. Silently does nothing once the UI has exited.
+    ///
+    /// A DLL plugin's screen, notice or question replaces the plugin's one of that kind still
+    /// waiting, if there is one: only the first of a run queues word of it and wakes the loop,
+    /// and the inbox hands over the latest.
     pub fn send(&self, update: Update) {
-        if self.tx.send(update).is_ok() {
-            if let Some(w) = self.wake.lock().ok().and_then(|g| g.clone()) {
-                w();
-            }
+        let Some((plugin, kind)) = update.latest() else {
+            return self.queue(Message::Update(update));
+        };
+        // The update replaced is dropped after the lock is let go, so freeing a large screen
+        // never holds up the player, which takes the slots under the same lock.
+        let replaced = lock(&self.slots).insert((plugin, kind), update);
+        if replaced.is_none() {
+            self.queue(Message::Latest(plugin, kind));
         }
     }
 
-    /// A DLL plugin's new screen. It replaces the plugin's screen still waiting for the player,
-    /// if there is one; only the first of a run queues an update and wakes the loop. The inbox
-    /// hands the latest one over as [`Update::PluginScreen`].
-    pub fn send_screen(&self, plugin: usize, screen: Screen) {
-        let first = lock(&self.screens).insert(plugin, screen).is_none();
-        if first {
-            // The screen itself is taken from the slot when the update comes out of the inbox.
-            self.send(Update::PluginScreen { plugin, screen: Screen::default() });
+    fn queue(&self, message: Message) {
+        // Counted before it is sent, so the count never falls below what the channel holds.
+        self.queued.fetch_add(1, Ordering::SeqCst);
+        if self.tx.send(message).is_err() {
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        if let Some(w) = self.wake.lock().ok().and_then(|g| g.clone()) {
+            w();
         }
     }
 }
 
 pub struct Inbox {
-    rx: Receiver<Update>,
+    rx: Receiver<Message>,
     wake: WakeSlot,
-    screens: Screens,
+    slots: Slots,
+    queued: Arc<AtomicUsize>,
 }
 
 impl Inbox {
@@ -136,17 +180,26 @@ impl Inbox {
         }
     }
 
+    /// The next update, if one waits.
     pub(crate) fn try_recv(&self) -> Option<Update> {
         loop {
-            match self.rx.try_recv().ok()? {
-                Update::PluginScreen { plugin, .. } => {
-                    if let Some(screen) = lock(&self.screens).remove(&plugin) {
-                        return Some(Update::PluginScreen { plugin, screen });
+            let message = self.rx.try_recv().ok()?;
+            self.queued.fetch_sub(1, Ordering::SeqCst);
+            match message {
+                Message::Update(update) => return Some(update),
+                Message::Latest(plugin, kind) => {
+                    if let Some(update) = lock(&self.slots).remove(&(plugin, kind)) {
+                        return Some(update);
                     }
                 }
-                update => return Some(update),
             }
         }
+    }
+
+    /// How many updates are queued now, counting any still being sent. A pass of the player's
+    /// loop takes no more than this many: what comes meanwhile wakes the loop for the next pass.
+    pub(crate) fn queued(&self) -> usize {
+        self.queued.load(Ordering::SeqCst)
     }
 }
 
@@ -154,8 +207,9 @@ impl Inbox {
 pub fn inbox() -> (Notifier, Inbox) {
     let (tx, rx) = mpsc::channel();
     let wake: WakeSlot = Arc::new(Mutex::new(None));
-    let screens: Screens = Arc::new(Mutex::new(HashMap::new()));
-    (Notifier { tx, wake: wake.clone(), screens: screens.clone() }, Inbox { rx, wake, screens })
+    let slots: Slots = Arc::new(Mutex::new(HashMap::new()));
+    let queued = Arc::new(AtomicUsize::new(0));
+    (Notifier { tx, wake: wake.clone(), slots: slots.clone(), queued: queued.clone() }, Inbox { rx, wake, slots, queued })
 }
 
 #[cfg(test)]
@@ -198,14 +252,17 @@ mod tests {
             let n = n.clone();
             std::thread::spawn(move || {
                 for i in 1..=10_000 {
-                    n.send_screen(1, headed(format!("one {i}")));
-                    n.send_screen(2, headed(format!("two {i}")));
+                    n.send(Update::PluginScreen { plugin: 1, screen: headed(format!("one {i}")) });
+                    n.send(Update::PluginScreen { plugin: 2, screen: headed(format!("two {i}")) });
+                    n.send(Update::PluginNotice { plugin: 1, text: format!("notice {i}") });
+                    n.send(Update::PluginAsk { plugin: 2, id: format!("q{i}"), question: format!("question {i}?") });
                 }
             })
         };
         sender.join().unwrap();
         n.send(Update::Status("after".into()));
-        assert_eq!(wakes.load(Ordering::SeqCst), 3, "one wake for each plugin's first screen, one for the status");
+        assert_eq!(wakes.load(Ordering::SeqCst), 5, "one wake for each plugin's first of each kind, one for the status");
+        assert_eq!(inbox.queued(), 5);
         let mut got = Vec::new();
         while let Some(u) = inbox.try_recv() {
             got.push(match u {
@@ -213,10 +270,22 @@ mod tests {
                 other => format!("{other:?}"),
             });
         }
-        assert_eq!(got, ["1: one 10000", "2: two 10000", "Status(\"after\")"]);
+        assert_eq!(
+            got,
+            [
+                "1: one 10000",
+                "2: two 10000",
+                "PluginNotice { plugin: 1, text: \"notice 10000\" }",
+                "PluginAsk { plugin: 2, id: \"q10000\", question: \"question 10000?\" }",
+                "Status(\"after\")"
+            ]
+        );
+        assert_eq!(inbox.queued(), 0);
         // Taken: the next screen queues again.
-        n.send_screen(1, headed("one more".into()));
+        n.send(Update::PluginScreen { plugin: 1, screen: headed("one more".into()) });
+        assert_eq!(inbox.queued(), 1);
         assert!(matches!(inbox.try_recv(), Some(Update::PluginScreen { plugin: 1, screen }) if screen.header.as_deref() == Some("one more")));
         assert!(inbox.try_recv().is_none());
+        assert_eq!(inbox.queued(), 0);
     }
 }

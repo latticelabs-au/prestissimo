@@ -20,7 +20,7 @@
 
 use prestissimo_pluginhost::Services;
 use prestissimo_tui::plugin_bridge::TuiBridge;
-use prestissimo_tui::plugins_dll::{load_plugins, PluginLog};
+use prestissimo_tui::plugins_dll::{load_plugins, plugins_not_here, LoadState, PluginLog};
 use prestissimo_tui::signin::{Finished, Kept, Trigger};
 use prestissimo_tui::{inbox, App, Catalog, EngineLink, Notifier, ProcessEngine, Update};
 use std::path::{Path, PathBuf};
@@ -78,17 +78,25 @@ fn dll_modes() -> impl Iterator<Item = String> {
 
 /// Starts the plugins in the plugins folder that are on, after the compiled-in ones, and tells
 /// Settings what was found. Only the player serving the control pipe (`serving`) runs them, so
-/// nothing loads a plugin twice for one user. Returns a line for the status line, if any.
+/// nothing loads a plugin twice for one user; another one lists them in Settings, where they can
+/// still be turned on or off. Returns a line for the status line, if any.
 fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path, serving: bool) -> Option<String> {
     let Some(root) = prestissimo_pluginhost::plugins_dir() else {
         app.set_plugin_status(Vec::new());
-        return Some("Plugins are off: %LOCALAPPDATA% is not set.".into());
+        return Some("Plugins are off: %LOCALAPPDATA% is not set to a full path.".into());
     };
     app.set_plugins_folder(root.clone());
+    let off = prestissimo_tui::state::load_plugins_off(state_path);
+    let path = state_path.to_path_buf();
+    let store = move |off: &[String]| {
+        let _ = prestissimo_tui::state::save_plugins_off(&path, off);
+    };
     if !serving {
+        // The status line says why (see launch).
+        app.set_plugin_status(plugins_not_here(&root));
+        app.set_plugins_off(off, store);
         return None;
     }
-    let off = prestissimo_tui::state::load_plugins_off(state_path);
     let log = Arc::new(PluginLog::new(prestissimo_tui::state::local_dir().join("plugins.log")));
     let lines = Arc::clone(&log);
     let services = Arc::new(Services::new(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| lines.write(plugin, line)));
@@ -97,12 +105,9 @@ fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &No
     for plugin in loaded {
         app.add_plugin(Box::new(plugin), notifier);
     }
-    let failed = status.iter().filter(|(_, why)| why.is_some()).count();
+    let failed = status.iter().filter(|(_, state)| matches!(state, LoadState::Failed(_))).count();
     app.set_plugin_status(status);
-    let path = state_path.to_path_buf();
-    app.set_plugins_off(off, move |off: &[String]| {
-        let _ = prestissimo_tui::state::save_plugins_off(&path, off);
-    });
+    app.set_plugins_off(off, store);
     match failed {
         0 => None,
         1 => Some("A plugin could not load: see Settings › Plugins.".into()),

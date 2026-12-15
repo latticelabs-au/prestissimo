@@ -37,7 +37,7 @@ fn list(id: &str, sections: Vec<Section>, search: Search, cursor: Option<&str>) 
 }
 
 fn list_screen(list: List) -> Screen {
-    Screen { header: Some("me · audiobooks.example.com".into()), body: Body::List(list), actions: Vec::new() }
+    Screen { header: Some("me · audiobooks.example.com".into()), body: Body::List(list), actions: Vec::new(), back: None }
 }
 
 /// The rows the list shows, by id, headings left out.
@@ -116,10 +116,33 @@ fn a_list_moves_searches_locally_and_sends_the_row_on_enter() {
     // `q` and `0` are text in the box.
     typed(&mut view, "q0");
 
-    // Esc clears the search; a second Esc is the player's.
+    // Esc clears the search; with no row found, the cursor is on the first row. A second Esc is
+    // the player's.
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Handled);
     assert_eq!(shown(&view), ["brandon", "brahms", "abe", "kites"]);
+    assert_eq!(view.selected_row(), Some("brandon"));
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Ignored);
+
+    // A row found stays under the cursor as the box closes, so an action on it acts on it.
+    assert_eq!(key(&mut view, KeyCode::Char('/')), KeyOutcome::Handled);
+    typed(&mut view, "ab");
+    assert_eq!(shown(&view), ["abe"]);
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Handled);
+    assert_eq!(shown(&view), ["brandon", "brahms", "abe", "kites"]);
+    assert_eq!(view.selected_row(), Some("abe"));
+    assert_eq!(key(&mut view, KeyCode::Enter), KeyOutcome::Send(Event::Row { list: "books".into(), row: "abe".into() }));
+    // And one moved to among several found.
+    assert_eq!(key(&mut view, KeyCode::Char('/')), KeyOutcome::Handled);
+    typed(&mut view, "bra");
+    assert_eq!(shown(&view), ["brandon", "brahms", "abe"]);
+    assert_eq!(key(&mut view, KeyCode::Down), KeyOutcome::Handled);
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Handled);
+    assert_eq!(view.selected_row(), Some("brahms"));
+    // Typing starts from the first match again.
+    assert_eq!(key(&mut view, KeyCode::Char('/')), KeyOutcome::Handled);
+    typed(&mut view, "b");
+    assert_eq!(view.selected_row(), Some("brandon"));
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Handled);
     assert_eq!(key(&mut view, KeyCode::Char('q')), KeyOutcome::Ignored, "q quits the player");
     assert_eq!(key(&mut view, KeyCode::Char('0')), KeyOutcome::Ignored, "0 is the next mode");
 }
@@ -169,6 +192,7 @@ fn the_cursor_stays_on_its_row_when_a_new_screen_arrives() {
         header: None,
         body: Body::Page(Page { title: "The Way of Kites".into(), byline: Some("Brandon Marlow".into()), info: vec!["45 h".into()], status: None, list: list("chapters", section(ids), Search::Off, None) }),
         actions: Vec::new(),
+        back: None,
     };
     view.set(page(&["c1", "c2", "c3"]));
     key(&mut view, KeyCode::End);
@@ -191,6 +215,7 @@ fn sign_in(busy: bool, message: Option<&str>) -> Screen {
             busy,
         }),
         actions: Vec::new(),
+        back: None,
     }
 }
 
@@ -305,7 +330,7 @@ fn every_body_draws_in_the_smallest_area() {
         for now in [None, Some(&now)] {
             for extra in 0..4 {
                 let mut view = BlockView::new();
-                view.set(Screen { header: Some("A header much longer than the area".into()), body: body.clone(), actions: vec![Action { key: 'D', label: "download".into(), on_row: true }] });
+                view.set(Screen { header: Some("A header much longer than the area".into()), body: body.clone(), actions: vec![Action { key: 'D', label: "download".into(), on_row: true }], back: Some("library".into()) });
                 match extra {
                     1 => view.notice("A notice longer than the area is wide".into()),
                     2 => view.ask("q".into(), "A question longer than the area is wide?".into()),
@@ -379,4 +404,82 @@ fn five_thousand_rows_scroll_and_search_within_a_frame() {
     }
     println!("worst of {keys} search keystrokes with a frame over 5,000 rows: {:.3} ms", worst.as_secs_f64() * 1000.0);
     assert!(worst < Duration::from_millis(16), "{worst:?}");
+}
+
+#[test]
+fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
+    let back = |mut screen: Screen, to: &str| {
+        screen.back = Some(to.into());
+        screen
+    };
+    let held = |code: KeyCode| KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Repeat);
+
+    // A form: Esc goes back, and Backspace stays typing.
+    let mut view = BlockView::new();
+    view.set(back(sign_in(false, None), "servers"));
+    typed(&mut view, "ab");
+    assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Handled);
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
+    assert_eq!(view.key(held(KeyCode::Esc)), KeyOutcome::Handled, "a held Esc goes back once");
+    let hints = line(&drawn(&view, 100, 12, None), 11);
+    assert!(hints.contains("Enter Sign in   Esc servers   Alt+0 Apple Music"), "{hints}");
+    // A busy form goes back too: the plugin decides what that stops.
+    view.set(back(sign_in(true, None), "servers"));
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
+
+    // A book's page: Esc and Backspace go back to the library.
+    let chapters = list("chapters", vec![Section { title: None, rows: rows(&["c1", "c2"]) }], Search::Off, None);
+    let page = Screen { header: None, body: Body::Page(Page { title: "Dusk".into(), byline: None, info: Vec::new(), status: None, list: chapters }), actions: Vec::new(), back: None };
+    view.set(back(page, "library"));
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
+    assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
+    assert_eq!(view.key(held(KeyCode::Backspace)), KeyOutcome::Handled);
+    let hints = line(&drawn(&view, 100, 12, None), 11);
+    assert!(hints.contains("Esc library   0 Apple Music"), "{hints}");
+
+    // A list that searches: in the box, Esc closes it and Backspace deletes; then both go back.
+    view.set(back(list_screen(list("books", vec![Section { title: None, rows: rows(&["b1", "b2"]) }], Search::Local, None)), "servers"));
+    assert_eq!(key(&mut view, KeyCode::Char('/')), KeyOutcome::Handled);
+    typed(&mut view, "b");
+    assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Handled);
+    assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Handled, "Backspace in an empty box stays in it");
+    assert_eq!(view.query(), Some(""));
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Handled);
+    assert_eq!(view.query(), None);
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
+    assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
+    let hints = line(&drawn(&view, 100, 12, None), 11);
+    assert!(hints.contains("/ search   Esc servers   0 Apple Music"), "{hints}");
+
+    // Text goes back the same way.
+    view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: Some("library".into()) });
+    assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
+
+    // A question still takes the next key first, Esc included.
+    view.ask("remove".into(), "Remove it?".into());
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Answer { id: "remove".into(), yes: false }));
+
+    // Without a place to go back to, both are the player's, and the hints name none.
+    view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: None });
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Ignored);
+    assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Ignored);
+    assert!(!line(&drawn(&view, 100, 12, None), 11).contains("Esc"));
+}
+
+#[test]
+fn the_hints_name_the_mode_that_0_moves_to() {
+    let mut view = BlockView::new();
+    view.set(list_screen(list("books", vec![Section { title: None, rows: rows(&["b1"]) }], Search::Local, None)));
+    let hints = |view: &BlockView| line(&drawn(view, 120, 10, None), 9);
+    assert!(hints(&view).contains("/ search   0 Apple Music"), "{}", hints(&view));
+
+    view.set_next_mode("Stand-in b");
+    assert!(hints(&view).contains("/ search   0 Stand-in b"), "{}", hints(&view));
+    assert!(!hints(&view).contains("Apple Music"), "{}", hints(&view));
+    // In the search box and in a form, typing takes 0, so it is Alt+0 there.
+    key(&mut view, KeyCode::Char('/'));
+    assert!(hints(&view).contains("Esc clear   Alt+0 Stand-in b"), "{}", hints(&view));
+    view.set(sign_in(false, None));
+    assert!(hints(&view).contains("Enter Sign in   Alt+0 Stand-in b"), "{}", hints(&view));
 }

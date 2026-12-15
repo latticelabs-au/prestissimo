@@ -99,6 +99,16 @@ pub trait Plugin: Send {
     fn wants_tick(&self) -> bool {
         false
     }
+
+    /// The title of the mode `0` moves to from its mode ("Apple Music" after the last plugin),
+    /// for its key hints. Given each time just before [`Plugin::open`].
+    fn next_mode(&mut self, title: &str) {
+        let _ = title;
+    }
+
+    /// Prestissimo is quitting: start finishing now. Every plugin hears this before the first
+    /// one is dropped, so their drops wait for their work side by side, not one after another.
+    fn quitting(&mut self) {}
 }
 
 /// What a plugin did with a key.

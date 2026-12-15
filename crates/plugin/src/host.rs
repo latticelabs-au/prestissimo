@@ -114,6 +114,11 @@ impl Host {
     }
 
     /// A yes or no question in the plugin's mode. The answer comes back as [`Event::Answer`].
+    ///
+    /// - The question waits in the mode until the user answers it. While another mode is on
+    ///   screen, the status line says the plugin asks.
+    /// - A newer question replaces one still waiting, which then gets no answer.
+    /// - A plugin without a mode gets `no` at once.
     pub fn ask(&self, id: &str, question: &str) {
         self.call(&HostCall::Ask { id: id.into(), question: question.into() });
     }

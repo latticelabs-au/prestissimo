@@ -5,7 +5,7 @@
 //! single-key actions), and the player does the rest: the cursor, scrolling, typing into fields,
 //! searching a list as the user types, and the yes or no question the plugin asked. The plugin
 //! hears only what matters ([`KeyOutcome::Send`]): Enter on a row, an action key, a submitted
-//! form, a remote search query and the answer to its question.
+//! form, a remote search query, going back and the answer to its question.
 //!
 //! Keys:
 //!
@@ -14,7 +14,9 @@
 //! - `/` opens the search box of a list that searches. A local search keeps the rows in which
 //!   every word of the query appears, case and accents aside (folded as the library folds). A
 //!   remote one sends each change of the query, and the plugin publishes the results.
-//! - Esc clears the search; otherwise it is the player's. Enter on a row sends it.
+//! - Esc closes the search box, with the cursor kept on its row. Otherwise, on a screen that says
+//!   where going back leads ([`Screen::back`]), Esc goes back, and so does Backspace outside a
+//!   form; without one, both are the player's. Enter on a row sends it.
 //! - An action's key sends it, with the row under the cursor when the action is on a row.
 //! - In a form, typing goes into the focused field; Tab and Down go to the next field, Shift+Tab
 //!   and Up to the one before; Enter sends every field's value. A secret field's value is dropped
@@ -102,6 +104,8 @@ pub struct BlockView {
     pub(super) question: Option<(String, String)>,
     /// A one-line notice, shown until the next key.
     pub(super) notice: Option<String>,
+    /// The title of the mode `0` moves to, for the hints.
+    pub(super) next_mode: String,
 }
 
 impl Default for BlockView {
@@ -122,7 +126,14 @@ pub(super) fn list_of(screen: &Screen) -> Option<&List> {
 impl BlockView {
     /// An empty screen, until the plugin publishes one.
     pub fn new() -> BlockView {
-        BlockView { screen: Screen::default(), list: ListState::default(), form: FormState::default(), question: None, notice: None }
+        BlockView { screen: Screen::default(), list: ListState::default(), form: FormState::default(), question: None, notice: None, next_mode: "Apple Music".into() }
+    }
+
+    /// The title of the mode `0` moves to, named in the hints. Apple Music until told otherwise.
+    pub fn set_next_mode(&mut self, title: &str) {
+        if self.next_mode != title {
+            self.next_mode = title.to_owned();
+        }
     }
 
     /// The screen as published.
@@ -267,6 +278,15 @@ impl BlockView {
         }
     }
 
+    /// Esc or Backspace: back, when the screen says where to.
+    fn back(&self, repeat: bool) -> KeyOutcome {
+        match &self.screen.back {
+            None => KeyOutcome::Ignored,
+            Some(_) if repeat => KeyOutcome::Handled,
+            Some(_) => KeyOutcome::Send(Event::Back),
+        }
+    }
+
     /// Enter: the row under the cursor.
     fn enter(&self, repeat: bool) -> KeyOutcome {
         match (list_of(&self.screen), self.selected_row()) {
@@ -285,6 +305,7 @@ impl BlockView {
             KeyCode::Home => self.list.cursor = first_row(&self.list),
             KeyCode::End => self.list.cursor = last_row(&self.list),
             KeyCode::Enter => return self.enter(repeat),
+            KeyCode::Esc | KeyCode::Backspace => return self.back(repeat),
             KeyCode::Char(c) => {
                 if let Some(outcome) = self.action(c, repeat) {
                     return outcome;
@@ -312,7 +333,7 @@ impl BlockView {
             KeyCode::Esc => {
                 let had = !query.is_empty();
                 self.list.query = None;
-                return self.query_changed(had);
+                return self.search_closed(had);
             }
             KeyCode::Enter => return self.enter(repeat),
             KeyCode::Backspace => {
@@ -340,8 +361,8 @@ impl BlockView {
         }
     }
 
-    /// After the query changed (`changed`) or the box closed: a local search filters the rows
-    /// again, from the first match; a remote one sends the query.
+    /// After the query changed (`changed`): a local search filters the rows again, from the
+    /// first match; a remote one sends the query.
     fn query_changed(&mut self, changed: bool) -> KeyOutcome {
         let Some(list) = list_of(&self.screen) else { return KeyOutcome::Handled };
         if list.search == Search::Remote {
@@ -353,6 +374,20 @@ impl BlockView {
         refilter(list, &mut self.list);
         self.list.cursor = first_row(&self.list);
         self.list.top.set(0);
+        KeyOutcome::Handled
+    }
+
+    /// The search box closed, with a query in it when `had`. A local search shows every row
+    /// again, with the cursor still on the row it was on (so an action on a row found acts on
+    /// that row); a remote one sends the empty query.
+    fn search_closed(&mut self, had: bool) -> KeyOutcome {
+        let Some(list) = list_of(&self.screen) else { return KeyOutcome::Handled };
+        if list.search == Search::Remote {
+            return self.query_changed(had);
+        }
+        let row = self.selected_row().map(str::to_owned);
+        refilter(list, &mut self.list);
+        self.list.cursor = row.and_then(|id| find(list, &self.list, &id)).unwrap_or_else(|| first_row(&self.list));
         KeyOutcome::Handled
     }
 
@@ -378,7 +413,7 @@ impl BlockView {
         let state = &mut self.form;
         let fields = form.fields.len();
         match code {
-            KeyCode::Esc => return KeyOutcome::Ignored,
+            KeyCode::Esc => return self.back(repeat),
             KeyCode::Tab | KeyCode::Down if fields > 0 => state.focus = (state.focus + 1) % fields,
             KeyCode::BackTab | KeyCode::Up if fields > 0 => state.focus = (state.focus + fields - 1) % fields,
             KeyCode::Backspace => {
@@ -421,6 +456,7 @@ impl BlockView {
             KeyCode::PageDown => *top = (*top + page).min(last),
             KeyCode::Home => *top = 0,
             KeyCode::End => *top = last,
+            KeyCode::Esc | KeyCode::Backspace => return self.back(repeat),
             KeyCode::Char(c) => {
                 if let Some(outcome) = self.action(c, repeat) {
                     return outcome;

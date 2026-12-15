@@ -32,7 +32,7 @@ impl Plugin for Echo {
 
     fn event(&mut self, event: Event) {
         match event {
-            Event::ModeOpened => self.host.show(Screen { header: Some("echo".into()), body: Body::Text(Vec::new()), actions: Vec::new() }),
+            Event::ModeOpened => self.host.show(Screen { header: Some("echo".into()), body: Body::Text(Vec::new()), actions: Vec::new(), back: None }),
             Event::Action { key: '!', .. } => panic!("Echo was asked to panic"),
             _ => {}
         }
@@ -97,14 +97,15 @@ fn screens() -> Vec<Screen> {
     let actions = vec![Action { key: 'D', label: "download".into(), on_row: true }, Action { key: 'X', label: "sign out".into(), on_row: false }];
     let text = vec![Line { spans: vec![Span { text: "Hello".into(), tone: Tone::Accent }, Span { text: " there".into(), tone: Tone::Muted }] }];
     vec![
-        Screen { header: Some("me@abs".into()), body: Body::List(list()), actions: actions.clone() },
+        Screen { header: Some("me@abs".into()), body: Body::List(list()), actions: actions.clone(), back: None },
         Screen {
             header: None,
             body: Body::Page(Page { title: "Dusk".into(), byline: Some("Frank Hammond".into()), info: vec!["21 h".into()], status: Some("Downloaded".into()), list: list() }),
             actions: actions.clone(),
+            back: Some("library".into()),
         },
-        Screen { header: None, body: Body::Form(form()), actions: Vec::new() },
-        Screen { header: None, body: Body::Text(text), actions },
+        Screen { header: None, body: Body::Form(form()), actions: Vec::new(), back: Some("servers".into()) },
+        Screen { header: None, body: Body::Text(text), actions, back: None },
     ]
 }
 
@@ -142,6 +143,7 @@ fn every_type_round_trips_as_json() {
         Event::Form { form: "sign-in".into(), values: values.clone() },
         Event::Search { list: "books".into(), query: "dun".into() },
         Event::Answer { id: "remove".into(), yes: true },
+        Event::Back,
         Event::Player(PlayerEvent::Playing { at: 1.5 }),
         Event::Player(PlayerEvent::Paused { at: 2.5 }),
         Event::Player(PlayerEvent::Position { at: 3.5 }),
@@ -262,6 +264,10 @@ fn a_newer_field_is_ignored_and_a_missing_optional_field_defaults() {
 
     let older: Row = serde_json::from_str(r#"{"id":"b1","text":"Dusk"}"#).unwrap();
     assert_eq!(older, Row { id: "b1".into(), text: "Dusk".into(), detail: None, mark: None, dim: false, search: None });
+
+    // A screen from before it could go back.
+    let screen: Screen = serde_json::from_str(r#"{"body":{"kind":"text","value":[]}}"#).unwrap();
+    assert_eq!(screen, Screen { header: None, body: Body::Text(Vec::new()), actions: Vec::new(), back: None });
 }
 
 fn logs(test_host: &TestHost) -> Vec<String> {
@@ -358,7 +364,7 @@ fn a_message_over_16_mib_is_refused() {
     let test_host = TestHost::new();
     let host = test_host.host();
     let huge = "x".repeat(MAX_MESSAGE + 1);
-    host.show(Screen { header: None, body: Body::Text(vec![Line { spans: vec![Span { text: huge, tone: Tone::Normal }] }]), actions: Vec::new() });
+    host.show(Screen { header: None, body: Body::Text(vec![Line { spans: vec![Span { text: huge, tone: Tone::Normal }] }]), actions: Vec::new(), back: None });
 
     let calls = test_host.calls();
     assert!(!calls.iter().any(|c| matches!(c, HostCall::Show(_))), "the screen reached the host");
