@@ -217,14 +217,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Tells the watchers what plugin `plugin` plays, when it is news to them (see
-/// [`watch::changed`]).
+/// [`watch::changed`]). Published with `watched` held, so what two threads tell reaches every
+/// watcher in the order `watched` took it, and watchers end on what it keeps. The locks are
+/// always taken in one order: a plugin's own reports (`Services::own`), then `watched`, then the
+/// hub's, then the inboxes'.
 fn tell_watchers(hub: &WatchHub, watched: &Mutex<HashMap<usize, Playing>>, plugin: usize, playing: Playing) {
     let mut last = lock(watched);
     if last.get(&plugin).is_some_and(|l| !watch::changed(l, &playing)) {
         return;
     }
     last.insert(plugin, playing.clone());
-    drop(last);
     hub.publish(playing);
 }
 
@@ -395,12 +397,15 @@ impl Services {
             downloads.stop_all(plugin);
         }
         let played = self.player.forget(plugin);
-        let reported = lock(&self.own).forget(plugin);
+        // Held until the watchers are told, as for a report (see Services::report).
+        let mut own = lock(&self.own);
+        let reported = own.forget(plugin);
         if let Some(mut last) = reported.clone() {
             last.state = PlaybackState::Stopped;
             last.at_ms = watch::now_ms();
             tell_watchers(&self.watch, &self.watched, plugin, last);
         }
+        drop(own);
         if played || reported.is_some() {
             self.bridge.audio_changed(plugin);
         }
@@ -412,8 +417,13 @@ impl Services {
     /// watchers' rule ([`watch::changed`]) from the one before. A plugin that reports its place
     /// each second as it plays on is no news. A report out of date against a transport command
     /// (see [`Services::send_transport`]) is dropped: no news, and nothing for the watchers.
+    ///
+    /// The plugin's audio and its own thread may report at once. What is kept is told to the
+    /// watchers before the lock on what is kept is let go, so the watchers hear the reports in
+    /// the order they were kept and end on the one kept last.
     fn report(&self, plugin: usize, playing: Option<Playing>) -> bool {
         let source = lock(&self.ids).get(&plugin).cloned().unwrap_or_default();
+        let mut own = lock(&self.own);
         let (told, news) = match playing {
             Some(mut playing) => {
                 playing.source = source;
@@ -422,16 +432,14 @@ impl Services {
                 if playing.at_ms == 0 {
                     playing.at_ms = watch::now_ms();
                 }
-                let mut own = lock(&self.own);
                 if own.out_of_date(plugin, &playing, made) {
                     return false;
                 }
                 let before = own.reported.insert(plugin, playing.clone());
-                drop(own);
                 let news = before.is_none_or(|before| watch::changed(&before, &playing));
                 (Some(playing), news)
             }
-            None => match lock(&self.own).forget(plugin) {
+            None => match own.forget(plugin) {
                 Some(mut last) => {
                     last.state = PlaybackState::Stopped;
                     last.at_ms = watch::now_ms();
@@ -443,6 +451,7 @@ impl Services {
         if let Some(playing) = told {
             tell_watchers(&self.watch, &self.watched, plugin, playing);
         }
+        drop(own);
         news
     }
 
@@ -633,5 +642,78 @@ impl std::fmt::Debug for Services {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let ids: std::collections::BTreeMap<usize, String> = lock(&self.ids).iter().map(|(i, id)| (*i, id.clone())).collect();
         f.debug_struct("Services").field("plugins", &ids).field("watch", &*self.watch).field("player", &self.player).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    /// A UI side that takes nothing.
+    struct NoUi;
+
+    impl Bridge for NoUi {
+        fn screen(&self, _plugin: usize, _screen: Screen) {}
+        fn notice(&self, _plugin: usize, _text: String) {}
+        fn ask(&self, _plugin: usize, _id: String, _question: String) {}
+        fn settings_form(&self, _plugin: usize, _form: Form) {}
+        fn act(&self, _plugin: usize, _op: ControlOp, _reply: Sender<ControlAnswer>) {}
+        fn stopped(&self, _plugin: usize, _why: String) {}
+    }
+
+    fn song(title: String) -> Playing {
+        Playing { source: String::new(), title, artist: "A".into(), album: "B".into(), length: 200.0, position: 0.0, state: PlaybackState::Playing, at_ms: 0, speed: 1.0 }
+    }
+
+    /// A plugin playing its own audio reports from two threads at once (its audio thread and
+    /// its own, say), round after round, each report news. After each round every watcher has
+    /// heard last the report the player kept, never the one before it.
+    #[test]
+    fn reports_from_two_threads_reach_the_watchers_in_the_order_they_were_kept() {
+        let services = Arc::new(Services::new(Arc::new(NoUi), |_, _: &str| {}));
+        // Plugin 0 reports; plugins 1 to 20 watch.
+        let (to_reporter, _reporter) = channel();
+        services.attach(0, "own", to_reporter);
+        let watchers: Vec<std::sync::mpsc::Receiver<Event>> = (1..=20)
+            .map(|i| {
+                let (tx, rx) = channel();
+                services.attach(i, &format!("w{i}"), tx);
+                services.watch().set(i, true);
+                rx
+            })
+            .collect();
+        const ROUNDS: usize = 2_000;
+        let start = Arc::new(Barrier::new(3));
+        let end = Arc::new(Barrier::new(3));
+        let threads: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|name| {
+                let (services, start, end) = (Arc::clone(&services), Arc::clone(&start), Arc::clone(&end));
+                std::thread::spawn(move || {
+                    for round in 0..ROUNDS {
+                        start.wait();
+                        services.answer(0, HostCall::ReportPlaying(Some(song(format!("{name}{round}")))));
+                        end.wait();
+                    }
+                })
+            })
+            .collect();
+        let mut stale = Vec::new();
+        for round in 0..ROUNDS {
+            start.wait();
+            end.wait();
+            let kept = services.reported(0).expect("a report is kept").title;
+            for (i, watcher) in watchers.iter().enumerate() {
+                let heard = watcher.try_iter().filter_map(|e| if let Event::Watch(p) = e { Some(p.title) } else { None }).last();
+                if heard.as_deref() != Some(kept.as_str()) {
+                    stale.push((round, i + 1, heard, kept.clone()));
+                }
+            }
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert!(stale.is_empty(), "{} times a watcher ended on another report than the one kept, first {:?}", stale.len(), stale.first());
     }
 }

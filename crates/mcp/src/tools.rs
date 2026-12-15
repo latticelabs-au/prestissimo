@@ -21,7 +21,7 @@ pub const LIBRARY_SEARCH_MAX: usize = 100;
 /// Apple's catalogue search returns at most 25 per type.
 pub const CATALOG_SEARCH_MAX: usize = 25;
 pub const QUEUE_DEFAULT: usize = 20;
-pub const QUEUE_MAX: usize = 500;
+pub use prestissimo_protocol::control::QUEUE_MAX;
 pub const RECENT_DEFAULT: usize = 10;
 pub const RECENT_MAX: usize = 50;
 /// How many matches `play` queues, the best one first.

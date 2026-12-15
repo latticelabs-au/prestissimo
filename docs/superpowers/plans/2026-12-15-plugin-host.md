@@ -456,6 +456,7 @@ Built as planned, with these differences:
   - A job stopped and started again at once never has two threads writing its files. Each thread of a job holds the job's files (one lock per job id) except while it waits on the network. The new thread waits only for a write the old one has under way, never for its network, and the old one, stopped, writes nothing after. Removing a job takes the same lock. The note after a checkpoint asks about the stop again.
   - A job's folder is one to one with its id. An id that is a safe name already, with no capital letters, keeps it (an Audiobookshelf book's id does). Any other id gets its safe name with a fingerprint of the whole id after a dot (FNV-1a, 16 hex digits).
 - Fixed in the phase 3 review (round 2): progress keeps to four a second when a file has no size given. Only the first event and the end of each file skip the limit, and the store now says when a file ends. Before, a total that always equalled the bytes done made every read due. Such a file counts at the size its server gives (`Content-Length`, or a range's total), so a part way shows how far it has come. Test: `a_file_without_a_size_counts_the_servers_and_reports_at_most_four_times_a_second` (32 MB with no size, held part way; before the fix, 259 events in 0.77 s).
+- Fixed after the phase 3 review: a file without a size given that came whole is not fetched again. Its size is the one the job's `job.json` notes, when the file is there at that size. Test: `a_whole_job_of_files_without_a_size_started_again_fetches_nothing` (before the fix, both files were fetched again).
 
 ### Task 10: Watching what plays, from every source
 
@@ -492,6 +493,7 @@ Built as planned, with these differences:
 - Fixed in the phase 3 review (round 2):
   - `Playing` has a `speed` (1.0 when missing), and the rule moves the last place at that speed: a book at 2x playing on is no seek, and another speed is news. The player service gives its speed, a plugin's report its own, and a compiled-in plugin `prestissimo_inproc::Plugin::speed` (1.0 unless it says; the Audiobooks plugin gives its book's). Tests: `watch::tests::playing_on_at_speed_is_no_news_and_another_speed_is`, `a_watcher_hears_a_book_reported_at_2x_play_on_without_a_seek` (`watch.rs`, 10 extra events before the fix) and `a_watcher_hears_a_book_at_speed_play_on_without_a_seek` (`dll_plugins.rs`, at 3x).
   - A report sent before the plugin handled a transport command is out of date. The player sends a plugin playing its own audio its transport through `Services::send_transport`, which takes the state a Pause or Play gives at once, as before. That now stands until the plugin's thread has handled the command (the runner says so after each `Event::Transport`): a report that says otherwise and was sent before then, or stamped before the command, is dropped. So a report in flight as Apple Music takes the speakers back no longer pauses Apple Music again. Tests: `a_report_sent_before_the_plugin_handled_a_pause_never_undoes_it` (`watch.rs`) and `a_report_sent_before_a_plugin_handled_its_pause_never_pauses_apple_music_again` (`dll_plugins.rs`).
+- Fixed after the phase 3 review: two reports from two threads of one plugin reach the watchers in the order they were kept. A report is told to the watchers before the lock on what is kept is let go, and `watched` is held while publishing; the locks go in one order (what is kept, `watched`, the hub, the inboxes). Test: `calls::tests::reports_from_two_threads_reach_the_watchers_in_the_order_they_were_kept` (2,000 rounds to 20 watchers; before the fix, 278 times a watcher ended on the older report).
 
 ### Task 11: Acting on the player
 
@@ -523,6 +525,7 @@ Built as planned, with these differences:
 - The stand-in's `A` acts with the operation in its setting `act` (now playing when unset), and its screen lists `A act`, so a test can press it in its mode.
 - `run.rs` gained a budget lock, held by the key test and the search test, whose 50,000-song sync is heavy. Both tests check a little more: the host test also lists the playlists, refuses an empty query, and sends a playlist to the UI as `Play`; the TUI test also reads the queue and what plays, and gets an error for a volume of 101.
 - Measured: 20 searches of a 50,000-song library through the host, the worst 2.12 ms (budget 100 ms).
+- Fixed after the phase 3 review: `Queue` asks the player for at most `QUEUE_MAX` (500) songs, as prestissimo-mcp does. The constant moved to `prestissimo_protocol::control`, which both use. Test: `app::plugins::tests::a_plugin_asking_for_the_whole_of_a_huge_queue_gets_the_cap_within_a_frame` (`usize::MAX` on a 50,000-song queue; 500 songs, the worst of 20 0.19 ms, budget 16 ms).
 
 ### Task 12: Storage, secrets and settings pages
 

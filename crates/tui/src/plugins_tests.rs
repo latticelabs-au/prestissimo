@@ -482,3 +482,29 @@ fn a_start_in_a_plugins_mode_holds_the_library_sync_back_until_apple_musics_mode
     key(&mut app, KeyCode::Char('0'));
     assert_eq!(*synced.lock().unwrap(), 1, "only once");
 }
+
+/// A plugin asking for the queue with no real limit gets at most what AI clients get
+/// (`QUEUE_MAX`), so a 50,000-song queue never holds the player's loop past a frame.
+#[test]
+fn a_plugin_asking_for_the_whole_of_a_huge_queue_gets_the_cap_within_a_frame() {
+    let (mut app, _seen) = player_with(10, 1);
+    let songs = (0..50_000)
+        .map(|i| prestissimo_protocol::control::SongInfo { catalog_id: Some(format!("c{i}")), name: format!("Song {i}"), duration_ms: 200_000, ..Default::default() })
+        .collect();
+    assert_eq!(app.handle_control(ControlRequest::Play { songs, start: 0 }), ControlResponse::Ok);
+    assert_eq!(app.queue().len(), 50_000);
+    let _budget = crate::budget_lock();
+    let mut worst = Duration::ZERO;
+    for _ in 0..20 {
+        let (reply, answer) = std::sync::mpsc::channel();
+        let t = Instant::now();
+        app.dll_plugin_update(Update::PluginAct { plugin: 0, op: ControlOp::Queue { limit: usize::MAX }, reply });
+        worst = worst.max(t.elapsed());
+        match answer.try_recv() {
+            Ok(ControlAnswer::Songs { current: Some(0), songs }) => assert_eq!(songs.len(), prestissimo_protocol::control::QUEUE_MAX),
+            other => panic!("{other:?}"),
+        }
+    }
+    eprintln!("worst plugin queue request over a 50,000-song queue: {worst:?}");
+    assert!(worst < Duration::from_millis(16), "{worst:?}");
+}

@@ -246,6 +246,36 @@ fn a_file_without_a_size_counts_the_servers_and_reports_at_most_four_times_a_sec
     assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "progress only grows");
 }
 
+/// A file the plugin gives no size for counts as whole at the size its job's `job.json` notes:
+/// a job downloaded whole and started again asks the server for nothing. A file changed on disk
+/// since is fetched again.
+#[test]
+fn a_whole_job_of_files_without_a_size_started_again_fetches_nothing() {
+    let server = FileServer::start();
+    let (one, two) = (bytes(5_000), bytes(3_000));
+    server.serve("111", &one);
+    server.serve("222", &two);
+    let mut s = service("unsized-again");
+    let sizeless = |id: &str, name: &str, data: &[u8]| DownloadFile { size: None, ..file(&server, id, name, data) };
+    let the_job = || job("ep-2", vec![sizeless("111", "a.mp3", &one), sizeless("222", "b.mp3", &two)]);
+    s.downloads.start(0, the_job());
+    assert_eq!(s.finished("ep-2"), done("ep-2"));
+    assert_eq!(server.http.requests().len(), 2);
+    server.clear();
+    s.downloads.start(0, the_job());
+    assert_eq!(s.finished("ep-2"), done("ep-2"));
+    let asked: Vec<String> = server.http.requests().iter().map(|r| r.path().to_owned()).collect();
+    assert!(asked.is_empty(), "a whole job fetched {asked:?} again");
+    assert_eq!(s.status("ep-2"), Some(DownloadStatus { job: "ep-2".into(), state: DownloadState::Whole, done: 8_000, total: 8_000 }));
+    // A file changed on disk since is fetched again, and only that one.
+    std::fs::write(s.dest("ep-2", "b.mp3"), b"cut").unwrap();
+    s.downloads.start(0, the_job());
+    assert_eq!(s.finished("ep-2"), done("ep-2"));
+    assert!(server.requests_to("111").is_empty());
+    assert_eq!(server.requests_to("222").len(), 1);
+    assert_eq!(std::fs::read(s.dest("ep-2", "b.mp3")).unwrap(), two);
+}
+
 #[test]
 fn a_stopped_download_resumes_from_what_is_safely_on_disk_and_replaces_an_older_copy() {
     let server = FileServer::start();

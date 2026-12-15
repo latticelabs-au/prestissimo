@@ -155,8 +155,9 @@ impl Store {
     /// Downloads a job's files (blocking), resuming what an earlier try left, each with `fetch`.
     /// `stopped` is asked before every write; `progress` gets the bytes done, the job's total as
     /// far as it is known, and whether a file (or the job) has just ended, and returns false once
-    /// stopped. A file without a size given counts at the size its server gives, once it answers.
-    /// True once the job is downloaded whole, false when stopped. An error is one sentence that
+    /// stopped. A file without a size given counts at the size its server gives, once it answers;
+    /// one that the job's `job.json` notes, and that is there at the size noted, came whole
+    /// before and is not fetched again. True once the job is downloaded whole, false when stopped. An error is one sentence that
     /// never names an address.
     pub fn download(
         &self,
@@ -173,12 +174,26 @@ impl Store {
         if unique.len() != names.len() {
             return Err("Two files of the download have the same name on disk.".into());
         }
-        let total: u64 = job.files.iter().fold(0, |sum, f| sum.saturating_add(f.size.unwrap_or(0)));
+        let folder = self.folder(&job.id);
+        // Each file's size: the one given, or else the one the job's `job.json` notes when the
+        // file is there at it, so a file without a size given that came whole is not fetched again.
+        let noted: HashMap<String, LocalFile> = read_manifest(&folder).filter(|m| m.id == job.id).map(|m| m.files.into_iter().map(|f| (f.id.clone(), f)).collect()).unwrap_or_default();
+        let known: Vec<Option<u64>> = job
+            .files
+            .iter()
+            .zip(&names)
+            .map(|(file, name)| {
+                file.size.or_else(|| {
+                    let note = noted.get(&file.id).filter(|f| &f.name == name)?;
+                    (std::fs::metadata(folder.join(name)).ok()?.len() == note.size).then_some(note.size)
+                })
+            })
+            .collect();
+        let total: u64 = known.iter().fold(0, |sum, size| sum.saturating_add(size.unwrap_or(0)));
         // Stopped before it began: nothing is written.
         if stopped() {
             return Ok(false);
         }
-        let folder = self.folder(&job.id);
         let disk = |e: std::io::Error| format!("The download could not be written to disk: {e}");
         std::fs::create_dir_all(&folder).map_err(disk)?;
         std::fs::write(folder.join(STARTED), format!("{}\n{total}\n", job.id)).map_err(disk)?;
@@ -186,15 +201,15 @@ impl Store {
         let mut before = 0;
         let mut after = total;
         let mut local = Vec::with_capacity(job.files.len());
-        for (file, name) in job.files.iter().zip(names) {
-            after = after.saturating_sub(file.size.unwrap_or(0));
+        for ((file, name), known) in job.files.iter().zip(names).zip(known) {
+            after = after.saturating_sub(known.unwrap_or(0));
             let dest = folder.join(&name);
             let have = std::fs::metadata(&dest).map(|m| m.len()).ok();
-            let fetched = file.size.is_none() || have != file.size;
+            let fetched = known.is_none() || have != known;
             if fetched {
                 // This file counts at its size given, or else at the size its server gives.
                 let mut on_bytes = |done: u64, server: Option<u64>| {
-                    let size = file.size.or(server).unwrap_or(0).max(done);
+                    let size = known.or(server).unwrap_or(0).max(done);
                     progress(before + done, before.saturating_add(size).saturating_add(after), false)
                 };
                 if !fetch(file, &dest, &mut on_bytes)? {
@@ -210,7 +225,7 @@ impl Store {
                 }
             }
             let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-            before += file.size.unwrap_or(size);
+            before += known.unwrap_or(size);
             local.push(LocalFile { id: file.id.clone(), name, size });
             // The end of each file fetched is said at once. Stopped meanwhile, the files stay
             // for a later try.

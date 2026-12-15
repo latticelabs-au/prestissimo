@@ -15,6 +15,10 @@ pub fn pipe_name() -> String {
     format!(r"\\.\pipe\prestissimo-control-{safe}")
 }
 
+/// The most songs a [`ControlRequest::Queue`] asks for: prestissimo-mcp and plugins ask for no
+/// more, so a queue of a whole library never holds the player's loop.
+pub const QUEUE_MAX: usize = 500;
+
 /// A song as the control protocol carries it (enough to queue, show and play it).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SongInfo {

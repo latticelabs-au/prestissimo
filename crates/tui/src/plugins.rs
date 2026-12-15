@@ -34,7 +34,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply};
 use prestissimo_plugin::{ControlAnswer, ControlOp, Event, PlaybackState, Playing, SongRef};
 use prestissimo_pluginhost::{changed, now_ms, Services, APPLE_MUSIC};
-use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
+use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo, QUEUE_MAX};
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -435,7 +435,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             ControlOp::Previous => Req::Previous,
             ControlOp::Seek(seconds) => Req::Seek { seconds },
             ControlOp::Volume(percent) => Req::SetVolume { percent },
-            ControlOp::Queue { limit } => Req::Queue { limit },
+            // At most what AI clients get: a queue of a whole library never holds this loop.
+            ControlOp::Queue { limit } => Req::Queue { limit: limit.min(QUEUE_MAX) },
             ControlOp::SearchLibrary { .. } | ControlOp::SearchCatalog { .. } | ControlOp::Playlists | ControlOp::PlayPlaylist { .. } => {
                 return ControlAnswer::Error("The plugin host answers searches and playlists, not the player.".into());
             }
