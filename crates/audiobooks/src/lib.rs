@@ -706,6 +706,11 @@ impl Plugin for Audiobooks {
         })
     }
 
+    /// The book's speed, which moves its place.
+    fn speed(&self) -> f64 {
+        self.now.as_ref().map_or(1.0, |now| now.speed)
+    }
+
     fn command(&mut self, command: Command) -> Result<(), String> {
         if self.now.is_none() {
             return Err("No book is playing.".into());

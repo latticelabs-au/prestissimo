@@ -84,6 +84,13 @@ pub trait Plugin: Send {
     /// Its state ("playing", "loading" or "paused") is how the player knows it plays.
     fn now_playing(&self, now: Instant) -> Option<NowPlaying>;
 
+    /// How fast what it plays moves while it plays: 1.0 is normal speed, 2.0 twice as fast (an
+    /// audiobook at 2x). Plugins that watch what plays hear it, so playing on at speed is not
+    /// taken for a seek.
+    fn speed(&self) -> f64 {
+        1.0
+    }
+
     /// A transport command while it holds the speakers, from a media key or an AI client, or a
     /// Pause from the player because Apple Music is about to play. After a Pause returns,
     /// [`Plugin::now_playing`] says paused. An error is one short sentence for the user.

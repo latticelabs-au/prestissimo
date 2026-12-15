@@ -456,7 +456,9 @@ impl std::fmt::Debug for DownloadFile {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum DownloadEvent {
-    /// Bytes so far of the whole job.
+    /// Bytes so far of the whole job, and its total as far as it is known: a file without a size
+    /// given counts at the size its server gives, once it answers. At most four a second, and
+    /// one at the end of each file.
     Progress { job: String, done: u64, total: u64 },
     Done { job: String },
     Stopped { job: String },
@@ -507,6 +509,22 @@ pub struct Playing {
     /// time without position ticks.
     #[serde(default)]
     pub at_ms: u64,
+    /// How fast the place moves while it plays: 1.0 is normal speed, 2.0 twice as fast (an
+    /// audiobook at 2x). Missing, it is 1.0. While playing, the place at a later time is
+    /// `position` plus the seconds since `at_ms` times this.
+    #[serde(default = "one")]
+    pub speed: f64,
+}
+
+impl Playing {
+    /// [`Playing::speed`] as a number to count with: 1.0 when it is not a speed above zero.
+    pub fn pace(&self) -> f64 {
+        if self.speed.is_finite() && self.speed > 0.0 {
+            self.speed
+        } else {
+            1.0
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

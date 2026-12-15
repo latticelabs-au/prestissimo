@@ -76,15 +76,15 @@ fn news(told: &mut Option<Playing>, next: Option<Playing>, at_ms: u64) -> Option
     Some(heard)
 }
 
-/// What plays, as a plugin sees it, from what a source says of it for AI clients.
-fn watched_from(source: String, now: NowPlaying, at_ms: u64) -> Playing {
+/// What plays, as a plugin sees it, from what a source says of it for AI clients and its speed.
+fn watched_from(source: String, now: NowPlaying, speed: f64, at_ms: u64) -> Playing {
     let state = match now.state.as_str() {
         "paused" => PlaybackState::Paused,
         "stopped" => PlaybackState::Stopped,
         // A song still loading counts as playing.
         _ => PlaybackState::Playing,
     };
-    Playing { source, title: now.song.name, artist: now.song.artist, album: now.song.album, length: now.duration, position: now.position, state, at_ms }
+    Playing { source, title: now.song.name, artist: now.song.artist, album: now.song.album, length: now.duration, position: now.position, state, at_ms, speed }
 }
 
 #[cfg(test)]
@@ -144,6 +144,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             position,
             state,
             at_ms,
+            speed: 1.0,
         }))
     }
 
@@ -161,7 +162,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             .filter(|&i| !host.services.hosts(i))
             .map(|i| {
                 let p = &self.plugins[i];
-                (i, p.holds_audio().then(|| p.now_playing(now)).flatten().map(|n| watched_from(p.id().to_owned(), n, at_ms)))
+                (i, p.holds_audio().then(|| p.now_playing(now)).flatten().map(|n| watched_from(p.id().to_owned(), n, p.speed(), at_ms)))
             })
             .collect();
         let apple_music = self.apple_music_watched(at_ms);
@@ -450,8 +451,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// What plays, as a plugin sees it: from Apple Music, or from the plugin that has the
     /// transport, by its id.
     fn watched_now(&self, now: NowPlaying) -> Playing {
-        let source = self.transport_plugin().map_or(APPLE_MUSIC, |i| self.plugins[i].id()).to_owned();
-        watched_from(source, now, now_ms())
+        let (source, speed) = self.transport_plugin().map_or((APPLE_MUSIC, 1.0), |i| (self.plugins[i].id(), self.plugins[i].speed()));
+        watched_from(source.to_owned(), now, speed, now_ms())
     }
 
     /// What DLL plugin `plugin` plays changed, out of the UI's sight (its player service events,

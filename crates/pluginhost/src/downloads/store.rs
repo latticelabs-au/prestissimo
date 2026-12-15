@@ -153,14 +153,16 @@ impl Store {
     }
 
     /// Downloads a job's files (blocking), resuming what an earlier try left, each with `fetch`.
-    /// `stopped` is asked before every write; `progress` gets the bytes done and the job's total,
-    /// and returns false once stopped. True once the job is downloaded whole, false when stopped.
-    /// An error is one sentence that never names an address.
+    /// `stopped` is asked before every write; `progress` gets the bytes done, the job's total as
+    /// far as it is known, and whether a file (or the job) has just ended, and returns false once
+    /// stopped. A file without a size given counts at the size its server gives, once it answers.
+    /// True once the job is downloaded whole, false when stopped. An error is one sentence that
+    /// never names an address.
     pub fn download(
         &self,
         job: &DownloadJob,
         stopped: &dyn Fn() -> bool,
-        progress: &mut dyn FnMut(u64, u64) -> bool,
+        progress: &mut dyn FnMut(u64, u64, bool) -> bool,
         fetch: &mut dyn FnMut(&DownloadFile, &Path, &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<bool, String>,
     ) -> Result<bool, String> {
         if job.files.is_empty() {
@@ -171,7 +173,7 @@ impl Store {
         if unique.len() != names.len() {
             return Err("Two files of the download have the same name on disk.".into());
         }
-        let total: u64 = job.files.iter().map(|f| f.size.unwrap_or(0)).sum();
+        let total: u64 = job.files.iter().fold(0, |sum, f| sum.saturating_add(f.size.unwrap_or(0)));
         // Stopped before it began: nothing is written.
         if stopped() {
             return Ok(false);
@@ -180,13 +182,21 @@ impl Store {
         let disk = |e: std::io::Error| format!("The download could not be written to disk: {e}");
         std::fs::create_dir_all(&folder).map_err(disk)?;
         std::fs::write(folder.join(STARTED), format!("{}\n{total}\n", job.id)).map_err(disk)?;
+        // The bytes of the files done, and the sizes given of the files after the one under way.
         let mut before = 0;
+        let mut after = total;
         let mut local = Vec::with_capacity(job.files.len());
         for (file, name) in job.files.iter().zip(names) {
+            after = after.saturating_sub(file.size.unwrap_or(0));
             let dest = folder.join(&name);
             let have = std::fs::metadata(&dest).map(|m| m.len()).ok();
-            if file.size.is_none() || have != file.size {
-                let mut on_bytes = |done: u64, _: Option<u64>| progress(before + done, total.max(before + done));
+            let fetched = file.size.is_none() || have != file.size;
+            if fetched {
+                // This file counts at its size given, or else at the size its server gives.
+                let mut on_bytes = |done: u64, server: Option<u64>| {
+                    let size = file.size.or(server).unwrap_or(0).max(done);
+                    progress(before + done, before.saturating_add(size).saturating_add(after), false)
+                };
                 if !fetch(file, &dest, &mut on_bytes)? {
                     return Ok(false);
                 }
@@ -202,9 +212,14 @@ impl Store {
             let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
             before += file.size.unwrap_or(size);
             local.push(LocalFile { id: file.id.clone(), name, size });
+            // The end of each file fetched is said at once. Stopped meanwhile, the files stay
+            // for a later try.
+            if fetched && !progress(before, before.saturating_add(after), true) {
+                return Ok(false);
+            }
         }
         // Stopped meanwhile: the files stay for a later try, and the job is not marked whole.
-        if !progress(before, total.max(before)) {
+        if !progress(before, before, true) {
             return Ok(false);
         }
         // Written last, through a temporary name and on disk before it takes its name: a folder

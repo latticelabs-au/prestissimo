@@ -211,6 +211,41 @@ fn a_whole_file_arrives_through_a_part_file_with_progress_to_the_end() {
     assert_eq!(s.status("li-00001"), Some(DownloadStatus { job: "li-00001".into(), state: DownloadState::Whole, done: 1_000_000, total: 1_000_000 }));
 }
 
+/// A file the plugin gives no size for (a podcast episode, say) is counted at the size its server
+/// gives, and its progress still comes at most four times a second, never once a read.
+#[test]
+fn a_file_without_a_size_counts_the_servers_and_reports_at_most_four_times_a_second() {
+    let _budget = budget_lock();
+    let server = FileServer::start();
+    let data = bytes(32 << 20);
+    let len = data.len() as u64;
+    server.serve("555", &data);
+    // The connection holds after 4 MiB for a while, so a report comes part way.
+    let release = Arc::new(AtomicBool::new(false));
+    server.with(|f| f.stall = Some(("555".into(), 4 << 20, release.clone())));
+    let mut s = service("unsized");
+    let mut episode = file(&server, "555", "555.mp3", &data);
+    episode.size = None;
+    let started = Instant::now();
+    s.downloads.start(0, job("ep-1", vec![episode]));
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(600));
+        release.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(s.finished("ep-1"), done("ep-1"));
+    let took = started.elapsed();
+    releaser.join().unwrap();
+    assert_eq!(std::fs::read(s.dest("ep-1", "555.mp3")).unwrap(), data);
+    let seen = s.progress("ep-1");
+    eprintln!("{} progress events for {len} bytes of unknown size in {took:?}", seen.len());
+    // The first, the end, and at most one in each quarter of a second between.
+    let allowed = 2 + (took.as_millis() / 250) as usize;
+    assert!(seen.len() <= allowed, "{} progress events in {took:?}, at most {allowed}: {:?}", seen.len(), &seen[..seen.len().min(20)]);
+    assert_eq!(seen.last(), Some(&(len, len)));
+    assert!(seen.iter().any(|&(done, total)| done > 0 && done < len && total == len), "part way, the server's size is the total: {seen:?}");
+    assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "progress only grows");
+}
+
 #[test]
 fn a_stopped_download_resumes_from_what_is_safely_on_disk_and_replaces_an_older_copy() {
     let server = FileServer::start();

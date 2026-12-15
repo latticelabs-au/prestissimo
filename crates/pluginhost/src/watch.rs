@@ -3,9 +3,10 @@
 //! audio reports. Each plugin that turned watching on hears each change as [`Event::Watch`], on
 //! its own thread, the one playing included.
 //!
-//! A change is another song or book, another state, or a place more than [`SEEK_SLACK`] seconds
-//! from where the last one said it would be by now ([`changed`]). A watcher measures listening
-//! time from the states and their times, so the place is never sent as it moves.
+//! A change is another song or book, another state or speed, or a place more than [`SEEK_SLACK`]
+//! seconds from where the last one said it would be by now, at its speed ([`changed`]). A watcher
+//! measures listening time from the states, their times and speeds, so the place is never sent
+//! as it moves: not at 1x, and not at 2x either.
 //!
 //! Never the Apple user token or lyrics: [`Playing`] has no field for either.
 
@@ -22,6 +23,9 @@ pub const APPLE_MUSIC: &str = "apple-music";
 /// A place this many seconds or less from where it was expected is no change.
 pub const SEEK_SLACK: f64 = 2.0;
 
+/// Speeds this close are one speed.
+const SPEED_SLACK: f64 = 0.01;
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -32,17 +36,17 @@ pub fn now_ms() -> u64 {
 }
 
 /// Whether `next` is news to a watcher who last heard `last`: another source, song or book
-/// (title, artist, album or length), another state, or a place more than [`SEEK_SLACK`] seconds
-/// from where `last` would be by `next`'s time.
+/// (title, artist, album or length), another state or speed, or a place more than
+/// [`SEEK_SLACK`] seconds from where `last` would be by `next`'s time, moving at its speed.
 pub fn changed(last: &Playing, next: &Playing) -> bool {
     if last.source != next.source || last.title != next.title || last.artist != next.artist || last.album != next.album || last.state != next.state {
         return true;
     }
-    if (last.length - next.length).abs() > 1.0 {
+    if (last.length - next.length).abs() > 1.0 || (last.pace() - next.pace()).abs() > SPEED_SLACK {
         return true;
     }
     let moved = match last.state {
-        PlaybackState::Playing => next.at_ms.saturating_sub(last.at_ms) as f64 / 1000.0,
+        PlaybackState::Playing => next.at_ms.saturating_sub(last.at_ms) as f64 / 1000.0 * last.pace(),
         PlaybackState::Paused | PlaybackState::Stopped => 0.0,
     };
     (next.position - (last.position + moved)).abs() > SEEK_SLACK
@@ -66,6 +70,7 @@ pub(crate) fn from_service(source: String, now: &NowState, state: PlaybackState)
         position: (now.position - now.chapter_start).clamp(0.0, length),
         state,
         at_ms: now_ms(),
+        speed: now.speed,
     }
 }
 
@@ -117,7 +122,30 @@ mod tests {
     use super::*;
 
     fn at(title: &str, position: f64, state: PlaybackState, at_ms: u64) -> Playing {
-        Playing { source: APPLE_MUSIC.into(), title: title.into(), artist: "A".into(), album: "B".into(), length: 200.0, position, state, at_ms }
+        Playing { source: APPLE_MUSIC.into(), title: title.into(), artist: "A".into(), album: "B".into(), length: 200.0, position, state, at_ms, speed: 1.0 }
+    }
+
+    /// An audiobook at 2x moves two seconds a second: playing on is no news, at any speed the
+    /// players allow, and a seek at speed still is. Another speed is news.
+    #[test]
+    fn playing_on_at_speed_is_no_news_and_another_speed_is() {
+        for speed in [0.5, 1.5, 2.0, 3.0] {
+            let fast = |position: f64, at_ms: u64| Playing { speed, ..at("Book", position, PlaybackState::Playing, at_ms) };
+            let start = fast(10.0, 1_000);
+            for s in 1..=60u64 {
+                assert!(!changed(&start, &fast(10.0 + s as f64 * speed, 1_000 + s * 1_000)), "{speed}x, {s} s on");
+            }
+            assert!(changed(&start, &fast(10.0 + 10.0 * speed + 30.0, 11_000)), "{speed}x, a seek forward");
+            assert!(changed(&start, &fast(10.0, 11_000)), "{speed}x, a seek back to where it was");
+        }
+        let one = at("Book", 10.0, PlaybackState::Playing, 1_000);
+        assert!(changed(&one, &Playing { speed: 2.0, ..one.clone() }), "another speed");
+        // A speed that is not one counts as 1x.
+        for odd in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let odd = Playing { speed: odd, ..at("Book", 10.0, PlaybackState::Playing, 1_000) };
+            assert_eq!(odd.pace(), 1.0);
+            assert!(!changed(&odd, &at("Book", 15.0, PlaybackState::Playing, 6_000)), "{odd:?}");
+        }
     }
 
     #[test]

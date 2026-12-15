@@ -193,7 +193,7 @@ impl Plugin for DllPlugin {
     }
 
     /// From the player service, as the now-playing line counts it (the chapter, or the whole);
-    /// or from what it reported of its own audio, moved on by the time since.
+    /// or from what it reported of its own audio, moved on by the time since at its speed.
     fn now_playing(&self, _now: Instant) -> Option<NowPlaying> {
         if let Some(now) = self.service_now() {
             let name = now.chapter.clone().unwrap_or_else(|| now.title.clone());
@@ -209,7 +209,7 @@ impl Plugin for DllPlugin {
         let p = self.reported()?;
         let playing = p.state == PlaybackState::Playing;
         let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64).saturating_sub(p.at_ms);
-        let moved = if playing { since as f64 / 1000.0 } else { 0.0 };
+        let moved = if playing { since as f64 / 1000.0 * p.pace() } else { 0.0 };
         let length = p.length.max(0.0);
         let position = if length > 0.0 { (p.position + moved).clamp(0.0, length) } else { p.position + moved };
         Some(NowPlaying {
@@ -221,9 +221,19 @@ impl Plugin for DllPlugin {
         })
     }
 
+    /// The player service's speed when it plays for this plugin, or the one it reported of its
+    /// own audio.
+    fn speed(&self) -> f64 {
+        match self.service_now() {
+            Some(now) => now.speed,
+            None => self.reported().map_or(1.0, |p| p.pace()),
+        }
+    }
+
     /// To the player service when it plays for this plugin; otherwise, to a plugin playing its
     /// own audio, as [`Event::Transport`]. A Pause is taken as done at once there too, as the
-    /// player expects, until the plugin reports again.
+    /// player expects, until the plugin reports again after handling it: a report it sent before
+    /// then is out of date (see [`Services::send_transport`]).
     fn command(&mut self, command: Command) -> Result<(), String> {
         let transport = match command {
             Command::Play => TransportCommand::Play,
@@ -249,10 +259,7 @@ impl Plugin for DllPlugin {
             Command::PlayPause => Some(if playing { PlaybackState::Paused } else { PlaybackState::Playing }),
             _ => None,
         };
-        if let Some(state) = state {
-            self.services.assume_reported(self.index, state);
-        }
-        self.send(Event::Transport(transport));
+        self.services.send_transport(self.index, transport, state);
         Ok(())
     }
 

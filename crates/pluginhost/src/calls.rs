@@ -6,7 +6,7 @@ use crate::storage::Storage;
 use crate::watch::{self, WatchHub};
 use prestissimo_apple::Song;
 use prestissimo_bookplayer::{AudioOutput, WasapiOutput};
-use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, PlaybackState, Playing, Screen, SongRef};
+use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, PlaybackState, Playing, Screen, SongRef, TransportCommand};
 use prestissimo_sources::{pick_playlist, Catalogue, Library};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -134,6 +134,59 @@ impl Inboxes {
     }
 }
 
+/// The audio plugins play on their own, as Prestissimo knows it.
+#[derive(Default)]
+struct OwnAudio {
+    /// What each plugin last reported, with the state a transport command sent since is taken to
+    /// have given it.
+    reported: HashMap<usize, Playing>,
+    /// The transport commands sent to each plugin, and how many of them it has handled.
+    transports: HashMap<usize, Transports>,
+    /// The state each plugin's audio was taken to be in after a transport command, while that
+    /// stands.
+    assumed: HashMap<usize, Assumed>,
+}
+
+#[derive(Default)]
+struct Transports {
+    sent: u64,
+    handled: u64,
+}
+
+/// A state a transport command was taken to give a plugin's audio (a Pause, paused).
+struct Assumed {
+    state: PlaybackState,
+    /// When it was taken, in milliseconds since the Unix epoch.
+    since_ms: u64,
+    /// The commands sent by then: it stands at least until the plugin has handled them all.
+    upto: u64,
+}
+
+impl OwnAudio {
+    /// Whether a report from plugin `plugin` is out of date: it says otherwise than the state
+    /// taken after a transport command, and the plugin had not handled that command yet, or the
+    /// report was made (`made`, when the plugin stamped it) before the command was sent. A report
+    /// taken ends the assumption once the plugin has handled the command.
+    fn out_of_date(&mut self, plugin: usize, playing: &Playing, made: Option<u64>) -> bool {
+        let Some(assumed) = self.assumed.get(&plugin) else { return false };
+        let unheard = self.transports.get(&plugin).map_or(0, |t| t.handled) < assumed.upto;
+        if playing.state != assumed.state && (unheard || made.is_some_and(|at| at < assumed.since_ms)) {
+            return true;
+        }
+        if !unheard {
+            self.assumed.remove(&plugin);
+        }
+        false
+    }
+
+    /// Forgets plugin `plugin`'s own audio: it reported none, stopped or quit. What it last
+    /// reported, if anything.
+    fn forget(&mut self, plugin: usize) -> Option<Playing> {
+        self.assumed.remove(&plugin);
+        self.reported.remove(&plugin)
+    }
+}
+
 /// Everything the host offers plugins. Shared by every plugin's thread.
 pub struct Services {
     pub(crate) bridge: Arc<dyn Bridge>,
@@ -142,8 +195,9 @@ pub struct Services {
     storage: Mutex<HashMap<usize, Arc<Mutex<Storage>>>>,
     inboxes: Arc<Inboxes>,
     player: PlayerService,
-    /// What each plugin that plays its own audio last reported.
-    reported: Mutex<HashMap<usize, Playing>>,
+    /// What each plugin that plays its own audio last reported, and the transport commands it
+    /// was sent.
+    own: Mutex<OwnAudio>,
     /// Each plugin's id, by its number.
     ids: Arc<Mutex<HashMap<usize, String>>>,
     /// The plugins that watch what plays.
@@ -205,7 +259,7 @@ impl Services {
             storage: Mutex::new(HashMap::new()),
             inboxes,
             player,
-            reported: Mutex::new(HashMap::new()),
+            own: Mutex::new(OwnAudio::default()),
             ids,
             watch,
             watched,
@@ -293,17 +347,38 @@ impl Services {
         &self.watch
     }
 
-    /// What plugin `plugin` last reported playing on its own, when it plays its own audio.
+    /// What plugin `plugin` last reported playing on its own, when it plays its own audio: with
+    /// the state a transport command sent since is taken to have given it (see
+    /// [`Services::send_transport`]).
     pub fn reported(&self, plugin: usize) -> Option<Playing> {
-        lock(&self.reported).get(&plugin).cloned()
+        lock(&self.own).reported.get(&plugin).cloned()
     }
 
-    /// Takes plugin `plugin`'s own audio to be in `state` now: Prestissimo sent it a transport
-    /// command that does that, and its next report will say so.
-    pub fn assume_reported(&self, plugin: usize, state: PlaybackState) {
-        if let Some(playing) = lock(&self.reported).get_mut(&plugin) {
-            playing.state = state;
+    /// Sends plugin `plugin`, which plays its own audio, a transport command, as
+    /// [`Event::Transport`], and returns at once. With `state` (a Pause gives `Paused`, say), its
+    /// audio is taken to be in that state from now on, as the player expects. That stands until
+    /// the plugin has handled the command: a report that says otherwise and that it sent before
+    /// then, or stamped before the command was sent, is out of date and is dropped. Without a
+    /// report of its audio, there is nothing to take.
+    pub fn send_transport(&self, plugin: usize, command: TransportCommand, state: Option<PlaybackState>) {
+        {
+            let mut guard = lock(&self.own);
+            let own = &mut *guard;
+            let count = own.transports.entry(plugin).or_default();
+            count.sent += 1;
+            let sent = count.sent;
+            if let (Some(state), Some(playing)) = (state, own.reported.get_mut(&plugin)) {
+                playing.state = state;
+                own.assumed.insert(plugin, Assumed { state, since_ms: watch::now_ms(), upto: sent });
+            }
         }
+        self.inboxes.send(plugin, Event::Transport(command));
+    }
+
+    /// Plugin `plugin`'s thread has handled a transport command: its reports from now on are
+    /// taken as they come (see [`Services::send_transport`]).
+    pub(crate) fn transport_handled(&self, plugin: usize) {
+        lock(&self.own).transports.entry(plugin).or_default().handled += 1;
     }
 
     /// How the services reach plugin `plugin`'s thread, and its id, which names its data folder.
@@ -320,7 +395,7 @@ impl Services {
             downloads.stop_all(plugin);
         }
         let played = self.player.forget(plugin);
-        let reported = lock(&self.reported).remove(&plugin);
+        let reported = lock(&self.own).forget(plugin);
         if let Some(mut last) = reported.clone() {
             last.state = PlaybackState::Stopped;
             last.at_ms = watch::now_ms();
@@ -335,20 +410,28 @@ impl Services {
     /// news. Named by the plugin's id whatever it says, and stamped now when it has no time.
     /// True when it is news to the player too: a first report, a last one, or a change by the
     /// watchers' rule ([`watch::changed`]) from the one before. A plugin that reports its place
-    /// each second as it plays on is no news.
+    /// each second as it plays on is no news. A report out of date against a transport command
+    /// (see [`Services::send_transport`]) is dropped: no news, and nothing for the watchers.
     fn report(&self, plugin: usize, playing: Option<Playing>) -> bool {
         let source = lock(&self.ids).get(&plugin).cloned().unwrap_or_default();
         let (told, news) = match playing {
             Some(mut playing) => {
                 playing.source = source;
+                // Made before it came here, when the plugin stamped it.
+                let made = (playing.at_ms != 0).then_some(playing.at_ms);
                 if playing.at_ms == 0 {
                     playing.at_ms = watch::now_ms();
                 }
-                let before = lock(&self.reported).insert(plugin, playing.clone());
+                let mut own = lock(&self.own);
+                if own.out_of_date(plugin, &playing, made) {
+                    return false;
+                }
+                let before = own.reported.insert(plugin, playing.clone());
+                drop(own);
                 let news = before.is_none_or(|before| watch::changed(&before, &playing));
                 (Some(playing), news)
             }
-            None => match lock(&self.reported).remove(&plugin) {
+            None => match lock(&self.own).forget(plugin) {
                 Some(mut last) => {
                     last.state = PlaybackState::Stopped;
                     last.at_ms = watch::now_ms();

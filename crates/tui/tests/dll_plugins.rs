@@ -377,6 +377,9 @@ struct Sound {
     playing: bool,
     commands: Vec<prestissimo_inproc::Command>,
     mailbox: Option<prestissimo_inproc::Mailbox>,
+    /// Its speed and when it started, when its place moves as it plays; otherwise it stays at
+    /// 10 s, at 1x.
+    pace: Option<(f64, Instant)>,
 }
 
 /// A plugin compiled into the player, without a mode, that plays audio of its own, as the
@@ -436,10 +439,16 @@ impl prestissimo_inproc::Plugin for Speaker {
         s.holds.then(|| prestissimo_inproc::NowPlaying {
             song: prestissimo_inproc::SongInfo { name: "Speaker song".into(), album: "Speaker album".into(), artist: "Speaker artist".into(), duration_ms: 300_000, catalog_id: None },
             state: if s.playing { "playing" } else { "paused" }.into(),
-            position: 10.0,
+            position: match s.pace {
+                Some((speed, since)) if s.playing => 10.0 + since.elapsed().as_secs_f64() * speed,
+                _ => 10.0,
+            },
             duration: 300.0,
             volume_percent: 100,
         })
+    }
+    fn speed(&self) -> f64 {
+        self.0.lock().unwrap().pace.map_or(1.0, |(speed, _)| speed)
     }
     fn command(&mut self, command: prestissimo_inproc::Command) -> Result<(), String> {
         use prestissimo_inproc::Command as C;
@@ -540,7 +549,7 @@ fn a_plugins_own_audio_reports_wake_and_redraw_the_player_only_for_what_shows() 
     };
     // Reports a song; true when the player woke for it, then whether it would redraw.
     let report = |p: &mut Player, title: &str, position: f64, state: PlaybackState, at_ms: u64| -> (bool, bool) {
-        let playing = Playing { source: "fixture".into(), title: title.into(), artist: "A".into(), album: "B".into(), length: 200.0, position, state, at_ms };
+        let playing = Playing { source: "fixture".into(), title: title.into(), artist: "A".into(), album: "B".into(), length: 200.0, position, state, at_ms, speed: 1.0 };
         assert_eq!(p.services.answer(0, HostCall::ReportPlaying(Some(playing))), HostAnswer::Ok);
         let woke = p.wakes.recv_timeout(Duration::from_millis(200)).is_ok();
         p.app.poll_inbox();
@@ -557,6 +566,62 @@ fn a_plugins_own_audio_reports_wake_and_redraw_the_player_only_for_what_shows() 
     assert_eq!(p.app.now_playing().unwrap().song.name, "Song B");
     assert_eq!(report(&mut p, "Song B", 1.0, PlaybackState::Paused, at + 7_000), (true, true), "paused: the mark goes");
     assert!(!p.screen()[0].contains("▶"), "{}", p.screen()[0]);
+}
+
+/// A plugin playing its own audio reports from its audio thread. Apple Music about to play
+/// pauses it, taken as done at once. A report it sent before its own thread handled that Pause
+/// still says it plays: it is out of date, and never pauses Apple Music again.
+#[test]
+fn a_report_sent_before_a_plugin_handled_its_pause_never_pauses_apple_music_again() {
+    use prestissimo_plugin::{Event, Playing, TransportCommand};
+    let folder = Folder::new("late_report");
+    folder.plugin("fixture", true);
+    let mut p = player(&folder.plugins(), &[]);
+    let report = |p: &Player, position: f64, state: PlaybackState| {
+        let playing = Playing { source: "fixture".into(), title: "Own song".into(), artist: "A".into(), album: "B".into(), length: 200.0, position, state, at_ms: 0, speed: 1.0 };
+        assert_eq!(p.services.answer(0, HostCall::ReportPlaying(Some(playing))), HostAnswer::Ok);
+    };
+
+    // Apple Music plays a song, then the plugin starts its own audio: the song pauses.
+    let first = p.app.catalog().all_songs().iter().position(|s| s.catalog_id.is_some()).unwrap();
+    for _ in 0..first {
+        p.key(KeyCode::Char('j'));
+    }
+    p.key(KeyCode::Enter);
+    let id = p.app.now_playing().and_then(|n| n.song.catalog_id).unwrap();
+    p.app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
+    p.app.engine_mut().take_sent();
+    report(&p, 0.0, PlaybackState::Playing);
+    p.app.poll_inbox();
+    assert_eq!(p.app.engine_mut().take_sent(), [Command::Pause]);
+    assert_eq!(p.app.now_playing().unwrap().song.name, "Own song");
+
+    // The plugin's own thread is busy: it acts on the player, which has not answered yet.
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    p.app.poll_inbox();
+    while p.wakes.try_recv().is_ok() {}
+    p.key(KeyCode::Char('A'));
+    p.wakes.recv_timeout(Duration::from_secs(5)).expect("the plugin never acted");
+
+    // Space in Apple Music's mode: the song plays on, and the plugin is sent a Pause.
+    p.key(KeyCode::Char('0'));
+    p.key(KeyCode::Char(' '));
+    assert!(p.app.engine().sent.iter().any(|c| matches!(c, Command::Resume | Command::Play { .. })), "{:?}", p.app.engine().sent);
+    p.app.engine_mut().take_sent();
+    assert_eq!(p.services.reported(0).map(|r| r.state), Some(PlaybackState::Paused), "taken as paused at once");
+
+    // Its audio thread's report, sent before its own thread handled the Pause, says it plays.
+    // Then the player answers its act, and it handles the Pause.
+    report(&p, 1.0, PlaybackState::Playing);
+    p.app.poll_inbox();
+    p.until_logged(0, &format!("event {}", prestissimo_plugin::serde_json::to_string(&Event::Transport(TransportCommand::Pause)).unwrap()));
+    p.app.poll_inbox();
+    assert!(!p.app.engine().sent.contains(&Command::Pause), "the song was paused again: {:?}", p.app.engine().sent);
+    assert!(p.app.now_playing().unwrap().song.catalog_id.is_some(), "what is heard is Apple Music's");
+    assert_eq!(p.services.reported(0).map(|r| r.state), Some(PlaybackState::Paused));
+    let top = p.screen()[0].clone();
+    assert!(top.contains("Apple Music ▶") && !top.contains("Stand-in fixture ▶"), "the mode label marks Apple Music only: {top}");
 }
 
 /// A watcher hears a plugin compiled into the player too, by its id: playing, paused, and
@@ -588,6 +653,39 @@ fn a_watcher_hears_a_plugin_compiled_into_the_player() {
     p.app.publish_playing();
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!((watched(&p, "playing"), watched(&p, "paused"), watched(&p, "stopped")), (1, 1, 1), "{:?}", logged(&p, 1));
+}
+
+/// A compiled-in plugin playing a book at 3x, as the Audiobooks plugin can, moves three seconds
+/// each second: the watchers hear it start, with its speed, and nothing more while it plays on,
+/// however often the player looks.
+#[test]
+fn a_watcher_hears_a_book_at_speed_play_on_without_a_seek() {
+    let folder = Folder::new("watch_speed");
+    folder.plugin("listens", true);
+    let speaker = Speaker::default();
+    let mut p = player_with(&folder.plugins(), &[], Some(Box::new(speaker.clone())));
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    p.key(KeyCode::Char('w'));
+    p.until_logged(1, "watching");
+
+    let watched = |p: &Player| logged(p, 1).into_iter().filter(|l| l.starts_with(r#"event {"kind":"watch""#) && l.contains(r#""source":"speaker""#)).collect::<Vec<_>>();
+    speaker.0.lock().unwrap().pace = Some((3.0, Instant::now()));
+    speaker.plays(&mut p, true);
+    // The player's loop tells the host after each pass: here, twenty times a second for 2 s.
+    let end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < end {
+        p.app.publish_playing();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    p.until(Duration::from_secs(2), |p| !watched(p).is_empty());
+    std::thread::sleep(Duration::from_millis(100));
+    let heard = watched(&p);
+    assert_eq!(heard.len(), 1, "playing on at 3x is no seek: {heard:?}");
+    assert!(heard[0].contains(r#""speed":3.0"#), "{}", heard[0]);
+    let now = p.app.now_playing().unwrap();
+    assert!(now.position > 14.0, "it moved at 3x: {}", now.position);
+    speaker.plays(&mut p, false);
 }
 
 /// The lines plugin `plugin` logged, in order.

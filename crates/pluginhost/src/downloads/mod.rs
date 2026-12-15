@@ -6,7 +6,8 @@
 //!   order. A job's files share one connection ([`fetch::agent`], made once per job).
 //! - Each file resumes where an earlier try left off, while the server's file is the same
 //!   version (see [`fetch`]). A job is whole once its `job.json` is written, last (see [`store`]).
-//! - Progress goes to the plugin at most four times a second, and at the end of each file. Then
+//! - Progress goes to the plugin at most four times a second, and at the end of each file. Its
+//!   total counts a file without a size given at the size its server gives. Then
 //!   [`DownloadEvent::Done`], [`DownloadEvent::Stopped`] (the plugin stopped it) or
 //!   [`DownloadEvent::Failed`] with one sentence that never names an address.
 //! - A job with nothing arriving for [`STALL_AFTER`] has stalled (a connection that died without
@@ -110,7 +111,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn total_of(job: &DownloadJob) -> u64 {
-    job.files.iter().map(|f| f.size.unwrap_or(0)).sum()
+    job.files.iter().fold(0, |sum, f| sum.saturating_add(f.size.unwrap_or(0)))
 }
 
 impl Shared {
@@ -173,7 +174,9 @@ impl Shared {
         let mut hold = fetch::Hold::new(files);
         let stopped = || stop.load(Ordering::Acquire);
         let mut last: Option<(Instant, u64, u64)> = None;
-        let mut report = |done: u64, total: u64| -> bool {
+        // The first, then at most one each PROGRESS_EVERY, and the end of each file at once:
+        // never once a read, whatever the sizes known.
+        let mut report = |done: u64, total: u64, end: bool| -> bool {
             if stopped() {
                 return false;
             }
@@ -182,7 +185,7 @@ impl Shared {
             progress.total.store(total, Ordering::Release);
             let due = match last {
                 None => true,
-                Some((at, d, t)) => (d, t) != (done, total) && (at.elapsed() >= PROGRESS_EVERY || done == total),
+                Some((at, d, t)) => (d, t) != (done, total) && (end || at.elapsed() >= PROGRESS_EVERY),
             };
             if due {
                 last = Some((Instant::now(), done, total));

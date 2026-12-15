@@ -116,10 +116,11 @@ pub struct Runner {
     done: Receiver<()>,
 }
 
-/// Runs the plugin on its own thread, from its start to its quit, and drops it there. `Err` says
-/// why it stopped on its own: it did not start, or it panicked. Either way the inbox is dropped
-/// on return, so later events are dropped too.
-fn run(start: StartFn, vtable: &'static HostVtable, inbox: Receiver<Event>, name: &str) -> Result<(), String> {
+/// Runs the plugin on its own thread, from its start to its quit, and drops it there. `handled`
+/// hears each event the plugin has handled. `Err` says why it stopped on its own: it did not
+/// start, or it panicked. Either way the inbox is dropped on return, so later events are dropped
+/// too.
+fn run(start: StartFn, vtable: &'static HostVtable, inbox: Receiver<Event>, name: &str, handled: &dyn Fn(&Event)) -> Result<(), String> {
     // SAFETY: `load` checked the DLL's API version, and the DLL is never unloaded.
     let mut plugin = unsafe { LoadedPlugin::start(start, vtable) }?;
     // The thread sleeps on its inbox between events.
@@ -129,6 +130,7 @@ fn run(start: StartFn, vtable: &'static HostVtable, inbox: Receiver<Event>, name
             // None of its code runs again: `LoadedPlugin` skips its drop after a panic.
             return Err(format!("{name} stopped after an error in its code."));
         }
+        handled(&event);
         if quit {
             break;
         }
@@ -163,7 +165,14 @@ impl Runner {
         let (done_tx, done) = channel::<()>();
         let name = manifest.name.clone();
         let spawned = std::thread::Builder::new().name(format!("plugin-{}", manifest.id)).spawn(move || {
-            let Err(why) = run(start, vtable, inbox, &name) else {
+            // Its reports after a transport command are taken as they come once it has handled
+            // the command (see Services::send_transport).
+            let handled = |event: &Event| {
+                if matches!(event, Event::Transport(_)) {
+                    ctx.services.transport_handled(index);
+                }
+            };
+            let Err(why) = run(start, vtable, inbox, &name, &handled) else {
                 // It quit: `done` disconnects now, after its drop, and the thread ends.
                 drop(done_tx);
                 return;

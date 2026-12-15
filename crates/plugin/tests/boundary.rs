@@ -86,6 +86,7 @@ fn playing() -> Playing {
         position: 12.25,
         state: PlaybackState::Paused,
         at_ms: 1_765_800_000_000,
+        speed: 1.5,
     }
 }
 
@@ -268,6 +269,10 @@ fn a_newer_field_is_ignored_and_a_missing_optional_field_defaults() {
     // A screen from before it could go back.
     let screen: Screen = serde_json::from_str(r#"{"body":{"kind":"text","value":[]}}"#).unwrap();
     assert_eq!(screen, Screen { header: None, body: Body::Text(Vec::new()), actions: Vec::new(), back: None });
+
+    // What plays, from before it had a speed: it plays at 1x.
+    let playing: Playing = serde_json::from_str(r#"{"source":"apple-music","title":"Song","state":{"kind":"playing"}}"#).unwrap();
+    assert_eq!((playing.speed, playing.pace()), (1.0, 1.0));
 }
 
 fn logs(test_host: &TestHost) -> Vec<String> {
