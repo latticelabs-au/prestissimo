@@ -1,5 +1,9 @@
-# Builds the plugin list every hour, and when run by hand. It commits index.json only when a
-# plugin was added, changed or left out, not for the time alone.
+# Builds the plugin list every hour, and when run by hand. It commits index.json and
+# held-ids.json when a plugin was added, changed or left out, or an id came to be held, not for
+# the time alone. A run whose search fails commits nothing (scripts/build-index.sh stops).
+#
+# GitHub turns off a public repository's schedule after 60 days without a commit, so once the
+# last commit is 30 days old, the run commits the list anew even when nothing changed.
 #
 # The commit is cloned with git: no action is used. scripts/build-index.sh uses gh and jq, both
 # on GitHub's Ubuntu runner.
@@ -36,17 +40,25 @@ jobs:
       - name: Build the list
         run: bash scripts/build-index.sh > new-index.json
 
-      - name: Commit it when a plugin changed
+      - name: Commit it when a plugin or an id changed, or the schedule needs keeping
         run: |
-          if [ "$(jq -S 'del(.generated)' index.json)" = "$(jq -S 'del(.generated)' new-index.json)" ]; then
+          why=
+          if [ "$(jq -S 'del(.generated)' index.json)" != "$(jq -S 'del(.generated)' new-index.json)" ]; then
+            why="a plugin changed"
+          elif [ -n "$(git status --porcelain -- held-ids.json)" ]; then
+            why="an id came to be held"
+          elif [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt $(( 30 * 86400 )) ]; then
+            why="the last commit is 30 days old, and the schedule stops after 60"
+          fi
+          if [ -z "$why" ]; then
             echo "No plugin changed."
             exit 0
           fi
           mv new-index.json index.json
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add index.json
+          git add index.json held-ids.json
           git commit -q -m "The plugin list, as of $(jq -r .generated index.json)"
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           git -c "http.extraheader=AUTHORIZATION: basic $auth" push -q origin "HEAD:$GITHUB_REF"
-          echo "The plugin list now has $(jq '.plugins | length' index.json) plugins."
+          echo "Committed, as $why. The plugin list now has $(jq '.plugins | length' index.json) plugins."

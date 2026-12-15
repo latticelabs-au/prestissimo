@@ -1,6 +1,7 @@
 //! The plugin marketplace's side of the host: the list of plugins (the index), fetched when asked
 //! and kept for a day, and installing, updating and removing plugins ([`install`]), with [`tidy`]
-//! as the player starts.
+//! as the player starts. Each plugin installed here records where it came from ([`Source`]), and
+//! updates come only from there.
 //!
 //! - The index is `index.json` in the index repo ([`INDEX_URL`]), which its workflow writes every
 //!   hour. Prestissimo reads only that file, never GitHub's API, so users never meet its rate
@@ -18,9 +19,11 @@
 //! Everything here blocks: call it from a worker thread, never from a UI thread.
 
 mod install;
+mod source;
 
 pub use install::{newer, tidy, Installed, Removed, DLL_MAX, MANIFEST_MAX};
 pub(crate) use install::REMOVED;
+pub use source::{home, read_source, same_repository, Source};
 
 use crate::manifest::check_id;
 use serde::{Deserialize, Serialize};
@@ -108,6 +111,12 @@ impl Index {
     /// The plugin with this id.
     pub fn get(&self, id: &str) -> Option<&IndexEntry> {
         self.plugins.iter().find(|p| p.id == id)
+    }
+
+    /// The plugin with this id, when it comes from `repository`: the list's version of a plugin
+    /// installed from there. A plugin of another repository with the same id is never one.
+    pub fn listed_from(&self, id: &str, repository: &str) -> Option<&IndexEntry> {
+        self.get(id).filter(|p| same_repository(&p.repository, repository))
     }
 }
 

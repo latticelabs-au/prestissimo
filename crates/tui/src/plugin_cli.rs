@@ -5,14 +5,17 @@
 //!   the plugin list kept on this PC has one. It never reaches the network.
 //! - `install <id>`: from the plugin list (fetched, or kept for a day). `install <owner/repo>`: the
 //!   latest release of that GitHub repository, for a plugin not in the list (yet).
-//! - `update [<id>]`: one plugin, or every one installed.
+//! - `update [<id>]`: one plugin, or every one installed, each from where it came from: the
+//!   plugin list, or the repository it was installed from (prestissimo_pluginhost's market).
 //! - `remove <id>`: the plugin's files. Its data and settings stay.
 //!
 //! Each answers in plain lines and gives 0. A failure gives 1 and says why in a sentence; anything
 //! else prints the usage and gives 2. What changes takes effect the next time Prestissimo starts.
+//! What it prints holds no control characters: a downloaded manifest's name or version could
+//! hold a terminal's escape sequences, and each becomes a space.
 
 use crate::plugins_dll::plugin_key;
-use prestissimo_pluginhost::market::{Index, Installed, Market, Removed};
+use prestissimo_pluginhost::market::{home, Index, Installed, Market, Removed};
 use prestissimo_pluginhost::{check_id, discover};
 use std::io::Write;
 use std::path::Path;
@@ -54,16 +57,18 @@ pub fn run_with(args: &[String], market: &Market, state: &Path, out: &mut dyn Wr
             return 2;
         }
     };
-    match said {
-        Ok(lines) => {
-            let _ = out.write_all(lines.as_bytes());
-            0
-        }
-        Err(lines) => {
-            let _ = out.write_all(lines.as_bytes());
-            1
-        }
-    }
+    let (lines, code) = match said {
+        Ok(lines) => (lines, 0),
+        Err(lines) => (lines, 1),
+    };
+    let _ = out.write_all(printable(&lines).as_bytes());
+    code
+}
+
+/// `text` with each control character but a line break made a space, so nothing it holds (a
+/// release manifest's name, say) reaches the terminal as an escape sequence.
+fn printable(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect()
 }
 
 /// Every plugin folder, from the disk and the plugin list kept: never the network.
@@ -81,7 +86,9 @@ fn list(market: &Market, state: &Path) -> String {
             Err(why) => format!("{key}: {why}"),
             Ok(m) => {
                 let on = if off.iter().any(|o| o.eq_ignore_ascii_case(&key)) { "off" } else { "on" };
-                let newer = kept.as_ref().and_then(|k| k.index.get(&m.id)).filter(|e| prestissimo_pluginhost::market::newer(&e.version, &m.version));
+                // Only the list's plugin from the repository this one came from is its update.
+                let listed = kept.as_ref().and_then(|k| k.index.listed_from(&m.id, home(m, f.source.as_ref())));
+                let newer = listed.filter(|e| prestissimo_pluginhost::market::newer(&e.version, &m.version));
                 match newer {
                     Some(e) => format!("{} {} ({}), {on}. Version {} is out.", m.name, m.version, m.id, e.version),
                     None => format!("{} {} ({}), {on}.", m.name, m.version, m.id),

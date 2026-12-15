@@ -1,0 +1,6 @@
+id = "terse"
+name = "Terse"
+version = "1.0.0"
+api = 1
+author = "kim"
+repository = "https://github.com/kim/prestissimo-terse"

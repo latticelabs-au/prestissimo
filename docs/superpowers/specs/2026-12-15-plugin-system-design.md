@@ -483,9 +483,21 @@ ones that change what this document says:
   DLL is renamed aside (Windows renames a loaded DLL but never overwrites or deletes one), and
   `tidy`, as the player that runs plugins starts, finishes or undoes what was cut off. A plugin
   removed while it runs leaves a `removed` file and goes at the next start.
-- `update` takes a plugin the list has from the list alone. One the list lacks is updated from
-  the latest release of the repository its manifest names. When the list cannot be fetched and
-  none is kept, installing and updating by id fail, saying why: they never go around the list.
+- Installing records where a plugin came from (`source.toml` in its folder), and `update` takes
+  it only from there: one installed from the list, from the list alone, while the list has it
+  from the same repository; one installed by `owner/repo`, from the list when it has it from that
+  repository, otherwise from that repository's latest release (whose manifest must have the
+  plugin's id); one copied in by hand, from the list, when it has it from the repository its
+  manifest names. The list's plugin with the same id from another repository is never an update,
+  and is never installed over an installed one: it must be removed first. Installing from the
+  list also checks the release manifest's `repository` against the list's. When the list cannot
+  be fetched and none is kept, installing and updating by id fail, saying why: they never go
+  around the list. (Review round 1: before, an update of a plugin the list lacked went to the
+  repository its downloaded manifest named, with no checks, and an update matched by id alone.)
+- One Prestissimo at a time changes the plugins folder: installing, updating, removing and
+  `tidy` hold `<plugins>\.lock`, opened shared with nobody. A plugin folder that is a link to one
+  elsewhere is never written to or emptied: removing it removes the link alone. A first install
+  that fails, or is cut off, leaves no folder.
 - Settings is one page, so the list kept on this PC (never the network) is asked for once, as
   Settings opens with its Plugins section, for the update marks. Browse plugins fetches it when
   the kept one is a day old. On a plugin's row `u` updates and `x` removes, asked first. The
@@ -501,9 +513,16 @@ ones that change what this document says:
   attestation.
 - The index verifies each DLL's attestation with `--repo`, `--source-ref refs/tags/<tag>` and
   `--deny-self-hosted-runners`: built by the repository's own workflow, from the tag its release
-  names, on GitHub's runners. An id belongs to the earliest repository whose latest release names
-  it, even while that release is left out for another reason, so an id never moves from one
-  plugin to another between hours.
+  names, on GitHub's runners. It also requires an author, a description, and the repository's
+  own address as the manifest's `repository` (so does the template's release check, with the
+  template as the repository's origin). A repository holds an id once a release of it is
+  listed, and keeps it for good, recorded in the index repo's `held-ids.json` by GitHub's id for
+  the repository, so an id never moves from one plugin to another, and a release that is never
+  listed holds nothing. (Review round 1: before, the earliest repository whose latest release
+  merely named an id held it, and only within one run.) A GitHub call that fails keeps the
+  repository's entry as the last list had it; a search that fails or is incomplete stops the run
+  with nothing committed. The workflow commits at least every 30 days, so GitHub never turns
+  its schedule off.
 - The template and the index are authored in this repo, under `templates/`, and checked here:
   the template against the SDK by path (`templates\check.ps1`), and the index script by a dry run
   against a fixture with a stub `gh`. Publishing the repos, the SDK tag and the Audiobooks repo

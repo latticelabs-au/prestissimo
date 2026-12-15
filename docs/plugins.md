@@ -7,17 +7,20 @@ player as AI clients do, and keep settings and secrets. It is native code, so it
 crate, the network, files and Windows' own APIs. There are no permissions and no prompts: every
 plugin gets the whole host API.
 
-You build against the SDK, the `prestissimo-plugin` crate (`crates/plugin` in Prestissimo's
-repository). The SDK is MIT, and Prestissimo's licence carries a plugin exception
-(PLUGIN-EXCEPTION.md), so your plugin may use any licence you like, closed source included.
+You build against the SDK, the `prestissimo-plugin` crate (`crates/plugin` in
+[Prestissimo's repository](https://github.com/latticelabs-au/prestissimo)). The SDK is MIT, and
+Prestissimo's licence carries a plugin exception
+([PLUGIN-EXCEPTION.md](https://github.com/latticelabs-au/prestissimo/blob/main/PLUGIN-EXCEPTION.md)),
+so your plugin may use any licence you like, closed source included.
 
 Make yours with "Use this template" on
 [latticelabs-au/prestissimo-plugin](https://github.com/latticelabs-au/prestissimo-plugin): a
 working example with its tests, a manifest to fill in, and the workflows that test and release it
 ([Publishing a plugin](#publishing-a-plugin)). That is also how the plugin list finds it.
 
-Prestissimo has no plugin built in. The Audiobooks plugin (`plugins/audiobooks`, MIT) is made
-the way yours would be, through the SDK alone, and shows most of what follows at work: a mode
+Prestissimo has no plugin built in. The Audiobooks plugin
+([plugins/audiobooks](https://github.com/latticelabs-au/prestissimo/tree/main/plugins/audiobooks),
+MIT) is made the way yours would be, through the SDK alone, and shows most of what follows at work: a mode
 from building blocks, books through the player service, downloads, a secret, and tests against
 `TestHost`.
 
@@ -56,6 +59,9 @@ mode = false                # optional: true gives it a mode of its own (default
   both. Two folders claiming one id: the one whose name matches loads.
 - `name` and `version` cannot be empty. Unknown fields are ignored, so a newer manifest still
   reads.
+- `repository` is your plugin's repository on GitHub. Prestissimo installs the manifest as it
+  is, the release workflow refuses one whose `repository` is not the repository it runs in, and
+  the plugin list takes only a release whose manifest names its own repository.
 - `api` must be the version Prestissimo speaks (1). Prestissimo checks it, and then asks the DLL
   itself (`prestissimo_plugin_api`) before starting it. A plugin built for another version is
   skipped, with a notice naming both versions.
@@ -530,9 +536,10 @@ and two workflows:
 - The test workflow runs `cargo test --release` on GitHub's Windows runner, for each push and
   pull request.
 - The release workflow runs when a tag `v<version>` is pushed. It checks that the tag is the
-  manifest's version, that the id is one Prestissimo takes, that `api = 1`, that `Cargo.lock` is
-  committed and that the repository has the topic `prestissimo-plugin`, each failure saying how
-  to fix it. Then it builds the DLL with `cargo build --release --locked`, attests how it was
+  manifest's version, that the id is one Prestissimo takes, that the manifest has a name, an
+  author and a description, that `api = 1`, that `repository` is the repository's own address,
+  that `Cargo.lock` is committed, and that the repository was made from the template and has the
+  topic `prestissimo-plugin`, each failure saying how to fix it. Then it builds the DLL with `cargo build --release --locked`, attests how it was
   built with GitHub's artifact attestations, and publishes a release with `manifest.toml` and
   the DLL.
 
@@ -549,16 +556,20 @@ which a workflow rebuilds every hour. Within the hour, it lists the plugin when:
 
 - its repository has the topic, was made from the template, and is not archived;
 - its latest release has `manifest.toml` and the DLL;
-- the manifest has an id Prestissimo takes, a name, `api = 1`, and the version its tag names;
+- the manifest has an id Prestissimo takes, a name, a version, an author, a description,
+  `api = 1`, its own repository as `repository`, and the version its tag names;
 - the DLL has an attestation that the repository's own workflow built it from that tag, on
-  GitHub's runners. A DLL uploaded by hand, or built anywhere else, is never listed.
+  GitHub's runners. A DLL uploaded by hand, or built anywhere else, is never listed;
+- no other repository holds its id.
 
 The list holds each plugin's latest release, with its DLL's SHA-256. The workflow's log says why
-it left a repository out.
+it left a repository out. A PC keeps the list it fetched for up to a day, so a plugin just
+listed can take that long to show there.
 
-One id belongs to one plugin. When two repositories claim an id, the one made earlier keeps it,
-even while its own release is left out for another reason, and the later one is left out. So an
-id never moves from one plugin to another. Choose an id nobody has.
+One id belongs to one plugin. A repository holds an id once a release of it is listed, and keeps
+it for good, even when it is archived, deleted or left out later. Another repository with that
+id is left out. So an id never moves from one plugin to another, and a repository that never
+had a plugin listed holds nothing. Choose an id nobody has.
 
 ## Installing plugins
 
@@ -566,7 +577,7 @@ id never moves from one plugin to another. Choose an id nobody has.
   as you type with `/`. `Enter` shows a plugin's description, author, repository and versions,
   `i` installs it and `u` updates it.
 - On an installed plugin's row in Settings › Plugins, `u` updates it when the list has a newer
-  version (the row says so), and `x` removes it, asked first.
+  version from the plugin's own repository (the row says so), and `x` removes it, asked first.
 - The command line does the same:
   - `prestissimo plugin list`: each plugin installed, on or off, and a newer version when the
     list kept on this PC has one. It never reaches the network.
@@ -577,9 +588,26 @@ id never moves from one plugin to another. Choose an id nobody has.
   - `prestissimo plugin update [<id>]`: one plugin, or every one installed.
   - `prestissimo plugin remove <id>`: its files. Its data folder, and whether it is on, stay.
 
-Installing downloads the release's `manifest.toml` and DLL. The manifest's id, version and API
-must be the list's, and the DLL's SHA-256 the list's, or nothing is installed. A download goes to
-the plugins folder's `.incoming` folder first, and comes in whole or not at all.
+Installing downloads the release's `manifest.toml` and DLL. The manifest's id, version, API and
+repository must be the list's, and the DLL's SHA-256 the list's, or nothing is installed. A
+download goes to the plugins folder's `.incoming` folder first, and comes in whole or not at all.
+One Prestissimo at a time installs, updates or removes plugins; another says so and changes
+nothing.
+
+Each plugin installed this way records where it came from (`source.toml` in its folder), and an
+update comes only from there:
+
+- installed from the list: from the list, while the list has it from the same repository. A
+  plugin the list no longer has is not updated;
+- installed by `owner/repo`: from the list when it has the plugin from that repository,
+  otherwise from that repository's latest release;
+- copied in by hand: from the list, when it has the plugin from the repository its manifest
+  names, and from nowhere else.
+
+The list's plugin with the same id from another repository is never an update, and is never
+installed over yours: remove yours first to switch. Its data folder would otherwise pass to
+another author's code. A plugin folder that is a link to one elsewhere (your build folder, say)
+is never written to: removing it removes the link alone.
 
 Plugins load once, as Prestissimo starts, so what is installed, updated or removed takes effect
 at the next start, and Settings says so. Windows keeps a loaded DLL locked, so a plugin updated

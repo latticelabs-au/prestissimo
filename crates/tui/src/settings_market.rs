@@ -15,7 +15,11 @@
 //! - Installing, updating and removing run on the settings worker. Each says what it is doing at
 //!   once, then what the worker said, and Settings lists the plugins folder anew: a plugin
 //!   installed, updated or removed here takes effect at the next start
-//!   ([`LoadState::NextStart`]).
+//!   ([`LoadState::NextStart`]). One that could not be changed keeps what it was.
+//! - A plugin in the list is an update for one installed only when it comes from the repository
+//!   the installed one came from (prestissimo_pluginhost's market, source.rs). Another
+//!   repository's plugin with the same id is never offered as an update, and is not installed
+//!   over it: the marketplace says to remove the installed one first.
 //!
 //! A child module of settings (declared there), like settings_plugins.rs.
 
@@ -28,7 +32,7 @@ use crate::engine::EngineLink;
 use crate::plugins_dll::{plugin_key, LoadState};
 use crossterm::event::KeyEvent;
 use prestissimo_plugin::{Action, Body, Event, Line, List, Page, Row, Screen, Search, Section, Span, Tone};
-use prestissimo_pluginhost::market::{newer, Fetched, IndexEntry};
+use prestissimo_pluginhost::market::{newer, same_repository, Fetched, IndexEntry, Source};
 use prestissimo_pluginhost::Found;
 use std::time::SystemTime;
 
@@ -60,6 +64,7 @@ fn rows(fetched: &Fetched, entries: &[PluginEntry], working: &[String]) -> Vec<R
                 Some("working...".to_owned())
             } else {
                 match installed(entries, &p.id) {
+                    Some(e) if !same_repository(&p.repository, &e.home) => Some("another one installed".to_owned()),
                     Some(e) if newer(&p.version, &e.version) => Some(format!("update {}", p.version)),
                     Some(_) => Some("installed".to_owned()),
                     None => (!p.author.is_empty()).then(|| p.author.clone()),
@@ -77,6 +82,12 @@ fn installed<'a>(entries: &'a [PluginEntry], id: &str) -> Option<&'a PluginEntry
 
 fn text(lines: &[(&str, Tone)]) -> Body {
     Body::Text(lines.iter().map(|(t, tone)| Line { spans: vec![Span { text: (*t).to_owned(), tone: *tone }] }).collect())
+}
+
+/// What the marketplace says when the list's plugin `p` has the id of another plugin installed
+/// here, from another repository.
+fn other_installed(p: &IndexEntry, e: &PluginEntry) -> String {
+    format!("{} is installed with the id {}, from elsewhere: it is not this plugin. To install this one, remove {} first (x in Settings › Plugins).", e.name, p.id, e.name)
 }
 
 /// "2,000 plugins", "1 plugin".
@@ -127,6 +138,9 @@ fn details(p: &IndexEntry, installed: Option<&PluginEntry>, working: bool) -> Sc
     }
     info.push(p.repository.clone());
     info.push(match installed {
+        Some(e) if !same_repository(&p.repository, &e.home) => {
+            format!("Version {}; another plugin with the id {} is installed, from elsewhere: remove it first to install this one", p.version, p.id)
+        }
         Some(e) if e.version == p.version => format!("Version {}, installed", p.version),
         Some(e) => format!("Version {}; version {} is installed", p.version, e.version),
         None => format!("Version {}", p.version),
@@ -272,7 +286,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     fn install_from_market(&mut self, id: &str) {
         let Some(p) = self.listed(id) else { return };
         if let Some(e) = installed(&self.settings.plugins.entries, id) {
-            let said = if newer(&p.version, &e.version) { format!("{} {} is installed: u updates it to {}.", p.name, e.version, p.version) } else { format!("{} is installed already.", p.name) };
+            let said = if !same_repository(&p.repository, &e.home) {
+                other_installed(&p, e)
+            } else if newer(&p.version, &e.version) {
+                format!("{} {} is installed: u updates it to {}.", p.name, e.version, p.version)
+            } else {
+                format!("{} is installed already.", p.name)
+            };
             return self.market_says(said);
         }
         self.start_plugin_work(Request::InstallPlugin(id.to_owned()), id, format!("Installing {}...", p.name));
@@ -282,6 +302,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let Some(p) = self.listed(id) else { return };
         match installed(&self.settings.plugins.entries, id) {
             None => self.market_says(format!("{} is not installed: i installs it.", p.name)),
+            Some(e) if !same_repository(&p.repository, &e.home) => {
+                let said = other_installed(&p, e);
+                self.market_says(said);
+            }
             Some(e) if !newer(&p.version, &e.version) => self.market_says(format!("{} {} is the newest.", p.name, e.version)),
             Some(_) => self.start_plugin_work(Request::UpdatePlugin(id.to_owned()), id, format!("Updating {}...", p.name)),
         }
@@ -300,23 +324,29 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
     }
 
-    /// The newer version of plugin `i` of the Plugins section that the plugin list holds, if any.
+    /// The newer version of plugin `i` of the Plugins section that the plugin list holds from the
+    /// repository the plugin came from, if any.
     pub(super) fn plugin_update(&self, i: usize) -> Option<&str> {
         let e = self.settings.plugins.entries.get(i).filter(|e| !e.removed && !matches!(e.state, LoadState::Failed(_)))?;
-        let listed = self.settings.plugins.index.as_ref()?.index.get(&e.key)?;
+        let listed = self.settings.plugins.index.as_ref()?.index.listed_from(&e.key, &e.home)?;
         newer(&listed.version, &e.version).then_some(listed.version.as_str())
     }
 
-    /// `u` on plugin `i` of the Plugins section: updated when the plugin list has a newer version.
+    /// `u` on plugin `i` of the Plugins section: updated when the plugin list has a newer version
+    /// from the repository it came from. Otherwise the status line says why not.
     pub(super) fn update_plugin_row(&mut self, i: usize) {
         let Some(e) = self.settings.plugins.entries.get(i).cloned() else { return };
         if self.plugin_update(i).is_some() {
             return self.start_plugin_work(Request::UpdatePlugin(e.key.clone()), &e.key, format!("Updating {}...", e.name));
         }
-        self.status = Some(match &self.settings.plugins.index {
-            None => format!("No plugin list is kept on this PC yet: Browse plugins fetches it, and shows whether {} has a newer version", e.name),
-            Some(list) if list.index.get(&e.key).is_none() => format!("{} is not in the plugin list: `prestissimo plugin update {}` updates it from its repository", e.name, e.key),
-            Some(_) => format!("{} {} is the newest in the plugin list", e.name, e.version),
+        let (name, key) = (&e.name, &e.key);
+        self.status = Some(match (&self.settings.plugins.index, &e.source) {
+            (None, _) => format!("No plugin list is kept on this PC yet: Browse plugins fetches it, and shows whether {name} has a newer version"),
+            (Some(list), _) if list.index.listed_from(key, &e.home).is_some() => format!("{name} {} is the newest in the plugin list", e.version),
+            (Some(_), Some(Source::Repo(_))) => format!("{name} came from its repository: `prestissimo plugin update {key}` updates it from there"),
+            (Some(list), _) if list.index.get(key).is_some() => format!("The plugin list's {key} is another plugin, from elsewhere, so it is no update for {name}"),
+            (Some(_), Some(Source::List(_))) => format!("{name} is no longer in the plugin list, so it is not updated"),
+            (Some(_), None) => format!("{name} was installed by hand and is not in the plugin list, so it is not updated here"),
         });
         self.dirty = true;
     }
@@ -327,7 +357,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub(super) fn plugin_changed(&mut self, id: String, said: Result<String, String>, found: Option<Vec<Found>>) {
         self.settings.plugins.working.retain(|w| *w != id);
         if let Some(found) = found {
-            self.relist_plugins(&id, found);
+            // One that could not be changed keeps what it was (it still runs, if it ran).
+            self.relist_plugins(said.is_ok().then_some(id.as_str()), found);
         }
         self.market_says(said.unwrap_or_else(|why| why));
         self.show_market(None);
@@ -336,14 +367,19 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// The Plugins section from the plugins folder as found after plugin `changed` changed: each
     /// folder keeps what became of it at the start, but the one changed (and any new one), which
     /// takes effect at the next start. The one changed, gone from the folder while it was running
-    /// (here or in another Prestissimo), is listed as removed until then.
-    fn relist_plugins(&mut self, changed: &str, found: Vec<Found>) {
+    /// (here or in another Prestissimo), is listed as removed until then. With nothing changed,
+    /// each keeps what it was. The cursor stays on the plugin it was on.
+    fn relist_plugins(&mut self, changed: Option<&str>, found: Vec<Found>) {
         let old = std::mem::take(&mut self.settings.plugins.entries);
+        let on = self.settings.rows.get(self.settings.cursor.selected).and_then(|r| match r {
+            super::Row::Item(super::Item::Plugin(i)) => old.get(*i).map(|e| e.key.clone()),
+            _ => None,
+        });
         let mut entries: Vec<PluginEntry> = found
             .iter()
             .map(|f| {
                 let key = plugin_key(f);
-                let before = old.iter().find(|e| e.key == key && !e.removed).filter(|_| key != changed);
+                let before = old.iter().find(|e| e.key == key && !e.removed).filter(|_| Some(key.as_str()) != changed);
                 let state = before.map_or(LoadState::NextStart, |e| e.state.clone());
                 let mut entry = super::plugins::entry_of(f, state);
                 entry.stopped = before.and_then(|e| e.stopped.clone());
@@ -353,29 +389,39 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         for e in old {
             let listed = entries.iter().any(|n| n.key == e.key);
             let running = matches!(e.state, LoadState::Loaded | LoadState::NotHere | LoadState::NextStart);
-            if !listed && (e.removed || (e.key == changed && running)) {
+            if !listed && (e.removed || (Some(e.key.as_str()) == changed && running)) {
                 entries.push(PluginEntry { state: LoadState::NextStart, removed: true, ..e });
             }
         }
         entries.sort_by(|a, b| a.key.cmp(&b.key));
+        let now = on.and_then(|key| entries.iter().position(|e| e.key == key));
         self.settings.plugins.entries = entries;
         self.rebuild_settings_rows();
+        if let Some(i) = now {
+            if let Some(row) = self.settings.rows.iter().position(|r| *r == super::Row::Item(super::Item::Plugin(i))) {
+                self.settings.cursor.selected = row;
+            }
+        }
     }
 
-    /// `x` on plugin `i` of the Plugins section: asked first.
+    /// `x` on plugin `i` of the Plugins section: asked first, naming the plugin by its key.
     pub(super) fn ask_remove_plugin(&mut self, i: usize) {
         let Some(e) = self.settings.plugins.entries.get(i) else { return };
         if e.removed {
             self.status = Some(format!("{} is removed already: it goes the next time Prestissimo starts", e.name));
         } else {
-            self.settings.confirm = Some(super::Confirm::RemovePlugin(i));
+            self.settings.confirm = Some(super::Confirm::RemovePlugin { key: e.key.clone(), name: e.name.clone() });
         }
         self.dirty = true;
     }
 
-    /// Plugin `i` removed, answered yes.
-    pub(super) fn remove_plugin_row(&mut self, i: usize) {
-        let Some(e) = self.settings.plugins.entries.get(i).cloned() else { return };
+    /// The plugin with this key removed, answered yes: the one asked about, wherever its row is now.
+    pub(super) fn remove_plugin_key(&mut self, key: &str) {
+        let Some(e) = self.settings.plugins.entries.iter().find(|e| e.key == key && !e.removed).cloned() else {
+            self.status = Some("That plugin is no longer in the plugins folder".into());
+            self.dirty = true;
+            return;
+        };
         self.start_plugin_work(Request::RemovePlugin(e.key.clone()), &e.key, format!("Removing {}...", e.name));
     }
 
@@ -412,8 +458,9 @@ mod tests {
         Manifest::parse(&format!("id = \"{id}\"\nname = \"Plugin {id}\"\nversion = \"{version}\"\napi = 1\nauthor = \"someone\"\ndescription = \"What {id} does\"\nrepository = \"https://github.com/someone/{id}\"\n")).unwrap()
     }
 
+    /// Plugin `id` in the plugins folder, installed from the plugin list (from someone's repository).
     fn found(id: &str, version: &str) -> Found {
-        Found { dir: PathBuf::from(format!(r"C:\plugins\{id}")), manifest: Ok(manifest(id, version)) }
+        Found { dir: PathBuf::from(format!(r"C:\plugins\{id}")), manifest: Ok(manifest(id, version)), source: Some(Source::List(format!("https://github.com/someone/{id}"))) }
     }
 
     fn listed(id: &str, version: &str) -> IndexEntry {
@@ -444,11 +491,13 @@ mod tests {
         folder: Arc<Mutex<Vec<Found>>>,
         /// How long fetching the list takes.
         slow: Duration,
+        /// Why installing, updating and removing fail, when they do: then nothing changes.
+        refuse: Arc<Mutex<Option<String>>>,
     }
 
     impl MarketJobs {
         fn new(list: Result<Fetched, String>, folder: Vec<Found>) -> MarketJobs {
-            MarketJobs { calls: Arc::default(), list: Arc::new(Mutex::new(list)), folder: Arc::new(Mutex::new(folder)), slow: Duration::ZERO }
+            MarketJobs { calls: Arc::default(), list: Arc::new(Mutex::new(list)), folder: Arc::new(Mutex::new(folder)), slow: Duration::ZERO, refuse: Arc::default() }
         }
 
         fn note(&self, call: String) {
@@ -500,12 +549,18 @@ mod tests {
         }
         fn install_plugin(&mut self, id: &str) -> Result<String, String> {
             self.note(format!("install {id}"));
+            if let Some(why) = self.refuse.lock().unwrap().clone() {
+                return Err(why);
+            }
             let version = self.version_listed(id);
             self.folder.lock().unwrap().push(found(id, &version));
             Ok(format!("Installed Plugin {id} {version}. It starts the next time Prestissimo starts."))
         }
         fn update_plugin(&mut self, id: &str) -> Result<String, String> {
             self.note(format!("update {id}"));
+            if let Some(why) = self.refuse.lock().unwrap().clone() {
+                return Err(why);
+            }
             let version = self.version_listed(id);
             let mut folder = self.folder.lock().unwrap();
             let before = folder.iter().position(|f| f.manifest.as_ref().is_ok_and(|m| m.id == id)).unwrap();
@@ -515,6 +570,9 @@ mod tests {
         }
         fn remove_plugin(&mut self, id: &str) -> Result<String, String> {
             self.note(format!("remove {id}"));
+            if let Some(why) = self.refuse.lock().unwrap().clone() {
+                return Err(why);
+            }
             self.folder.lock().unwrap().retain(|f| !f.manifest.as_ref().is_ok_and(|m| m.id == id));
             Ok(format!("Removed Plugin {id}."))
         }
@@ -714,6 +772,76 @@ mod tests {
         pump(&mut app, "the removal", |a| !a.settings.plugins.entries.iter().any(|e| e.key == "gamma"));
         assert_eq!(app.status.as_deref(), Some("Removed Plugin gamma."));
         assert!(!screen(&app).contains("Off · 1.0.0"), "its row is gone");
+    }
+
+    #[test]
+    fn another_repositorys_plugin_with_the_same_id_is_never_offered_as_an_update() {
+        // Beta is installed from someone's repository; the list's beta, newer, is grace's.
+        let grace = IndexEntry { repository: "https://github.com/grace/beta".into(), ..listed("beta", "9.0.0") };
+        let jobs = MarketJobs::new(list_of(vec![listed("alpha", "1.0.0"), grace]), vec![found("beta", "1.0.0")]);
+        let mut app = market_app(&jobs, vec![(found("beta", "1.0.0"), LoadState::Loaded)]);
+        ch(&mut app, ',');
+        pump(&mut app, "the list kept", |a| a.settings.plugins.index.is_some());
+        select(&mut app, Item::Plugin(0));
+        let row = line_with(&app, "Plugin beta");
+        assert!(row.contains("On · 1.0.0 · someone") && !row.contains("update"), "{row}");
+        ch(&mut app, 'u');
+        assert_eq!(app.status.as_deref(), Some("The plugin list's beta is another plugin, from elsewhere, so it is no update for Plugin beta"));
+
+        browse(&mut app);
+        key(&mut app, KeyCode::Down);
+        assert!(line_with(&app, "Plugin beta").contains("another one installed"), "{}", line_with(&app, "Plugin beta"));
+        let refused = "Plugin beta is installed with the id beta, from elsewhere: it is not this plugin. To install this one, remove Plugin beta first (x in Settings › Plugins).";
+        ch(&mut app, 'u');
+        assert!(screen(&app).contains(refused), "{}", screen(&app));
+        ch(&mut app, 'i');
+        assert!(screen(&app).contains(refused), "{}", screen(&app));
+        key(&mut app, KeyCode::Enter);
+        assert!(screen(&app).contains("another plugin with the id beta is installed, from elsewhere"), "{}", screen(&app));
+        std::thread::sleep(Duration::from_millis(50));
+        app.poll_inbox();
+        assert_eq!(jobs.asked(), ["plugin list, fetch false", "plugin list, fetch true"], "nothing installed or updated");
+    }
+
+    #[test]
+    fn the_remove_question_removes_the_plugin_it_named_after_the_list_moves() {
+        let jobs = MarketJobs::new(list_of(vec![listed("alpha", "1.0.0")]), vec![found("beta", "1.0.0"), found("gamma", "1.0.0")]);
+        let mut app = market_app(&jobs, vec![(found("beta", "1.0.0"), LoadState::Loaded), (found("gamma", "1.0.0"), LoadState::Off)]);
+        select(&mut app, Item::Plugin(1));
+        ch(&mut app, 'x');
+        assert!(screen(&app).contains("Remove Plugin gamma?"), "{}", screen(&app));
+
+        // An install finishes meanwhile: alpha comes first, and every row moves down one.
+        jobs.folder.lock().unwrap().insert(0, found("alpha", "1.0.0"));
+        let folder = jobs.folder.lock().unwrap().clone();
+        app.plugin_changed("alpha".into(), Ok("Installed Plugin alpha 1.0.0.".into()), Some(folder));
+        app.prepare();
+        assert!(screen(&app).contains("Remove Plugin gamma?"), "the question still names gamma:\n{}", screen(&app));
+        assert_eq!(app.settings.rows[app.settings.cursor.selected], PageRow::Item(Item::Plugin(2)), "the cursor stays on gamma");
+
+        ch(&mut app, 'y');
+        pump(&mut app, "the removal", |a| !a.settings.plugins.entries.iter().any(|e| e.key == "gamma"));
+        assert!(jobs.asked().iter().any(|c| c == "remove gamma"));
+        assert!(!jobs.asked().iter().any(|c| c == "remove beta"), "{:?}", jobs.asked());
+        assert!(line_with(&app, "Plugin beta").contains("On · 1.0.0"));
+    }
+
+    #[test]
+    fn a_plugin_that_could_not_be_changed_keeps_what_it_was() {
+        let jobs = MarketJobs::new(list_of(vec![listed("beta", "2.0.0")]), vec![found("beta", "1.0.0")]);
+        let mut app = market_app(&jobs, vec![(found("beta", "1.0.0"), LoadState::Loaded)]);
+        *jobs.refuse.lock().unwrap() = Some("The plugin's manifest could not be fetched (no network, or the server's name cannot be found).".into());
+        ch(&mut app, ',');
+        pump(&mut app, "the list kept", |a| a.settings.plugins.index.is_some());
+        select(&mut app, Item::Plugin(0));
+        ch(&mut app, 'u');
+        pump(&mut app, "the update", |a| a.settings.plugins.working.is_empty() && jobs.asked().iter().any(|c| c == "update beta"));
+        app.prepare();
+        assert_eq!(app.settings.plugins.entries[0].state, LoadState::Loaded);
+        let row = line_with(&app, "Plugin beta");
+        assert!(row.contains("On · 1.0.0 · someone · update 2.0.0 (u)"), "{row}");
+        assert!(!screen(&app).contains("Installed or updated here"));
+        assert_eq!(app.status.as_deref(), Some("The plugin's manifest could not be fetched (no network, or the server's name cannot be found)."));
     }
 
     #[test]

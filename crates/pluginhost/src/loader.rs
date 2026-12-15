@@ -1,7 +1,7 @@
 //! Finding plugin folders and loading their DLLs.
 
 use crate::manifest::Manifest;
-use crate::market::REMOVED;
+use crate::market::{read_source, Source, REMOVED};
 use prestissimo_plugin::abi::{ApiFn, StartFn};
 use prestissimo_plugin::API_VERSION;
 use std::path::{Path, PathBuf};
@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 const API_SYMBOL: &[u8] = b"prestissimo_plugin_api\0";
 const START_SYMBOL: &[u8] = b"prestissimo_plugin_start\0";
 
-/// A folder in the plugins folder, with its manifest or why it could not be read.
+/// A folder in the plugins folder, with its manifest or why it could not be read, and where
+/// Prestissimo installed it from (None: by hand).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Found {
     pub dir: PathBuf,
     pub manifest: Result<Manifest, String>,
+    pub source: Option<Source>,
 }
 
 /// Every folder in `root`, sorted by name, with its manifest read. Files beside the folders are
@@ -41,7 +43,8 @@ pub fn discover(root: &Path) -> Vec<Found> {
                 }
                 Err(e) => Err(format!("manifest.toml could not be read: {}", sentence(&e.to_string()))),
             };
-            Some(Found { dir, manifest })
+            let source = read_source(&dir);
+            Some(Found { dir, manifest, source })
         })
         .collect();
     found.sort_by_cached_key(|f| {

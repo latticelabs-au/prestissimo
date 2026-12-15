@@ -2,8 +2,9 @@
 
 This repository holds `index.json`, the list of plugins that
 [Prestissimo](https://github.com/latticelabs-au/prestissimo) shows in Settings › Plugins ›
-Browse plugins and installs with `prestissimo plugin install <id>`. A workflow writes it every
-hour. Nobody edits it by hand, and there is nothing to send here.
+Browse plugins and installs with `prestissimo plugin install <id>`, and `held-ids.json`, which
+repository holds each id. A workflow writes them every hour. Nobody edits them by hand, and
+there is nothing to send here.
 
 ## How a plugin gets listed
 
@@ -19,19 +20,41 @@ topic, and lists one when:
 
 - it was made from the template, and is not archived;
 - its latest release has `manifest.toml` and the DLL;
-- the manifest has an id Prestissimo takes, a name, `api = 1`, and the version the tag names;
+- the manifest has an id Prestissimo takes, a name, a version, an author, a description,
+  `api = 1`, the repository's own address as `repository`, and the version the tag names;
 - the DLL has an attestation that the repository's own workflow built it from that tag, on
   GitHub's runners. A DLL uploaded by hand, or built elsewhere, is not listed;
-- no repository made earlier claims its id.
+- no other repository holds its id.
 
-The workflow's log says why each repository it left out was left out.
+The workflow's log says why each repository it left out was left out. A PC keeps the list it
+fetched for up to a day, so a plugin just listed can take that long to show there.
+
+When GitHub fails a call (a rate limit, a server error), the repository keeps its entry as the
+last list had it, so no plugin drops out of the list for an hour, and its log line says so.
+When the search itself fails, or comes back incomplete, the run stops and commits nothing.
+GitHub turns off a public repository's schedule after 60 days without a commit, so once the last
+commit is 30 days old, the workflow commits the list anew even when nothing changed.
 
 ## One id per plugin
 
-A plugin's id is its folder's name and `prestissimo <id>`, so one id belongs to one plugin. When
-two repositories claim one id, the one made earlier keeps it, and the later one is left out.
-The earlier one keeps it while its release is left out for another reason too, so an id never
-moves from one plugin to another, and an update never swaps one plugin for someone else's.
+A plugin's id is its folder's name and `prestissimo <id>`, so one id belongs to one plugin. A
+repository holds an id once a release of it is listed, and keeps it for good: archived,
+deleted, renamed (GitHub's id for the repository does not change) or left out later, it still
+holds it, and another repository with that id is left out. When two repositories that pass every
+check name an id nobody holds, the one made earlier gets it. A repository that never had a
+plugin listed holds nothing, so an id cannot be taken by a release that is never listed.
+
+`held-ids.json` records it:
+
+```json
+[
+  { "id": "recent", "repo_id": 123456789, "repository": "alice/prestissimo-recent" }
+]
+```
+
+So an id never moves from one plugin to another. Prestissimo holds to the same rule on its side:
+a plugin updates only from the repository it was installed from, and the list's plugin with the
+same id from another repository is never an update for it.
 
 ## index.json
 
@@ -76,6 +99,11 @@ bash test/dry-run.sh
 ```
 
 It runs the script with `test/gh-stub.sh` in place of `gh`, which answers from `test/fixture`,
-and checks the list it writes is `test/expected-index.json` (all but its time) and each
-repository left out says why: not from the template, archived, no attestation, API 2, a tag
-that is not the version, and two later repositories whose ids were taken.
+hour after hour:
+
+1. The first list must be `test/expected-index.json` (all but its time), and each repository
+   left out must say why: not from the template, archived, no attestation, API 2, a tag that is
+   not the version, an id held, a manifest naming another repository, and no description.
+2. The holder of an id archived: its plugin leaves the list, and its id stays held.
+3. GitHub failing each call for a listed repository in turn: its entry stays as it was.
+4. The search failing, or incomplete: the run stops and writes nothing.

@@ -11,10 +11,14 @@
     4. Checks the scripts read: bash -n on each .sh file, PowerShell's parser on each .ps1 file,
        and no action in the workflows but GitHub's attest-build-provenance.
     5. Runs .github\scripts\check-release.sh against fixture manifests with a stub gh: a good
-       release, a tag that is not the version, bad ids, API 2, no Cargo.lock and no topic.
+       release (and one in single quotes), a tag that is not the version, bad ids, API 2, no
+       author, no description, the template's placeholder repository, no Cargo.lock, a
+       repository not made from the template, and no topic.
 
-    It reaches nothing outside this PC. bash is Git for Windows' bash, found beside git (the bash
-    on PATH may be WSL's). Exits 0 when every check passes, and 1 otherwise.
+    Step 2 builds a fresh copy of the template, which has no Cargo.lock, so cargo fetches the
+    template's crates from crates.io unless it has them already. Nothing else reaches outside this
+    PC. bash is Git for Windows' bash, found beside git (the bash on PATH may be WSL's). Exits 0
+    when every check passes, and 1 otherwise.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File templates\check.ps1 > $env:TEMP\prs-template.txt 2>&1
@@ -148,9 +152,10 @@ New-Item -ItemType Directory -Force -Path $release | Out-Null
 $stub = Join-Path $release 'gh-stub.sh'
 Write-Lf $stub @'
 #!/usr/bin/env bash
-# Stands in for gh: answers `gh api repos/<this repo> --jq '.topics[]'` with STUB_TOPICS, one a
-# line, and fails anything else.
-if [ "$1" = api ] && [ "$2" = "repos/$GITHUB_REPOSITORY" ] && [ "$3" = --jq ] && [ "$4" = '.topics[]' ]; then
+# Stands in for gh: answers `gh api repos/<this repo> --jq '<the template, then the topics>'`
+# with STUB_TEMPLATE on its first line and STUB_TOPICS, one a line, and fails anything else.
+if [ "$1" = api ] && [ "$2" = "repos/$GITHUB_REPOSITORY" ] && [ "$3" = --jq ] && [ "$4" = '(.template_repository.full_name // ""), .topics[]' ]; then
+    echo "$STUB_TEMPLATE"
     for topic in $STUB_TOPICS; do echo "$topic"; done
     exit 0
 fi
@@ -158,11 +163,22 @@ echo "gh-stub: not expected: $*" >&2
 exit 1
 '@
 $checkRelease = ConvertTo-Posix (Join-Path $template '.github\scripts\check-release.sh')
-$goodManifest = [System.IO.File]::ReadAllText((Join-Path $template 'manifest.toml'))
+$templateManifest = [System.IO.File]::ReadAllText((Join-Path $template 'manifest.toml')).Replace("`r`n", "`n")
+$placeholder = 'repository = "https://github.com/your-github-name/your-plugin-repo"'
+if ($templateManifest.Contains($placeholder)) { Write-Pass "the template's manifest names a placeholder repository, which the check refuses below" } else { Write-Fail "the template's manifest has no line $placeholder." }
+# As an author fills it in: this repository's own address.
+$goodManifest = $templateManifest.Replace($placeholder, 'repository = "https://github.com/someone/prestissimo-example"')
+$quoted = $goodManifest.Replace('name = "Example"', "name = 'Example'").Replace('version = "0.1.0"', "version = '0.1.0'").Replace('repository = "https://github.com/someone/prestissimo-example"', "repository = 'https://github.com/Someone/prestissimo-example/'")
+$templateRepo = 'latticelabs-au/prestissimo-plugin'
 
 # name, tag, manifest, topics, whether Cargo.lock is there, and what it must say (empty: it passes)
 $cases = @(
     @{ Name = 'a good release'; Tag = 'v0.1.0'; Manifest = $goodManifest; Topics = 'rust prestissimo-plugin'; Lock = $true; Says = '' },
+    @{ Name = 'a good release in single quotes'; Tag = 'v0.1.0'; Manifest = $quoted; Topics = 'prestissimo-plugin'; Lock = $true; Says = '' },
+    @{ Name = "the template's placeholder repository"; Tag = 'v0.1.0'; Manifest = $templateManifest; Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml says repository = "https://github.com/your-github-name/your-plugin-repo", but this repository is https://github.com/someone/prestissimo-example. Set repository = "https://github.com/someone/prestissimo-example"' },
+    @{ Name = 'no author'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace("author = `"your-github-name`"`n", ''); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has no author.' },
+    @{ Name = 'no description'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('description = "Say in one line what your plugin does"', 'description = ""'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has no description.' },
+    @{ Name = 'not made from the template'; Tag = 'v0.1.0'; Manifest = $goodManifest; Topics = 'prestissimo-plugin'; Lock = $true; Template = ''; Says = 'This repository was not made with "Use this template" on latticelabs-au/prestissimo-plugin, so the plugin list will not take it' },
     @{ Name = 'a tag that is not the version'; Tag = 'v0.2.0'; Manifest = $goodManifest; Topics = 'prestissimo-plugin'; Lock = $true; Says = 'The tag is v0.2.0, but manifest.toml says version 0.1.0. Tag the release v0.1.0, or set version = "0.2.0" in manifest.toml and tag again.' },
     @{ Name = 'a bad id'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('id = "example"', 'id = "My Plugin"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has the id "My Plugin", but an id is lowercase letters, digits, - and _ only' },
     @{ Name = 'an id Windows uses'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('id = "example"', 'id = "com1"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has the id "com1", which Prestissimo or Windows uses itself.' },
@@ -185,6 +201,7 @@ foreach ($case in $cases) {
         GITHUB_OUTPUT = (ConvertTo-Posix $output)
         GH = (ConvertTo-Posix $stub)
         STUB_TOPICS = $case.Topics
+        STUB_TEMPLATE = $(if ($case.ContainsKey('Template')) { $case.Template } else { $templateRepo })
     }
     $ran = Invoke-Captured $bash "`"$checkRelease`"" $environment $dir
     $said = ($ran.Out + $ran.Err).Trim()

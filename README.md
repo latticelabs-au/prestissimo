@@ -231,7 +231,9 @@ A plugin installed, updated or removed takes effect the next time Prestissimo st
 runs is swapped or removed then, before any plugin loads. Installing checks the plugin's API
 version, and that its DLL is the one the plugin list names (its SHA-256). The list holds only
 plugins built and attested by their own repository's release workflow; `owner/repo` installs
-check the manifest and the API version alone. The list is fetched only when the marketplace
+check the manifest and the API version alone. A plugin updates only from where it came from:
+the list, or the repository named at install. Another repository's plugin with the same id is
+never offered as an update, and never installed over yours. The list is fetched only when the marketplace
 opens or a command needs it, and kept for a day. Making a plugin starts with "Use this template"
 on [latticelabs-au/prestissimo-plugin](https://github.com/latticelabs-au/prestissimo-plugin).
 

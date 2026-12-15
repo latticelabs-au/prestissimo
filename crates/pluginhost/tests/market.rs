@@ -218,7 +218,7 @@ fn an_index_of_2000_plugins_reads_within_budget() {
 }
 
 /// The index repo's files (templates/prestissimo-plugins) read as Prestissimo reads them: the
-/// empty list it starts with, and the dry run's expected list, whose one plugin is kept whole.
+/// empty list it starts with, and the dry run's expected list, whose plugins are kept whole.
 #[test]
 fn the_index_repos_lists_read_as_prestissimo_reads_them() {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("templates").join("prestissimo-plugins");
@@ -228,7 +228,10 @@ fn the_index_repos_lists_read_as_prestissimo_reads_them() {
     let bytes = std::fs::read(repo.join("test").join("expected-index.json")).unwrap();
     let written: Value = serde_json::from_slice(&bytes).unwrap();
     let read = Index::parse(&bytes).unwrap();
-    assert_eq!(read.plugins.len(), 1, "the entry the index script writes is sound");
-    let entry = read.get("recent").unwrap();
-    assert_eq!(serde_json::to_value(entry).unwrap(), written["plugins"][0], "every field the script writes is one Prestissimo reads, unchanged");
+    assert_eq!(read.plugins.len(), 2, "the entries the index script writes are sound");
+    for (n, id) in ["clock", "recent"].into_iter().enumerate() {
+        let entry = read.get(id).unwrap();
+        assert_eq!(serde_json::to_value(entry).unwrap(), written["plugins"][n], "every field the script writes is one Prestissimo reads, unchanged");
+        assert_eq!(read.listed_from(id, &written["plugins"][n]["repository"].as_str().unwrap().to_uppercase()), Some(entry));
+    }
 }

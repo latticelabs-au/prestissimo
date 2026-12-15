@@ -397,13 +397,14 @@ pub struct LibraryInfo {
 }
 
 /// A question waiting for `y`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirm {
     SignOut,
     /// Unlinking claude.ai signs out every AI client connected through the relay.
     Unlink(Assistant),
-    /// Removing plugin number `i` of the Plugins section.
-    RemovePlugin(usize),
+    /// Removing the plugin with this key, named as it was asked. By key, not by row: the rows
+    /// move when the plugins folder is listed anew while the question is open.
+    RemovePlugin { key: String, name: String },
 }
 
 /// When the library's auto sync is due: what the timer thread ([`start_auto_sync`]) is told.
@@ -900,7 +901,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             };
             return true;
         }
-        if let Some(question) = self.settings.confirm {
+        if let Some(question) = self.settings.confirm.clone() {
             self.dirty = true;
             match code {
                 // Only `y`: Enter chose the item, so a held Enter must never answer this too.
@@ -913,7 +914,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                             }
                         }
                         Confirm::Unlink(a) => self.change_assistant(a, false),
-                        Confirm::RemovePlugin(i) => self.remove_plugin_row(i),
+                        Confirm::RemovePlugin { key, .. } => self.remove_plugin_key(&key),
                     }
                 }
                 KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('n' | 'N') => self.settings.confirm = None,

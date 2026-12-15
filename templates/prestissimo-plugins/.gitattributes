@@ -1,3 +1,6 @@
 *.sh text eol=lf
+# The dry run's fixture is read byte for byte (gh-stub.sh matches lines of `attested`), so it
+# stays LF on every checkout.
+test/fixture/** text eol=lf
 # The fixture DLLs are hashed as they are: never converted.
 *.dll binary

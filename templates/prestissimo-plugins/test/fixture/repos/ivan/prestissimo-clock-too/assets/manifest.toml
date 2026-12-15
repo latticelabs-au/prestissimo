@@ -3,5 +3,5 @@ name = "Clock too"
 version = "1.0.0"
 api = 1
 author = "ivan"
-description = "Claims the id of an earlier repo left out"
+description = "Gets an id that no listed plugin held"
 repository = "https://github.com/ivan/prestissimo-clock-too"

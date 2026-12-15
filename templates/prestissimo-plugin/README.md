@@ -24,8 +24,10 @@ the plugin's folder name and `prestissimo <id>`, and one id belongs to one plugi
 list. Then:
 
 - `manifest.toml`: set `id`, `name` (what Prestissimo shows), `version`, `author`,
-  `description` (one line) and `repository` (this repository's address). Keep `api = 1`. Set
-  `mode = false` if your plugin has no screen of its own.
+  `description` (one line) and `repository` (this repository's address,
+  `https://github.com/<you>/<repo>`: the release refuses the template's placeholder). Keep
+  `api = 1`. Set `mode = false` if your plugin has no screen of its own. Each value goes on one
+  line, in quotes.
 - `Cargo.toml`: set the package's `name` and `version`, and set `[lib] name` to your id, so
   cargo makes `<id>.dll`. An id with `-` cannot be a lib name: use `_` in its place there, and set
   `dll = "<lib name>.dll"` in `manifest.toml`.
@@ -75,10 +77,12 @@ The test workflow runs them on GitHub's Windows runner for each push and pull re
    git push origin v1.0.0
    ```
 
-The release workflow then checks the manifest, the tag and the topic (each failure says how to
-fix it), builds the DLL on GitHub's runner, attests how it was built, and publishes a release with
-`manifest.toml` and the DLL. Within the hour, the plugin list picks it up, and people find it in
-Settings › Plugins › Browse plugins and with `prestissimo plugin install <id>`.
+The release workflow then checks the manifest, the tag, the topic and that the repository was
+made from this template (each failure says how to fix it), builds the DLL on GitHub's runner,
+attests how it was built, and publishes a release with `manifest.toml` and the DLL. Within the
+hour, the plugin list picks it up, and people find it in Settings › Plugins › Browse plugins and
+with `prestissimo plugin install <id>`. A PC keeps the list it fetched for up to a day, so one
+that fetched it earlier sees your plugin once that day is out.
 
 The plugin list takes only releases built and attested by the repository's own release workflow.
 Before your plugin is listed, anyone can install it with `prestissimo plugin install

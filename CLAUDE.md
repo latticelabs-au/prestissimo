@@ -159,8 +159,12 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   `install.rs` (install from the list, with the manifest, API and SHA-256 checked, or by
   `owner/repo`; update; remove). A download goes to `plugins\.incoming` and is placed so a
   running Prestissimo's loaded DLL is never overwritten: the old DLL is renamed `.old`, and
-  `manifest.toml.new` is renamed over the manifest. `tidy` finishes what was left, as the player
-  that runs plugins starts, before any loads. Everything there blocks: workers only. Prestissimo
+  `manifest.toml.new` is renamed over the manifest. `source.rs`: where each plugin came from
+  (`source.toml` in its folder); an update comes only from there, and another repository's
+  plugin with the same id is never an update or installed over one. `plugins\.lock` keeps two
+  Prestissimos from changing the folder at once, and a plugin folder that is a link is never
+  written to. `tidy` finishes what was left, as the player that runs plugins starts, before any
+  loads. Everything there blocks: workers only. Prestissimo
   never calls GitHub's API, only the list and the releases' files, all `https`.
 - `prestissimo-plugin-fixture` (`crates/plugin-fixture`, MIT): the stand-in plugin, built as a DLL
   beside the test programs, which load it like any plugin; its crate docs list what each action

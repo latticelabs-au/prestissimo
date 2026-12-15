@@ -120,12 +120,8 @@ pub(super) fn overlay<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, a
         keys(buf, area, app.rows(), scroll);
         return Some(None);
     }
-    if let Some(question) = s.confirm {
-        let name = match question {
-            Confirm::RemovePlugin(i) => app.settings_label(crate::app::settings::Item::Plugin(i)),
-            _ => "",
-        };
-        confirm(buf, area, question, name);
+    if let Some(question) = &s.confirm {
+        confirm(buf, area, question);
         return Some(None);
     }
     None
@@ -194,10 +190,13 @@ fn keys(buf: &mut Buffer, area: Rect, rows: usize, scroll: usize) {
     }
 }
 
-/// The question before signing out, unlinking claude.ai or removing plugin `name`: only `y`
-/// answers it.
-fn confirm(buf: &mut Buffer, area: Rect, question: Confirm, name: &str) {
-    let removing = format!("Remove {name}?");
+/// The question before signing out, unlinking claude.ai or removing a plugin: only `y` answers
+/// it.
+fn confirm(buf: &mut Buffer, area: Rect, question: &Confirm) {
+    let removing = match question {
+        Confirm::RemovePlugin { name, .. } => format!("Remove {name}?"),
+        _ => String::new(),
+    };
     let (title, ask, note, keys) = match question {
         Confirm::SignOut => (
             "Sign out",
@@ -211,7 +210,7 @@ fn confirm(buf: &mut Buffer, area: Rect, question: Confirm, name: &str) {
             "Every AI client connected through your relay is signed out. The relay stays in your Cloudflare account.",
             "y unlink · esc keep it",
         ),
-        Confirm::RemovePlugin(_) => (
+        Confirm::RemovePlugin { .. } => (
             "Remove a plugin",
             removing.as_str(),
             "Its files go from the plugins folder; its settings stay. A plugin running now goes the next time Prestissimo starts.",

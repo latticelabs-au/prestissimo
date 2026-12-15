@@ -1,30 +1,45 @@
 #!/usr/bin/env bash
 # Builds the plugin list, index.json, from GitHub. The index workflow runs it every hour.
 #
-# It writes the index to stdout, and a line to stderr for each repository left out:
-# "left out <owner>/<repo>: <why>". A plugin is listed when:
+# It writes the index to stdout, and a line to stderr for each repository left out ("left out
+# <owner>/<repo>: <why>") or kept as the last list had it ("kept <owner>/<repo> as the last list
+# had it: <why>"). A plugin is listed when:
 #
 # 1. its repository has the topic prestissimo-plugin;
 # 2. it was made from the template latticelabs-au/prestissimo-plugin, and is not archived;
 # 3. its latest release has manifest.toml and the DLL among its files;
-# 4. the manifest has an id Prestissimo takes, a name, api = 1, and the version the tag names
+# 4. the manifest has an id Prestissimo takes, a name, a version, an author, a description,
+#    api = 1, the repository's own address as its repository, and the version the tag names
 #    (v<version>);
 # 5. the DLL has an attestation that the repository's own workflow built it from that tag, on
 #    GitHub's runners (gh attestation verify);
-# 6. no repository made earlier claims its id. The first repository whose latest release names an
-#    id holds it, even while that release is left out, so an id never moves from one plugin to
-#    another between hours.
+# 6. no other repository holds its id.
+#
+# Ids are held in held-ids.json (HELD). A repository holds an id once a release of it is listed,
+# and keeps it for good: archived, deleted, renamed or left out later, it still holds it. So an
+# id never moves from one plugin to another, and a repository that never had a plugin listed
+# holds nothing. When two repositories that pass every check name an id nobody holds, the one
+# made earlier gets it. The script rewrites HELD as it finishes.
+#
+# GitHub's answers: a definite one (not found, no attestation, a check that fails) leaves a
+# repository out. A call that fails (a rate limit, a server error, the network) keeps the
+# repository's entries as the last list (INDEX) had them, so no plugin drops out of the list, and
+# no id comes free, because GitHub stumbled. When the search itself fails or is incomplete, the
+# script stops with an error and writes nothing.
 #
 # Entries are sorted by id. Each holds the manifest's id, name, author, description and version,
 # the repository, the API version, the release's manifest and DLL addresses and the DLL's
 # SHA-256, as Prestissimo reads them.
 #
-# Needs bash, gh signed in (GH_TOKEN), jq and sha256sum. GH names another gh to use, for the dry
-# run (test/dry-run.sh). It stops with an error, and writes nothing, when the search fails.
+# Needs bash, gh signed in (GH_TOKEN), jq and sha256sum. INDEX (index.json) and HELD
+# (held-ids.json) name the last list and the ids held; either may be missing. GH names another gh
+# to use, for the dry run (test/dry-run.sh).
 
 set -euo pipefail
 
 gh=${GH:-gh}
+index=${INDEX:-index.json}
+held_ids=${HELD:-held-ids.json}
 template=latticelabs-au/prestissimo-plugin
 
 # jq.exe on Windows ends lines with CRLF unless told otherwise.
@@ -40,9 +55,44 @@ leave() {
     echo "left out $1: $2" >&2
 }
 
-# The first `key = "value"` line's value in the manifest text $1, before any [table], or nothing.
+# Runs gh with these arguments, its answer on stdout. On failure, what it said is in
+# $work/err, and it gives 1 for a definite answer (not found, gone) or 2 for a call that failed.
+call() {
+    if "$gh" "$@" 2> "$work/err"; then
+        return 0
+    fi
+    if grep -qE 'HTTP (404|410|451)' "$work/err"; then
+        return 1
+    fi
+    return 2
+}
+
+# What the last call said, on one line.
+said() {
+    tr -s '\r\n\t' '   ' < "$work/err" | cut -c1-200 | sed 's/[[:space:]]*$//'
+}
+
+# Keeps the entries the last list had for repository $1 (GitHub's id $2), whose call failed, or
+# leaves it out for now when the last list had none. $3 says what failed.
+keep() {
+    local kept=0 id repo_id _rest
+    while read -r id repo_id _rest; do
+        [ "$repo_id" = "$2" ] || continue
+        if jq -e -c --arg id "$id" 'select(.id == $id)' "$work/previous.jsonl" >> "$work/entries.jsonl"; then
+            kept=1
+        fi
+    done < "$work/held.txt"
+    if [ "$kept" = 1 ]; then
+        echo "kept $1 as the last list had it: $3" >&2
+    else
+        leave "$1" "$3"
+    fi
+}
+
+# The first `key = "value"` (or 'value') line's value in the manifest text $1, before any
+# [table], or nothing.
 value() {
-    printf '%s\n' "$1" | sed -n "/^[[:space:]]*\[/q;/^[[:space:]]*$2[[:space:]]*=/{s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p;q;}"
+    printf '%s\n' "$1" | sed -n "/^[[:space:]]*\[/q;/^[[:space:]]*$2[[:space:]]*=/{s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p;s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p;q;}"
 }
 
 # The first `key = <number>` line's number in the manifest text $1, or nothing.
@@ -58,35 +108,58 @@ sound_id() {
     esac
 }
 
-# Every repository with the topic, once each, the earliest made first.
-"$gh" api -X GET search/repositories -f q=topic:prestissimo-plugin -f per_page=100 --paginate > "$work/search.json"
-jq -c -s '[.[].items[]] | unique_by(.full_name) | sort_by(.created_at, .full_name) | .[] | {repo: .full_name, owner: .owner.login, archived: .archived}' "$work/search.json" > "$work/repos.jsonl"
-
-# Ids held, one "<id> <repo>" a line.
-: > "$work/held.txt"
+# The last list's entries, and the ids held, one "<id> <GitHub's repository id> <owner/repo>" a
+# line.
+if [ -f "$index" ]; then
+    jq -c '.plugins[]?' "$index" > "$work/previous.jsonl"
+else
+    : > "$work/previous.jsonl"
+fi
+if [ -f "$held_ids" ]; then
+    jq -r '.[] | "\(.id) \(.repo_id) \(.repository)"' "$held_ids" > "$work/held.txt"
+else
+    : > "$work/held.txt"
+fi
 : > "$work/entries.jsonl"
+
+# Every repository with the topic, once each, the earliest made first. A search that fails or
+# comes back incomplete stops the run: a list built from part of GitHub would drop plugins.
+if ! "$gh" api -X GET search/repositories -f q=topic:prestissimo-plugin -f per_page=100 --paginate > "$work/search.json" 2> "$work/err"; then
+    echo "The search for repositories failed, so no list was made: $(said)" >&2
+    exit 1
+fi
+if jq -e -s 'any(.[]; .incomplete_results == true)' "$work/search.json" > /dev/null; then
+    echo "GitHub's search came back incomplete, so no list was made." >&2
+    exit 1
+fi
+jq -c -s '[.[].items[]] | unique_by(.id) | sort_by(.created_at, .full_name) | .[] | {repo: .full_name, id: .id, archived: .archived}' "$work/search.json" > "$work/repos.jsonl"
 
 while IFS= read -r line <&3; do
     repo=$(jq -r .repo <<< "$line")
-    owner=$(jq -r .owner <<< "$line")
+    repo_id=$(jq -r .id <<< "$line")
     if [ "$(jq -r .archived <<< "$line")" = true ]; then
         leave "$repo" "it is archived"
         continue
     fi
 
-    made_from=$("$gh" api "repos/$repo" 2> /dev/null | jq -r '.template_repository.full_name // ""') || {
-        leave "$repo" "it could not be read from GitHub"
-        continue
-    }
+    status=0
+    info=$(call api "repos/$repo") || status=$?
+    case $status in
+        1) leave "$repo" "it was not found on GitHub"; continue ;;
+        2) keep "$repo" "$repo_id" "it could not be read from GitHub now ($(said))"; continue ;;
+    esac
+    made_from=$(jq -r '.template_repository.full_name // ""' <<< "$info")
     if [ "$made_from" != "$template" ]; then
         leave "$repo" "it was not made from the template $template"
         continue
     fi
 
-    release=$("$gh" api "repos/$repo/releases/latest" 2> /dev/null) || {
-        leave "$repo" "it has no release"
-        continue
-    }
+    status=0
+    release=$(call api "repos/$repo/releases/latest") || status=$?
+    case $status in
+        1) leave "$repo" "it has no release"; continue ;;
+        2) keep "$repo" "$repo_id" "its latest release could not be read now ($(said))"; continue ;;
+    esac
     tag=$(jq -r '.tag_name' <<< "$release")
     manifest_url=$(jq -r '[.assets[] | select(.name == "manifest.toml")][0].browser_download_url // ""' <<< "$release")
     if [ -z "$manifest_url" ]; then
@@ -96,8 +169,9 @@ while IFS= read -r line <&3; do
 
     dir="$work/$(printf '%s' "$repo" | tr '/' '_')"
     mkdir -p "$dir"
-    "$gh" release download "$tag" --repo "$repo" --pattern manifest.toml --output "$dir/manifest.toml" 2> /dev/null || {
-        leave "$repo" "its manifest.toml could not be downloaded"
+    # The release lists the file, so a download that fails is GitHub stumbling.
+    call release download "$tag" --repo "$repo" --pattern manifest.toml --output "$dir/manifest.toml" > /dev/null || {
+        keep "$repo" "$repo_id" "its manifest.toml could not be downloaded now ($(said))"
         continue
     }
     text=$(tr -d '\r' < "$dir/manifest.toml")
@@ -106,6 +180,7 @@ while IFS= read -r line <&3; do
     version=$(value "$text" version)
     author=$(value "$text" author)
     description=$(value "$text" description)
+    repository=$(value "$text" repository)
     api=$(number "$text" api)
     dll=$(value "$text" dll)
 
@@ -113,15 +188,24 @@ while IFS= read -r line <&3; do
         leave "$repo" "its manifest's id \"$id\" is not one Prestissimo takes"
         continue
     fi
-    holder=$(awk -v id="$id" '$1 == id { print $2; exit }' "$work/held.txt")
-    if [ -n "$holder" ]; then
-        leave "$repo" "the id $id belongs to $holder, made earlier"
+    holder=$(awk -v id="$id" '$1 == id { print $2 " " $3; exit }' "$work/held.txt")
+    if [ -n "$holder" ] && [ "${holder%% *}" != "$repo_id" ]; then
+        leave "$repo" "the id $id belongs to ${holder#* }, which was listed first"
         continue
     fi
-    echo "$id $repo" >> "$work/held.txt"
-
-    if [ -z "$name" ] || [ -z "$version" ]; then
-        leave "$repo" "its manifest has no name or no version"
+    missing=
+    for field in name version author description repository; do
+        [ -n "${!field}" ] || missing="${missing:+$missing, }$field"
+    done
+    if [ -n "$missing" ]; then
+        leave "$repo" "its manifest has no $missing (each a value on one line, in quotes)"
+        continue
+    fi
+    # GitHub's names are in any case.
+    own="https://github.com/$repo"
+    named=${repository%/}
+    if [ "${named,,}" != "${own,,}" ]; then
+        leave "$repo" "its manifest names the repository $repository, not https://github.com/$repo"
         continue
     fi
     if [ "$api" != 1 ]; then
@@ -143,23 +227,37 @@ while IFS= read -r line <&3; do
         continue
     fi
 
-    "$gh" release download "$tag" --repo "$repo" --pattern "$dll" --output "$dir/$dll" 2> /dev/null || {
-        leave "$repo" "$dll could not be downloaded"
+    call release download "$tag" --repo "$repo" --pattern "$dll" --output "$dir/$dll" > /dev/null || {
+        keep "$repo" "$repo_id" "$dll could not be downloaded now ($(said))"
         continue
     }
-    "$gh" attestation verify "$dir/$dll" --repo "$repo" --source-ref "refs/tags/$tag" --deny-self-hosted-runners > /dev/null 2>&1 || {
-        leave "$repo" "$dll has no attestation that this repository's own workflow built it from $tag on GitHub's runners"
+    if ! "$gh" attestation verify "$dir/$dll" --repo "$repo" --source-ref "refs/tags/$tag" --deny-self-hosted-runners > "$work/err" 2>&1; then
+        # gh's own words for an answer, rather than a failure to get one.
+        if grep -qiE 'no attestations found|sigstore verification failed|policy verification failed' "$work/err"; then
+            leave "$repo" "$dll has no attestation that this repository's own workflow built it from $tag on GitHub's runners"
+        else
+            keep "$repo" "$repo_id" "$dll's attestation could not be checked now ($(said))"
+        fi
         continue
-    }
+    fi
     sum=$(sha256sum < "$dir/$dll")
     sum=${sum%% *}
 
+    # Listed: the id is this repository's from now on, under the name it has now.
+    awk -v id="$id" '$1 != id' "$work/held.txt" > "$work/held.next"
+    echo "$id $repo_id $repo" >> "$work/held.next"
+    mv "$work/held.next" "$work/held.txt"
+
     jq -n -c \
-        --arg id "$id" --arg name "$name" --arg author "${author:-$owner}" --arg description "$description" \
+        --arg id "$id" --arg name "$name" --arg author "$author" --arg description "$description" \
         --arg repository "https://github.com/$repo" --arg version "$version" \
         --arg manifest "$manifest_url" --arg dll "$dll_url" --arg sha256 "$sum" \
         '{id: $id, name: $name, author: $author, description: $description, repository: $repository, version: $version, api: 1, manifest: $manifest, dll: $dll, sha256: $sha256}' \
         >> "$work/entries.jsonl"
 done 3< "$work/repos.jsonl"
 
-jq -s --arg generated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{version: 1, generated: $generated, plugins: sort_by(.id)}' "$work/entries.jsonl"
+jq -s --arg generated "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{version: 1, generated: $generated, plugins: sort_by(.id)}' "$work/entries.jsonl" > "$work/index.json"
+jq -R -s 'split("\n") | map(select(length > 0) | split(" ") | {id: .[0], repo_id: (.[1] | tonumber), repository: .[2]}) | sort_by(.id)' "$work/held.txt" > "$work/held.json"
+cp "$work/held.json" "$held_ids.new"
+mv "$held_ids.new" "$held_ids"
+cat "$work/index.json"

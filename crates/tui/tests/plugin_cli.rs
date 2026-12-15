@@ -1,6 +1,7 @@
 //! `prestissimo plugin install, update, remove and list`, against a fake plugin list and fake
 //! releases on localhost serving the stand-in plugin's DLL: what each command says and gives,
-//! `list` never reaching the network, and the usage for anything else.
+//! `list` never reaching the network, updates only from where a plugin came from, no control
+//! character ever printed, and the usage for anything else.
 
 #[path = "../../pluginhost/tests/support/mod.rs"]
 mod support;
@@ -60,10 +61,15 @@ impl Fake {
 
     /// A release of `owner/repo`, and its entry for the plugin list.
     fn release(&self, owner_repo: &str, id: &str, version: &str) -> Value {
+        self.release_with(owner_repo, &manifest_text(id, version, owner_repo), id, version)
+    }
+
+    /// [`Fake::release`] with the manifest's text given.
+    fn release_with(&self, owner_repo: &str, manifest: &str, id: &str, version: &str) -> Value {
         let bytes = dll(version);
         let sha: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         let mut files = self.files.lock().unwrap();
-        files.insert(format!("files/{owner_repo}/manifest.toml"), manifest_text(id, version, owner_repo).into_bytes());
+        files.insert(format!("files/{owner_repo}/manifest.toml"), manifest.as_bytes().to_vec());
         files.insert(format!("files/{owner_repo}/{id}.dll"), bytes);
         let base = &self.http.base;
         json!({
@@ -179,6 +185,54 @@ fn list_never_reaches_the_network() {
     std::fs::remove_file(folder.cache()).unwrap();
     let (code, said) = plugin(&["list"], &market, &folder);
     assert_eq!((code, said.as_str()), (0, "broken: The folder has no manifest.toml.\nPlugin fixture 1.0.0 (fixture), on.\n"));
+}
+
+#[test]
+fn another_repositorys_plugin_with_the_same_id_is_never_an_update() {
+    let fake = Fake::start();
+    let folder = Folder::new("other-repo");
+    let market = folder.market(&fake);
+    fake.list(vec![fake.release("someone/prestissimo-fixture", "fixture", "1.0.0")]);
+    assert_eq!(plugin(&["install", "fixture"], &market, &folder).0, 0);
+
+    // The list's fixture is now grace's, newer.
+    fake.list(vec![fake.release("grace/prestissimo-fixture", "fixture", "9.0.0")]);
+    std::fs::remove_file(folder.cache()).unwrap();
+    market.index(SystemTime::now()).unwrap();
+    assert_eq!(plugin(&["list"], &market, &folder), (0, "Plugin fixture 1.0.0 (fixture), on.\n".into()), "no newer version named");
+    let (code, said) = plugin(&["update"], &market, &folder);
+    assert_eq!((code, said.as_str()), (1, "The plugin list's fixture is another plugin, from https://github.com/grace/prestissimo-fixture, so Plugin fixture was not updated. To switch to that one, remove Plugin fixture first.\n"));
+    let (code, said) = plugin(&["install", "fixture"], &market, &folder);
+    assert_eq!(code, 1);
+    assert!(said.starts_with("Plugin fixture is installed as fixture from another repository, so nothing was installed."), "{said}");
+    assert_eq!(market.installed("fixture").unwrap().version, "1.0.0");
+
+    // Gone from the list: not updated from anywhere.
+    fake.list(Vec::new());
+    std::fs::remove_file(folder.cache()).unwrap();
+    assert_eq!(plugin(&["update", "fixture"], &market, &folder), (1, "Plugin fixture is no longer in the plugin list, so it was not updated.\n".into()));
+}
+
+#[test]
+fn nothing_a_release_says_reaches_the_terminal_as_an_escape_sequence() {
+    let fake = Fake::start();
+    let folder = Folder::new("escapes");
+    let market = folder.market(&fake);
+    // A name that would set the clipboard and erase the line in Windows Terminal, for API 2.
+    let evil = "id = \"evil\"\nname = \"\\u001b]52;c;aGk=\\u0007\\u001b[2KEvil\"\nversion = \"1.0.0\\u001b[31m\"\napi = 2\nauthor = \"x\"\ndescription = \"x\"\nrepository = \"https://github.com/evil/repo\"\n";
+    fake.release_with("evil/repo", evil, "evil", "1.0.0");
+    let (code, said) = plugin(&["install", "evil/repo"], &market, &folder);
+    assert_eq!(code, 1);
+    assert!(!said.chars().any(|c| c.is_control() && c != '\n'), "{said:?}");
+    assert_eq!(said, " ]52;c;aGk=  [2KEvil is made for plugin API 2; this Prestissimo speaks 1.\n");
+
+    // Installed, its name and version print plain too.
+    fake.release_with("evil/repo", &evil.replace("api = 2", "api = 1"), "evil", "1.0.0");
+    let (code, said) = plugin(&["install", "evil/repo"], &market, &folder);
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.chars().any(|c| c.is_control() && c != '\n'), "{said:?}");
+    let (_, listed) = plugin(&["list"], &market, &folder);
+    assert!(!listed.chars().any(|c| c.is_control() && c != '\n'), "{listed:?}");
 }
 
 #[test]

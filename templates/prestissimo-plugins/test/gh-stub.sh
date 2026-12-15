@@ -13,11 +13,22 @@
 #                                     passes only when repos/<owner>/<repo>/attested has a line
 #                                     "<the file's SHA-256> <ref>"
 #
-# FIXTURE names the fixture folder.
+# FIXTURE names the fixture folder. FAIL, when set, holds patterns, one a line, matched against
+# the call's arguments ("api repos/alice/*"): a call that matches fails as a server error would,
+# "HTTP 502", so the dry run can show what the script does when GitHub stumbles.
 
 set -euo pipefail
 
 fixture=${FIXTURE:?names the fixture folder}
+
+while IFS= read -r pattern; do
+    [ -n "$pattern" ] || continue
+    # shellcheck disable=SC2053 # the pattern is a glob on purpose
+    if [[ "$*" == $pattern ]]; then
+        echo "gh: Server Error (HTTP 502)" >&2
+        exit 1
+    fi
+done <<< "${FAIL:-}"
 
 unexpected() {
     echo "gh-stub: not expected: gh $*" >&2
@@ -66,7 +77,8 @@ case "${1:-} ${2:-}" in
         file=$3 repo=$5 ref=$7
         sum=$(sha256sum < "$file")
         sum=${sum%% *}
-        if [ -f "$fixture/repos/$repo/attested" ] && grep -qx "$sum $ref" "$fixture/repos/$repo/attested"; then
+        # Carriage returns aside, should a checkout have added them.
+        if [ -f "$fixture/repos/$repo/attested" ] && tr -d '\r' < "$fixture/repos/$repo/attested" | grep -qx "$sum $ref"; then
             echo "Loaded digest sha256:$sum: verification succeeded."
         else
             echo "Error: no attestations found for subject sha256:$sum" >&2

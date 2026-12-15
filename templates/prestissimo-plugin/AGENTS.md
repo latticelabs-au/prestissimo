@@ -43,4 +43,6 @@ plugin logs is in `%LOCALAPPDATA%\prestissimo\plugins.log`.
   each thing the plugin does, written with `TestHost` and `drive`.
 - Nothing waits in `Plugin::event`, and no thread polls on a timer when nothing happens.
 - No secret, password or token reaches a log, a screen, an error or a setting.
-- `manifest.toml`'s version matches `Cargo.toml`'s, and `Cargo.lock` is committed.
+- `manifest.toml`'s version matches `Cargo.toml`'s, its `repository` is this repository's
+  address (not the template's placeholder), it has an author and a description, and
+  `Cargo.lock` is committed.

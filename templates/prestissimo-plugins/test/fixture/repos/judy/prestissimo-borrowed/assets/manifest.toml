@@ -1,0 +1,7 @@
+id = "borrowed"
+name = "Borrowed"
+version = "1.0.0"
+api = 1
+author = "judy"
+description = "Its manifest still names the template's placeholder repository"
+repository = "https://github.com/your-github-name/your-plugin-repo"

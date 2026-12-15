@@ -3,6 +3,18 @@
   "generated": "",
   "plugins": [
     {
+      "id": "clock",
+      "name": "Clock too",
+      "author": "ivan",
+      "description": "Gets an id that no listed plugin held",
+      "repository": "https://github.com/ivan/prestissimo-clock-too",
+      "version": "1.0.0",
+      "api": 1,
+      "manifest": "https://github.com/ivan/prestissimo-clock-too/releases/download/v1.0.0/manifest.toml",
+      "dll": "https://github.com/ivan/prestissimo-clock-too/releases/download/v1.0.0/clock.dll",
+      "sha256": "ea7e7b6b36a40a6df56ab661a3bd2ba2cb57188d12a0a8fee4a81219edd46bf8"
+    },
+    {
       "id": "recent",
       "name": "Recently played",
       "author": "alice",

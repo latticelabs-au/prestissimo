@@ -33,7 +33,7 @@ use crate::plugins_dll::{plugin_key, LoadState};
 use crate::state::{load_plugins_off, save_plugins_off};
 use crossterm::event::KeyEvent;
 use prestissimo_plugin::{Body, Event, Form, Screen};
-use prestissimo_pluginhost::market::Fetched;
+use prestissimo_pluginhost::market::{home, Fetched, Source};
 use prestissimo_pluginhost::Found;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -55,14 +55,26 @@ pub struct PluginEntry {
     pub stopped: Option<String>,
     /// Removed in Settings while it ran: it goes at the next start.
     pub removed: bool,
+    /// Where Prestissimo installed it from (None: by hand).
+    pub source: Option<Source>,
+    /// The repository its updates come from: the one it was installed from, or, installed by
+    /// hand, the one its manifest names.
+    pub home: String,
 }
 
 /// A folder the player found, as Settings lists it, with what became of it.
 pub(super) fn entry_of(found: &Found, state: LoadState) -> PluginEntry {
     let key = plugin_key(found);
+    let source = found.source.clone();
     match &found.manifest {
-        Ok(m) => PluginEntry { key, name: m.name.clone(), version: m.version.clone(), author: m.author.clone(), description: m.description.clone(), state, stopped: None, removed: false },
-        Err(_) => PluginEntry { name: key.clone(), key, version: String::new(), author: String::new(), description: String::new(), state, stopped: None, removed: false },
+        Ok(m) => {
+            let home = home(m, source.as_ref()).to_owned();
+            PluginEntry { key, name: m.name.clone(), version: m.version.clone(), author: m.author.clone(), description: m.description.clone(), state, stopped: None, removed: false, source, home }
+        }
+        Err(_) => {
+            let home = source.as_ref().map_or(String::new(), |s| s.repository().to_owned());
+            PluginEntry { name: key.clone(), key, version: String::new(), author: String::new(), description: String::new(), state, stopped: None, removed: false, source, home }
+        }
     }
 }
 
@@ -70,8 +82,8 @@ pub(super) fn entry_of(found: &Found, state: LoadState) -> PluginEntry {
 pub struct PluginPage {
     /// The player's number for the plugin.
     pub plugin: usize,
-    /// Its row in the section.
-    pub entry: usize,
+    /// Its key in the section (its row moves when the plugins folder is listed anew).
+    pub key: String,
     /// Its form, as typed into.
     pub view: BlockView,
 }
@@ -195,7 +207,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub(crate) fn settings_plugin_form(&mut self, plugin: usize, form: Form) {
         let info = &mut self.settings.plugins;
         if let Some(page) = info.page.as_mut().filter(|p| p.plugin == plugin) {
-            if let Some(entry) = info.entries.get(page.entry) {
+            if let Some(entry) = info.entries.iter().find(|e| e.key == page.key) {
                 page.view.set(page_screen(entry, form.clone()));
             }
         }
@@ -213,7 +225,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // Its hints name no mode: Settings is not one.
         view.set_next_mode("");
         view.set(page_screen(entry, form));
-        self.settings.plugins.page = Some(PluginPage { plugin, entry: i, view });
+        let key = entry.key.clone();
+        self.settings.plugins.page = Some(PluginPage { plugin, key, view });
         self.dirty = true;
         true
     }
@@ -231,7 +244,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             return Some(title);
         }
         let page = self.settings.plugins.page.as_ref().filter(|_| self.settings.open)?;
-        Some(format!("Settings › Plugins › {}", self.plugin_label(page.entry)))
+        let name = self.settings.plugins.entries.iter().find(|e| e.key == page.key).map_or("Plugin", |e| e.name.as_str());
+        Some(format!("Settings › Plugins › {name}"))
     }
 
     /// A key while a plugin's settings page is open: its form takes it, as in a plugin's mode.

@@ -3,6 +3,6 @@ name = "Recently played"
 version = "1.0.0"
 api = 1
 author = "alice"
-description = "Lists what you played, newest first"
+description = 'Lists what you played, newest first'
 repository = "https://github.com/alice/prestissimo-recent"
 mode = true
