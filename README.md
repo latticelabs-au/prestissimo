@@ -83,7 +83,7 @@ engine binary the first time it plays protected audio.
 ## Keys
 
 Prestissimo starts on Home (Settings can change that). `1` Home, `2` New, `3` Radio, `4` Search, `5` Songs, `6` Albums, `7`
-Artists, `8` Playlists, `9` Queue, `0` Audiobooks mode (`Alt` plus a digit also works while typing a search), `/` search,
+Artists, `8` Playlists, `9` Queue, `0` the next mode, such as a plugin's (`Alt` plus a digit also works while typing a search), `/` search,
 `Enter` play (from the search box it also leaves the box), `Esc` back, `Space` pause, `n` / `p`
 next and previous, `Left` / `Right` seek 5 s, `+` / `-` volume, `a` add to queue, `A` play next,
 `s` shuffle the queue, `r` repeat, `o` Autoplay, `l` lyrics, `,` Settings, `?` every key, `q`
@@ -150,17 +150,22 @@ game has focus.
 
 ### Audiobooks
 
-Prestissimo plays audiobooks from an [Audiobookshelf](https://www.audiobookshelf.org) server, as a
-plugin with a mode of its own: a whole screen apart from Apple Music's. `0` switches between Apple
-Music and Audiobooks (`Alt+0` while typing in a search box), and `prestissimo audiobooks` starts in
-Audiobooks. The top right names the modes, lights the one on screen and marks the one playing
-with `▶`. Sign in once with the
-server's address, your username and your password; Prestissimo stays signed in and never stores
-the password (only the session the server hands back, readable only by your Windows account).
+The Audiobooks plugin plays audiobooks from an [Audiobookshelf](https://www.audiobookshelf.org)
+server, with a mode of its own: a whole screen apart from Apple Music's. It is a plugin like any
+other (see Plugins below), no longer part of Prestissimo itself: its folder goes in
+`%LOCALAPPDATA%\prestissimo\plugins\audiobooks\`, and it is built from `plugins/audiobooks` in
+this repository. `0` switches between Apple Music and Audiobooks (`Alt+0` while typing in a search
+box), and `prestissimo audiobooks` starts in Audiobooks. The top right names the modes, lights
+the one on screen and marks the one playing with `▶`. Sign in once with the server's address,
+your username and your password; Prestissimo stays signed in and never stores the password (only
+the session the server hands back, readable only by your Windows account). If you signed in
+with the Audiobooks that came with earlier versions, that sign-in carries over by itself the
+first time, with your speed and volume, and you are not asked again.
 
 The screen lists Continue Listening, then every book (`/` searches titles, authors, narrators and
 series as you type). `Enter` opens a book's page with its chapters, `P` plays a book from your
-place, and `Enter` on a chapter plays from there. While a book plays: `Space` pauses, `Left` /
+place, and `Enter` on a chapter plays from there. `r` loads the library again and `X` signs out
+(asked first). `Esc` goes back from a book's page. While a book plays: `Space` pauses, `Left` /
 `Right` go back 15 s and forward 30 s, `n` / `p` move by chapter, `[` / `]` change the speed
 (0.5x to 3.0x, the voice keeps its pitch) and `+` / `-` the volume.
 
@@ -175,13 +180,15 @@ whenever you pause or skip. So the Prologue app on a phone (with the same Audiob
 carries on where Prestissimo stopped, and Prestissimo where Prologue stopped. Prologue only takes
 places from an Audiobookshelf server: with Plex it writes its place but never reads one back.
 
-`D` on a book's page downloads it to this PC (`%LOCALAPPDATA%\prestissimo\audiobooks`), one book
-at a time, in the background; the library marks downloaded books with `↓`. A downloaded book opens
-at once and plays from disk instead of streaming, which matters most for long single-file books.
-Playing still needs the server, which keeps your place as it does for any book. `D` again stops a
-download, and `D` later carries it on from where it stopped. `Delete` (or `x`) removes a book's
-download, whole or stopped part way, asked first; `D` on a downloaded book does the same. A
-download that gets nothing for a minute stops by itself.
+`D` on a book's page downloads it to this PC
+(`%APPDATA%\prestissimo\plugin-data\audiobooks\downloads`), one book at a time, in the
+background; the library marks downloaded books with `↓`. A downloaded book plays from disk
+instead of streaming, which matters most for long single-file books. Playing still needs the
+server, which keeps your place as it does for any book. `D` again stops a download, and `D` later
+carries it on from where it stopped. `x` removes a book's download, whole or stopped part way,
+asked first; `D` on a downloaded book does the same. A download that gets nothing for a minute
+stops by itself. Books downloaded by earlier versions (in `%LOCALAPPDATA%\prestissimo\audiobooks`)
+are no longer read: download them again, and delete that folder to get the space back.
 
 Audiobookshelf counts one folder as one book: give each book its own folder, and turn on the
 library's "Audiobooks only" setting when ebooks sit next to the audio.
@@ -189,7 +196,8 @@ library's "Audiobooks only" setting when ebooks sit next to the audio.
 ## Plugins
 
 Plugins add to Prestissimo without changing it: a mode of its own on `0`, something that hears
-everything you play, or anything else. Each one is a folder in
+everything you play, or anything else. Prestissimo has none built in; Audiobooks is one. Each
+one is a folder in
 `%LOCALAPPDATA%\prestissimo\plugins\` holding its `manifest.toml` and its DLL, and Prestissimo
 loads the ones that are on as it starts. In a plugin's mode, while Prestissimo's player plays a
 book for it, the keys its screen leaves free are the player's: `Space` pauses, `Left` / `Right`
@@ -230,8 +238,9 @@ LICENSE. The files in crates/media come from snowlark and stay under the Mozilla
 2.0 (see crates/media/NOTICE.md); MPL-2.0 allows them to be part of this AGPL work.
 
 Plugins may use any licence: the AGPL here carries a plugin exception (PLUGIN-EXCEPTION.md) for a
-plugin that talks to Prestissimo only through the plugin interface, and the plugin SDK
-(crates/plugin) is under the MIT licence.
+plugin that talks to Prestissimo only through the plugin interface. The plugin SDK (crates/plugin)
+and the Audiobooks plugin (plugins/audiobooks) are under the MIT licence, each with its own
+LICENSE.
 
 prestissimo is not affiliated with or endorsed by Apple. It plays music only for your own Apple Music
 subscription, through Windows' own PlayReady; it does not remove or bypass any protection.

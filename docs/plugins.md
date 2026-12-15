@@ -11,6 +11,11 @@ You build against the SDK, the `prestissimo-plugin` crate (`crates/plugin` in Pr
 repository). The SDK is MIT, and Prestissimo's licence carries a plugin exception
 (PLUGIN-EXCEPTION.md), so your plugin may use any licence you like, closed source included.
 
+Prestissimo has no plugin built in. The Audiobooks plugin (`plugins/audiobooks`, MIT) is made
+the way yours would be, through the SDK alone, and shows most of what follows at work: a mode
+from building blocks, books through the player service, downloads, a secret, and tests against
+`TestHost`.
+
 Windows on x86-64 with the MSVC toolchain only.
 
 ## A plugin on disk
@@ -367,8 +372,7 @@ pub struct DownloadFile {
 ## Watching
 
 `Host::watch(true)` turns on `Event::Watch(playing)`: what plays, each time it changes, from every
-source: Apple Music, the plugin's own audio, every other plugin, and the plugins compiled into
-Prestissimo.
+source: Apple Music, the plugin's own audio and every other plugin.
 
 ```rust
 pub struct Playing {

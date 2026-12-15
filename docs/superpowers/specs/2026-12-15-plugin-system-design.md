@@ -428,3 +428,33 @@ The plan records each change under its task. The ones that change what this docu
   No other event means play on, since Started comes at every start.
 - The plugin exception's wording is in PLUGIN-EXCEPTION.md, as the plan gives it, for the owner to
   check before the SDK tag is published.
+
+## Changed while building (plan 2, Audiobooks as a DLL plugin)
+
+`docs/superpowers/plans/2026-12-16-audiobooks-plugin.md` records each change under its task. The
+ones that change what this document says:
+
+- Audiobooks is one MIT crate in this repo, `plugins/audiobooks` (package
+  `prestissimo-audiobooks`, `audiobooks.dll`), with the Audiobookshelf client inside it as module
+  `abs`. It is a workspace member until plan 3 moves it to `latticelabs-au/prestissimo-audiobooks`,
+  so the workspace's tests run its tests too. Of Prestissimo's crates it uses the SDK alone.
+- The base has no compiled-in plugin: `crates/audiobooks`, `crates/audiobookshelf` and the
+  `audiobooks` cargo feature are gone. A plugin with the id of one the player has already is still
+  skipped. The in-process mode interface stays, as the way the TUI sees each DLL plugin (and the
+  tests' stand-ins): it is `crates/tui/src/inproc.rs` now, with the player's look beside it in
+  `look.rs`, and `prestissimo-inproc` is gone.
+- In a plugin's mode, while the player service holds what that plugin plays, the keys its screen
+  leaves free are the player's: `Space`, `Left` and `Right` (the request's skips), `n` and `p`,
+  `[` and `]` (speed, in tenths) and `+` and `-` (volume). The hints name them. A plugin hears
+  `PlayerEvent::Speed` and `PlayerEvent::Volume` when either changes, whoever changed it.
+- The plugin's place rules (`Ours`) moved verbatim. The plugin pauses its book itself as it hears
+  Quit, so a busy worker never holds the sound, and writes its place within 1.8 s. A book playing
+  at Quit plays on at `PlayOn` from the server's place.
+- The old sign-in (`audiobookshelf.json`) and settings (`audiobooks.json`) carry over once, read
+  from beside the plugin's data folder and removed only after the host holds them. Books
+  downloaded by the compiled-in plugin (`%LOCALAPPDATA%\prestissimo\audiobooks`) are not read:
+  downloads go through the download service into the plugin's data folder.
+- A download refused with a 401 renews the plugin's token and starts again once; a second 401 asks
+  to sign in again. The plugin hands the service a bearer header per file, and the file's address
+  carries no token.
+- `Delete` no longer removes a download in Audiobooks: `x` does, asked first, as before.

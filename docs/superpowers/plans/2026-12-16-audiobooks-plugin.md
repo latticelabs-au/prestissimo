@@ -309,8 +309,13 @@ Nothing outside the TUI implements `prestissimo-inproc`'s `Plugin` trait now, so
 - `CLAUDE.md`: the commands, `plugins/audiobooks` (in the MIT list too), no compiled-in plugins, `crates/inproc` folded, user data.
 - `docs/plugins.md` for anything else changed. The spec: "Changed while building (plan 2)". This plan: each task's deviations under it.
 
-- [ ] **Step 1:** Write them. `rg "\x{2014}" README.md CLAUDE.md docs plugins` finds nothing.
-- [ ] **Step 2:** Commit: "Docs: Audiobooks is a plugin".
+- [x] **Step 1:** Write them. `rg "\x{2014}" README.md CLAUDE.md docs plugins` finds nothing.
+- [x] **Step 2:** Commit: "Docs: Audiobooks is a plugin".
+
+**Deviations:**
+- The README's Audiobooks section also names the plugin's own keys that it did not (`r` loads the library again, `X` signs out, `Esc` back from a page), says the old downloads folder can be deleted, and no longer says a downloaded book opens at once: its page still reads the book from the server.
+- `docs/plugins.md` points authors at `plugins/audiobooks` as a whole plugin made through the SDK alone, and its Watching section no longer names compiled-in plugins.
+- `CLAUDE.md` lists the plugin's live test with the other ignored tests, and names all three plugin plans. The development install script comes with Task 13, which adds it to the README and `CLAUDE.md`.
 
 ### Task 13: Build and install the plugin on this PC
 
