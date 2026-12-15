@@ -11,6 +11,7 @@
 //! - Plugin code: `%LOCALAPPDATA%\prestissimo\plugins\<id>\`, a `manifest.toml` and the DLL
 //!   ([`plugins_dir`]).
 //! - Plugin data: `%APPDATA%\prestissimo\plugin-data\<id>\` ([`data_dir`]).
+//! - The plugin list, fetched when asked and kept for a day: [`market`].
 //!
 //! The plugin's side of the boundary is the SDK, `prestissimo-plugin`.
 
@@ -18,6 +19,7 @@ mod calls;
 mod downloads;
 mod loader;
 mod manifest;
+pub mod market;
 mod player;
 pub mod private_file;
 mod runner;
@@ -27,7 +29,7 @@ mod watch;
 pub use calls::{Bridge, Services, ACT_LIMIT};
 pub use downloads::{Downloads, STALL_AFTER};
 pub use loader::{discover, load, Found, LoadError, PluginDll};
-pub use manifest::Manifest;
+pub use manifest::{check_id, Manifest};
 pub use player::{NowState, OutputFactory, PlayerService, RELEASE_AFTER, RESTART_WITHIN};
 /// The audio outputs the player service plays to: [`NullOutput`] is a silent one, for tests.
 pub use prestissimo_bookplayer::{AudioOutput, NullOutput};

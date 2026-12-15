@@ -53,6 +53,18 @@ impl Manifest {
     }
 }
 
+/// Whether `id` may be a plugin's id, by the rules [`Manifest::parse`] holds a manifest to: the
+/// marketplace and the command line apply the same ones. The error is one sentence.
+pub fn check_id(id: &str) -> Result<(), String> {
+    if !valid_id(id) {
+        return Err(format!("\"{id}\" is not a plugin id: an id is lowercase letters, digits, - and _ only, starting with a letter or digit."));
+    }
+    if reserved_id(id) {
+        return Err(format!("\"{id}\" is not a plugin id: Prestissimo or Windows uses that name itself."));
+    }
+    Ok(())
+}
+
 fn valid_id(id: &str) -> bool {
     let first_ok = id.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
     first_ok && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
@@ -111,6 +123,19 @@ mod tests {
         ] {
             let e = Manifest::parse(&bad).unwrap_err();
             assert!(e.ends_with('.') && !e.contains('\n'), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn check_id_holds_the_manifests_rules() {
+        for id in ["fixture", "a", "9lives", "last-fm_2", "com10"] {
+            assert_eq!(check_id(id), Ok(()), "{id}");
+            assert!(Manifest::parse(&FULL.replace("\"fixture\"", &format!("\"{id}\""))).is_ok(), "{id}");
+        }
+        for id in ["", "Con", "con", "..\\x", "../x", "_x", "-x", "two words", "apple-music", "plugin", "lpt1", &"a".repeat(65)] {
+            let e = check_id(id).unwrap_err();
+            assert!(e.ends_with('.') && !e.contains('\n'), "{e:?}");
+            assert!(Manifest::parse(&FULL.replace("\"fixture\"", &format!("{id:?}"))).is_err(), "{id}");
         }
     }
 

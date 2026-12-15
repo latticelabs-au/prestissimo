@@ -4,7 +4,8 @@
 //! until the client closes it. It records every request and counts the connections it accepted.
 //!
 //! Files are served as Express serves them: byte ranges, `If-Range` and an ETag. A file can
-//! answer slowly once, stall once partway, ignore ranges, or answer a range from the start.
+//! answer slowly once, stall once partway, ignore ranges, or answer a range from the start. The
+//! plugin marketplace's tests serve an index and releases through the same server.
 
 #![allow(dead_code)]
 
@@ -44,11 +45,16 @@ pub struct Response {
     pub stall: Option<(usize, Arc<AtomicBool>)>,
     /// Waits this long before answering at all.
     pub delay: Option<Duration>,
+    /// Sends no Content-Length: the body ends when the connection closes.
+    pub no_length: bool,
 }
 
 impl Response {
     pub fn text(status: u16, s: &str) -> Response {
-        Response { status, content_type: "text/plain; charset=utf-8", body: s.as_bytes().to_vec(), headers: Vec::new(), stall: None, delay: None }
+        Response::bytes(status, "text/plain; charset=utf-8", s.as_bytes().to_vec())
+    }
+    pub fn bytes(status: u16, content_type: &'static str, body: Vec<u8>) -> Response {
+        Response { status, content_type, body, headers: Vec::new(), stall: None, delay: None, no_length: false }
     }
     pub fn with_header(mut self, k: &str, v: &str) -> Response {
         self.headers.push((k.into(), v.into()));
@@ -60,6 +66,8 @@ fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
         206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
         401 => "Unauthorized",
         404 => "Not Found",
         416 => "Range Not Satisfiable",
@@ -161,7 +169,12 @@ fn serve(stream: TcpStream, requests: &Mutex<Vec<Request>>, handler: &(dyn Fn(&R
         if let Some(delay) = response.delay {
             std::thread::sleep(delay);
         }
-        let mut head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n", response.status, reason(response.status), response.content_type, response.body.len());
+        let mut head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\n", response.status, reason(response.status), response.content_type);
+        if response.no_length {
+            head.push_str("Connection: close\r\n");
+        } else {
+            head.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+        }
         for (k, v) in &response.headers {
             head.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -181,7 +194,7 @@ fn serve(stream: TcpStream, requests: &Mutex<Vec<Request>>, handler: &(dyn Fn(&R
         } else {
             out.write_all(&response.body)
         };
-        if sent.is_err() || out.flush().is_err() || close {
+        if sent.is_err() || out.flush().is_err() || close || response.no_length {
             return;
         }
     }
@@ -216,7 +229,7 @@ fn file_answer(s: &mut Files, name: &str, req: &Request) -> Response {
     let tag = etag(bytes);
     let fresh = req.header("if-range").is_none_or(|v| v == tag);
     let from = req.header("range").and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.trim_end_matches('-').parse::<usize>().ok());
-    let answer = |status: u16, body: Vec<u8>| Response { status, content_type: "audio/mp4", body, headers: Vec::new(), stall: None, delay: None }.with_header("ETag", &tag);
+    let answer = |status: u16, body: Vec<u8>| Response::bytes(status, "audio/mp4", body).with_header("ETag", &tag);
     let mut response = match from {
         Some(_) if s.wrong_range => answer(206, bytes.clone()).with_header("Content-Range", &format!("bytes 0-{}/{}", bytes.len() - 1, bytes.len())),
         Some(from) if !s.ignore_range && fresh && from >= bytes.len() => answer(416, Vec::new()).with_header("Content-Range", &format!("bytes */{}", bytes.len())),

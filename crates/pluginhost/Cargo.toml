@@ -21,6 +21,8 @@ ureq = { version = "3", features = ["platform-verifier"] }
 # Only to tell a certificate refusal from other TLS failures (the version ureq uses).
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
+# The SHA-256 of a plugin's DLL, checked against the plugin list as it downloads.
+sha2 = "0.11"
 serde_json = "1"
 toml = "1"
 

@@ -60,15 +60,28 @@
 - `Market::index(&self, now: SystemTime) -> Result<Fetched, String>`: the cache while younger than `CACHE_FOR`; otherwise fetched, kept, and given. A failed fetch with a cache gives the cache with `stale: true`; without one, why in a sentence.
 - `Market::cached(&self) -> Option<Fetched>`: never the network.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `an_index_reads_and_drops_what_is_not_sound` (Review Focus 3): ids `..\x`, `Con`, `apple-music`; an `http` DLL off this PC; a repository on another host; a short SHA-256; a second `fixture` (the first kept); an unknown field (ignored); `version: 2` (refused whole).
   - `the_index_is_fetched_once_a_day_and_a_failed_fetch_falls_back_to_the_cache`: the fake counts requests; a second `index` within the day makes none; a day later with the fake down gives the cache, `stale`.
   - `an_index_over_its_limit_is_refused_without_reading_it_all`.
   - `an_index_of_2000_plugins_reads_within_budget`: under 50 ms, printed.
-- [ ] **Step 2:** Run `test --release -p prestissimo-pluginhost --test market` (`prs-market`). Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run the same, then `test --release -p prestissimo-pluginhost` (`prs-host`). Expected: PASS.
-- [ ] **Step 5:** Commit: "Plugin host: the plugin list, fetched when asked and kept for a day".
+- [x] **Step 2:** Run `test --release -p prestissimo-pluginhost --test market` (`prs-market`). Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run the same, then `test --release -p prestissimo-pluginhost` (`prs-host`). Expected: PASS.
+- [x] **Step 5:** Commit: "Plugin host: the plugin list, fetched when asked and kept for a day".
+
+**Deviations (Task 1):**
+- An entry with an empty name or version is dropped too, and control characters in an entry's
+  text (a line break, an escape) become spaces, so nothing in the list can reach the terminal as
+  a control sequence (Review Focus 3).
+- `check_id` gives its own sentences (`"Con" is not a plugin id: ...`). `Manifest::parse` keeps
+  its messages, from the same two rules.
+- The kept list is `{"at": <seconds>, "index": {...}}`, checked again as it is read. `cached()`
+  marks it `stale` when it is a day old or more; `index` marks it stale when a fetch failed.
+- `Market` also gives `root()` and `github()`, and the module gives `GITHUB`, `MAX_REDIRECTS`,
+  `sound_address`, `github_repo` and `owner_repo`, for Tasks 2 and 3.
+- The fake HTTP server's `Response` gained `no_length` (no Content-Length, the body ends as the
+  connection closes) and `bytes()`, so the limit test covers an answer of unknown length.
 
 ### Task 2: Installing, updating and removing, and tidying at start
 
