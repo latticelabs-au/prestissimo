@@ -1626,6 +1626,18 @@ dependencies = [
 
 [[package]]
 name = "prestissimo-audiobooks"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "prestissimo-plugin",
+ "rustls",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "prestissimo-audiobooks-builtin"
 version = "0.2.2"
 dependencies = [
  "anyhow",
@@ -1790,7 +1802,7 @@ dependencies = [
  "anyhow",
  "crossterm",
  "prestissimo-apple",
- "prestissimo-audiobooks",
+ "prestissimo-audiobooks-builtin",
  "prestissimo-inproc",
  "prestissimo-library",
  "prestissimo-plugin",

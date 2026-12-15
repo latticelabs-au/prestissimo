@@ -33,7 +33,7 @@ prestissimo-plugin = { path = "../plugin" }
 prestissimo-pluginhost = { path = "../pluginhost" }
 # The library and the catalogue as plugins search them (crates/sources).
 prestissimo-sources = { path = "../sources" }
-prestissimo-audiobooks = { path = "../audiobooks", optional = true }
+prestissimo-audiobooks = { path = "../audiobooks", package = "prestissimo-audiobooks-builtin", optional = true }
 prestissimo-protocol = { path = "../protocol" }
 anyhow = "1"
 crossterm = "0.29"

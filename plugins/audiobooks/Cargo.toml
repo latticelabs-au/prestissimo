@@ -1,0 +1,26 @@
+[package]
+name = "prestissimo-audiobooks"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+repository = "https://github.com/latticelabs-au/prestissimo-audiobooks"
+description = "Audiobooks from Audiobookshelf, in step with Prologue: a plugin for Prestissimo."
+
+[lib]
+name = "audiobooks"
+# The DLL (audiobooks.dll) is what Prestissimo loads. The rlib lets the tests link it directly.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+prestissimo-plugin = { path = "../../crates/plugin" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The platform verifier trusts what Windows trusts (a home CA included), as Media Foundation does.
+ureq = { version = "3", features = ["json", "platform-verifier"] }
+# Only to tell a certificate refusal from other TLS failures (the version ureq uses).
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+prestissimo-plugin = { path = "../../crates/plugin", features = ["testkit"] }

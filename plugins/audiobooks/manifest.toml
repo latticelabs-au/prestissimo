@@ -1,0 +1,8 @@
+id = "audiobooks"
+name = "Audiobooks"
+version = "1.0.0"
+api = 1
+author = "latticelabs-au"
+description = "Audiobooks from Audiobookshelf, in step with Prologue"
+repository = "https://github.com/latticelabs-au/prestissimo-audiobooks"
+mode = true

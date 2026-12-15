@@ -104,11 +104,16 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
 - In the copy, drop what the host does now: `download_file`, `part_path`, `resume_note_path`, the download agent, `CredentialStore::{default_location, save, is_private}` and `private_file.rs`. Add `Client::access_token(&self) -> anyhow::Result<String>` (renewed first under 10 minutes left, as `track_url` does) and `Client::file_url(&self, item_id: &str, ino: &str) -> String` (`<server>/api/items/<item>/file/<ino>`).
 - Create: `src/lib.rs` with `pub mod abs;`. Modify: root `Cargo.toml` members.
 
-- [ ] **Step 1: Write the failing tests:** `tests/client.rs` as it is, through `audiobooks::abs`, plus `an_access_token_is_renewed_near_its_expiry_and_a_file_url_carries_none`; `tests/store.rs`: `a_damaged_file_is_an_error_that_does_not_quote_it` and `credentials_round_trip_as_json_and_load_from_a_file`. The saving tests leave: the host's storage tests keep secrets owner-only.
-- [ ] **Step 2:** Run `test --release -p prestissimo-audiobooks` (`prs-ab`). Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run the same, then `test --release -p prestissimo-audiobooks-builtin -p prestissimo-audiobookshelf -p prestissimo-tui` (`prs-ab-old`). Expected: PASS.
-- [ ] **Step 5:** Commit: "Audiobooks plugin: a crate of its own, with the Audiobookshelf client moved in".
+- [x] **Step 1: Write the failing tests:** `tests/client.rs` as it is, through `audiobooks::abs`, plus `an_access_token_is_renewed_near_its_expiry_and_a_file_url_carries_none`; `tests/store.rs`: `a_damaged_file_is_an_error_that_does_not_quote_it` and `credentials_round_trip_as_json_and_load_from_a_file`. The saving tests leave: the host's storage tests keep secrets owner-only.
+- [x] **Step 2:** Run `test --release -p prestissimo-audiobooks` (`prs-ab`). Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run the same, then `test --release -p prestissimo-audiobooks-builtin -p prestissimo-audiobookshelf -p prestissimo-tui` (`prs-ab-old`). Expected: PASS.
+- [x] **Step 5:** Commit: "Audiobooks plugin: a crate of its own, with the Audiobookshelf client moved in".
+
+**Deviations:**
+- `tests/client.rs` used `CredentialStore::save` in four places (the sign-in keeps no password, the first call renews and the rotation is kept). With `save` gone, those tests keep the credentials' JSON form in the file with a small `save` helper of their own; what they check is unchanged.
+- `CredentialStore::delete` stays with `at`, `path` and `load`: the carry-over removes the old file once the secret is kept.
+- `CLIENT_VERSION` is the plugin's version now (1.0.0), sent as the session's client version and in the user agent.
 
 ### Task 5: The place rules, settings and the one-time carry-over
 
