@@ -1,0 +1,503 @@
+//! Playing a book through Prestissimo's player service, with the place kept on the server as an
+//! Audiobookshelf listening session, by the place rules of [`crate::places`]:
+//!
+//! - A playing session always reports: each [`crate::Config::report_every`] while position events
+//!   come, on each pause (whoever paused it), and as it closes.
+//! - A paused one writes its place as it closes only when the server's place is ours (it moved
+//!   here since its last report, and nobody moved it on elsewhere meanwhile).
+//! - A newer place set elsewhere wins: playing on after a pause of
+//!   [`crate::Config::recheck_after`] or more first reads the server's place, holding reports
+//!   until it knows, and moves there when another app moved the book on.
+//!
+//! Reports take the place from the player service (`Host::position`). The plugin stops its own
+//! book before it plays another, and drops the player's events until the `Stopped` of each stop
+//! the service took has come: until then they are the stopped book's.
+
+use crate::abs::{AbsError, Client, ListeningReport, PlaybackSession, Progress};
+use crate::places::Ours;
+use crate::settings::clamp_speed;
+use crate::worker::{spawn, Work, Worker};
+use prestissimo_plugin::serde_json::{json, Value};
+use prestissimo_plugin::{ChapterSpec, PlayRequest, PlayerCommand, PlayerEvent, TrackSpec};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::channel;
+use std::time::Instant;
+
+/// What Left skips back, and Right forward.
+pub(crate) const BACK: f64 = 15.0;
+pub(crate) const FORWARD: f64 = 30.0;
+/// The setting that names the book playing when Prestissimo quit, to play on after a hand-over.
+pub(crate) const PLAY_ON: &str = "play_on";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    /// Asked of the player service, not yet heard playing.
+    Opening,
+    Playing,
+    Paused,
+}
+
+/// The book that holds the player service, and its listening session.
+pub(crate) struct Playback {
+    pub(crate) session: PlaybackSession,
+    pub(crate) title: String,
+    /// The place as last heard, in book seconds.
+    pub(crate) position: f64,
+    pub(crate) state: State,
+    /// Since when it has been playing, for the listened time.
+    playing_since: Option<Instant>,
+    /// Seconds listened since the last report that reached the server.
+    listened: f64,
+    paused_at: Option<Instant>,
+    last_report: Instant,
+    /// Played or moved since the last report that reached the server.
+    dirty: bool,
+    /// What the server can hold of ours, and its clock for it.
+    ours: Ours,
+    /// The server no longer knows this session (it restarted, say): playing on opens a new one.
+    lost: bool,
+    /// Playing on after a long pause: the server's place is being read, and reports wait.
+    rechecking: bool,
+    /// The place the last report sent: a place moved from it (a skip while paused) is a move.
+    sent: f64,
+    /// Tells what short threads bring back for this playback from what they bring for another.
+    generation: u64,
+}
+
+impl Playback {
+    /// Moves the listened time on to now.
+    fn count_listening(&mut self) {
+        if let Some(since) = self.playing_since.take() {
+            self.listened += since.elapsed().as_secs_f64();
+            if self.state == State::Playing {
+                self.playing_since = Some(Instant::now());
+            }
+        }
+    }
+
+    /// A report of now, at `place` (the player service's) when it has one.
+    fn report_now(&mut self, place: Option<f64>) -> ListeningReport {
+        self.count_listening();
+        if let Some(place) = place {
+            self.position = place;
+        }
+        if (self.position - self.sent).abs() > 1.0 {
+            self.dirty = true;
+        }
+        ListeningReport { current_time: self.position, time_listened: self.listened, duration: self.session.duration }
+    }
+
+    /// Playing for sure: its place is newer than any elsewhere. Not while the server's place is
+    /// being read after a long pause.
+    fn surely_playing(&self) -> bool {
+        self.state == State::Playing && !self.rechecking
+    }
+}
+
+/// The server's place for `item` when it was moved on elsewhere since our last report: it is not
+/// a place we can have written, it is newer, and it differs from where we are (`here`).
+pub(crate) fn moved_elsewhere(client: &Client, item: &str, ours: &Ours, here: f64) -> Option<f64> {
+    let place = client.place(item).ok()??;
+    ours.elsewhere(place.current_time, place.last_update_ms, here).then_some(place.current_time)
+}
+
+/// The player service's request for a session: its tracks (the session's own addresses, which
+/// need no token while it is open), chapters, the plugin's speed and volume, and the skips.
+fn request(client: &Client, session: &PlaybackSession, at: f64, speed: f64, volume: u8) -> PlayRequest {
+    PlayRequest {
+        tracks: session.audio_tracks.iter().map(|t| TrackSpec { source: client.session_track_url(&session.id, t.index), start: t.start_offset, length: t.duration }).collect(),
+        at,
+        speed,
+        volume,
+        chapters: session.chapters.iter().map(|c| ChapterSpec { title: c.title.clone(), start: c.start, end: c.end }).collect(),
+        back_secs: BACK,
+        forward_secs: FORWARD,
+        title: session.display_title.clone(),
+        author: session.display_author.clone(),
+    }
+}
+
+/// What a sync came to.
+enum Synced {
+    Done,
+    /// The server no longer has the session.
+    Lost,
+    Failed(anyhow::Error),
+}
+
+impl Worker {
+    /// The book that holds the player service, by id.
+    pub(crate) fn playing_book(&self) -> Option<&str> {
+        self.playback.as_ref().map(|p| p.session.item_id.as_str())
+    }
+
+    /// Where the book of `id` is, while it holds the player service.
+    pub(crate) fn playing_at(&self, id: &str) -> Option<f64> {
+        self.playback.as_ref().filter(|p| p.session.item_id == id).map(|p| p.position)
+    }
+
+    /// Whether a play asked for with `epoch` at `asked_ms` was overtaken: a later play intent
+    /// came, or another source started to play since.
+    fn overtaken(&self, epoch: u64, asked_ms: u64) -> bool {
+        self.shared.epoch.load(Ordering::SeqCst) > epoch || self.shared.other_started_ms.load(Ordering::SeqCst) > asked_ms
+    }
+
+    /// `P` on a book, or Enter on a chapter (`at`). `P` on the book already held plays it on from
+    /// where it paused, checking the server's place first; on one playing, it does nothing.
+    pub(crate) fn play_intent(&mut self, book: &str, at: Option<f64>, epoch: u64, asked_ms: u64) {
+        match self.playback.as_ref().filter(|p| p.session.item_id == book && at.is_none()).map(|p| p.state) {
+            Some(State::Paused) => self.resume(epoch, asked_ms),
+            Some(State::Playing | State::Opening) => {}
+            None => self.play(book, at, epoch, asked_ms),
+        }
+    }
+
+    /// After a hand-over, the book that played at Quit plays on, from the server's place.
+    pub(crate) fn play_on(&mut self, epoch: u64, asked_ms: u64) {
+        let Some(book) = self.host.setting(PLAY_ON).and_then(|v| v.as_str().map(str::to_owned)) else { return };
+        self.restore();
+        self.play(&book, None, epoch, asked_ms);
+    }
+
+    /// Plays a book from `at`, or from the server's place: the book held stops first (its place
+    /// reported by the rules), then a session opens, then the player service plays it. A play
+    /// overtaken while its session opened never starts, and its session closes without a report.
+    pub(crate) fn play(&mut self, book: &str, at: Option<f64>, epoch: u64, asked_ms: u64) {
+        self.finish_playback(false, false);
+        let Some(client) = self.client.clone() else {
+            self.host.notice("Sign in first.");
+            return self.show();
+        };
+        let session = match client.play(book, &self.settings.device_id) {
+            Ok(session) => session,
+            Err(e) => {
+                self.failed(&e);
+                return self.show();
+            }
+        };
+        if self.overtaken(epoch, asked_ms) {
+            let _ = client.close_without_report(&session.id);
+            return;
+        }
+        let finished = session.duration > 0.0 && session.current_time >= session.duration - 1.0;
+        let start = at.unwrap_or(if finished { 0.0 } else { session.current_time }).clamp(0.0, session.duration.max(0.0));
+        if let Err(message) = self.host.play(request(&client, &session, start, self.settings.speed, self.settings.volume)) {
+            let _ = client.close_without_report(&session.id);
+            self.host.notice(&message);
+            return self.show();
+        }
+        self.generation += 1;
+        let session_start = session.current_time;
+        self.playback = Some(Playback {
+            title: session.display_title.clone(),
+            session,
+            position: start,
+            state: State::Opening,
+            playing_since: None,
+            listened: 0.0,
+            paused_at: None,
+            last_report: Instant::now(),
+            // Starting somewhere other than the server's place is a move to report.
+            dirty: at.is_some(),
+            ours: Ours::opened(session_start),
+            lost: false,
+            rechecking: false,
+            sent: session_start,
+            generation: self.generation,
+        });
+        // The server's own place and clock as the session opened (a finished book's session opens
+        // at 0 while its place stays at the end): the baseline for "moved on elsewhere".
+        let (me, generation, item) = (self.me.clone(), self.generation, book.to_owned());
+        spawn("audiobooks-baseline", move || {
+            let _ = me.send(Work::Baseline { generation, place: client.place(&item).ok().flatten() });
+        });
+        self.show();
+    }
+
+    /// The server's place and clock as the session opened, until a report of ours lands.
+    pub(crate) fn baseline(&mut self, generation: u64, place: Option<Progress>) {
+        let (Some(p), Some(place)) = (self.playback.as_mut().filter(|p| p.generation == generation), place) else { return };
+        p.ours.baseline(place.current_time, place.last_update_ms);
+    }
+
+    /// `P` on the book held, paused: after a long pause the server's place may have moved on
+    /// elsewhere (Prologue on the phone), and then it plays from there.
+    fn resume(&mut self, epoch: u64, asked_ms: u64) {
+        let place = self.host.position();
+        let recheck_after = self.config.recheck_after;
+        let client = self.client.clone();
+        let Some(p) = self.playback.as_mut() else { return };
+        let here = place.unwrap_or(p.position);
+        let mut target = here;
+        if p.paused_at.is_some_and(|t| t.elapsed() >= recheck_after) {
+            if let Some(elsewhere) = client.as_ref().and_then(|c| moved_elsewhere(c, &p.session.item_id, &p.ours, target)) {
+                target = elsewhere;
+                p.dirty = false;
+                // Adopted: from here on the server holding this place means nothing new.
+                p.ours.adopted(elsewhere);
+                p.sent = elsewhere;
+            }
+        }
+        if !p.lost {
+            if (target - here).abs() > 0.5 {
+                let _ = self.host.player(PlayerCommand::Seek(target));
+                p.position = target;
+            }
+            if self.host.player(PlayerCommand::Resume).is_ok() {
+                p.count_listening();
+                p.state = State::Playing;
+                p.playing_since = Some(Instant::now());
+                p.paused_at = None;
+                p.dirty = true;
+                return self.show_page();
+            }
+        }
+        // The server lost the session, or the service let the book go: a fresh session from here.
+        let (book, moved) = (p.session.item_id.clone(), p.dirty);
+        self.play(&book, Some(target), epoch, asked_ms);
+        if let Some(p) = self.playback.as_mut() {
+            p.dirty = moved;
+        }
+    }
+
+    /// What the player service did for the plugin.
+    pub(crate) fn player_event(&mut self, event: PlayerEvent) {
+        if self.pending_stops > 0 {
+            // The book stopped is still being heard from, up to its Stopped.
+            if matches!(event, PlayerEvent::Stopped { .. }) {
+                self.pending_stops -= 1;
+            }
+            return;
+        }
+        match event {
+            // Kept for the next book, whoever changed them.
+            PlayerEvent::Speed { speed } => {
+                self.settings.speed = clamp_speed(speed);
+                return self.settings.save(&self.host);
+            }
+            PlayerEvent::Volume { volume } => {
+                self.settings.volume = volume.min(100);
+                return self.settings.save(&self.host);
+            }
+            _ => {}
+        }
+        let (recheck_after, report_every) = (self.config.recheck_after, self.config.report_every);
+        let Some(p) = self.playback.as_mut() else { return };
+        match event {
+            PlayerEvent::Playing { at } => {
+                p.position = at;
+                if p.state == State::Playing {
+                    return;
+                }
+                let long_pause = p.paused_at.is_some_and(|t| t.elapsed() >= recheck_after);
+                p.state = State::Playing;
+                p.playing_since = Some(Instant::now());
+                p.paused_at = None;
+                p.dirty = true;
+                if p.lost {
+                    // Played on (a key, a media key, an AI client) with the session gone: a fresh one.
+                    let (book, moved) = (p.session.item_id.clone(), p.dirty);
+                    let epoch = self.shared.epoch.load(Ordering::SeqCst);
+                    self.play(&book, Some(at), epoch, crate::now_ms());
+                    if let Some(p) = self.playback.as_mut() {
+                        p.dirty = moved;
+                    }
+                    return;
+                }
+                if long_pause {
+                    self.recheck();
+                }
+                self.show_page();
+            }
+            PlayerEvent::Paused { at } => {
+                p.position = at;
+                if p.state == State::Paused {
+                    return;
+                }
+                p.count_listening();
+                p.state = State::Paused;
+                p.playing_since = None;
+                p.paused_at = Some(Instant::now());
+                if self.report() {
+                    self.note_server_time();
+                }
+                self.show_page();
+            }
+            PlayerEvent::Position { at } => {
+                p.position = at;
+                if p.state == State::Playing && !p.rechecking && p.last_report.elapsed() >= report_every {
+                    self.report();
+                }
+            }
+            PlayerEvent::Track { .. } => {}
+            PlayerEvent::Ended => {
+                p.position = p.session.duration;
+                p.dirty = true;
+                let title = p.title.clone();
+                self.finish_playback(true, false);
+                self.host.notice(&format!("Finished {title}."));
+                self.show();
+            }
+            PlayerEvent::Error { message, fatal } => {
+                if fatal {
+                    // The stream broke: playing on opens a fresh session from the place.
+                    p.lost = true;
+                    if p.state == State::Opening {
+                        p.state = State::Paused;
+                        p.paused_at = Some(Instant::now());
+                    }
+                }
+                self.host.notice(&message);
+            }
+            PlayerEvent::Stopped { at } => {
+                // Another plugin played, or the service stopped by itself.
+                p.position = at;
+                self.finish_playback(false, true);
+                self.show();
+            }
+            PlayerEvent::Speed { .. } | PlayerEvent::Volume { .. } => {}
+        }
+    }
+
+    /// Playing on after a long pause: reports wait while a short thread reads the server's place.
+    fn recheck(&mut self) {
+        let Some(client) = self.client.clone() else { return };
+        let Some(p) = self.playback.as_mut() else { return };
+        p.rechecking = true;
+        let (me, generation, item, ours, here) = (self.me.clone(), p.generation, p.session.item_id.clone(), p.ours.clone(), p.position);
+        spawn("audiobooks-recheck", move || {
+            let elsewhere = moved_elsewhere(&client, &item, &ours, here);
+            let _ = me.send(Work::Rechecked { generation, elsewhere });
+        });
+    }
+
+    /// The server's place, read after a long pause: moved on elsewhere, the book moves there and
+    /// takes it as its own; otherwise a report that waited goes now.
+    pub(crate) fn rechecked(&mut self, generation: u64, elsewhere: Option<f64>) {
+        let Some(p) = self.playback.as_mut().filter(|p| p.generation == generation) else { return };
+        p.rechecking = false;
+        match elsewhere {
+            Some(to) => {
+                let _ = self.host.player(PlayerCommand::Seek(to));
+                p.position = to;
+                p.sent = to;
+                p.ours.adopted(to);
+                p.dirty = false;
+            }
+            None if p.state == State::Paused && p.dirty => {
+                if self.report() {
+                    self.note_server_time();
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Reports the place to the server (the listening session's sync); true when it got there.
+    /// Never while the server's place is being read after a long pause.
+    pub(crate) fn report(&mut self) -> bool {
+        if self.playback.as_ref().is_none_or(|p| p.rechecking) {
+            return false;
+        }
+        let place = self.host.position();
+        let client = self.client.clone();
+        let Some(p) = self.playback.as_mut() else { return false };
+        let report = p.report_now(place);
+        p.last_report = Instant::now();
+        let Some(client) = client else { return false };
+        // Sent: even if the answer is lost, this place on the server is ours.
+        p.ours.sent(report.current_time);
+        p.sent = report.current_time;
+        let synced = match client.sync(&p.session.id, &report) {
+            Ok(()) => Synced::Done,
+            Err(e) if AbsError::of(&e).and_then(AbsError::status) == Some(404) => Synced::Lost,
+            Err(e) => Synced::Failed(e),
+        };
+        match synced {
+            Synced::Done => {
+                // Listened time is only forgotten once the server has it.
+                p.listened = 0.0;
+                p.dirty = false;
+                // The server holds exactly this now: older places of ours are history.
+                p.ours.acknowledged(report.current_time);
+                true
+            }
+            Synced::Lost => {
+                p.lost = true;
+                p.dirty = true;
+                false
+            }
+            Synced::Failed(e) => {
+                p.dirty = true;
+                self.failed(&e);
+                false
+            }
+        }
+    }
+
+    /// The server's own time for the place just reported, for the newer-place check.
+    fn note_server_time(&mut self) {
+        let (Some(p), Some(client)) = (self.playback.as_mut(), self.client.as_ref()) else { return };
+        if let Ok(Some(place)) = client.place(&p.session.item_id) {
+            p.ours.server_time(place.last_update_ms);
+        }
+    }
+
+    /// Ends the listening session: the book stopped in the player service (unless the service
+    /// stopped it, `by_service`), the last report by the rules (a paused book writes only when
+    /// the server's place is ours), the session closed.
+    pub(crate) fn finish_playback(&mut self, finished: bool, by_service: bool) {
+        if self.playback.is_none() {
+            return;
+        }
+        let place = if by_service { None } else { self.host.position() };
+        if !by_service && self.host.player(PlayerCommand::Stop).is_ok() {
+            // Its events until the Stopped are the stopped book's.
+            self.pending_stops += 1;
+        }
+        let Some(mut p) = self.playback.take() else { return };
+        self.generation += 1;
+        let mut report = p.report_now(place);
+        if finished {
+            report.current_time = p.session.duration;
+        }
+        let Some(client) = self.client.clone() else { return };
+        let playing = p.surely_playing();
+        let mut moved = p.dirty || finished || playing;
+        if moved && !finished && !playing && moved_elsewhere(&client, &p.session.item_id, &p.ours, report.current_time).is_some() {
+            // Paused here with a move never reported, and moved on elsewhere since: the newer
+            // place wins.
+            moved = false;
+        }
+        let closed = if moved { client.close(&p.session.id, &report) } else { client.close_without_report(&p.session.id) };
+        if let Err(e) = closed {
+            if AbsError::of(&e).and_then(AbsError::status) != Some(404) {
+                self.failed(&e);
+            }
+        }
+    }
+
+    /// Quitting (or handing over to a window): the place goes to the server on a short thread,
+    /// waited for no longer than the quit limit. A book playing is kept in `play_on`, to play on
+    /// after a hand-over; any other quit forgets it.
+    pub(crate) fn quit_playback(&mut self) {
+        let started = Instant::now();
+        let playing = self.playback.as_ref().filter(|p| p.state == State::Playing).map(|p| p.session.item_id.clone());
+        self.host.set_setting(PLAY_ON, playing.map_or(Value::Null, |id| json!(id)));
+        let Some(mut p) = self.playback.take() else { return };
+        let report = p.report_now(self.host.position());
+        let Some(client) = self.client.clone() else { return };
+        let (done, wait) = channel();
+        // A book still playing has moved on since its last report; a paused one only writes its
+        // place when nobody moved the book on elsewhere meanwhile.
+        let (id, item) = (p.session.id.clone(), p.session.item_id.clone());
+        let playing = p.surely_playing();
+        let (dirty, ours) = (p.dirty || playing, p.ours.clone());
+        spawn("audiobooks-quit", move || {
+            let write = dirty && (playing || moved_elsewhere(&client, &item, &ours, report.current_time).is_none());
+            let _ = if write { client.close(&id, &report) } else { client.close_without_report(&id) };
+            let _ = done.send(());
+        });
+        let _ = wait.recv_timeout(self.config.quit_limit.saturating_sub(started.elapsed()));
+    }
+}

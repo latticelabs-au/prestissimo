@@ -7,8 +7,8 @@ use crate::support::*;
 use audiobooks::{Audiobooks, Config};
 use prestissimo_plugin::serde_json::{json, Value};
 use prestissimo_plugin::testkit::TestHost;
-use prestissimo_plugin::{Body, HostCall, List, Page, Plugin, Screen};
-use std::sync::Mutex;
+use prestissimo_plugin::{Body, HostAnswer, HostCall, List, Page, PlayRequest, PlayerCommand, Plugin, Screen};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How long a test waits for the plugin's worker to get somewhere.
@@ -140,4 +140,62 @@ pub fn every_form_of_every_call(test: &TestHost) -> String {
 
 pub fn value_of(test: &TestHost, key: &str) -> Option<Value> {
     test.host().setting(key)
+}
+
+/// The player service as these tests play it: a play is taken and starts at its place, a command
+/// is taken while it holds something (a seek moves the place), and the place is what the test
+/// sets. Returns the place, for the test to move as playing would.
+pub fn answer_as_player(test: &TestHost) -> Arc<Mutex<Option<f64>>> {
+    let place = Arc::new(Mutex::new(None));
+    let held = place.clone();
+    test.answer_some(move |call| {
+        let mut at = held.lock().unwrap();
+        match call {
+            HostCall::Play(request) => {
+                *at = Some(request.at);
+                Some(HostAnswer::Ok)
+            }
+            HostCall::Player(_) if at.is_none() => Some(HostAnswer::Refused("The player service plays nothing for this plugin.".into())),
+            HostCall::Player(PlayerCommand::Seek(to)) => {
+                *at = Some(*to);
+                Some(HostAnswer::Ok)
+            }
+            HostCall::Player(PlayerCommand::Stop) => {
+                *at = None;
+                Some(HostAnswer::Ok)
+            }
+            HostCall::Player(_) => Some(HostAnswer::Ok),
+            HostCall::Position => Some(HostAnswer::Position(*at)),
+            _ => None,
+        }
+    });
+    place
+}
+
+/// Every play asked of the player service.
+pub fn plays(test: &TestHost) -> Vec<PlayRequest> {
+    test.calls().into_iter().filter_map(|c| if let HostCall::Play(r) = c { Some(r) } else { None }).collect()
+}
+
+/// Every command given to the player service.
+pub fn commands(test: &TestHost) -> Vec<PlayerCommand> {
+    test.calls().into_iter().filter_map(|c| if let HostCall::Player(c) = c { Some(c) } else { None }).collect()
+}
+
+/// A fake for playing: the library, the expanded books `li-00001` and `li-00002`, and sessions of
+/// their own that start at the user's place and move it with each report.
+pub fn with_books_to_play(abs: &FakeAbs) {
+    with_library(abs);
+    abs.with(|s| {
+        s.fresh_sessions = true;
+        s.session_answer = session_answer("ses");
+        s.books.insert("li-00002".into(), expanded_book("li-00002"));
+    });
+}
+
+/// The places reported to a session (its syncs, then its close when it carried one).
+pub fn reported(abs: &FakeAbs, session: &str) -> Vec<f64> {
+    let mut places: Vec<f64> = abs.requests_to(&format!("/api/session/{session}/sync")).iter().filter_map(|r| r.json()["currentTime"].as_f64()).collect();
+    places.extend(abs.requests_to(&format!("/api/session/{session}/close")).iter().filter_map(|r| r.json()["currentTime"].as_f64()));
+    places
 }

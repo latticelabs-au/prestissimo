@@ -1,0 +1,416 @@
+//! Books played through Prestissimo's player service, by the place rules of the Audiobooks that
+//! was compiled into Prestissimo: a playing session always reports; a paused one writes only when
+//! the server's place is ours; a newer place set elsewhere wins.
+//!
+//! The test host answers the player service's calls as a player would (kit::answer_as_player),
+//! and each test sends the player's events itself. The fake Audiobookshelf opens a session of its
+//! own for each play, starting at the user's place, and moves that place with each report.
+
+mod kit;
+mod support;
+
+use audiobooks::Config;
+use kit::*;
+use prestissimo_plugin::testkit::TestHost;
+use prestissimo_plugin::{Event, HostCall, PlaybackState, PlayerCommand, PlayerEvent, Playing, Plugin};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use support::*;
+
+const A: &str = "li-00001";
+const B: &str = "li-00002";
+
+fn config(report_every: Duration, recheck_after: Duration) -> Config {
+    Config { report_every, recheck_after, quit_limit: Duration::from_millis(1_800) }
+}
+
+/// A plugin signed in to a fake with books to play, its mode open on the library, and the place
+/// of what the player service plays.
+fn ready(abs: &FakeAbs, config: Config) -> (TestHost, audiobooks::Audiobooks, Arc<Mutex<Option<f64>>>) {
+    with_books_to_play(abs);
+    let test = signed_in(abs);
+    let place = answer_as_player(&test);
+    let mut plugin = plugin_with(&test, config);
+    plugin.event(Event::ModeOpened);
+    wait_shown(&test, "the library", is_library);
+    (test, plugin, place)
+}
+
+/// `P` on a book in the library, and the play it asked for.
+fn press_play(test: &TestHost, plugin: &mut audiobooks::Audiobooks, book: &str) -> prestissimo_plugin::PlayRequest {
+    let before = plays(test).len();
+    plugin.event(Event::Action { key: 'P', row: Some(book.into()) });
+    assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Play(_))).count() > before), "never played: {:#?}", test.calls());
+    plays(test).pop().unwrap()
+}
+
+fn player(plugin: &mut audiobooks::Audiobooks, event: PlayerEvent) {
+    plugin.event(Event::Player(event));
+}
+
+fn set(place: &Mutex<Option<f64>>, at: f64) {
+    *place.lock().unwrap() = Some(at);
+}
+
+/// Waits until the fake has seen `n` requests to `path`.
+fn requests(abs: &FakeAbs, path: &str, n: usize) {
+    eventually(&format!("{n} requests to {path}"), || abs.requests_to(path).len() >= n);
+}
+
+/// Waits until a pause's report reached the fake and the plugin read back the server's time for
+/// it, so a place moved "from the phone" after this is newer. (The fake records each request
+/// before it answers it.)
+fn pause_reported(abs: &FakeAbs, at: f64) {
+    eventually("the pause's place on the server", || abs.with(|s| s.place_of(A)).map(|p| p.0) == Some(at));
+    eventually("the server's time read back", || abs.requests_to(&format!("/api/me/progress/{A}")).len() >= 2);
+    std::thread::sleep(Duration::from_millis(50));
+}
+
+/// What the event thread may wait for: Quit, measured.
+fn quit(plugin: &mut audiobooks::Audiobooks) -> Duration {
+    let started = Instant::now();
+    plugin.event(Event::Quit);
+    started.elapsed()
+}
+
+#[test]
+fn playing_sends_the_books_tracks_chapters_skips_speed_and_place() {
+    let abs = FakeAbs::start();
+    with_books_to_play(&abs);
+    let test = signed_in(&abs);
+    test.host().set_setting("speed", prestissimo_plugin::serde_json::json!(1.5));
+    test.host().set_setting("volume", prestissimo_plugin::serde_json::json!(60));
+    answer_as_player(&test);
+    let mut plugin = plugin_with(&test, config(Duration::from_secs(15), Duration::from_secs(60)));
+    plugin.event(Event::ModeOpened);
+    wait_shown(&test, "the library", is_library);
+    let request = press_play(&test, &mut plugin, A);
+    let base = abs.url();
+    let sources: Vec<(String, f64, f64)> = request.tracks.iter().map(|t| (t.source.clone(), t.start, t.length)).collect();
+    assert_eq!(sources, [(format!("{base}/public/session/ses-1/track/1"), 0.0, 1500.25), (format!("{base}/public/session/ses-1/track/2"), 1500.25, 1500.25)]);
+    assert_eq!(request.at, 1800.0, "from the server's place");
+    assert_eq!((request.speed, request.volume), (1.5, 60));
+    assert_eq!((request.back_secs, request.forward_secs), (15.0, 30.0));
+    assert_eq!(request.chapters.iter().map(|c| (c.title.as_str(), c.start, c.end)).collect::<Vec<_>>(), [("One", 0.0, 1500.25), ("Two", 1500.25, 3000.5)]);
+    assert_eq!((request.title.as_str(), request.author.as_str()), ("The Lost Way", "Anne Smith"));
+    assert!(!format!("{request:?}").contains("ses-1"), "the Debug form shows no session address");
+    // The library marks the book playing.
+    let library = wait_shown(&test, "the book marked", |s| list_of(s).is_some_and(|l| l.sections.iter().flat_map(|s| &s.rows).any(|r| r.id == A && r.mark.as_deref() == Some("▶"))));
+    assert!(is_library(&library));
+    assert!(test.calls().iter().all(|c| !matches!(c, HostCall::ReportPlaying(_))), "the plugin never reports its own audio");
+}
+
+#[test]
+fn a_playing_book_reports_each_report_interval_from_position_events() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_millis(200), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    let started = Instant::now();
+    let mut at = 1800.0;
+    while started.elapsed() < Duration::from_millis(1_100) {
+        std::thread::sleep(Duration::from_millis(50));
+        at += 0.05;
+        set(&place, at);
+        player(&mut plugin, PlayerEvent::Position { at });
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let syncs = reported(&abs, "ses-1");
+    println!("{} reports in 1.1 s of position events every 50 ms, one due each 200 ms", syncs.len());
+    assert!((4..=6).contains(&syncs.len()), "{syncs:?}");
+    assert!(syncs.windows(2).all(|w| w[0] < w[1]), "each from the player's place: {syncs:?}");
+    // No position events, no reports: nothing runs on a timer.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(reported(&abs, "ses-1").len(), syncs.len());
+}
+
+#[test]
+fn a_pause_from_anywhere_reports_the_place_and_keeps_the_session() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1830.0);
+    // Paused by a media key, Space or an AI client: the plugin only hears it.
+    player(&mut plugin, PlayerEvent::Paused { at: 1830.0 });
+    requests(&abs, "/api/session/ses-1/sync", 1);
+    assert_eq!(reported(&abs, "ses-1"), [1830.0]);
+    assert_eq!(abs.with(|s| s.place_of(A)).map(|p| p.0), Some(1830.0));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(abs.requests_to("/api/session/ses-1/close").is_empty() && abs.with(|s| s.sessions.contains("ses-1")), "the session stays open");
+}
+
+#[test]
+fn quitting_while_playing_always_writes_the_place() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1850.0);
+    // Even over a place moved on elsewhere: what plays here is newer still.
+    abs.move_place_from_phone(A, 2400.0);
+    let took = quit(&mut plugin);
+    assert!(took < Duration::from_millis(1_800), "{took:?}");
+    assert_eq!(commands(&test).last(), Some(&PlayerCommand::Pause), "paused at once by the event thread");
+    requests(&abs, "/api/session/ses-1/close", 1);
+    assert_eq!(reported(&abs, "ses-1"), [1850.0]);
+    assert_eq!(abs.with(|s| s.place_of(A)).map(|p| p.0), Some(1850.0));
+    assert_eq!(value_of(&test, "play_on"), Some(prestissimo_plugin::serde_json::json!(A)), "kept to play on after a hand-over");
+}
+
+/// A paused book that moved since its last report (a skip while paused) and quits.
+fn quit_paused(phone: bool) -> (FakeAbs, TestHost) {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1830.0);
+    player(&mut plugin, PlayerEvent::Paused { at: 1830.0 });
+    pause_reported(&abs, 1830.0);
+    // Left while paused: the place moves back, and no event says so.
+    set(&place, 1800.0);
+    if phone {
+        abs.move_place_from_phone(A, 2400.0);
+    }
+    let took = quit(&mut plugin);
+    assert!(took < Duration::from_millis(1_800), "{took:?}");
+    requests(&abs, "/api/session/ses-1/close", 1);
+    assert!(value_of(&test, "play_on").filter(|v| !v.is_null()).is_none(), "a paused book does not play on");
+    (abs, test)
+}
+
+#[test]
+fn quitting_while_paused_writes_only_when_the_servers_place_is_ours() {
+    // The server holds our own report: the place moved here is written.
+    let (abs, _test) = quit_paused(false);
+    assert_eq!(reported(&abs, "ses-1"), [1830.0, 1800.0]);
+    assert_eq!(abs.with(|s| s.place_of(A)).map(|p| p.0), Some(1800.0));
+    // Moved on by the phone meanwhile: the session closes without a report, and the phone's
+    // place stays.
+    let (abs, _test) = quit_paused(true);
+    assert_eq!(reported(&abs, "ses-1"), [1830.0], "closed without a place");
+    assert_eq!(abs.with(|s| s.place_of(A)).map(|p| p.0), Some(2400.0));
+}
+
+#[test]
+fn a_book_stopped_by_another_plugin_closes_by_the_same_rules() {
+    // Playing: its place is written.
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    abs.move_place_from_phone(A, 2400.0);
+    *place.lock().unwrap() = None;
+    player(&mut plugin, PlayerEvent::Stopped { at: 1850.0 });
+    requests(&abs, "/api/session/ses-1/close", 1);
+    assert_eq!(reported(&abs, "ses-1"), [1850.0]);
+    assert!(!commands(&test).contains(&PlayerCommand::Stop), "the service stopped it already");
+    wait_shown(&test, "the mark gone", |s| is_library(s) && list_of(s).unwrap().sections.iter().flat_map(|s| &s.rows).all(|r| r.mark.is_none()));
+
+    // Paused, moved here since its report, and moved on by the phone: no report.
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1830.0);
+    player(&mut plugin, PlayerEvent::Paused { at: 1830.0 });
+    pause_reported(&abs, 1830.0);
+    abs.move_place_from_phone(A, 2400.0);
+    *place.lock().unwrap() = None;
+    player(&mut plugin, PlayerEvent::Stopped { at: 1800.0 });
+    requests(&abs, "/api/session/ses-1/close", 1);
+    assert_eq!(reported(&abs, "ses-1"), [1830.0]);
+    assert_eq!(abs.with(|s| s.place_of(A)).map(|p| p.0), Some(2400.0));
+    drop(test);
+}
+
+#[test]
+fn a_resume_after_a_long_pause_moves_to_a_newer_place_elsewhere_before_any_report() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::ZERO, Duration::from_millis(100)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1830.0);
+    player(&mut plugin, PlayerEvent::Paused { at: 1830.0 });
+    pause_reported(&abs, 1830.0);
+    abs.move_place_from_phone(A, 2400.0);
+    std::thread::sleep(Duration::from_millis(150));
+    // Space resumes it: the service plays from where it paused, and its events say so.
+    player(&mut plugin, PlayerEvent::Playing { at: 1830.0 });
+    for i in 1..=5 {
+        player(&mut plugin, PlayerEvent::Position { at: 1830.0 + i as f64 * 0.2 });
+    }
+    wait_call(&test, "the seek to the phone's place", |c| matches!(c, HostCall::Player(PlayerCommand::Seek(to)) if *to == 2400.0));
+    let stale = |abs: &FakeAbs| reported(abs, "ses-1")[1..].iter().any(|&p| p < 2400.0);
+    assert!(!stale(&abs), "nothing reported before the place was read: {:?}", reported(&abs, "ses-1"));
+    set(&place, 2400.5);
+    player(&mut plugin, PlayerEvent::Position { at: 2400.5 });
+    eventually("a report from the phone's place", || reported(&abs, "ses-1").contains(&2400.5));
+    assert!(!stale(&abs), "{:?}", reported(&abs, "ses-1"));
+    assert!(abs.with(|s| s.place_of(A)).is_some_and(|p| p.0 >= 2400.0));
+}
+
+#[test]
+fn events_of_a_stopped_book_never_reach_the_next_one() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::ZERO, Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1900.0);
+    let next = press_play(&test, &mut plugin, B);
+    assert!(next.tracks[0].source.contains("/ses-2/"), "{next:?}");
+    assert!(commands(&test).contains(&PlayerCommand::Stop), "the plugin stopped its own book first");
+    requests(&abs, "/api/session/ses-1/close", 1);
+    // The stopped book's last events arrive after the next one's play.
+    player(&mut plugin, PlayerEvent::Position { at: 1900.0 });
+    player(&mut plugin, PlayerEvent::Stopped { at: 1900.0 });
+    // Then the next book's own.
+    set(&place, 1800.0);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1801.0);
+    player(&mut plugin, PlayerEvent::Position { at: 1801.0 });
+    requests(&abs, "/api/session/ses-2/sync", 1);
+    assert!(reported(&abs, "ses-2").iter().all(|&p| p < 1850.0), "{:?}", reported(&abs, "ses-2"));
+    assert!(abs.with(|s| s.sessions.contains("ses-2")), "the next book stays open");
+    assert!(abs.requests_to("/api/session/ses-2/close").is_empty());
+}
+
+#[test]
+fn a_finished_book_closes_at_its_end() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 3000.5);
+    player(&mut plugin, PlayerEvent::Ended);
+    requests(&abs, "/api/session/ses-1/close", 1);
+    assert_eq!(reported(&abs, "ses-1"), [3000.5]);
+    wait_call(&test, "the notice", |c| matches!(c, HostCall::Notice { text } if text == "Finished The Lost Way."));
+}
+
+#[test]
+fn a_play_overtaken_while_its_session_opens_never_starts() {
+    // A second P while the first session opens.
+    let abs = FakeAbs::start();
+    let (test, mut plugin, _place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    abs.with(|s| s.session_delay = Some(Duration::from_millis(300)));
+    plugin.event(Event::Action { key: 'P', row: Some(A.into()) });
+    std::thread::sleep(Duration::from_millis(50));
+    let second = press_play(&test, &mut plugin, B);
+    assert!(second.tracks[0].source.contains("/ses-2/"), "{second:?}");
+    assert_eq!(plays(&test).len(), 1, "the first never played");
+    requests(&abs, "/api/session/ses-1/close", 1);
+    assert!(reported(&abs, "ses-1").is_empty(), "closed without a report");
+
+    // Apple Music starting while the session opens.
+    plugin.event(Event::Action { key: 'P', row: Some(A.into()) });
+    std::thread::sleep(Duration::from_millis(50));
+    let apple = Playing { source: "apple-music".into(), title: "A Song".into(), artist: String::new(), album: String::new(), length: 200.0, position: 0.0, state: PlaybackState::Playing, at_ms: 0, speed: 1.0 };
+    plugin.event(Event::Watch(apple));
+    requests(&abs, "/api/session/ses-3/close", 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(plays(&test).len(), 1, "it never played");
+    assert!(reported(&abs, "ses-3").is_empty());
+}
+
+#[test]
+fn quit_returns_within_its_limit_with_a_server_that_never_answers() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1850.0);
+    abs.hang(true);
+    let took = quit(&mut plugin);
+    println!("Quit with a server that never answers returned in {took:?} (limit 1.8 s)");
+    assert!(took < Duration::from_millis(1_900), "{took:?}");
+    assert_eq!(commands(&test).last(), Some(&PlayerCommand::Pause), "the sound paused at once");
+
+    // A worker held up by the server (stopping one book for another) quits in time too.
+    abs.hang(false);
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1850.0);
+    abs.hang(true);
+    plugin.event(Event::Action { key: 'P', row: Some(B.into()) });
+    std::thread::sleep(Duration::from_millis(100));
+    let took = quit(&mut plugin);
+    println!("Quit with the worker waiting on the server returned in {took:?} (limit 1.8 s)");
+    assert!(took < Duration::from_millis(1_900), "{took:?}");
+    assert!(commands(&test).contains(&PlayerCommand::Pause) || commands(&test).contains(&PlayerCommand::Stop), "{:?}", commands(&test));
+    abs.hang(false);
+}
+
+#[test]
+fn speed_and_volume_heard_from_the_player_are_kept_for_the_next_book() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, _place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    player(&mut plugin, PlayerEvent::Speed { speed: 1.7 });
+    player(&mut plugin, PlayerEvent::Volume { volume: 45 });
+    wait_call(&test, "the volume kept", |c| matches!(c, HostCall::SetSetting { key, .. } if key == "volume"));
+    let next = press_play(&test, &mut plugin, B);
+    assert_eq!((next.speed, next.volume), (1.7, 45));
+    assert_eq!(value_of(&test, "speed"), Some(prestissimo_plugin::serde_json::json!(1.7)));
+}
+
+#[test]
+fn a_book_playing_at_quit_plays_on_after_play_on_from_the_servers_place() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1850.0);
+    quit(&mut plugin);
+    requests(&abs, "/api/session/ses-1/close", 1);
+    drop(plugin);
+
+    // The window's plugin: it plays on before its mode ever opens.
+    let mut window = plugin_with(&test, config(Duration::from_secs(15), Duration::from_secs(60)));
+    let before = plays(&test).len();
+    window.event(Event::PlayOn);
+    assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Play(_))).count() > before), "{:#?}", test.calls());
+    let request = plays(&test).pop().unwrap();
+    assert_eq!(request.at, 1850.0, "from the server's place");
+    assert!(request.tracks[0].source.contains("/ses-2/"));
+
+    // Paused at quit: nothing plays on.
+    player(&mut window, PlayerEvent::Playing { at: 1850.0 });
+    player(&mut window, PlayerEvent::Paused { at: 1850.0 });
+    requests(&abs, "/api/session/ses-2/sync", 1);
+    quit(&mut window);
+    drop(window);
+    let mut third = plugin_with(&test, config(Duration::from_secs(15), Duration::from_secs(60)));
+    let before = plays(&test).len();
+    third.event(Event::PlayOn);
+    third.event(Event::ModeOpened);
+    wait_shown(&test, "the library", is_library);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(plays(&test).len(), before, "nothing played on");
+}
+
+#[test]
+fn a_lost_session_opens_a_new_one_when_the_book_plays_on() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::ZERO, Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    // The server restarts: the next report finds the session gone.
+    abs.lose_sessions();
+    set(&place, 1810.0);
+    player(&mut plugin, PlayerEvent::Position { at: 1810.0 });
+    requests(&abs, "/api/session/ses-1/sync", 1);
+    set(&place, 1840.0);
+    player(&mut plugin, PlayerEvent::Paused { at: 1840.0 });
+    // Played on (Space): a new session, from here.
+    let before = plays(&test).len();
+    player(&mut plugin, PlayerEvent::Playing { at: 1840.0 });
+    assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Play(_))).count() > before), "{:#?}", test.calls());
+    let request = plays(&test).pop().unwrap();
+    assert_eq!(request.at, 1840.0);
+    assert!(request.tracks[0].source.contains("/ses-2/"), "{request:?}");
+    assert!(abs.with(|s| s.sessions.contains("ses-2")));
+}

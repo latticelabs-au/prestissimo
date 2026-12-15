@@ -194,7 +194,7 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
 - `Quit`: `Plugin::event` itself pauses at once (`PlayerCommand::Pause`), so a busy worker never holds the sound; the worker then runs the old `quit` within `quit_limit`. While playing, the setting `play_on` keeps the book's id; any other Quit removes it. `PlayOn` plays that book from the server's place.
 - Reports take the place from `Host::position`. The plugin never calls `report_playing`.
 
-- [ ] **Step 1: Write the failing tests.** `answer_some` answers `Play`, `Player` and `Position` as a player would; the test sends the player's events.
+- [x] **Step 1: Write the failing tests.** `answer_some` answers `Play`, `Player` and `Position` as a player would; the test sends the player's events.
   - `playing_sends_the_books_tracks_chapters_skips_speed_and_place`.
   - `a_playing_book_reports_each_report_interval_from_position_events` (200 ms).
   - `a_pause_from_anywhere_reports_the_place_and_keeps_the_session`.
@@ -207,10 +207,18 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
   - `a_play_overtaken_while_its_session_opens_never_starts` (a second `P`, or Apple Music's `Watch`, during `session_delay`).
   - `quit_returns_within_its_limit_with_a_server_that_never_answers` (Review Focus 2).
   - `speed_and_volume_heard_from_the_player_are_kept_for_the_next_book`; `a_book_playing_at_quit_plays_on_after_play_on_from_the_servers_place`; `a_lost_session_opens_a_new_one_when_the_book_plays_on`.
-- [ ] **Step 2:** Run `test --release -p prestissimo-audiobooks --test playback` (`prs-ab-play`). Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run the same, then `-p prestissimo-audiobooks` (`prs-ab`). Expected: PASS.
-- [ ] **Step 5:** Commit: "Audiobooks plugin: books play through the player service, by the same place rules".
+- [x] **Step 2:** Run `test --release -p prestissimo-audiobooks --test playback` (`prs-ab-play`). Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run the same, then `-p prestissimo-audiobooks` (`prs-ab`). Expected: PASS.
+- [x] **Step 5:** Commit: "Audiobooks plugin: books play through the player service, by the same place rules".
+
+**Deviations:**
+- `Playback` drops what the player service holds now (`player`, `chapters`, `author`) and gains `rechecking`, `generation` (what short threads bring back is for this playback only) and `sent`: the place the last report sent. A place moved from it while paused (a skip with the player's keys, which the plugin hears nothing of) counts as a move to report (`dirty`), so the paused rules apply to it, as they did to the old plugin's own skips. `local` comes with downloads (Task 8).
+- A session that closes while the server's place is still being read after a long pause is not taken as playing: it writes only when the server's place is ours (in `finish_playback` and at Quit). "Rechecking holds reports" covers closing too.
+- `Work::Event` carries when the event was handed over (`at_ms`), and a play is overtaken by another source that started after that, not after the worker got to it: a source started while the worker was busy is newer than the press.
+- `P` on the book playing (or opening) does nothing; Enter on a chapter plays the book from there as before (its session closes by the rules and a new one opens).
+- The fake gains, besides `session_delay` and the place moved from the phone: sessions of their own that start at the user's place (`fresh_sessions`), reports and closes that move the place, `lose_sessions`, and `hang`.
+- `events_return_at_once_while_the_server_hangs` (Task 6) ends with Quit returning within its limit while a play holds the worker up on the server, rather than a page opening afterwards: plays wait on the server on the worker, as they did in the old worker.
 
 ### Task 8: Downloads through the download service
 

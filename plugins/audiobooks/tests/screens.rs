@@ -217,9 +217,15 @@ fn events_return_at_once_while_the_server_hangs() {
     }
     println!("1,000 events while the server hangs: the slowest returned in {worst:?} (budget 1 ms)");
     assert!(worst < Duration::from_millis(1), "{worst:?}");
-    // The worker still answers: a book's page opens at once, waiting for the server.
-    plugin.event(Event::Row { list: "library".into(), row: "li-2".into() });
-    wait_shown(&test, "the page opening", |s| text_of(s).contains("Opening the book..."));
+    // The worker answered what needs no server at once (a page opening, waiting for its book)
+    // until a play held it up on the server.
+    wait_call(&test, "the page opening", |c| matches!(c, HostCall::Show(s) if text_of(s).contains("Opening the book...")));
+    // Quit still returns within its limit, with the worker held up.
+    let started = Instant::now();
+    plugin.event(Event::Quit);
+    let took = started.elapsed();
+    println!("Quit with the worker held up by the server returned in {took:?} (limit 1.8 s)");
+    assert!(took < Duration::from_millis(1_900), "{took:?}");
     drop(hanging);
 }
 

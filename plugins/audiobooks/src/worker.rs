@@ -6,13 +6,19 @@
 //! server never holds up the worker; what they bring back comes here as [`Work`], tagged with the
 //! sign-in it was read with, and is dropped when that sign-in has gone since.
 //!
+//! Playing a book, opening its listening session, reporting its place and closing it happen here
+//! (see [`crate::playback`]): the worker may wait on the server, but `Plugin::event` never does.
+//!
 //! The worker sleeps on its channel. Nothing wakes it but an event or a short thread's answer:
-//! no timer, so an idle plugin costs no CPU.
+//! no timer, so an idle plugin costs no CPU. While a book plays, the player service's position
+//! events drive the reports.
 
-use crate::abs::{AbsError, Book, Client, Credentials};
+use crate::abs::{AbsError, Book, Client, Credentials, Progress};
 use crate::carry_over::{carry_over, CREDENTIALS};
+use crate::playback::Playback;
 use crate::screens::{self, OnThisPc, Shelf, SignIn};
 use crate::settings::{Settings, DEFAULT_SPEED, DEFAULT_VOLUME};
+use crate::{Config, Shared};
 use prestissimo_plugin::{Event, Host, Screen};
 use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, Sender};
@@ -20,8 +26,9 @@ use std::sync::Arc;
 
 /// What reaches the worker.
 pub(crate) enum Work {
-    /// An event, with the plugin's play epoch as it stood when the event was handed over.
-    Event { event: Event, epoch: u64 },
+    /// An event, with the plugin's play epoch as it stood when the event was handed over, and
+    /// when that was (milliseconds since 1970).
+    Event { event: Event, epoch: u64, at_ms: u64 },
     /// Quit, then say so.
     Quit(Sender<()>),
     /// A sign-in that worked, for the sign-in state it started in. `fresh` when it was made just
@@ -35,6 +42,11 @@ pub(crate) enum Work {
     BookLoaded { gen: u64, book: Box<Book> },
     /// A short thread's failure, to decide whether to sign in again.
     Failed { gen: u64, error: anyhow::Error },
+    /// The server's place and clock as a session opened, for the playback `generation`.
+    Baseline { generation: u64, place: Option<Progress> },
+    /// The server's place read after a long pause: where another app moved the book on to, if it
+    /// did.
+    Rechecked { generation: u64, elsewhere: Option<f64> },
 }
 
 /// The screen the mode shows.
@@ -55,10 +67,12 @@ enum Question {
 }
 
 pub(crate) struct Worker {
-    host: Host,
-    me: Sender<Work>,
-    settings: Settings,
-    client: Option<Arc<Client>>,
+    pub(crate) host: Host,
+    pub(crate) config: Config,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) me: Sender<Work>,
+    pub(crate) settings: Settings,
+    pub(crate) client: Option<Arc<Client>>,
     /// Raised on every sign-in adopted, sign out and sign-in lost: what a thread brings back for
     /// an older one is dropped.
     client_gen: u64,
@@ -70,8 +84,14 @@ pub(crate) struct Worker {
     question: Option<Question>,
     /// The plugin's mode is on screen: only then is a screen shown.
     mode_open: bool,
-    /// The mode has opened once: the kept sign-in has been tried.
+    /// The kept sign-in has been tried (the mode opened, or a book played on).
     restored: bool,
+    /// The book that holds the player service.
+    pub(crate) playback: Option<Playback>,
+    /// Raised for each playback, and as one ends.
+    pub(crate) generation: u64,
+    /// Stops the player service took whose `Stopped` has not come yet.
+    pub(crate) pending_stops: usize,
 }
 
 /// Runs `work` on a short thread of its own.
@@ -97,9 +117,11 @@ pub(crate) fn plain(e: &anyhow::Error) -> String {
 }
 
 impl Worker {
-    pub(crate) fn new(host: Host, me: Sender<Work>) -> Worker {
+    pub(crate) fn new(host: Host, config: Config, shared: Arc<Shared>, me: Sender<Work>) -> Worker {
         Worker {
             host,
+            config,
+            shared,
             me,
             // Loaded at Started, after the carry-over.
             settings: Settings { speed: DEFAULT_SPEED, volume: DEFAULT_VOLUME, device_id: String::new() },
@@ -112,6 +134,9 @@ impl Worker {
             question: None,
             mode_open: false,
             restored: false,
+            playback: None,
+            generation: 0,
+            pending_stops: 0,
         }
     }
 
@@ -123,20 +148,23 @@ impl Worker {
                     let _ = done.send(());
                     break;
                 }
-                Work::Event { event, epoch } => self.event(event, epoch),
+                Work::Event { event, epoch, at_ms } => self.event(event, epoch, at_ms),
                 Work::Adopt { gen, client, fresh } if gen == self.client_gen => self.adopt(client, fresh),
                 Work::SignInFailed { gen, server, username, message } if gen == self.client_gen => self.sign_in_failed(server, username, message),
                 Work::Loaded { gen, shelf } if gen == self.client_gen => self.loaded(shelf),
                 Work::BookLoaded { gen, book } if gen == self.client_gen => self.book_loaded(book),
                 Work::Failed { gen, error } if gen == self.client_gen => self.failed(&error),
                 Work::Adopt { .. } | Work::SignInFailed { .. } | Work::Loaded { .. } | Work::BookLoaded { .. } | Work::Failed { .. } => {}
+                Work::Baseline { generation, place } => self.baseline(generation, place),
+                Work::Rechecked { generation, elsewhere } => self.rechecked(generation, elsewhere),
             }
         }
     }
 
-    fn event(&mut self, event: Event, _epoch: u64) {
+    fn event(&mut self, event: Event, epoch: u64, at_ms: u64) {
         match event {
             Event::Started => self.started(),
+            Event::PlayOn => self.play_on(epoch, at_ms),
             Event::ModeOpened => self.mode_opened(),
             Event::ModeClosed => self.mode_open = false,
             Event::Form { form, values } if form == screens::SIGN_IN => self.sign_in(values),
@@ -144,6 +172,26 @@ impl Worker {
                 let id = row.strip_prefix(screens::CONTINUING).unwrap_or(&row).to_owned();
                 self.open_book(id);
             }
+            // Enter on a chapter: the book from the chapter's start.
+            Event::Row { list, row } if list.starts_with(screens::BOOK_LIST) => {
+                let book = &list[screens::BOOK_LIST.len()..];
+                let chapter = self.book.as_ref().filter(|b| b.summary.id == book).and_then(|b| b.chapters.get(row.parse::<usize>().ok()?));
+                if let Some(start) = chapter.map(|c| c.start) {
+                    self.play_intent(book, Some(start), epoch, at_ms);
+                }
+            }
+            // P on a row of the library, or on a book's page.
+            Event::Action { key: 'P', row } => {
+                let book = match (row, &self.view) {
+                    (Some(row), _) => Some(row.strip_prefix(screens::CONTINUING).unwrap_or(&row).to_owned()),
+                    (None, View::Book(id)) => Some(id.clone()),
+                    (None, _) => None,
+                };
+                if let Some(book) = book {
+                    self.play_intent(&book, None, epoch, at_ms);
+                }
+            }
+            Event::Player(event) => self.player_event(event),
             Event::Action { key: 'r', .. } => self.reload(),
             Event::Action { key: 'X', .. } => self.ask_sign_out(),
             Event::Answer { id, yes } => self.answer(&id, yes),
@@ -167,7 +215,6 @@ impl Worker {
     fn mode_opened(&mut self) {
         self.mode_open = true;
         if !self.restored {
-            self.restored = true;
             self.restore();
         } else if self.client.is_some() {
             self.load_library();
@@ -175,7 +222,12 @@ impl Worker {
         self.show();
     }
 
-    fn restore(&mut self) {
+    /// The kept sign-in, once: as the mode first opens, or as a book plays on after a hand-over.
+    /// No network: the library loads once the mode is open.
+    pub(crate) fn restore(&mut self) {
+        if std::mem::replace(&mut self.restored, true) {
+            return;
+        }
         let Some(kept) = self.host.secret(CREDENTIALS) else {
             self.view = View::SignIn;
             return;
@@ -240,7 +292,9 @@ impl Worker {
         if matches!(self.view, View::Starting | View::SignIn) {
             self.view = View::Library;
         }
-        self.load_library();
+        if self.mode_open {
+            self.load_library();
+        }
         self.show();
     }
 
@@ -253,8 +307,10 @@ impl Worker {
         self.host.ask("sign-out", "Sign out of Audiobookshelf?");
     }
 
-    /// Signs out on the server (on a short thread) and on this PC.
+    /// Signs out on the server (on a short thread) and on this PC. A book held stops first, its
+    /// place reported by the rules.
     fn sign_out(&mut self) {
+        self.finish_playback(false, false);
         self.client_gen += 1;
         if let Some(client) = self.client.take() {
             spawn("audiobooks-sign-out", move || {
@@ -295,7 +351,7 @@ impl Worker {
 
     /// A failure from the server: back to sign in when the sign-in stopped working, otherwise a
     /// notice.
-    fn failed(&mut self, e: &anyhow::Error) {
+    pub(crate) fn failed(&mut self, e: &anyhow::Error) {
         if AbsError::of(e).is_some_and(AbsError::needs_sign_in) {
             self.lost_sign_in("Sign in again.");
         } else {
@@ -376,25 +432,34 @@ impl Worker {
             View::SignIn => screens::sign_in(&self.form),
             View::Library => match &self.shelf {
                 None => screens::library_loading(self.header()),
-                Some(shelf) => screens::library(&self.header().unwrap_or_default(), shelf, None, |_| None),
+                Some(shelf) => screens::library(&self.header().unwrap_or_default(), shelf, self.playing_book(), |_| None),
             },
-            View::Book(_) => match &self.book {
+            View::Book(id) => match &self.book {
                 None => screens::text(self.header(), "Opening the book...", Vec::new(), Some("library")),
-                Some(book) => screens::book_page(self.header(), book, None, OnThisPc::Nothing),
+                Some(book) => screens::book_page(self.header(), book, self.playing_at(id), OnThisPc::Nothing),
             },
         }
     }
 
     /// Shows the screen for where the mode is, while it is on screen. Prestissimo keeps the last
     /// one shown, and the mode opening shows it again.
-    fn show(&self) {
+    pub(crate) fn show(&self) {
         if self.mode_open {
             self.host.show(self.screen());
         }
     }
 
+    /// Shows the page of the book held again, when it is on screen: its place line changed.
+    pub(crate) fn show_page(&self) {
+        if matches!(&self.view, View::Book(id) if self.playing_book() == Some(id.as_str())) {
+            self.show();
+        }
+    }
+
     // ---- quitting ----
 
-    /// Prestissimo is quitting: nothing to finish yet.
-    fn quit(&mut self) {}
+    /// Prestissimo is quitting: the book's place, by the rules, within the quit limit.
+    fn quit(&mut self) {
+        self.quit_playback();
+    }
 }

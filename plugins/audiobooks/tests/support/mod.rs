@@ -3,6 +3,11 @@
 //! the way the real server's do (server/Auth.js, server/routers/ApiRouter.js on the v2.38.0 tag):
 //! `/login` with `x-return-tokens`, `/auth/refresh` with `x-refresh-token` and rotation, the
 //! bearer or `?token=` check on `/api`, and the book, place and session routes.
+//!
+//! For the plugin's playback tests it can also open each session with an id of its own that
+//! starts at the user's place (`fresh_sessions`), move the place on with each report, take a
+//! while to open a session (`session_delay`), have the place moved "from the phone"
+//! ([`FakeAbs::move_place_from_phone`]) and stop answering altogether (`hang`).
 
 #![allow(dead_code)]
 
@@ -309,6 +314,50 @@ pub struct AbsState {
     /// A file (by ino) whose next whole-file answer stalls after so many bytes, until the flag
     /// is set. It stalls once.
     pub stall: Option<(String, usize, Arc<AtomicBool>)>,
+    /// Each session opened gets an id of its own and starts at the user's place, as the real
+    /// server does; reports and closes with a place move the user's place.
+    pub fresh_sessions: bool,
+    /// How long opening a session takes.
+    pub session_delay: Option<std::time::Duration>,
+    /// While set, nothing is answered (requests are still recorded).
+    pub hang: Arc<AtomicBool>,
+    /// Each open session's book.
+    pub session_items: HashMap<String, String>,
+    /// The server's clock for `lastUpdate`, in milliseconds: never the same twice.
+    pub clock_ms: i64,
+    pub sessions_opened: usize,
+}
+
+impl AbsState {
+    /// The server's time now, later than any it gave before.
+    fn stamp(&mut self) -> i64 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        self.clock_ms = (self.clock_ms + 1).max(now);
+        self.clock_ms
+    }
+
+    /// Moves the user's place in `item` to `current`, stamped now.
+    fn set_place(&mut self, item: &str, current: f64) {
+        let stamp = self.stamp();
+        match self.progress.iter_mut().find(|p| p["libraryItemId"] == item && p["episodeId"].is_null()) {
+            Some(p) => {
+                p["currentTime"] = json!(current);
+                p["lastUpdate"] = json!(stamp);
+                p["isFinished"] = json!(false);
+            }
+            None => {
+                let mut p = progress_entry(item, current, false, None);
+                p["lastUpdate"] = json!(stamp);
+                self.progress.push(p);
+            }
+        }
+    }
+
+    /// The user's place in `item`: where it is and when it was set.
+    pub fn place_of(&self, item: &str) -> Option<(f64, i64)> {
+        let p = self.progress.iter().find(|p| p["libraryItemId"] == item && p["episodeId"].is_null())?;
+        Some((p["currentTime"].as_f64()?, p["lastUpdate"].as_i64()?))
+    }
 }
 
 /// The ETag the fake sends for a file's bytes (weak, as Express makes them).
@@ -370,6 +419,12 @@ impl FakeAbs {
             ignore_range: false,
             wrong_range: false,
             stall: None,
+            fresh_sessions: false,
+            session_delay: None,
+            hang: Arc::new(AtomicBool::new(false)),
+            session_items: HashMap::new(),
+            clock_ms: 0,
+            sessions_opened: 0,
         }));
         let s = state.clone();
         let http = HttpServer::start(move |req| route(&s, req));
@@ -407,6 +462,29 @@ impl FakeAbs {
         self.with(|s| s.refresh_calls)
     }
 
+    /// Another app (Prologue on the phone) moves the place in `item` to `current`, later than
+    /// anything before.
+    pub fn move_place_from_phone(&self, item: &str, current: f64) {
+        self.with(|s| {
+            s.stamp();
+            s.clock_ms += 1_000;
+            s.set_place(item, current);
+        });
+    }
+
+    /// The server forgets every open session (it restarted).
+    pub fn lose_sessions(&self) {
+        self.with(|s| {
+            s.sessions.clear();
+            s.session_items.clear();
+        });
+    }
+
+    /// Stops answering anything, or answers again.
+    pub fn hang(&self, on: bool) {
+        self.with(|s| s.hang.store(on, Ordering::SeqCst));
+    }
+
     pub fn requests(&self) -> Vec<Request> {
         self.http.requests()
     }
@@ -440,9 +518,22 @@ fn user_answer(access: &str, refresh: Option<&str>) -> Value {
 }
 
 fn route(state: &Mutex<AbsState>, req: &Request) -> Response {
-    let mut s = state.lock().unwrap();
     let path = req.path().to_string();
     let m = req.method.as_str();
+    // Waits happen with the state unlocked, so other requests are answered meanwhile.
+    let (hang, delay) = {
+        let s = state.lock().unwrap();
+        let opens = m == "POST" && path.starts_with("/api/items/") && path.ends_with("/play");
+        (s.hang.clone(), s.session_delay.filter(|_| opens))
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while hang.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if let Some(delay) = delay {
+        std::thread::sleep(delay);
+    }
+    let mut s = state.lock().unwrap();
     if m == "POST" && path == "/login" {
         let b = req.json();
         if b["username"] != USER || b["password"] != PASSWORD {
@@ -531,20 +622,35 @@ fn route(state: &Mutex<AbsState>, req: &Request) -> Response {
                 return Response::text(404, "Not Found");
             }
             let mut answer = s.session_answer.clone();
+            s.sessions_opened += 1;
+            if s.fresh_sessions {
+                answer["id"] = json!(format!("ses-{}", s.sessions_opened));
+                // The session starts at the user's place, or at the start of a finished book.
+                if let Some(p) = s.progress.iter().find(|p| p["libraryItemId"] == *id && p["episodeId"].is_null()) {
+                    let at = if p["isFinished"] == true { 0.0 } else { p["currentTime"].as_f64().unwrap_or(0.0) };
+                    answer["currentTime"] = json!(at);
+                    answer["startTime"] = json!(at);
+                }
+            }
             let sid = answer["id"].as_str().unwrap_or("ses-1").to_string();
             answer["libraryItemId"] = json!(id);
+            s.session_items.insert(sid.clone(), id.to_string());
             s.sessions.insert(sid);
             Response::json(200, &answer)
         }
         ("POST", ["session", id, "sync"]) => {
             if s.sessions.contains(*id) {
+                report_place(&mut s, id, req);
                 Response::text(200, "OK")
             } else {
                 Response::text(404, "Not Found")
             }
         }
         ("POST", ["session", id, "close"]) => {
-            if s.sessions.remove(*id) {
+            if s.sessions.contains(*id) {
+                report_place(&mut s, id, req);
+                s.sessions.remove(*id);
+                s.session_items.remove(*id);
                 Response::text(200, "OK")
             } else {
                 Response::text(404, "Not Found")
@@ -561,6 +667,15 @@ fn route(state: &Mutex<AbsState>, req: &Request) -> Response {
         },
         _ => Response::text(404, "Not Found"),
     }
+}
+
+/// A report's place moves the user's place, when sessions are the plugin's (`fresh_sessions`).
+fn report_place(s: &mut AbsState, session: &str, req: &Request) {
+    if !s.fresh_sessions {
+        return;
+    }
+    let (Some(item), Some(current)) = (s.session_items.get(session).cloned(), req.json()["currentTime"].as_f64()) else { return };
+    s.set_place(&item, current);
 }
 
 // ---------------------------------------------------------------------------------------------

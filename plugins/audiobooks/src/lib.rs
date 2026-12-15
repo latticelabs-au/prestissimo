@@ -11,15 +11,13 @@
 
 pub mod abs;
 pub mod carry_over;
-// The place rules are the playback's, which comes with the next part of the port.
-#[allow(dead_code)]
 mod places;
+mod playback;
 pub mod screens;
-#[allow(dead_code)]
 mod settings;
 mod worker;
 
-use prestissimo_plugin::{export, Event, Host, PlaybackState, Playing, Plugin};
+use prestissimo_plugin::{export, Event, Host, PlaybackState, PlayerCommand, Playing, Plugin};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -82,7 +80,7 @@ impl Audiobooks {
     pub fn with_config(host: Host, config: Config) -> Audiobooks {
         let shared = Arc::new(Shared::default());
         let (work, rx) = channel();
-        let worker = Worker::new(host.clone(), work.clone());
+        let worker = Worker::new(host.clone(), config.clone(), Arc::clone(&shared), work.clone());
         if let Err(e) = std::thread::Builder::new().name("audiobooks".into()).spawn(move || worker.run(rx)) {
             host.log(&format!("Audiobooks could not start its worker: {e}"));
         }
@@ -111,11 +109,13 @@ impl Audiobooks {
         }
     }
 
-    /// Quitting: the worker finishes within the quit limit, or is left to it.
+    /// Quitting: what plays pauses at once, so a busy worker never holds the sound, then the
+    /// worker reports the place within the quit limit, or is left to it.
     fn quit(&mut self) {
         if std::mem::replace(&mut self.quit, true) {
             return;
         }
+        let _ = self.host.player(PlayerCommand::Pause);
         let (done, wait) = channel();
         if self.work.send(Work::Quit(done)).is_ok() {
             let _ = wait.recv_timeout(self.quit_limit);
@@ -134,7 +134,7 @@ impl Plugin for Audiobooks {
             Event::Quit => self.quit(),
             event => {
                 let epoch = if Self::plays(&event) { self.shared.epoch.fetch_add(1, Ordering::SeqCst) + 1 } else { self.shared.epoch.load(Ordering::SeqCst) };
-                if self.work.send(Work::Event { event, epoch }).is_err() {
+                if self.work.send(Work::Event { event, epoch, at_ms: now_ms() }).is_err() {
                     self.host.log("Audiobooks' worker has stopped.");
                 }
             }
