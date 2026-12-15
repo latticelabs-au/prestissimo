@@ -49,7 +49,9 @@ Other suites:
   It copies `templates\prestissimo-plugin` to `%TEMP%\prs-template`, points its SDK dependency at
   `crates\plugin` by path, runs its tests, builds its DLL, loads it with
   `crates\pluginhost\examples\probe_plugin.rs` ("loaded example 0.1.0, first screen list"), reads
-  its scripts, and runs `check-release.sh` against fixture manifests with a stub `gh`.
+  its scripts, checks a new version in `Cargo.toml` needs a build before `cargo build --locked`
+  takes `Cargo.lock`, and runs `check-release.sh` against fixture manifests, `Cargo.toml` and
+  `Cargo.lock` files with a stub `gh`.
 - The plugin list's script: `bash templates/prestissimo-plugins/test/dry-run.sh`, in Git for
   Windows' bash (in PowerShell, `bash` may be WSL's), with `jq` on PATH (`scoop install jq`). It
   runs `scripts/build-index.sh` against `test/fixture` through `test/gh-stub.sh` and compares the

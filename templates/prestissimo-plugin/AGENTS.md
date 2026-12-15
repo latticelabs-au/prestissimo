@@ -45,4 +45,6 @@ plugin logs is in `%LOCALAPPDATA%\prestissimo\plugins.log`.
 - No secret, password or token reaches a log, a screen, an error or a setting.
 - `manifest.toml`'s version matches `Cargo.toml`'s, its `repository` is this repository's
   address (not the template's placeholder), it has an author and a description, and
-  `Cargo.lock` is committed.
+  `Cargo.lock` is committed, written by a build after the last change to `Cargo.toml`. The
+  release builds with `--locked`, and stops when `Cargo.lock` is behind `Cargo.toml`, a new
+  version included.

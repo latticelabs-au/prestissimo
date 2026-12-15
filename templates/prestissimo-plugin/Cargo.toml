@@ -1,6 +1,7 @@
 [package]
 # Rename these three when you make your plugin: the package, its version (keep it the same as
-# manifest.toml's) and, under [lib], the name that makes the DLL <id>.dll.
+# manifest.toml's) and, under [lib], the name that makes the DLL <id>.dll. After changing the
+# version or the name, build once, so Cargo.lock has them too: the release builds with --locked.
 name = "prestissimo-example"
 version = "0.1.0"
 edition = "2021"

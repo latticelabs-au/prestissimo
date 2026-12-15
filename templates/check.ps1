@@ -10,10 +10,14 @@
        which says "loaded example 0.1.0, first screen list".
     4. Checks the scripts read: bash -n on each .sh file, PowerShell's parser on each .ps1 file,
        and no action in the workflows but GitHub's attest-build-provenance.
-    5. Runs .github\scripts\check-release.sh against fixture manifests with a stub gh: a good
-       release (and one in single quotes), a tag that is not the version, bad ids, API 2, no
-       author, no description, the template's placeholder repository, no Cargo.lock, a
-       repository not made from the template, and no topic.
+    5. Sets the version to 1.0.0 in a copy, and checks that cargo build --release --locked
+       refuses the Cargo.lock from before, and takes the one a plain cargo build then writes.
+       Then runs .github\scripts\check-release.sh against fixture manifests, Cargo.toml and
+       Cargo.lock files with a stub gh: a good release (and one in single quotes), a tag that is
+       not the version, bad ids, API 2, no author, no description, the template's placeholder
+       repository, no Cargo.lock, a version set after the last build (and one built since), a
+       package renamed after the last build, a version from a workspace, a repository not made
+       from the template, and no topic.
 
     Step 2 builds a fresh copy of the template, which has no Cargo.lock, so cargo fetches the
     template's crates from crates.io unless it has them already. Nothing else reaches outside this
@@ -171,7 +175,41 @@ $goodManifest = $templateManifest.Replace($placeholder, 'repository = "https://g
 $quoted = $goodManifest.Replace('name = "Example"', "name = 'Example'").Replace('version = "0.1.0"', "version = '0.1.0'").Replace('repository = "https://github.com/someone/prestissimo-example"', "repository = 'https://github.com/Someone/prestissimo-example/'")
 $templateRepo = 'latticelabs-au/prestissimo-plugin'
 
-# name, tag, manifest, topics, whether Cargo.lock is there, and what it must say (empty: it passes)
+# Cargo.toml as the template has it, and Cargo.lock as cargo wrote it in step 2: the package at
+# 0.1.0 in both.
+$templateCargo = [System.IO.File]::ReadAllText((Join-Path $template 'Cargo.toml')).Replace("`r`n", "`n")
+$cargoVersion = 'version = "0.1.0"'
+$lockAt = 'name = "prestissimo-example"' + "`n" + 'version = '
+$builtLock = Join-Path $copy 'Cargo.lock'
+$lock = ''
+if (Test-Path -LiteralPath $builtLock) { $lock = [System.IO.File]::ReadAllText($builtLock).Replace("`r`n", "`n") }
+if ($templateCargo.Contains($cargoVersion) -and $lock.Contains($lockAt + '"0.1.0"')) { Write-Pass "Cargo.toml and step 2's Cargo.lock have prestissimo-example at 0.1.0" } else { Write-Fail "Cargo.toml has no line $cargoVersion, or step 2 wrote no Cargo.lock with prestissimo-example at 0.1.0." }
+
+# The version set to 1.0.0 in a copy, built as the release builds it. Cargo refuses step 2's
+# Cargo.lock with --locked; a plain build writes the new version into Cargo.lock, as the README
+# says to, and then --locked takes it. The cases below give check-release.sh both.
+$bumped = Join-Path $release 'bumped'
+New-Item -ItemType Directory -Force -Path $bumped | Out-Null
+Copy-Item -LiteralPath (Join-Path $copy 'src') -Destination $bumped -Recurse
+$bumpedToml = Join-Path $bumped 'Cargo.toml'
+$bumpedLock = Join-Path $bumped 'Cargo.lock'
+Write-Lf $bumpedToml ([System.IO.File]::ReadAllText($cargoToml).Replace("`r`n", "`n").Replace($cargoVersion, 'version = "1.0.0"'))
+Write-Lf $bumpedLock $lock
+# Its own target, kept between runs, so the DLL step 3 probed is never touched.
+$bumpedTarget = Join-Path $work 'target-bumped'
+& $build build --release --locked --manifest-path $bumpedToml --target-dir $bumpedTarget
+if ($LASTEXITCODE -ne 0) { Write-Pass "cargo build --release --locked refuses a Cargo.lock from before the version was set (exit code $LASTEXITCODE)" } else { Write-Fail 'cargo build --release --locked took a Cargo.lock from before the version was set.' }
+& $build build --release --manifest-path $bumpedToml --target-dir $bumpedTarget
+$rebuiltLock = [System.IO.File]::ReadAllText($bumpedLock).Replace("`r`n", "`n")
+if ($LASTEXITCODE -eq 0 -and $rebuiltLock.Contains($lockAt + '"1.0.0"')) { Write-Pass 'cargo build writes the new version into Cargo.lock' } else { Write-Fail "cargo build did not write prestissimo-example 1.0.0 into Cargo.lock (exit code $LASTEXITCODE)." }
+& $build build --release --locked --manifest-path $bumpedToml --target-dir $bumpedTarget
+if ($LASTEXITCODE -eq 0) { Write-Pass 'cargo build --release --locked takes that Cargo.lock' } else { Write-Fail "cargo build --release --locked refused the Cargo.lock cargo build wrote (exit code $LASTEXITCODE)." }
+$oneManifest = $goodManifest.Replace('version = "0.1.0"', 'version = "1.0.0"')
+$oneCargo = $templateCargo.Replace($cargoVersion, 'version = "1.0.0"')
+$again = 'Run cargo build, commit Cargo.lock, and move the tag to that commit: git tag -f v1.0.0, then git push -f origin v1.0.0.'
+
+# name, tag, manifest, topics, whether Cargo.lock is there, and what it must say (empty: it passes).
+# Cargo and CargoLock give Cargo.toml and Cargo.lock, when not the template's and step 2's.
 $cases = @(
     @{ Name = 'a good release'; Tag = 'v0.1.0'; Manifest = $goodManifest; Topics = 'rust prestissimo-plugin'; Lock = $true; Says = '' },
     @{ Name = 'a good release in single quotes'; Tag = 'v0.1.0'; Manifest = $quoted; Topics = 'prestissimo-plugin'; Lock = $true; Says = '' },
@@ -183,7 +221,11 @@ $cases = @(
     @{ Name = 'a bad id'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('id = "example"', 'id = "My Plugin"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has the id "My Plugin", but an id is lowercase letters, digits, - and _ only' },
     @{ Name = 'an id Windows uses'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('id = "example"', 'id = "com1"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has the id "com1", which Prestissimo or Windows uses itself.' },
     @{ Name = 'API 2'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('api = 1', 'api = 2'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml says api = 2, but Prestissimo speaks plugin API 1. Set api = 1' },
-    @{ Name = 'no Cargo.lock'; Tag = 'v0.1.0'; Manifest = $goodManifest; Topics = 'prestissimo-plugin'; Lock = $false; Says = 'Cargo.lock is not in the repository. Run cargo build, commit Cargo.lock, and tag again' },
+    @{ Name = 'no Cargo.lock'; Tag = 'v0.1.0'; Manifest = $goodManifest; Topics = 'prestissimo-plugin'; Lock = $false; Says = 'Cargo.lock is not in the repository, but the release builds with --locked, so that it builds what you tested. Run cargo build, commit Cargo.lock, and move the tag to that commit: git tag -f v0.1.0, then git push -f origin v0.1.0.' },
+    @{ Name = 'a version set after the last build'; Tag = 'v1.0.0'; Manifest = $oneManifest; Cargo = $oneCargo; Topics = 'prestissimo-plugin'; Lock = $true; Says = "Cargo.lock has prestissimo-example at version 0.1.0, but Cargo.toml says version 1.0.0, so the build with --locked would stop. $again" },
+    @{ Name = 'a version set, then built'; Tag = 'v1.0.0'; Manifest = $oneManifest; Cargo = $oneCargo; CargoLock = $rebuiltLock; Topics = 'prestissimo-plugin'; Lock = $true; Says = '' },
+    @{ Name = 'a package renamed after the last build'; Tag = 'v0.1.0'; Manifest = $goodManifest; Cargo = $templateCargo.Replace('name = "prestissimo-example"', 'name = "prestissimo-recent"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'Cargo.lock has no prestissimo-recent, the package Cargo.toml names, so the build with --locked would stop. Run cargo build, commit Cargo.lock, and move the tag to that commit' },
+    @{ Name = "a version from a workspace, left to the build"; Tag = 'v0.1.0'; Manifest = $goodManifest; Cargo = $templateCargo.Replace($cargoVersion, 'version.workspace = true'); Topics = 'prestissimo-plugin'; Lock = $true; Says = '' },
     @{ Name = 'no topic'; Tag = 'v0.1.0'; Manifest = $goodManifest; Topics = 'rust'; Lock = $true; Says = 'Add the topic prestissimo-plugin to this repository, so the plugin list finds it.' }
 )
 $n = 0
@@ -192,7 +234,8 @@ foreach ($case in $cases) {
     $dir = Join-Path $release "case$n"
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     Write-Lf (Join-Path $dir 'manifest.toml') $case.Manifest
-    if ($case.Lock) { Write-Lf (Join-Path $dir 'Cargo.lock') "version = 4`n" }
+    Write-Lf (Join-Path $dir 'Cargo.toml') $(if ($case.ContainsKey('Cargo')) { $case.Cargo } else { $templateCargo })
+    if ($case.Lock) { Write-Lf (Join-Path $dir 'Cargo.lock') $(if ($case.ContainsKey('CargoLock')) { $case.CargoLock } else { $lock }) }
     $output = Join-Path $dir 'github-output.txt'
     Write-Lf $output ''
     $environment = @{

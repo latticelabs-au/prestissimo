@@ -538,17 +538,24 @@ and two workflows:
 - The release workflow runs when a tag `v<version>` is pushed. It checks that the tag is the
   manifest's version, that the id is one Prestissimo takes, that the manifest has a name, an
   author and a description, that `api = 1`, that `repository` is the repository's own address,
-  that `Cargo.lock` is committed, and that the repository was made from the template and has the
-  topic `prestissimo-plugin`, each failure saying how to fix it. Then it builds the DLL with `cargo build --release --locked`, attests how it was
-  built with GitHub's artifact attestations, and publishes a release with `manifest.toml` and
-  the DLL.
+  that `Cargo.lock` is committed with the version `Cargo.toml` has, and that the repository was
+  made from the template and has the topic `prestissimo-plugin`, each failure saying how to fix
+  it. Then it builds the DLL with `cargo build --release --locked`, attests how it was built with
+  GitHub's artifact attestations, and publishes a release with `manifest.toml` and the DLL.
 
 To publish a version:
 
 1. Add the topic `prestissimo-plugin` to the repository, once. That is how the plugin list finds
    it.
-2. Set the version in `manifest.toml` (and `Cargo.toml`), and commit with `Cargo.lock`.
-3. Push the tag: `git tag v1.0.0`, then `git push origin v1.0.0`.
+2. Set the version in `manifest.toml` and `Cargo.toml`, then run `cargo test --release`, which
+   writes the new version into `Cargo.lock` too. The build with `--locked` stops when
+   `Cargo.lock` is behind `Cargo.toml`.
+3. Commit `manifest.toml`, `Cargo.toml` and `Cargo.lock`, and push.
+4. Push the tag: `git tag v1.0.0`, then `git push origin v1.0.0`.
+
+If the release fails, its run says why, and no release is made. Fix it, commit and push, then
+move the tag to that commit with `git tag -f v1.0.0` and `git push -f origin v1.0.0`, which runs
+the release again. Or release the next version instead.
 
 The plugin list is `index.json` in
 [latticelabs-au/prestissimo-plugins](https://github.com/latticelabs-au/prestissimo-plugins),

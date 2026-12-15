@@ -6,7 +6,10 @@
 # - It has a name, an author and a description, and says api = 1.
 # - Its repository is this repository's address: Prestissimo installs the manifest as it is, and
 #   the plugin list takes only a manifest that names the repository it came from.
-# - Cargo.lock is committed, so the release builds what was tested.
+# - Cargo.lock is committed, and has the package at the version Cargo.toml gives it, so the
+#   release builds what was tested and its build with --locked does not stop. This is checked
+#   when Cargo.toml's [package] gives its name and version as values in quotes; otherwise the
+#   build finds a stale Cargo.lock itself.
 # - The repository was made with "Use this template" on latticelabs-au/prestissimo-plugin, and
 #   has the topic prestissimo-plugin: the plugin list takes only such repositories.
 #
@@ -38,9 +41,10 @@ fail() {
 # The manifest's top lines, before any [table], without carriage returns.
 text=$(tr -d '\r' < "$manifest" | sed -n '/^[[:space:]]*\[/q;p')
 
-# The first `key = "value"` (or 'value') line's value, or nothing.
+# The first `key = "value"` (or 'value') line's value in the text given, the manifest's top lines
+# when none is, or nothing.
 value() {
-    printf '%s\n' "$text" | sed -n "/^[[:space:]]*$1[[:space:]]*=/{s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p;s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p;q;}"
+    printf '%s\n' "${2-$text}" | sed -n "/^[[:space:]]*$1[[:space:]]*=/{s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p;s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p;q;}"
 }
 
 # The first `key = <number>` line's number, or nothing.
@@ -83,7 +87,38 @@ if ! [[ $dll =~ ^[A-Za-z0-9._-]+\.[dD][lL][lL]$ ]]; then
     fail "manifest.toml names the DLL \"$dll\", but it must be a plain file name of letters, digits, ., - and _ that ends in .dll."
 fi
 
-[ -f "$(dirname "$manifest")/Cargo.lock" ] || fail "Cargo.lock is not in the repository. Run cargo build, commit Cargo.lock, and tag again: the release builds with --locked, so it builds what you tested."
+# Says how to run the release again once Cargo.lock is fixed.
+again="Run cargo build, commit Cargo.lock, and move the tag to that commit: git tag -f $tag, then git push -f origin $tag."
+
+lock="$(dirname "$manifest")/Cargo.lock"
+[ -f "$lock" ] || fail "Cargo.lock is not in the repository, but the release builds with --locked, so that it builds what you tested. $again"
+
+# Cargo.lock records the package's own name and version, so a version set in Cargo.toml after the
+# last build leaves Cargo.lock behind, and the build with --locked stops. Cargo.toml's [package]
+# is read as the manifest is; a version from a workspace is left to the build.
+cargo_toml="$(dirname "$manifest")/Cargo.toml"
+if [ -f "$cargo_toml" ]; then
+    package=$(tr -d '\r' < "$cargo_toml" | sed -n '/^[[:space:]]*\[package\][[:space:]]*\(#.*\)\{0,1\}$/,/^[[:space:]]*\[/p')
+    crate=$(value name "$package")
+    crate_version=$(value version "$package")
+    if [ -n "$crate" ] && [ -n "$crate_version" ]; then
+        # Each version Cargo.lock has for a package of that name, one a line.
+        locked=$(tr -d '\r' < "$lock" | awk -v name="\"$crate\"" '
+            $1 == "[[package]]" { named = 0 }
+            $1 == "name" && $2 == "=" { named = ($3 == name) }
+            $1 == "version" && $2 == "=" && named { gsub(/"/, "", $3); print $3 }
+        ')
+        case $'\n'"$locked"$'\n' in
+            *$'\n'"$crate_version"$'\n'*) ;;
+            *)
+                if [ -n "$locked" ]; then
+                    fail "Cargo.lock has $crate at version ${locked//$'\n'/ and }, but Cargo.toml says version $crate_version, so the build with --locked would stop. $again"
+                fi
+                fail "Cargo.lock has no $crate, the package Cargo.toml names, so the build with --locked would stop. $again"
+                ;;
+        esac
+    fi
+fi
 
 # One call: the template it was made from on the first line, then its topics, one a line.
 about=$("$gh" api "repos/$repo" --jq '(.template_repository.full_name // ""), .topics[]') || fail "The repository could not be read from GitHub. Run this workflow again."

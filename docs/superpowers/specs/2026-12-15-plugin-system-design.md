@@ -507,10 +507,10 @@ ones that change what this document says:
   `Quit` and the plugin's drop within 2 seconds. The template's example and Audiobooks run it.
 - The template's example is "Recently played": it watches what plays and lists the last 50 things
   heard in its mode. The template's release workflow also checks the id and `api = 1`, that
-  `Cargo.lock` is committed (it builds with `--locked`), and that the build made the DLL the
-  manifest names. Its workflows clone with `git`; the one action used is GitHub's
-  attest-build-provenance, written by GitHub in JavaScript, since nothing else can make an
-  attestation.
+  `Cargo.lock` is committed and has the package at `Cargo.toml`'s version (it builds with
+  `--locked`), and that the build made the DLL the manifest names. Its workflows clone with
+  `git`; the one action used is GitHub's attest-build-provenance, written by GitHub in
+  JavaScript, since nothing else can make an attestation.
 - The index verifies each DLL's attestation with `--repo`, `--source-ref refs/tags/<tag>` and
   `--deny-self-hosted-runners`: built by the repository's own workflow, from the tag its release
   names, on GitHub's runners. It also requires an author, a description, and the repository's

@@ -1,6 +1,6 @@
-# Publishes a release when a tag v<version> is pushed. It checks manifest.toml, the tag and the
-# topic, builds the DLL on GitHub's Windows runner, attests how the DLL was built, and publishes
-# manifest.toml and the DLL. The plugin list takes only releases made this way.
+# Publishes a release when a tag v<version> is pushed. It checks manifest.toml, Cargo.lock, the tag
+# and the topic, builds the DLL on GitHub's Windows runner, attests how the DLL was built, and
+# publishes manifest.toml and the DLL. The plugin list takes only releases made this way.
 #
 # The commit is cloned with git: the only action used is GitHub's own attest-build-provenance,
 # since nothing else can make an attestation.
@@ -33,12 +33,16 @@ jobs:
           git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
           git checkout -q --detach FETCH_HEAD
 
-      - name: Check the manifest, the tag and the topic
+      - name: Check the manifest, Cargo.lock, the tag and the topic
         id: check
         run: bash .github/scripts/check-release.sh
 
       - name: Build
-        run: cargo build --release --locked
+        run: |
+          if ! cargo build --release --locked; then
+            echo "::error::The build failed. If cargo says Cargo.lock needs to be updated, run cargo build, commit Cargo.lock, and move the tag to that commit: git tag -f $GITHUB_REF_NAME, then git push -f origin $GITHUB_REF_NAME."
+            exit 1
+          fi
 
       - name: Find the DLL
         env:

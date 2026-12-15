@@ -67,22 +67,39 @@ The test workflow runs them on GitHub's Windows runner for each push and pull re
 
 ## Release
 
-1. Commit `Cargo.lock`. The release builds with `--locked`, so it builds what you tested.
-2. Add the topic `prestissimo-plugin` to your repository (the gear beside About, on its GitHub
-   page). That is how the plugin list finds it.
-3. Set the same version in `manifest.toml` and `Cargo.toml`, commit, and push a tag `v<version>`:
+1. Add the topic `prestissimo-plugin` to your repository (the gear beside About, on its GitHub
+   page), once. That is how the plugin list finds it.
+2. Set the same version in `manifest.toml` and `Cargo.toml`.
+3. Run `cargo test --release`. Cargo writes the new version into `Cargo.lock` as well. The release
+   builds with `--locked`, so it builds just what you tested, and it stops when `Cargo.lock` is
+   behind `Cargo.toml`.
+4. Commit `manifest.toml`, `Cargo.toml` and `Cargo.lock`, push, and push a tag `v<version>`:
 
    ```powershell
+   git add manifest.toml Cargo.toml Cargo.lock
+   git commit -m "Version 1.0.0"
+   git push
    git tag v1.0.0
    git push origin v1.0.0
    ```
 
-The release workflow then checks the manifest, the tag, the topic and that the repository was
-made from this template (each failure says how to fix it), builds the DLL on GitHub's runner,
-attests how it was built, and publishes a release with `manifest.toml` and the DLL. Within the
-hour, the plugin list picks it up, and people find it in Settings › Plugins › Browse plugins and
-with `prestissimo plugin install <id>`. A PC keeps the list it fetched for up to a day, so one
-that fetched it earlier sees your plugin once that day is out.
+The release workflow then checks the manifest, the tag, the topic, that `Cargo.lock` has the
+version `Cargo.toml` has, and that the repository was made from this template (each failure says
+how to fix it), builds the DLL on GitHub's runner, attests how it was built, and publishes a
+release with `manifest.toml` and the DLL. Within the hour, the plugin list picks it up, and people
+find it in Settings › Plugins › Browse plugins and with `prestissimo plugin install <id>`. A PC
+keeps the list it fetched for up to a day, so one that fetched it earlier sees your plugin once
+that day is out.
+
+If the release fails, its run on GitHub says why, and no release is made. Fix it, commit and push,
+then move the tag to that commit, which runs the release again:
+
+```powershell
+git tag -f v1.0.0
+git push -f origin v1.0.0
+```
+
+Or set the next version and release that instead.
 
 The plugin list takes only releases built and attested by the repository's own release workflow.
 Before your plugin is listed, anyone can install it with `prestissimo plugin install
