@@ -158,17 +158,26 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
 - A book's page: `Body::Page` with the old byline, state line and download line (naming `x` for Delete), and list `book/<id>` of chapters (`detail` the length; `mark` `▶` and `cursor` at the place). Actions `P play` or `resume`; `D` download, stop or remove; `x remove` while something is here. `back: Some("library")`.
 - Questions through `Host::ask` (`sign-out`, `remove`). Losing the sign-in forgets one left open, so a late yes does nothing.
 
-- [ ] **Step 1: Write the failing tests** (fake server, `TestHost`, `with_config`):
+- [x] **Step 1: Write the failing tests** (fake server, `TestHost`, `with_config`):
   - `nothing_reaches_the_network_before_the_mode_opens`.
   - `signing_in_keeps_the_sign_in_and_never_the_password`: the password is in no `Show`, `Log`, secret or Debug form (Review Focus 4).
   - `the_library_lists_continue_listening_first_with_places_and_searches_each_book_once`; `a_books_page_shows_its_chapters_place_and_download_line`.
   - `signing_out_is_asked_first`; `an_answer_after_the_sign_in_was_lost_does_nothing`.
   - `events_return_at_once_while_the_server_hangs` (Review Focus 2): 1,000 events each within 1 ms, the worst printed.
   - `a_library_of_5000_books_is_published_within_a_frame`: built and shown through the boundary, the worst of 20 under 16 ms.
-- [ ] **Step 2:** Run `test --release -p prestissimo-audiobooks --test screens` (`prs-ab-screens`). Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run the same, then `-p prestissimo-audiobooks` (`prs-ab`). Expected: PASS.
-- [ ] **Step 5:** Commit: "Audiobooks plugin: its screens as building blocks, on a worker of its own".
+- [x] **Step 2:** Run `test --release -p prestissimo-audiobooks --test screens` (`prs-ab-screens`). Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run the same, then `-p prestissimo-audiobooks` (`prs-ab`). Expected: PASS.
+- [x] **Step 5:** Commit: "Audiobooks plugin: its screens as building blocks, on a worker of its own".
+
+**Deviations:**
+- `Started` runs `carry_over` before the settings load: `Settings::load` makes a device id when none is kept, which would stop the old settings from carrying over. `downloads()` comes with the download view (Task 8).
+- The start, the library while it loads and a page while its book is read are one line of text ("Signing in...", "Loading your books...", "Opening the book..."), as before; the loading library keeps `r` and `X`. Screens are shown only while the mode is open, and the mode opening shows the current one.
+- A page's download line is its `info`, and its state line its `status`. Prestissimo draws info above the status, so the download line now comes before the state line.
+- `screens` is public (`Shelf`, `library`, `book_page`, `sign_in`, `hours`, `megabytes`, `clock`), so the budget test builds and shows the library itself. `Shelf` makes each row's text, status and search words once as the library loads, so a library shown again only copies them (the worst of 20 went from about 15 ms to about 9 ms with the file's other tests running). The worst of 20 is taken after one untimed pass, which also pays for the allocator's first growth while the other tests start beside it.
+- Another source "starting to play" is noted only when it goes from not playing to playing: a song changing in Apple Music while it plays is no start.
+- A sign-in that could not be kept says "Signed in, but the sign-in could not be kept: you will be asked again next time." (the old notice said saved).
+- Dropped without a `Quit` (a test's plugin), the plugin sends its worker a `Quit` and does not wait.
 
 ### Task 7: Books play through the player service, by the place rules
 
