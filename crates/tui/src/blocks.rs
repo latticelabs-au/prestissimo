@@ -22,7 +22,8 @@
 //! - An action's key sends it, with the row under the cursor when the action is on a row.
 //! - In a form, typing goes into the focused field; Tab and Down go to the next field, Shift+Tab
 //!   and Up to the one before; Enter sends every field's value. A secret field's value is dropped
-//!   from the screen once sent.
+//!   from the screen once sent, and the next screen with the form brings back the plugin's value
+//!   for it (as dots), unless something new was typed there meanwhile.
 //! - With a question open, `y` answers yes and any other key no.
 //! - Ctrl or Alt alone are the player's (Alt+0 moves to the next mode); both together are AltGr
 //!   typing a plain character.
@@ -91,8 +92,9 @@ pub(super) struct FormState {
     id: Option<String>,
     /// Each field's value, in the form's order.
     pub(super) values: Vec<String>,
-    /// Each field's id and value as the plugin last published them.
-    published: Vec<(String, String)>,
+    /// Each field's id and value as the plugin last published them. None once a secret was sent
+    /// and dropped from the screen: the next screen gives the field the plugin's value again.
+    published: Vec<(String, Option<String>)>,
     /// The field typing goes into.
     pub(super) focus: usize,
 }
@@ -204,15 +206,18 @@ impl BlockView {
             let mut values = Vec::with_capacity(form.fields.len());
             for field in &form.fields {
                 let before = state.published.iter().position(|(id, _)| *id == field.id).filter(|_| same);
-                let value = match before {
-                    // The plugin changed it: its value. Otherwise what was typed stays.
-                    Some(i) if state.published[i].1 == field.value => state.values[i].clone(),
+                let value = match before.map(|i| (&state.published[i].1, &state.values[i])) {
+                    // Unchanged by the plugin: what was typed stays.
+                    Some((Some(published), typed)) if *published == field.value => typed.clone(),
+                    // A secret sent and dropped: what was typed since, or else the plugin's value.
+                    Some((None, typed)) if !typed.is_empty() => typed.clone(),
+                    // The plugin changed it, or it is new: the plugin's value.
                     _ => field.value.clone(),
                 };
                 values.push(value);
             }
             state.values = values;
-            state.published = form.fields.iter().map(|f| (f.id.clone(), f.value.clone())).collect();
+            state.published = form.fields.iter().map(|f| (f.id.clone(), Some(f.value.clone()))).collect();
             state.focus = focused.and_then(|id| form.fields.iter().position(|f| f.id == id)).unwrap_or(0);
             state.id = Some(form.id.clone());
         } else {
@@ -427,10 +432,12 @@ impl BlockView {
             KeyCode::Enter if repeat || form.busy => {}
             KeyCode::Enter => {
                 let values = form.fields.iter().zip(&state.values).map(|(f, v)| (f.id.clone(), v.clone())).collect();
-                // A secret is not kept on screen once sent.
-                for (field, value) in form.fields.iter().zip(state.values.iter_mut()) {
+                // A secret is not kept on screen once sent. The plugin's next screen with this form
+                // gives it the plugin's value again, so a value the plugin filled in is not lost.
+                for ((field, value), published) in form.fields.iter().zip(state.values.iter_mut()).zip(state.published.iter_mut()) {
                     if field.secret {
                         value.clear();
+                        published.1 = None;
                     }
                 }
                 return KeyOutcome::Send(Event::Form { form: form.id.clone(), values });

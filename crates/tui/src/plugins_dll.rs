@@ -53,6 +53,8 @@ pub struct DllPlugin {
     stopped: bool,
     /// Once it heard Quit: when its drop stops waiting for it.
     quit_by: Option<Instant>,
+    /// It runs in a headless player, where no mode ever opens.
+    headless: bool,
 }
 
 fn line(text: &str, tone: Tone) -> Line {
@@ -64,7 +66,13 @@ impl DllPlugin {
     pub fn new(manifest: Manifest, runner: Runner) -> DllPlugin {
         let mut view = BlockView::new();
         view.set(Screen { header: None, body: Body::Text(vec![line(&format!("Opening {}...", manifest.name), Tone::Muted)]), actions: Vec::new(), back: None });
-        DllPlugin { manifest, runner: Some(runner), view, stopped: false, quit_by: None }
+        DllPlugin { manifest, runner: Some(runner), view, stopped: false, quit_by: None, headless: false }
+    }
+
+    /// It runs in a headless player: no mode ever opens there, so each question it asks is
+    /// answered no at once.
+    pub fn set_headless(&mut self) {
+        self.headless = true;
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -84,8 +92,8 @@ impl DllPlugin {
             Payload::Screen(_) | Payload::Ask { .. } if self.stopped => {}
             Payload::Screen(screen) => self.view.set(screen),
             Payload::Notice(text) => self.view.notice(text),
-            // Without a mode, nobody would ever see it: no, at once.
-            Payload::Ask { id, .. } if !self.manifest.mode => self.send(Event::Answer { id, yes: false }),
+            // Without a mode, or in a headless player, nobody would ever see it: no, at once.
+            Payload::Ask { id, .. } if !self.manifest.mode || self.headless => self.send(Event::Answer { id, yes: false }),
             Payload::Ask { id, question } => self.view.ask(id, question),
             Payload::Stopped(why) => {
                 self.stopped = true;
@@ -246,6 +254,19 @@ pub fn plugins_not_here(root: &Path) -> Vec<(Found, LoadState)> {
     discover(root).into_iter().map(|found| (found, LoadState::NotHere)).collect()
 }
 
+/// Which player is starting, for its plugins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Runs {
+    /// The window, serving the control pipe: it runs the plugins, with their modes.
+    Window,
+    /// A headless player, which always serves the pipe: it runs the plugins, and no mode ever
+    /// opens there.
+    Headless,
+    /// A window without the pipe: another Prestissimo runs the plugins, and this one only lists
+    /// them in Settings.
+    Elsewhere,
+}
+
 /// Where the plugins folder's plugins come from, and where what is kept about them goes.
 pub struct PluginPlaces {
     /// The plugins folder. None when `%LOCALAPPDATA%` is not a full path: then none loads.
@@ -257,28 +278,24 @@ pub struct PluginPlaces {
 }
 
 /// Starts the plugins in the plugins folder that are on, after the plugins the player has
-/// already, and tells Settings what was found. Only the player serving the control pipe
-/// (`serving`) runs them, so nothing loads a plugin twice for one user: the window that has it,
-/// or a headless player, which always has it. Another window lists them in Settings, where they
-/// can still be turned on or off. `compiled_in` holds the ids of the plugins compiled into this
-/// program, added to the player or not: a folder's plugin with one of them is skipped.
+/// already, and tells Settings what was found. Only the player serving the control pipe runs
+/// them, so nothing loads a plugin twice for one user: the window that has it, or a headless
+/// player, which always has it. Another window ([`Runs::Elsewhere`]) lists them in Settings,
+/// where they can still be turned on or off. `compiled_in` holds the ids of the plugins compiled
+/// into this program, added to the player or not: a folder's plugin with one of them is skipped.
 ///
 /// Err when there is no plugins folder, with why. Otherwise each plugin that could not load, as
 /// its name and why.
-pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces, compiled_in: &[String], serving: bool) -> Result<Vec<String>, String> {
+pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces, compiled_in: &[String], runs: Runs) -> Result<Vec<String>, String> {
     let Some(root) = places.folder.clone() else {
         app.set_plugin_status(Vec::new());
         return Err("Plugins are off: %LOCALAPPDATA% is not set to a full path.".into());
     };
     app.set_plugins_folder(root.clone());
     let off = crate::state::load_plugins_off(&places.state);
-    let path = places.state.clone();
-    let store = move |off: &[String]| {
-        let _ = crate::state::save_plugins_off(&path, off);
-    };
-    if !serving {
+    if runs == Runs::Elsewhere {
         app.set_plugin_status(plugins_not_here(&root));
-        app.set_plugins_off(off, store);
+        app.set_plugins_state(places.state.clone());
         return Ok(Vec::new());
     }
     let log = Arc::new(PluginLog::new(places.log.clone()));
@@ -288,7 +305,10 @@ pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier:
     taken.extend(compiled_in.iter().cloned());
     let first = app.plugin_ids().count();
     let (loaded, status) = load_plugins(&root, &off, &taken, first, &services, |index, manifest| log.name(index, &manifest.id));
-    for plugin in loaded {
+    for mut plugin in loaded {
+        if runs == Runs::Headless {
+            plugin.set_headless();
+        }
         app.add_plugin(Box::new(plugin), notifier);
     }
     let failed = status
@@ -299,8 +319,35 @@ pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier:
         })
         .collect();
     app.set_plugin_status(status);
-    app.set_plugins_off(off, store);
+    app.set_plugins_state(places.state.clone());
     Ok(failed)
+}
+
+/// What the window says about plugins as it starts, from what [`add_dll_plugins`] returned:
+/// why they are off, or that some could not load. None when all is well.
+pub fn plugins_note(added: Result<Vec<String>, String>) -> Option<String> {
+    match added {
+        Err(why) => Some(why),
+        Ok(failed) => match failed.len() {
+            0 => None,
+            1 => Some("A plugin could not load: see Settings › Plugins.".into()),
+            n => Some(format!("{n} plugins could not load: see Settings › Plugins.")),
+        },
+    }
+}
+
+/// The window's start, after its compiled-in plugins: the plugins folder's plugins (see
+/// [`add_dll_plugins`]), then the mode of the plugin it was started in (`prestissimo <id>`).
+/// What it has to say about plugins goes to the mode on screen, after that mode opened: a
+/// plugin's mode never draws Apple Music's status line.
+pub fn start_window_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces, compiled_in: &[String], runs: Runs, start_on: Option<&str>) {
+    let note = plugins_note(add_dll_plugins(app, notifier, places, compiled_in, runs));
+    if let Some(id) = start_on {
+        app.open_plugin_by_id(id);
+    }
+    if let Some(note) = note {
+        app.note(note);
+    }
 }
 
 /// The longest line the plugins' log keeps, in characters.

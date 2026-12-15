@@ -501,13 +501,13 @@ mod tests {
     #[test]
     fn it_runs_the_plugins_and_what_they_send_never_holds_off_the_idle_exit() {
         use crate::plugin_bridge::TuiBridge;
-        use crate::plugins_dll::{add_dll_plugins, PluginPlaces};
+        use crate::plugins_dll::{add_dll_plugins, PluginPlaces, Runs};
         use prestissimo_pluginhost::Bridge;
 
         let root = plugins_folder("idle", &["fixture", "taken"]);
         let (mut app, n) = app_with_inbox(10);
         let places = PluginPlaces { folder: Some(root.join("plugins")), state: root.join("state.json"), log: root.join("plugins.log") };
-        let failed = add_dll_plugins(&mut app, &n, &places, &["taken".to_string()], true);
+        let failed = add_dll_plugins(&mut app, &n, &places, &["taken".to_string()], Runs::Headless);
         assert_eq!(failed, Ok(vec!["Stand-in taken: Prestissimo already has a plugin with the id taken, so this one was skipped.".to_string()]));
         assert_eq!(app.plugin_ids().collect::<Vec<_>>(), ["fixture"]);
 
@@ -540,5 +540,33 @@ mod tests {
         let log = std::fs::read_to_string(root.join("plugins.log")).unwrap();
         assert!(log.contains(r#" fixture: event {"kind":"started"}"#), "{log}");
         assert!(log.contains(r#" fixture: event {"kind":"quit"}"#), "{log}");
+    }
+
+    /// No mode ever opens in a headless player, so nobody could answer a plugin's question
+    /// there: it hears no at once, even a plugin with a mode.
+    #[test]
+    fn a_question_in_a_headless_player_is_answered_no_at_once() {
+        use crate::plugin_bridge::TuiBridge;
+        use crate::plugins_dll::{add_dll_plugins, PluginPlaces, Runs};
+        use prestissimo_pluginhost::Bridge;
+
+        let root = plugins_folder("asks", &["fixture"]);
+        let (mut app, n) = app_with_inbox(10);
+        let places = PluginPlaces { folder: Some(root.join("plugins")), state: root.join("state.json"), log: root.join("plugins.log") };
+        assert_eq!(add_dll_plugins(&mut app, &n, &places, &[], Runs::Headless), Ok(Vec::new()));
+        // The stand-in asks, as its call to the host does.
+        TuiBridge::new(n.clone()).ask(0, "remove".into(), "Remove this book?".into());
+        app.poll_inbox();
+        let answered = r#" fixture: event {"kind":"answer","value":{"id":"remove","yes":false}}"#;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let log = std::fs::read_to_string(root.join("plugins.log")).unwrap_or_default();
+            if log.contains(answered) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no answer in the log: {log}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(app);
     }
 }

@@ -287,6 +287,44 @@ fn a_form_types_hides_secrets_and_sends_its_values() {
     assert!(screen.contains("Wrong password.") && screen.contains("me@home"), "{screen}");
 }
 
+/// A settings form whose secret the plugin filled in, busy or not.
+fn saved_settings(busy: bool) -> Screen {
+    let fields = vec![
+        Field { id: "server".into(), label: "Server".into(), value: "https://abs.example.com".into(), secret: false },
+        Field { id: "token".into(), label: "Token".into(), value: "pre-filled".into(), secret: true },
+    ];
+    Screen { body: Body::Form(Form { id: "settings".into(), title: "Settings".into(), fields, submit: "Save".into(), message: None, busy }), ..Screen::default() }
+}
+
+#[test]
+fn a_secret_the_plugin_filled_in_is_sent_again_when_its_form_comes_back() {
+    let sent = |token: &str| {
+        let values = [("server", "https://abs.example.com"), ("token", token)].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        KeyOutcome::Send(Event::Form { form: "settings".into(), values })
+    };
+    let mut view = BlockView::new();
+    view.set(saved_settings(false));
+    assert_eq!(key(&mut view, KeyCode::Enter), sent("pre-filled"));
+    assert!(!text(&drawn(&view, 70, 12, None)).contains('•'), "once sent, the secret is not on screen");
+
+    // The plugin publishes the same form again: its secret is back, as dots, and sent again.
+    view.set(saved_settings(false));
+    let screen = text(&drawn(&view, 70, 12, None));
+    assert!(screen.contains(&"•".repeat("pre-filled".len())) && !screen.contains("pre-filled"), "{screen}");
+    assert_eq!(key(&mut view, KeyCode::Enter), sent("pre-filled"), "the plugin gets its value, not an empty one");
+
+    // Busy, then done, as a plugin answers a submit.
+    view.set(saved_settings(true));
+    view.set(saved_settings(false));
+    assert_eq!(key(&mut view, KeyCode::Enter), sent("pre-filled"));
+
+    // A new secret typed before the form comes back stays.
+    key(&mut view, KeyCode::Tab);
+    typed(&mut view, "typed-anew");
+    view.set(saved_settings(false));
+    assert_eq!(key(&mut view, KeyCode::Enter), sent("typed-anew"));
+}
+
 #[test]
 fn actions_send_their_key_and_row_and_appear_in_the_hints() {
     let mut view = BlockView::new();

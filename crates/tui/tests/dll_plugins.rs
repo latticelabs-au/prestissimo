@@ -13,7 +13,7 @@ use prestissimo_pluginhost::{Bridge, Found, Services};
 use prestissimo_protocol::Command;
 use prestissimo_tui::app::settings::Item;
 use prestissimo_tui::plugin_bridge::TuiBridge;
-use prestissimo_tui::plugins_dll::{load_plugins, plugins_not_here, LoadState};
+use prestissimo_tui::plugins_dll::{load_plugins, plugins_not_here, start_window_plugins, LoadState, PluginPlaces, Runs};
 use prestissimo_tui::{inbox, state, ui, App, FakeCatalog, Notifier, RecordingEngine, Saved, View};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -280,8 +280,7 @@ fn turning_a_plugin_off_is_saved_and_it_is_not_loaded_next_start() {
     folder.plugin("fixture", true);
     let path = folder.state();
     let mut p = player(&folder.plugins(), &state::load_plugins_off(&path));
-    let store = path.clone();
-    p.app.set_plugins_off(state::load_plugins_off(&path), move |off: &[String]| state::save_plugins_off(&store, off).unwrap());
+    p.app.set_plugins_state(path.clone());
 
     // Settings › Plugins lists it, on, with its version and author.
     p.select(Item::Plugin(0));
@@ -304,14 +303,110 @@ fn turning_a_plugin_off_is_saved_and_it_is_not_loaded_next_start() {
     assert_eq!(next.app.plugin_titles().count(), 0);
     assert_eq!(next.status.len(), 1);
     assert_eq!(next.status[0].1, LoadState::Off);
-    let store = path.clone();
-    next.app.set_plugins_off(state::load_plugins_off(&path), move |off: &[String]| state::save_plugins_off(&store, off).unwrap());
+    next.app.set_plugins_state(path.clone());
     next.select(Item::Plugin(0));
     assert!(next.line_with("Stand-in fixture").contains("Off"));
     // And on again, from the start after.
     next.key(KeyCode::Enter);
     assert!(state::load_plugins_off(&path).is_empty());
     assert!(next.line_with("Stand-in fixture").contains("On at the next start"));
+}
+
+/// Two windows list the same plugins (one runs them, the other does not): each turns one on or
+/// off, and neither undoes what the other saved.
+#[test]
+fn two_windows_turning_plugins_on_and_off_keep_each_others_changes() {
+    let folder = Folder::new("two_windows");
+    folder.plugin("a", false);
+    folder.plugin("b", false);
+    let path = folder.state();
+    let mut one = player(&folder.plugins(), &[]);
+    let mut two = player(&folder.plugins(), &[]);
+    one.app.set_plugins_state(path.clone());
+    two.app.set_plugins_state(path.clone());
+
+    one.select(Item::Plugin(0));
+    one.key(KeyCode::Enter);
+    assert_eq!(state::load_plugins_off(&path), ["a"]);
+    two.select(Item::Plugin(1));
+    two.key(KeyCode::Enter);
+    assert_eq!(state::load_plugins_off(&path), ["a", "b"], "the first window's change stays");
+    assert!(two.line_with("Stand-in a").contains("Off at the next start"), "the second window sees it now");
+
+    // The first window turns its plugin on again: the second window's change stays.
+    one.select(Item::Plugin(0));
+    one.key(KeyCode::Enter);
+    assert_eq!(state::load_plugins_off(&path), ["b"]);
+    assert!(one.line_with("Stand-in a").contains("On"), "{}", one.line_with("Stand-in a"));
+    assert!(one.line_with("Stand-in b").contains("Off at the next start"), "{}", one.line_with("Stand-in b"));
+}
+
+/// What the player says about plugins as it starts (one could not load, or plugins are off)
+/// goes to the mode it starts in: a plugin's mode never draws Apple Music's status line.
+#[test]
+fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
+    let folder = Folder::new("start_note");
+    folder.plugin("fixture", true);
+    folder.manifest("future", &manifest("future", 2, true));
+    let places = PluginPlaces { folder: Some(folder.plugins()), state: folder.state(), log: folder.0.join("plugins.log") };
+    let empty = Folder::new("start_note_none");
+
+    let mut p = player(&empty.plugins(), &[]);
+    start_window_plugins(&mut p.app, &p._notifier.clone(), &places, &[], Runs::Window, Some("fixture"));
+    assert_eq!(p.app.open_plugin_screen().map(|s| s.title()), Some("Stand-in fixture"));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    assert!(p.hints().contains("A plugin could not load: see Settings › Plugins."), "{}", p.hints());
+    p.key(KeyCode::Down);
+    assert!(!p.hints().contains("could not load"), "the next key clears it: {}", p.hints());
+
+    // Started in Apple Music's mode: on its status line.
+    let mut q = player(&empty.plugins(), &[]);
+    start_window_plugins(&mut q.app, &q._notifier.clone(), &places, &[], Runs::Window, None);
+    assert!(q.app.open_plugin_screen().is_none());
+    q.line_with("A plugin could not load: see Settings › Plugins.");
+
+    // With no plugins folder at all, the mode started in says plugins are off.
+    let mut r = player(&empty.plugins(), &[]);
+    r.app.add_plugin(Box::new(Moded), &r._notifier.clone());
+    let nowhere = PluginPlaces { folder: None, ..places };
+    start_window_plugins(&mut r.app, &r._notifier.clone(), &nowhere, &[], Runs::Window, Some("moded"));
+    assert_eq!(r.app.open_plugin_screen().map(|s| s.title()), Some("Moded"));
+    assert_eq!(MODED_NOTICE.lock().unwrap().as_deref(), Some("Plugins are off: %LOCALAPPDATA% is not set to a full path."));
+}
+
+/// What [`Moded`] was last told to show.
+static MODED_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+
+/// A compiled-in plugin with a mode, which keeps the notice it is given.
+struct Moded;
+
+impl prestissimo_inproc::Plugin for Moded {
+    fn title(&self) -> &str {
+        "Moded"
+    }
+    fn id(&self) -> &str {
+        "moded"
+    }
+    fn attach(&mut self, _mailbox: prestissimo_inproc::Mailbox) {}
+    fn open(&mut self) {}
+    fn close(&mut self) {}
+    fn holds_audio(&self) -> bool {
+        false
+    }
+    fn key(&mut self, _key: KeyEvent) -> prestissimo_inproc::Reply {
+        prestissimo_inproc::Reply::Ignored
+    }
+    fn message(&mut self, _message: Box<dyn std::any::Any + Send>) {}
+    fn draw(&self, _buf: &mut Buffer, _area: Rect, _now: Instant) {}
+    fn now_playing(&self, _now: Instant) -> Option<prestissimo_inproc::NowPlaying> {
+        None
+    }
+    fn command(&mut self, _command: prestissimo_inproc::Command) -> Result<(), String> {
+        Err("Nothing plays.".into())
+    }
+    fn notice(&mut self, message: String) {
+        *MODED_NOTICE.lock().unwrap() = Some(message);
+    }
 }
 
 #[test]
@@ -328,7 +423,7 @@ fn a_plugin_that_failed_to_load_is_listed_with_its_reason() {
     // The player carries on with the one that loaded.
     assert_eq!(p.app.plugin_titles().collect::<Vec<_>>(), ["Stand-in fixture"]);
 
-    p.app.set_plugins_off(Vec::new(), |_: &[String]| {});
+    p.app.set_plugins_state(folder.state());
     p.select(Item::Plugin(2));
     let row = p.line_with("Stand-in future");
     assert!(row.contains("Could not load"), "{row}");
@@ -359,8 +454,7 @@ fn a_folder_skipped_for_a_compiled_in_plugins_id_shows_off_once_turned_off() {
     let path = folder.state();
     let start = |off: &[String]| {
         let mut p = player_with(&folder.plugins(), off, Some(Box::new(BuiltIn("fixture"))));
-        let store = path.clone();
-        p.app.set_plugins_off(state::load_plugins_off(&path), move |off: &[String]| state::save_plugins_off(&store, off).unwrap());
+        p.app.set_plugins_state(path.clone());
         p
     };
     let mut p = start(&[]);
@@ -390,8 +484,7 @@ fn a_player_that_does_not_run_plugins_still_lists_them_and_saves_on_and_off() {
     let mut p = player(&folder.plugins(), &[]);
     // As main.rs does when another Prestissimo has remote control: found, and nothing loaded.
     p.app.set_plugin_status(plugins_not_here(&folder.plugins()));
-    let store = path.clone();
-    p.app.set_plugins_off(Vec::new(), move |off: &[String]| state::save_plugins_off(&store, off).unwrap());
+    p.app.set_plugins_state(path.clone());
     p.select(Item::Plugin(0));
     let row = p.line_with("Stand-in fixture");
     assert!(row.contains("Not running here · 1.0.0 · latticelabs-au"), "{row}");

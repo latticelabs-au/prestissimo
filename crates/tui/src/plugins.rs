@@ -257,6 +257,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
     }
 
+    /// A line for the mode on screen: Apple Music's status line, or a plugin mode's notice line
+    /// (until the next key there). The player's word about plugins as it starts goes here, so a
+    /// start in a plugin's mode shows it.
+    pub fn note(&mut self, note: impl Into<String>) {
+        self.note_from_plugin(note.into());
+    }
+
     /// A line from a plugin whose mode is not on screen, naming the plugin, for the mode that is:
     /// Apple Music's status line, or the notice line of another plugin's mode (until the next key
     /// there). Apple Music's status line is not drawn in a plugin's mode, and a key there clears

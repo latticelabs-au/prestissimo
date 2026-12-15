@@ -2,9 +2,11 @@
 //! with its version and author, on or off, and why one did not load (a dim row, with the whole
 //! reason on the line under the page). A plugin that stopped after an error says so until the
 //! next start. In a player that does not run plugins (another Prestissimo has remote control),
-//! each says it does not run here. Turning one on or off is saved at once
-//! ([`App::set_plugins_off`]) and takes effect at the next start, since plugins load once, as
-//! Prestissimo starts; the section says so. Then the plugins folder, which Enter opens.
+//! each says it does not run here. Turning one on or off is saved at once in the state file
+//! ([`App::set_plugins_state`]) and takes effect at the next start, since plugins load once, as
+//! Prestissimo starts; the section says so. Each change is made to the list as the file holds it
+//! then, so two windows never undo each other's changes. Then the plugins folder, which Enter
+//! opens.
 //!
 //! The section shows once the player has told Settings what it found ([`App::set_plugin_status`]),
 //! before About and help. A child module of settings (declared there), so it works on Settings'
@@ -15,6 +17,7 @@ use crate::app::App;
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::plugins_dll::{plugin_key, LoadState};
+use crate::state::{load_plugins_off, save_plugins_off};
 use prestissimo_pluginhost::Found;
 use std::path::PathBuf;
 
@@ -39,10 +42,10 @@ pub struct PluginEntry {
 #[derive(Default)]
 pub struct PluginsInfo {
     pub entries: Vec<PluginEntry>,
-    /// The plugins turned off, by key, as saved.
+    /// The plugins turned off, by key, as last read or saved.
     pub off: Vec<String>,
-    /// Saves the list of plugins turned off.
-    store: Option<Box<dyn FnMut(&[String])>>,
+    /// The state file that holds the list of plugins turned off.
+    state: Option<PathBuf>,
     pub folder: Option<PathBuf>,
     /// Whether the section shows: the player told Settings about plugins.
     shown: bool,
@@ -73,11 +76,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.rebuild_settings_rows();
     }
 
-    /// The plugins turned off as the player started, by id, and where the list is saved: at once,
-    /// each time one is turned on or off.
-    pub fn set_plugins_off(&mut self, off: Vec<String>, store: impl FnMut(&[String]) + 'static) {
-        self.settings.plugins.off = off;
-        self.settings.plugins.store = Some(Box::new(store));
+    /// The state file that holds the plugins turned off. The list is read from it now, and again
+    /// each time one is turned on or off, just before the change is saved there.
+    pub fn set_plugins_state(&mut self, state: PathBuf) {
+        self.settings.plugins.off = load_plugins_off(&state);
+        self.settings.plugins.state = Some(state);
         self.dirty = true;
     }
 
@@ -168,26 +171,29 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
     }
 
-    /// Enter, Space, Left or Right on plugin `i`: off if on, on if off, from the next start. The
-    /// list is saved at once.
+    /// Enter, Space, Left or Right on plugin `i`: off if it shows on, on if it shows off, from
+    /// the next start. The change is made to the list as the state file holds it now (another
+    /// window may have changed it since), saved at once, and the page shows the list saved.
     pub(super) fn toggle_plugin(&mut self, i: usize) {
         let Some(e) = self.plugin_entry(i) else { return };
         let (key, name) = (e.key.clone(), e.name.clone());
+        let off = !self.plugin_off(&key);
         let plugins = &mut self.settings.plugins;
-        let off = match plugins.off.iter().position(|o| o.eq_ignore_ascii_case(&key)) {
-            Some(at) => {
-                plugins.off.remove(at);
-                false
-            }
-            None => {
-                plugins.off.push(key);
-                true
-            }
+        let mut list = match &plugins.state {
+            Some(path) => load_plugins_off(path),
+            None => plugins.off.clone(),
         };
-        if let Some(store) = plugins.store.as_mut() {
-            store(&plugins.off);
+        list.retain(|o| !o.eq_ignore_ascii_case(&key));
+        if off {
+            list.push(key);
         }
-        self.status = Some(format!("{name} {} at the next start", if off { "turns off" } else { "turns on" }));
+        self.status = Some(match plugins.state.as_ref().map_or(Ok(()), |path| save_plugins_off(path, &list)) {
+            Ok(()) => {
+                plugins.off = list;
+                format!("{name} {} at the next start", if off { "turns off" } else { "turns on" })
+            }
+            Err(e) => format!("{name} could not be turned {}: {e:#}", if off { "off" } else { "on" }),
+        });
         self.dirty = true;
     }
 

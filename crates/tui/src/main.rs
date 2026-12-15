@@ -19,7 +19,7 @@
 //! screen (after its compiled-in plugins) or a headless one, so plugins watching what plays hear
 //! what an AI client plays. Their lines go to `%LOCALAPPDATA%\prestissimo\plugins.log`.
 
-use prestissimo_tui::plugins_dll::{add_dll_plugins, PluginPlaces};
+use prestissimo_tui::plugins_dll::{add_dll_plugins, start_window_plugins, PluginPlaces, Runs};
 use prestissimo_tui::signin::{Finished, Kept, Trigger};
 use prestissimo_tui::{inbox, App, Catalog, EngineLink, Notifier, ProcessEngine, Update};
 use std::path::{Path, PathBuf};
@@ -85,27 +85,16 @@ fn compiled_in() -> Vec<String> {
     plugins().iter().map(|p| p.id().to_owned()).collect()
 }
 
-/// The compiled-in plugins, then the plugins folder's (see [`add_dll_plugins`]), and the mode the
-/// player starts in. A plugin that did not load leaves the player in Apple Music's mode.
+/// The compiled-in plugins, then the plugins folder's (see [`start_window_plugins`]), and the mode
+/// the player starts in. A plugin that did not load leaves the player in Apple Music's mode. What
+/// the player says about plugins goes to the mode it starts in.
 fn add_all_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path, serving: bool, start_on: Option<&str>) {
     for plugin in plugins() {
         app.add_plugin(plugin, notifier);
     }
-    // Without the pipe, the status line says why plugins are off (see launch).
-    let note = match add_dll_plugins(app, notifier, &plugin_places(state_path), &compiled_in(), serving) {
-        Err(note) => Some(note),
-        Ok(failed) => match failed.len() {
-            0 => None,
-            1 => Some("A plugin could not load: see Settings › Plugins.".into()),
-            n => Some(format!("{n} plugins could not load: see Settings › Plugins.")),
-        },
-    };
-    if let Some(note) = note {
-        app.set_status(note);
-    }
-    if let Some(id) = start_on {
-        app.open_plugin_by_id(id);
-    }
+    // Without the pipe, the mode on screen says why plugins are off (see launch).
+    let runs = if serving { Runs::Window } else { Runs::Elsewhere };
+    start_window_plugins(app, notifier, &plugin_places(state_path), &compiled_in(), runs, start_on);
 }
 
 /// A headless player has the control pipe (it stops without it), so it runs the plugins folder's
@@ -113,7 +102,7 @@ fn add_all_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &No
 /// headless player shows none. What could not load goes to headless.log, as nobody sees Settings
 /// there.
 fn add_headless_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path) {
-    match add_dll_plugins(app, notifier, &plugin_places(state_path), &compiled_in(), true) {
+    match add_dll_plugins(app, notifier, &plugin_places(state_path), &compiled_in(), Runs::Headless) {
         Err(note) => log_headless(&note),
         Ok(failed) => {
             for line in failed {
@@ -307,8 +296,9 @@ fn launch<C: Catalog, E: EngineLink>(
         return prestissimo_tui::headless::run_headless_with(app, Some(state_path), Some(&mut media_keys));
     }
     if let Some(note) = remote_off {
-        // Another player may hold the pipe, and run the plugins: they are off here.
-        app.set_status(format!("{note}. Plugins are off here too."));
+        // Another player may hold the pipe, and run the plugins: they are off here. Said in the
+        // mode the player starts in.
+        app.note(format!("{note}. Plugins are off here too."));
     }
     // The media keys (once the first song started them) outlive the terminal session and are
     // dropped (taking prestissimo off the overlay) after the terminal is restored.

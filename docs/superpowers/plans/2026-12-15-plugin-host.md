@@ -312,6 +312,8 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
 - [x] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-mcp -p prestissimo-sources`. Expected: every MCP test passes as before (`parity.rs` included).
 - [x] **Step 3:** Commit: "Library and catalogue lookups move to prestissimo-sources for plugins to share".
 
+Changed since (phase 2 review): `AppleCatalogue` no longer opens Apple's sign-in window itself, since only a program that can show one knows how. It is built with `AppleCatalogue::new(open_sign_in)`, which it calls when the catalogue needs a sign-in. `prestissimo-mcp` passes `player::open_sign_in`; the player passes its own sign-in trigger.
+
 ### Task 7: DLL plugins as modes, loaded at start, with a Plugins section in Settings
 
 **Files:**
@@ -451,6 +453,7 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
 
 **Interfaces:**
 - Consumes: `prestissimo_sources` (Task 6), `App::handle_control`.
+- Note: the catalogue is `AppleCatalogue::new(open_sign_in)` (see Task 6). The host is given the player's own sign-in trigger to pass to it, as `prestissimo-mcp` passes `player::open_sign_in`.
 
 - [ ] **Step 1: Write the failing tests:**
   - `a_plugin_can_play_queue_and_pause_apple_music` (TUI): `Play` of two `SongRef`s makes the `RecordingEngine` see `Play` of the first, and `Pause` makes it see `Pause`.
