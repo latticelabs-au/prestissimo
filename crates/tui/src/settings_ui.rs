@@ -1,8 +1,8 @@
 //! Drawing Settings (SETTINGS track, see crate::app::settings): its title row, its page of
 //! sections (each item's name on the left and where it stands on the right, the selected one
 //! marked), the line under the page that says what the selected item does, a plugin's settings
-//! page in its place when one is open, and the boxes over the screen: every key (`?`), and the
-//! question before signing out or unlinking claude.ai.
+//! page or the marketplace in its place when one is open, and the boxes over the screen: every
+//! key (`?`), and the question before signing out, unlinking claude.ai or removing a plugin.
 //!
 //! A child module of crate::ui (declared there), so it draws with the helpers there. Only the
 //! rows on screen are touched.
@@ -51,6 +51,10 @@ pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
     }
     if let Some(page) = app.settings().plugins.page.as_ref() {
         crate::app::blocks_ui::draw(buf, area, &page.view, None);
+        return;
+    }
+    if let Some(market) = app.settings().plugins.market.as_ref() {
+        crate::app::blocks_ui::draw(buf, area, &market.view, None);
         return;
     }
     let list = Rect { height: area.height.saturating_sub(1), ..area };
@@ -117,7 +121,11 @@ pub(super) fn overlay<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, a
         return Some(None);
     }
     if let Some(question) = s.confirm {
-        confirm(buf, area, question);
+        let name = match question {
+            Confirm::RemovePlugin(i) => app.settings_label(crate::app::settings::Item::Plugin(i)),
+            _ => "",
+        };
+        confirm(buf, area, question, name);
         return Some(None);
     }
     None
@@ -186,8 +194,10 @@ fn keys(buf: &mut Buffer, area: Rect, rows: usize, scroll: usize) {
     }
 }
 
-/// The question before signing out or unlinking claude.ai: only `y` answers it.
-fn confirm(buf: &mut Buffer, area: Rect, question: Confirm) {
+/// The question before signing out, unlinking claude.ai or removing plugin `name`: only `y`
+/// answers it.
+fn confirm(buf: &mut Buffer, area: Rect, question: Confirm, name: &str) {
+    let removing = format!("Remove {name}?");
     let (title, ask, note, keys) = match question {
         Confirm::SignOut => (
             "Sign out",
@@ -200,6 +210,12 @@ fn confirm(buf: &mut Buffer, area: Rect, question: Confirm) {
             "Unlink claude.ai from this PC?",
             "Every AI client connected through your relay is signed out. The relay stays in your Cloudflare account.",
             "y unlink · esc keep it",
+        ),
+        Confirm::RemovePlugin(_) => (
+            "Remove a plugin",
+            removing.as_str(),
+            "Its files go from the plugins folder; its settings stay. A plugin running now goes the next time Prestissimo starts.",
+            "y remove · esc keep it",
         ),
     };
     let w = area.width.saturating_sub(4).min(60);

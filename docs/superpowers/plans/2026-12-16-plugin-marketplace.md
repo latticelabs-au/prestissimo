@@ -203,16 +203,47 @@
 - Enter: the details as `Body::Page` (description, author, repository, its version and the one installed, its API), `back: Some("marketplace")`.
 - Installing shows "Installing <name>..." as a notice, then what the worker said. Settings lists the folder anew (`found`).
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `the_plugin_list_is_fetched_only_when_the_marketplace_opens` (Review Focus 4): Settings and its frames ask only `fetch: false`; Browse asks `fetch: true` once; no `Jobs` call runs on the UI thread (the fake records the thread).
   - `i_installs_and_u_updates_the_plugin_under_the_cursor_and_settings_lists_it_for_the_next_start`.
   - `removing_is_asked_first`.
   - `a_list_that_could_not_be_fetched_says_why_and_a_stale_one_says_when`.
   - `a_marketplace_of_2000_plugins_searches_within_a_frame`: 200 keystrokes, each with a full draw at 200 by 60; the worst under 16 ms, printed.
-- [ ] **Step 2:** Run `test --release -p prestissimo-tui --lib settings_market` (`prs-market-ui`). Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run the same, then `test --release -p prestissimo-tui` (`prs-tui`). Expected: PASS.
-- [ ] **Step 5:** Commit: "Settings: browse, install, update and remove plugins".
+- [x] **Step 2:** Run `test --release -p prestissimo-tui --lib settings_market` (`prs-market-ui`). Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run the same, then `test --release -p prestissimo-tui` (`prs-tui`). Expected: PASS.
+- [x] **Step 5:** Commit: "Settings: browse, install, update and remove plugins".
+
+**Deviations (Task 4):**
+- The module is `crate::app::settings::market` (the file `settings_market.rs`), so its tests run
+  with `--lib settings::market`; `--lib settings_market` matches none.
+- `Outcome::PluginChanged` carries `found: Option<Vec<Found>>`: the plugins folder as the worker
+  found it after the change (None when the job failed unexpectedly). The worker cannot know what
+  became of each plugin at this run's start, so Settings keeps that for every folder but the one
+  changed (and any new one), which is `LoadState::NextStart`. `Jobs` also gains
+  `plugins_found()`.
+- `SystemJobs` installs, updates and removes through `plugin_cli`'s `install_plugin`,
+  `update_plugin` and `remove_plugin` (made public), so Settings and the command line say the
+  same sentences.
+- `MarketPage` also holds `failed`, why the list could not be fetched. `PluginsInfo` holds the
+  list for the update marks, whether the kept list was asked for, the list answers awaited in
+  order (the worker answers in order, so the quiet ask's answer never fills the marketplace), and
+  the plugins being changed (one change at a time per plugin).
+- Settings is one page, so the kept list is asked for the first time Settings opens with its
+  Plugins section, not as a Plugins page opens.
+- `PluginEntry` gained `removed`: a plugin removed while it ran here (or in another Prestissimo)
+  stays listed, "Removed: it goes at the next start". One removed that was not running goes from
+  the list at once.
+- A plugin's row names a newer version as "update <version> (u)", and its line under the page
+  says `u` updates it. `i` on an installed plugin, and `u` on one not installed or already the
+  newest, say so instead of asking the worker.
+- `settings_ui.rs` draws the marketplace in the page's place, with its title row, and the
+  question before removing a plugin (`Confirm::RemovePlugin`). The marketplace's keys go through
+  `plugin_page_key`, so `app.rs` is unchanged.
+- The keys overlay lists `u` and `x` on a plugin and the marketplace's keys. The README's Keys and
+  Plugins sections are left for Task 7.
+- The tests use a fake `Jobs` of their own (`MarketJobs`): it holds a plugin list and a plugins
+  folder and notes the thread of each call. `settings.rs`'s `FakeJobs` gained the new methods.
 
 ### Task 5: The template repo's content
 

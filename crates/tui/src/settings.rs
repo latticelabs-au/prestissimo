@@ -9,12 +9,14 @@
 //! Library (when it last synced, how many songs, Sync now, Auto sync every), AI assistants (each
 //! client `prestissimo connect` knows, connected or not, and Enter connects or disconnects it),
 //! Interface (the sidebar, the screen Prestissimo opens on), Plugins (each plugin found in the
-//! plugins folder, on or off, see [`plugins`]) and About and help (the version, the update check,
-//! the update command, the keys, the README).
+//! plugins folder, on or off, see [`plugins`], and Browse plugins, the marketplace, see
+//! [`market`]) and About and help (the version, the update check, the update command, the keys,
+//! the README).
 //!
 //! The choices are saved with the rest of the state ([`Saved`]). Whatever is slow or leaves the
 //! app (the account, the AI clients' configs and programs, GitHub, the clipboard, Windows'
-//! settings, the browser) runs on the settings worker ([`start`]): a channel send, never a wait;
+//! settings, the browser, the plugin list and installing plugins) runs on the settings worker
+//! ([`start`]): a channel send, never a wait;
 //! its answers come back through the inbox as [`Update::Settings`]. The library's auto sync is a
 //! timer thread ([`start_auto_sync`]) that sleeps until the next sync is due and then asks for the
 //! same resync as Sync now; nothing polls.
@@ -31,6 +33,8 @@ use crate::state::{AutoSync, OpenOn, Saved};
 use crossterm::event::KeyCode;
 use prestissimo_apple::browse::{Item as PageItem, Page};
 use prestissimo_apple::Song;
+use prestissimo_pluginhost::market::{Fetched, Market};
+use prestissimo_pluginhost::Found;
 use prestissimo_protocol::Command;
 use serde_json::Value;
 use std::panic::AssertUnwindSafe;
@@ -41,6 +45,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[path = "settings_plugins.rs"]
 pub mod plugins;
 pub use plugins::{PluginEntry, PluginsInfo};
+
+/// Settings › Plugins › Marketplace: the plugin list, installing and updating.
+#[path = "settings_market.rs"]
+pub mod market;
+pub use market::MarketPage;
 
 /// This build's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -120,6 +129,7 @@ pub enum Item {
     Help,
     /// A plugin found in the plugins folder, by its place in the list.
     Plugin(usize),
+    BrowsePlugins,
     PluginsFolder,
     PluginsNote,
 }
@@ -152,6 +162,7 @@ impl Item {
             Item::Help => "Help",
             // Its name is the plugin's (see App::settings_label).
             Item::Plugin(_) => "Plugin",
+            Item::BrowsePlugins => "Browse plugins",
             Item::PluginsFolder => "Plugins folder",
             Item::PluginsNote => "Turning one on or off",
         }
@@ -187,7 +198,8 @@ impl Item {
             Item::CopyUpdateCommand => "Puts the one-line update on the clipboard: paste it into PowerShell",
             Item::Keys => "Every key, also with ? from anywhere",
             Item::Help => "Opens Prestissimo's README in your browser",
-            Item::Plugin(_) => "Enter or Space turns it on or off; changes take effect at the next start",
+            Item::Plugin(_) => "Enter or Space turns it on or off, x removes it; changes take effect at the next start",
+            Item::BrowsePlugins => "The plugin list, to search, install and update plugins: fetched now and kept on this PC for a day",
             Item::PluginsFolder => "Each plugin is a folder here, named after its id, with its manifest.toml and DLL; enter opens it",
             Item::PluginsNote => "Plugins load when Prestissimo starts",
         }
@@ -314,7 +326,13 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Up  Down", "pick an item"),
     ("Enter  Space", "run it, or turn it on or off"),
     ("Left  Right", "change an option"),
+    ("u", "on a plugin: update it, when the plugin list has a newer version"),
+    ("x", "on a plugin: remove it (asked first)"),
     ("Esc", "back"),
+    ("", "Browse plugins"),
+    ("/", "search the plugin list"),
+    ("i  u", "install or update the plugin under the cursor"),
+    ("Enter  Esc", "a plugin's details, and back"),
     ("", "Media keys and the Windows media overlay"),
     ("Play/Pause  Next  Previous  Stop", "work too, also while a game has focus"),
 ];
@@ -384,6 +402,8 @@ pub enum Confirm {
     SignOut,
     /// Unlinking claude.ai signs out every AI client connected through the relay.
     Unlink(Assistant),
+    /// Removing plugin number `i` of the Plugins section.
+    RemovePlugin(usize),
 }
 
 /// When the library's auto sync is due: what the timer thread ([`start_auto_sync`]) is told.
@@ -833,6 +853,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
         self.ask_assistants(false);
         self.maybe_check_about();
+        self.ask_kept_plugin_list();
         self.dirty = true;
     }
 
@@ -841,6 +862,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.settings.open = false;
         self.settings.confirm = None;
         self.settings.plugins.page = None;
+        self.settings.plugins.market = None;
         self.dirty = true;
         // The sidebar's cursor goes back to the view, unless the user is choosing in it, and the
         // view's page is brought up to date (Hide explicit songs may have changed).
@@ -891,6 +913,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                             }
                         }
                         Confirm::Unlink(a) => self.change_assistant(a, false),
+                        Confirm::RemovePlugin(i) => self.remove_plugin_row(i),
                     }
                 }
                 KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('n' | 'N') => self.settings.confirm = None,
@@ -950,6 +973,17 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             KeyCode::Char('0'..='9' | '/') => {
                 self.close_settings();
                 return false;
+            }
+            // On a plugin's row: `u` updates it, `x` removes it (asked first).
+            KeyCode::Char('u') if plain && matches!(self.settings_selected(), Some(Item::Plugin(_))) => {
+                if let Some(Item::Plugin(i)) = self.settings_selected() {
+                    self.update_plugin_row(i);
+                }
+            }
+            KeyCode::Char('x') if plain && matches!(self.settings_selected(), Some(Item::Plugin(_))) => {
+                if let Some(Item::Plugin(i)) = self.settings_selected() {
+                    self.ask_remove_plugin(i);
+                }
             }
             // Keys that act on the list under Settings do nothing here.
             KeyCode::Char('a' | 'A' | 'x' | 'P' | 'S' | 'F' | '.') | KeyCode::Delete if plain => {}
@@ -1084,6 +1118,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             Item::Keys => self.settings.keys = Some(0),
             Item::Help => self.open_target(HELP_URL, "Prestissimo's README is open in your browser"),
+            Item::BrowsePlugins => self.open_market(),
             Item::PluginsFolder => self.open_plugins_folder(),
             Item::SignedIn | Item::Storefront | Item::SoundOutput | Item::LastSynced | Item::SongCount | Item::Version | Item::PluginsNote => {}
         }
@@ -1372,6 +1407,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
             }
             Outcome::Done(Err(why)) => self.background_status(why),
+            Outcome::PluginIndex(list) => self.plugin_list_came(list),
+            Outcome::PluginChanged { id, said, found } => self.plugin_changed(id, said, found),
         }
     }
 
@@ -1491,6 +1528,13 @@ pub enum Request {
     Copy { text: String, said: String },
     /// Opens a URL or a Windows settings page; `said` goes to the status line.
     Open { target: String, said: String },
+    /// The plugin list: fetched when the one kept is a day old (`fetch`, for Browse plugins), or
+    /// only the one kept on this PC (never the network).
+    PluginIndex { fetch: bool },
+    /// Installs a plugin from the plugin list, by id.
+    InstallPlugin(String),
+    UpdatePlugin(String),
+    RemovePlugin(String),
 }
 
 /// The worker's answers (through the inbox as [`Update::Settings`]).
@@ -1504,6 +1548,11 @@ pub enum Outcome {
     Update(UpdateCheck),
     /// A copy or an open finished: a word for the status line.
     Done(Result<String, String>),
+    /// The plugin list, or why there is none.
+    PluginIndex(Result<Fetched, String>),
+    /// A plugin installed, updated or removed (or not): what happened, in a sentence, and the
+    /// plugins folder as found after (None when that is not known).
+    PluginChanged { id: String, said: Result<String, String>, found: Option<Vec<Found>> },
 }
 
 /// What the worker does, behind a trait so tests never touch the network, the clipboard, the
@@ -1520,6 +1569,14 @@ pub trait Jobs {
     fn latest_release(&mut self) -> Result<(u16, String), String>;
     fn copy(&mut self, text: &str) -> Result<(), String>;
     fn open(&mut self, target: &str) -> Result<(), String>;
+    /// The plugin list: fetched when the one kept is a day old (`fetch`), or only the one kept.
+    fn plugin_index(&mut self, fetch: bool) -> Result<Fetched, String>;
+    /// Installs, updates or removes a plugin by id: what happened, in a sentence.
+    fn install_plugin(&mut self, id: &str) -> Result<String, String>;
+    fn update_plugin(&mut self, id: &str) -> Result<String, String>;
+    fn remove_plugin(&mut self, id: &str) -> Result<String, String>;
+    /// The plugins folder's folders, read now.
+    fn plugins_found(&mut self) -> Vec<Found>;
 }
 
 /// Runs one request.
@@ -1553,6 +1610,19 @@ pub fn answer<J: Jobs + ?Sized>(jobs: &mut J, request: Request) -> Outcome {
         }),
         Request::Copy { text, said } => Outcome::Done(jobs.copy(&text).map(|()| said).map_err(|why| format!("Copying failed: {why}"))),
         Request::Open { target, said } => Outcome::Done(jobs.open(&target).map(|()| said).map_err(|why| format!("{target} could not be opened: {why}"))),
+        Request::PluginIndex { fetch } => Outcome::PluginIndex(jobs.plugin_index(fetch)),
+        Request::InstallPlugin(id) => {
+            let said = jobs.install_plugin(&id);
+            Outcome::PluginChanged { id, said, found: Some(jobs.plugins_found()) }
+        }
+        Request::UpdatePlugin(id) => {
+            let said = jobs.update_plugin(&id);
+            Outcome::PluginChanged { id, said, found: Some(jobs.plugins_found()) }
+        }
+        Request::RemovePlugin(id) => {
+            let said = jobs.remove_plugin(&id);
+            Outcome::PluginChanged { id, said, found: Some(jobs.plugins_found()) }
+        }
     }
 }
 
@@ -1566,6 +1636,10 @@ fn failed(request: &Request) -> Outcome {
         Request::SignOut => Outcome::SignedOut(why()),
         Request::CheckUpdate => Outcome::Update(UpdateCheck::Failed("it failed unexpectedly".into())),
         Request::Copy { .. } | Request::Open { .. } => Outcome::Done(why()),
+        Request::PluginIndex { .. } => Outcome::PluginIndex(Err("The list of plugins could not be read: it failed unexpectedly.".into())),
+        Request::InstallPlugin(id) | Request::UpdatePlugin(id) | Request::RemovePlugin(id) => {
+            Outcome::PluginChanged { id: id.clone(), said: Err(format!("The plugin {id} could not be changed: it failed unexpectedly.")), found: None }
+        }
     }
 }
 
@@ -1652,6 +1726,36 @@ impl Jobs for SystemJobs {
     fn open(&mut self, target: &str) -> Result<(), String> {
         open_target(target)
     }
+
+    fn plugin_index(&mut self, fetch: bool) -> Result<Fetched, String> {
+        let market = standard_market()?;
+        if fetch {
+            market.index(SystemTime::now())
+        } else {
+            market.cached().ok_or_else(|| "No plugin list is kept on this PC yet.".into())
+        }
+    }
+
+    fn install_plugin(&mut self, id: &str) -> Result<String, String> {
+        crate::plugin_cli::install_plugin(&standard_market()?, id)
+    }
+
+    fn update_plugin(&mut self, id: &str) -> Result<String, String> {
+        crate::plugin_cli::update_plugin(&standard_market()?, id)
+    }
+
+    fn remove_plugin(&mut self, id: &str) -> Result<String, String> {
+        crate::plugin_cli::remove_plugin(&standard_market()?, id)
+    }
+
+    fn plugins_found(&mut self) -> Vec<Found> {
+        Market::standard().map(|m| prestissimo_pluginhost::discover(m.root())).unwrap_or_default()
+    }
+}
+
+/// The plugin marketplace on this PC's folders.
+fn standard_market() -> Result<Market, String> {
+    Market::standard().ok_or_else(|| "Plugins are off: %LOCALAPPDATA% is not set to a full path.".into())
 }
 
 /// Opens a URL or a Windows settings page (`ms-settings:...`) with the shell, as a click would.
@@ -2446,6 +2550,21 @@ mod tests {
         }
         fn open(&mut self, _target: &str) -> Result<(), String> {
             Err("no shell here".into())
+        }
+        fn plugin_index(&mut self, _fetch: bool) -> Result<Fetched, String> {
+            Err("No plugin list here.".into())
+        }
+        fn install_plugin(&mut self, id: &str) -> Result<String, String> {
+            Err(format!("No plugin {id} here."))
+        }
+        fn update_plugin(&mut self, id: &str) -> Result<String, String> {
+            Err(format!("No plugin {id} here."))
+        }
+        fn remove_plugin(&mut self, id: &str) -> Result<String, String> {
+            Err(format!("No plugin {id} here."))
+        }
+        fn plugins_found(&mut self) -> Vec<Found> {
+            Vec::new()
         }
     }
 

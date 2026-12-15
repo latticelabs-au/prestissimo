@@ -358,6 +358,9 @@ pub enum LoadState {
     Failed(String),
     /// Plugins do not run in this player: another Prestissimo has remote control.
     NotHere,
+    /// Installed, updated or removed in Settings since the player started: that takes effect
+    /// at the next start.
+    NextStart,
 }
 
 /// The name a plugin's folder goes by in the list of plugins turned off: its folder's name, which

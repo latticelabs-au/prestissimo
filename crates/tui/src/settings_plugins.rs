@@ -14,10 +14,16 @@
 //! there sends the values to the plugin as its settings, on its own thread, and Esc goes back to
 //! the section. Space, Left and Right still turn such a plugin on or off.
 //!
+//! Then "Browse plugins", which opens the marketplace (see [`super::market`]). On a plugin's row
+//! `u` updates it when the plugin list holds a newer version (its row says so), and `x` removes
+//! it, asked first. A plugin installed, updated or removed here takes effect at the next start,
+//! and its row says so.
+//!
 //! The section shows once the player has told Settings what it found ([`App::set_plugin_status`]),
 //! before About and help. A child module of settings (declared there), so it works on Settings'
 //! state and the app's.
 
+use super::market::MarketPage;
 use super::{Item, Row, Section, Tone, ROWS};
 use crate::app::blocks::{BlockView, KeyOutcome};
 use crate::app::App;
@@ -27,8 +33,9 @@ use crate::plugins_dll::{plugin_key, LoadState};
 use crate::state::{load_plugins_off, save_plugins_off};
 use crossterm::event::KeyEvent;
 use prestissimo_plugin::{Body, Event, Form, Screen};
+use prestissimo_pluginhost::market::Fetched;
 use prestissimo_pluginhost::Found;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 /// A plugin found in the plugins folder, as Settings lists it.
@@ -46,6 +53,17 @@ pub struct PluginEntry {
     pub state: LoadState,
     /// Why it stopped since, on its own (after an error in its code).
     pub stopped: Option<String>,
+    /// Removed in Settings while it ran: it goes at the next start.
+    pub removed: bool,
+}
+
+/// A folder the player found, as Settings lists it, with what became of it.
+pub(super) fn entry_of(found: &Found, state: LoadState) -> PluginEntry {
+    let key = plugin_key(found);
+    match &found.manifest {
+        Ok(m) => PluginEntry { key, name: m.name.clone(), version: m.version.clone(), author: m.author.clone(), description: m.description.clone(), state, stopped: None, removed: false },
+        Err(_) => PluginEntry { name: key.clone(), key, version: String::new(), author: String::new(), description: String::new(), state, stopped: None, removed: false },
+    }
 }
 
 /// A plugin's page under Settings › Plugins, while it is open.
@@ -68,11 +86,22 @@ pub struct PluginsInfo {
     state: Option<PathBuf>,
     pub folder: Option<PathBuf>,
     /// Whether the section shows: the player told Settings about plugins.
-    shown: bool,
+    pub(super) shown: bool,
     /// Each running plugin's settings page, as it last gave it, by the player's number for it.
     forms: HashMap<usize, Form>,
     /// The plugin page open, if one is.
     pub page: Option<PluginPage>,
+    /// The marketplace, while it is open.
+    pub market: Option<MarketPage>,
+    /// The plugin list as the worker last gave it, for the update marks.
+    pub(super) index: Option<Fetched>,
+    /// The list kept on this PC was asked for (once, as Settings first opened).
+    pub(super) index_asked: bool,
+    /// The plugin list asked for and not answered yet, oldest first: whether each was "Browse
+    /// plugins" (`fetch`). The worker answers in order.
+    pub(super) asked: VecDeque<bool>,
+    /// The plugins being installed, updated or removed on the worker, by id.
+    pub(super) working: Vec<String>,
 }
 
 /// A plugin's settings page as the player draws it: its form, under a line with its version and
@@ -87,16 +116,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// What the player found in the plugins folder as it started: each folder, with what became
     /// of it. The Plugins section shows from now on.
     pub fn set_plugin_status(&mut self, found: Vec<(Found, LoadState)>) {
-        self.settings.plugins.entries = found
-            .into_iter()
-            .map(|(found, state)| {
-                let key = plugin_key(&found);
-                match &found.manifest {
-                    Ok(m) => PluginEntry { key, name: m.name.clone(), version: m.version.clone(), author: m.author.clone(), description: m.description.clone(), state, stopped: None },
-                    Err(_) => PluginEntry { name: key.clone(), key, version: String::new(), author: String::new(), description: String::new(), state, stopped: None },
-                }
-            })
-            .collect();
+        self.settings.plugins.entries = found.into_iter().map(|(found, state)| entry_of(&found, state)).collect();
         self.settings.plugins.shown = true;
         self.rebuild_settings_rows();
     }
@@ -118,7 +138,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// The page's rows: [`ROWS`], with the Plugins section before About and help once it shows.
     /// The cursor stays on its item.
-    fn rebuild_settings_rows(&mut self) {
+    pub(super) fn rebuild_settings_rows(&mut self) {
         let s = &mut self.settings;
         let old = s.rows.get(s.cursor.selected).copied();
         let mut rows = ROWS.to_vec();
@@ -126,7 +146,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             let at = rows.iter().position(|r| *r == Row::Header(Section::About)).unwrap_or(rows.len());
             let mut section = vec![Row::Header(Section::Plugins)];
             section.extend((0..s.plugins.entries.len()).map(|i| Row::Item(Item::Plugin(i))));
-            section.extend([Row::Item(Item::PluginsFolder), Row::Item(Item::PluginsNote), Row::Gap]);
+            section.extend([Row::Item(Item::BrowsePlugins), Row::Item(Item::PluginsFolder), Row::Item(Item::PluginsNote), Row::Gap]);
             rows.splice(at..at, section);
         }
         s.rows = rows;
@@ -198,13 +218,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         true
     }
 
-    /// Whether a plugin's settings page is open.
+    /// Whether a plugin's settings page, or the marketplace, is open: a building block screen
+    /// with its keys on its own last line.
     pub fn plugin_page_open(&self) -> bool {
-        self.settings.open && self.settings.plugins.page.is_some()
+        self.settings.open && (self.settings.plugins.page.is_some() || self.settings.plugins.market.is_some())
     }
 
-    /// The title row while a plugin's settings page is open: "Settings › Plugins › <its name>".
+    /// The title row while a plugin's settings page is open ("Settings › Plugins › <its name>"),
+    /// or the marketplace.
     pub fn plugin_page_title(&self) -> Option<String> {
+        if let Some(title) = self.market_title() {
+            return Some(title);
+        }
         let page = self.settings.plugins.page.as_ref().filter(|_| self.settings.open)?;
         Some(format!("Settings › Plugins › {}", self.plugin_label(page.entry)))
     }
@@ -212,10 +237,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// A key while a plugin's settings page is open: its form takes it, as in a plugin's mode.
     /// Enter sends the values to the plugin as [`Event::Settings`], and Esc goes back to the
     /// section. False when no page is open, for a Ctrl or Alt key, which is Settings' own, and
-    /// while the keys overlay or a question is over the page, which takes every key first.
+    /// while the keys overlay or a question is over the page, which takes every key first. The
+    /// marketplace takes keys the same way (see [`super::market`]).
     pub(crate) fn plugin_page_key(&mut self, key: KeyEvent) -> bool {
         if !self.settings.open || self.settings.keys.is_some() || self.settings.confirm.is_some() {
             return false;
+        }
+        if self.settings.plugins.market.is_some() {
+            return self.market_key(key);
         }
         let Some(page) = self.settings.plugins.page.as_mut() else { return false };
         let plugin = page.plugin;
@@ -247,9 +276,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// Where plugin `i` stands: on or off now and from the next start, with its version and
-    /// author; or why it did not load.
+    /// author; or why it did not load. A newer version in the plugin list is named last.
     pub(super) fn plugin_value(&self, i: usize) -> (String, Tone) {
         let Some(e) = self.plugin_entry(i) else { return (String::new(), Tone::Muted) };
+        if e.removed {
+            return ("Removed: it goes at the next start".into(), Tone::Warn);
+        }
         let with_details = |state: &str| {
             let mut text = state.to_string();
             for detail in [&e.version, &e.author].into_iter().filter(|d| !d.is_empty()) {
@@ -258,23 +290,40 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             text
         };
-        match (self.plugin_off(&e.key), &e.state) {
-            (false, LoadState::Failed(why)) => (format!("Could not load: {why}"), Tone::Muted),
+        let (mut text, tone) = match (self.plugin_off(&e.key), &e.state) {
+            (false, LoadState::Failed(why)) => return (format!("Could not load: {why}"), Tone::Muted),
             (true, LoadState::Loaded) => ("Off at the next start".into(), Tone::Warn),
             (true, _) => (with_details("Off"), Tone::Off),
             (false, LoadState::Loaded) if e.stopped.is_some() => (with_details("Stopped"), Tone::Warn),
             (false, LoadState::Loaded) => (with_details("On"), Tone::On),
             (false, LoadState::Off) => ("On at the next start".into(), Tone::On),
             (false, LoadState::NotHere) => (with_details("Not running here"), Tone::Muted),
+            (false, LoadState::NextStart) => (with_details("From the next start"), Tone::Warn),
+        };
+        if let Some(version) = self.plugin_update(i) {
+            text.push_str(&format!(" · update {version} (u)"));
         }
+        (text, tone)
     }
 
     /// The line under the page for plugin `i`: why it did not load, why it stopped, why it does
     /// not run here, or what it is.
     pub(super) fn plugin_about(&self, i: usize) -> String {
         let Some(e) = self.plugin_entry(i) else { return String::new() };
+        if e.removed {
+            return "Removed here: it goes the next time Prestissimo starts".into();
+        }
+        let about = self.plugin_about_now(i, e);
+        match self.plugin_update(i) {
+            Some(version) => format!("Version {version} is out: u updates it. {about}"),
+            None => about,
+        }
+    }
+
+    fn plugin_about_now(&self, i: usize, e: &PluginEntry) -> String {
         let off = self.plugin_off(&e.key);
         match (&e.state, &e.stopped) {
+            (LoadState::NextStart, _) if !off => "Installed or updated here: it runs from the next time Prestissimo starts. x removes it (asked first)".into(),
             (LoadState::Failed(why), _) if !off => format!("{why} Enter turns it off."),
             (LoadState::Loaded, Some(why)) if !off => format!("{why} It starts again the next time Prestissimo starts. Enter turns it off."),
             (LoadState::NotHere, _) => {
@@ -288,7 +337,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
             }
             _ if e.description.trim().is_empty() => Item::Plugin(i).about().into(),
-            _ => format!("{}. Enter turns it on or off from the next start", e.description.trim().trim_end_matches('.')),
+            _ => format!("{}. Enter turns it on or off from the next start; x removes it", e.description.trim().trim_end_matches('.')),
         }
     }
 

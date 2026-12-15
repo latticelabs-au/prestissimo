@@ -45,10 +45,10 @@ pub fn run_with(args: &[String], market: &Market, state: &Path, out: &mut dyn Wr
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let said = match words[..] {
         ["list"] => Ok(list(market, state)),
-        ["install", what] => install(market, what),
+        ["install", what] => install_plugin(market, what).map(line).map_err(line),
         ["update"] => update_all(market),
-        ["update", id] => update(market, id),
-        ["remove", id] => remove(market, id),
+        ["update", id] => update_plugin(market, id).map(line).map_err(line),
+        ["remove", id] => remove_plugin(market, id).map(line).map_err(line),
         _ => {
             let _ = out.write_all(USAGE.as_bytes());
             return 2;
@@ -94,25 +94,26 @@ fn list(market: &Market, state: &Path) -> String {
     lines
 }
 
-fn install(market: &Market, what: &str) -> Result<String, String> {
+/// Installs plugin `what`: an id from the plugin list, or `owner/repo`. What happened, in a
+/// sentence (Settings' worker says the same).
+pub fn install_plugin(market: &Market, what: &str) -> Result<String, String> {
     let installed = if what.contains('/') {
-        market.install_repo(what)
+        market.install_repo(what)?
     } else {
-        check_id(what).and_then(|()| {
-            let index = fetch(market)?;
-            let entry = index.get(what).ok_or_else(|| format!("No plugin {what} is in the plugin list."))?;
-            market.install(entry)
-        })
+        check_id(what)?;
+        let index = fetch(market)?;
+        let entry = index.get(what).ok_or_else(|| format!("No plugin {what} is in the plugin list."))?;
+        market.install(entry)?
     };
-    let Installed { name, version, .. } = installed.map_err(line)?;
-    Ok(format!("Installed {name} {version}. It starts the next time Prestissimo starts.\n"))
+    Ok(format!("Installed {} {}. It starts the next time Prestissimo starts.", installed.name, installed.version))
 }
 
-fn update(market: &Market, id: &str) -> Result<String, String> {
-    check_id(id).map_err(line)?;
-    market.installed(id).map_err(line)?;
-    let index = fetch(market).map_err(line)?;
-    update_one(market, id, &index).map_err(line).map(line)
+/// Updates plugin `id`, in a sentence.
+pub fn update_plugin(market: &Market, id: &str) -> Result<String, String> {
+    check_id(id)?;
+    market.installed(id)?;
+    let index = fetch(market)?;
+    update_one(market, id, &index)
 }
 
 /// Every plugin installed, each said on its line. A failure gives 1, after the others ran.
@@ -149,12 +150,13 @@ fn update_one(market: &Market, id: &str, index: &Index) -> Result<String, String
     }
 }
 
-fn remove(market: &Market, id: &str) -> Result<String, String> {
-    check_id(id).map_err(line)?;
+/// Removes plugin `id`, in a sentence: gone now, or at the next start while it is loaded.
+pub fn remove_plugin(market: &Market, id: &str) -> Result<String, String> {
+    check_id(id)?;
     let name = market.installed(id).map_or_else(|_| id.to_owned(), |m| m.name);
-    match market.remove(id).map_err(line)? {
-        Removed::Gone => Ok(format!("Removed {name}.\n")),
-        Removed::AtNextStart => Ok(format!("{name} goes the next time Prestissimo starts.\n")),
+    match market.remove(id)? {
+        Removed::Gone => Ok(format!("Removed {name}.")),
+        Removed::AtNextStart => Ok(format!("{name} goes the next time Prestissimo starts.")),
     }
 }
 
