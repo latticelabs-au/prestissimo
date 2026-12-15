@@ -128,15 +128,21 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
 - With no `device_id` setting: `audiobooks.json` there gives `speed`, `volume` and `device_id`, then is removed.
 - Each logs once: `Carried over the Audiobookshelf sign-in.`, `Carried over the speed, volume and device id.` With the secret or the setting there, nothing old is read.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `settings_round_trip_with_a_device_id_made_once`, `speeds_are_tenths_within_the_players_range` (ported, through `TestHost`).
   - `the_old_sign_in_and_settings_carry_over_once_and_the_old_files_go` (a temp `prestissimo\plugin-data\audiobooks` as `DataDir`; a second run reads nothing).
   - `a_secret_that_could_not_be_kept_leaves_the_old_file` (`SetSecret` refused).
   - `a_damaged_old_file_is_left_and_never_quoted`; `a_test_host_with_another_data_folder_never_reads_the_old_files`.
-- [ ] **Step 2:** Run `test --release -p prestissimo-audiobooks` (`prs-ab`). Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run the same. Expected: PASS, the three `Ours` tests unchanged.
-- [ ] **Step 5:** Commit: "Audiobooks plugin: the place rules, its settings, and the old sign-in carried over once".
+- [x] **Step 2:** Run `test --release -p prestissimo-audiobooks` (`prs-ab`). Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run the same. Expected: PASS, the three `Ours` tests unchanged.
+- [x] **Step 5:** Commit: "Audiobooks plugin: the place rules, its settings, and the old sign-in carried over once".
+
+**Deviations:**
+- The two settings tests stay unit tests in `src/settings.rs`, through `TestHost`; the speeds test also loads a speed and a volume kept out of range by hand. The carry-over tests are `tests/carry_over.rs`.
+- The old settings are read back too: the old file goes only once the host holds the carried device id. A damaged old settings file stays, and the log says so. A carried speed is put in tenths within 0.5 to 3.0, and the volume at most 100.
+- `carry_over` exports `CREDENTIALS`, the secret's key, for the worker. `ID` is in `lib.rs` from this task on. Until the worker uses them (Task 6 and 7), `places` and `settings` carry `#[allow(dead_code)]`.
+- `Settings::load` makes a device id when none is kept, so the worker runs `carry_over` before it (Task 6).
 
 ### Task 6: Screens as building blocks, on the plugin's worker
 
