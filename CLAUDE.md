@@ -51,6 +51,12 @@ Other suites:
 Running and diagnostics:
 - `powershell -ExecutionPolicy Bypass -File .\install.ps1` builds and installs to
   `%LOCALAPPDATA%\Programs\prestissimo`; `-NoBuild` installs what is already in `target\release`.
+- `powershell -ExecutionPolicy Bypass -File plugins\audiobooks\install-dev.ps1` builds the
+  Audiobooks plugin and copies `manifest.toml` and `audiobooks.dll` into
+  `%LOCALAPPDATA%\prestissimo\plugins\audiobooks\`. It refuses while any Prestissimo runs
+  (`prestissimo.exe` or `prs.exe`, the installer's hard link to it): Windows keeps a loaded DLL
+  locked. A window runs plugins only while it serves the control pipe, so another Prestissimo
+  already open (an installed `prs`, say) leaves a new window without them.
 - `PRESTISSIMO_DEMO=1` (or `--features demo` on `prestissimo-tui`) runs a generated 50,000-song library.
 - `prestissimo-engine play <song id | ra. id | search terms> --seconds 20`, `prestissimo-engine devices`.
 - `PRESTISSIMO_TRACE=1` gives millisecond-stamped engine traces.

@@ -154,7 +154,9 @@ The Audiobooks plugin plays audiobooks from an [Audiobookshelf](https://www.audi
 server, with a mode of its own: a whole screen apart from Apple Music's. It is a plugin like any
 other (see Plugins below), no longer part of Prestissimo itself: its folder goes in
 `%LOCALAPPDATA%\prestissimo\plugins\audiobooks\`, and it is built from `plugins/audiobooks` in
-this repository. `0` switches between Apple Music and Audiobooks (`Alt+0` while typing in a search
+this repository. From a checkout, with Prestissimo quit,
+`powershell -ExecutionPolicy Bypass -File plugins\audiobooks\install-dev.ps1` builds it and puts it
+there. `0` switches between Apple Music and Audiobooks (`Alt+0` while typing in a search
 box), and `prestissimo audiobooks` starts in Audiobooks. The top right names the modes, lights
 the one on screen and marks the one playing with `▶`. Sign in once with the server's address,
 your username and your password; Prestissimo stays signed in and never stores the password (only

@@ -321,8 +321,18 @@ Nothing outside the TUI implements `prestissimo-inproc`'s `Plugin` trait now, so
 
 **Files:** Create `plugins/audiobooks/install-dev.ps1`: builds through `build.ps1` and copies `manifest.toml` and `target\release\audiobooks.dll` into `%LOCALAPPDATA%\prestissimo\plugins\audiobooks\`. While a Prestissimo runs, it refuses with a sentence (Windows locks a loaded DLL).
 
-- [ ] **Step 1:** `Get-Process prestissimo -ErrorAction SilentlyContinue`. If one runs, ask the owner to quit it; never end it yourself.
-- [ ] **Step 2:** `powershell -NoProfile -ExecutionPolicy Bypass -File plugins\audiobooks\install-dev.ps1 > $env:TEMP\prs-ab-install.txt 2>&1`. Expected: the folder holds both files.
-- [ ] **Step 3:** Run `build --release -p prestissimo-tui` (`prs-tui-build`). The player in `%LOCALAPPDATA%\Programs\prestissimo` dates from 2026-12-13 and has no plugin host; replacing it (`install.ps1 -NoBuild`) is the owner's call.
+- [x] **Step 1:** `Get-Process prestissimo -ErrorAction SilentlyContinue`. If one runs, ask the owner to quit it; never end it yourself.
+- [x] **Step 2:** `powershell -NoProfile -ExecutionPolicy Bypass -File plugins\audiobooks\install-dev.ps1 > $env:TEMP\prs-ab-install.txt 2>&1`. Expected: the folder holds both files.
+- [x] **Step 3:** Run `build --release -p prestissimo-tui` (`prs-tui-build`). The player in `%LOCALAPPDATA%\Programs\prestissimo` dates from 2026-12-13 and has no plugin host; replacing it (`install.ps1 -NoBuild`) is the owner's call.
 - [ ] **Step 4:** Start `target\release\prestissimo.exe audiobooks` in a new Windows Terminal tab. Expected: the mode label lights Audiobooks. With `%APPDATA%\prestissimo\audiobookshelf.json` there, the library shows unasked and `plugins.log` says `Carried over the Audiobookshelf sign-in.` once; without it (none on 2026-12-16), the sign-in form shows. Settings › Plugins lists Audiobooks 1.0.0 as loaded. A second start carries nothing over.
-- [ ] **Step 5:** Commit: "Audiobooks plugin: a development install script".
+- [x] **Step 5:** Commit: "Audiobooks plugin: a development install script".
+
+**Results:**
+- Step 1: no `prestissimo` process ran. The owner's installed player did, as `prs.exe` (two of them, started 2026-12-13 and 2026-12-15), which this check does not name.
+- Step 2: exit 0. `%LOCALAPPDATA%\prestissimo\plugins\audiobooks\` holds `manifest.toml` (244 bytes) and `audiobooks.dll` (4,763,648 bytes), each the same as its source by SHA-256. Loaded as the host's loader does first, the installed DLL has `prestissimo_plugin_api` (it returns 1) and `prestissimo_plugin_start`. With a stand-in process named `prestissimo` running (a copy of `ping`, left to end by itself), the script refused with its sentence and left the DLL as it was; once it also looked for `prs`, it refused for the owner's player too.
+- Step 3: exit 0, `target\release\prestissimo.exe` built. The installed player is still the one from 2026-12-13.
+- Step 4 did not pass, and is left for the owner. The window started (in its own tab) in Apple Music's mode, and Settings › Plugins listed "Audiobooks · Not running here · 1.0.0 · latticelabs-au": the owner's `prs.exe` serves the control pipe and does not hand over (it has a window), so this window ran without plugins, as designed. No `plugins.log` and no `plugin-data` were written, and there was nothing to carry over (no `audiobookshelf.json` or `audiobooks.json` on this PC). The window was quit with `q`. Its start synced the library (in Apple Music's mode) and saved its view in `state.json`, which was put back to `queue` by hand. To finish Step 4: quit every Prestissimo (`prs` included), then start `target\release\prestissimo.exe audiobooks` twice.
+
+**Deviations:**
+- The script also refuses while `prs.exe` runs: the installer makes `prs.exe` a hard link to `prestissimo.exe`, so the player runs under either name, and Step 1's check missed the owner's.
+- The README's Audiobooks section and `CLAUDE.md` (Running and diagnostics) name the script, as Task 12 left for this task. `CLAUDE.md` also says that another Prestissimo already open leaves a new window without plugins.
