@@ -31,7 +31,7 @@ use crate::app::App;
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::plugins_dll::{plugin_key, LoadState};
-use crossterm::event::{KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use prestissimo_plugin::{Action, Body, Event, Line, List, Page, Row, Screen, Search, Section, Span, Tone};
 use prestissimo_pluginhost::market::{newer, Fetched, IndexEntry, Source};
 use prestissimo_pluginhost::Found;
@@ -243,8 +243,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             KeyOutcome::Ignored => {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
-                // Both together is AltGr on Windows: a plain key.
-                if ctrl != alt {
+                // Settings keeps only its Ctrl or Alt character keys (Alt+, Alt+? Alt+digits). A
+                // modified Enter, arrow, Backspace or page key stays here, as a plain one does:
+                // Ctrl+Backspace in the search box must not close Settings. Both together is AltGr
+                // on Windows: a plain key.
+                if ctrl != alt && matches!(key.code, KeyCode::Char(_)) {
                     return false;
                 }
             }
@@ -926,6 +929,23 @@ mod tests {
             assert!(app.market_open(), "{code:?} left the marketplace");
             assert_eq!(app.settings.plugins.market.as_ref().unwrap().view.selected_row(), Some("beta"), "{code:?} moved the cursor, or opened the marketplace again");
             assert!(app.settings.keys.is_none() && !app.should_quit(), "{code:?}");
+        }
+        // The same keys held with Ctrl or Alt stay here too: Ctrl+Backspace deletes a word in a
+        // search box elsewhere, and must not close Settings.
+        let held = [
+            (KeyCode::Enter, KeyModifiers::CONTROL),
+            (KeyCode::Left, KeyModifiers::CONTROL),
+            (KeyCode::Right, KeyModifiers::CONTROL),
+            (KeyCode::Backspace, KeyModifiers::CONTROL),
+            (KeyCode::PageDown, KeyModifiers::CONTROL),
+            (KeyCode::Left, KeyModifiers::ALT),
+            (KeyCode::Right, KeyModifiers::ALT),
+            (KeyCode::Esc, KeyModifiers::CONTROL),
+        ];
+        for (code, held) in held {
+            app.handle_key(KeyEvent::new(code, held));
+            assert!(app.market_open() && app.settings_open(), "{held:?}+{code:?} left the marketplace or Settings");
+            assert_eq!(app.settings.cursor.selected, under, "{held:?}+{code:?} moved Settings' cursor");
         }
         std::thread::sleep(Duration::from_millis(50));
         app.poll_inbox();
