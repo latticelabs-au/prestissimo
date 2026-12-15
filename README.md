@@ -186,6 +186,25 @@ download that gets nothing for a minute stops by itself.
 Audiobookshelf counts one folder as one book: give each book its own folder, and turn on the
 library's "Audiobooks only" setting when ebooks sit next to the audio.
 
+## Plugins
+
+Plugins add to Prestissimo without changing it: a mode of its own on `0`, something that hears
+everything you play, or anything else. Each one is a folder in
+`%LOCALAPPDATA%\prestissimo\plugins\` holding its `manifest.toml` and its DLL, and Prestissimo
+loads the ones that are on as it starts.
+
+Settings › Plugins lists each plugin with its version and author, and why one did not load.
+`Space` turns a plugin on or off, from the next start. `Enter` opens a plugin's own settings page
+when it has one (otherwise it turns the plugin on or off too), and on the folder's row opens the
+plugins folder. A plugin that fails stops alone,
+says so in its mode, and Prestissimo carries on. What plugins log goes to
+`%LOCALAPPDATA%\prestissimo\plugins.log`.
+
+Plugins run in one Prestissimo at a time: the window, or the one an AI client started without a
+window. Opening the window takes over from that one, plugins included. A plugin is native code
+with the run of your PC, as any program you install, so add only plugins you trust. Writing one:
+docs/plugins.md.
+
 ## AI clients (MCP)
 
 `prestissimo-mcp` (crates/mcp) lets Claude Code, Codex and Claude Desktop play, search and queue music:
@@ -207,6 +226,10 @@ songs. Diagnostics: `prestissimo-engine play <id or search terms> --seconds 20`,
 prestissimo is free software under the GNU Affero General Public License v3.0 (AGPL-3.0-only); see
 LICENSE. The files in crates/media come from snowlark and stay under the Mozilla Public License
 2.0 (see crates/media/NOTICE.md); MPL-2.0 allows them to be part of this AGPL work.
+
+Plugins may use any licence: the AGPL here carries a plugin exception (PLUGIN-EXCEPTION.md) for a
+plugin that talks to Prestissimo only through the plugin interface, and the plugin SDK
+(crates/plugin) is under the MIT licence.
 
 prestissimo is not affiliated with or endorsed by Apple. It plays music only for your own Apple Music
 subscription, through Windows' own PlayReady; it does not remove or bypass any protection.

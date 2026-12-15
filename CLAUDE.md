@@ -57,6 +57,11 @@ Four executables, all built into `target\release` and expected to sit in one fol
   branch off in `main.rs`, and `prestissimo <plugin id>` (for example `audiobooks`) starts on a
   plugin's screen. `--headless` is the same player with no terminal, started by
   the MCP server when no player runs; remote control is all it has, and it exits after 15 idle minutes.
+  A window that starts while a headless player serves the control pipe takes over
+  (`control::take_over`, `hand_over.rs`): the headless player answers `ControlRequest::HandOver`
+  with its queue, place and volume, goes quiet, lets its plugins quit and exits; the window then
+  serves the pipe, loads the plugins and plays on. A player that does not hand over (one with a
+  window, or an older one) keeps the pipe, and the window runs without it and without plugins.
 - **`prestissimo-engine`** (`crates/engine`): the playback process. The TUI drives
   `prestissimo-engine serve` over stdin/stdout, one JSON object per line (`prestissimo_protocol::Command`
   in, `Event` out, stderr is free-form logging). It is a separate process because Windows' PlayReady
@@ -89,19 +94,69 @@ Library crates:
   source. Vendored from snowlark under MPL-2.0; the four files listed in `crates/media/NOTICE.md`
   stay unmodified. The rest of the repo is AGPL-3.0-only.
 
-Plugins (the player is a harness; Apple Music is its built-in source):
+Plugins (the player is a harness; Apple Music is its built-in source). Two kinds: DLL plugins,
+found in `%LOCALAPPDATA%\prestissimo\plugins\<id>\` (a `manifest.toml` and the DLL) and loaded as
+the player starts, and plugins compiled into the player (Audiobooks, until plan 2 makes it a DLL
+plugin). `docs/plugins.md` is the authoring guide and must describe the API as built;
+`PLUGIN-EXCEPTION.md` (AGPL section 7) lets a plugin use any licence. The plans and the spec are in
+`docs/superpowers/plans/2026-12-15-plugin-host.md` and `docs/superpowers/specs/2026-12-15-plugin-system-design.md`.
 
-- `prestissimo-inproc` (`crates/inproc`): the TUI's in-process mode interface, for plugins compiled
-  into the player (`Plugin` trait, `Mailbox` from a plugin's threads, transport `Command`s, `look`
-  drawing kit shared with the player). Its crate docs state
+- `prestissimo-plugin` (`crates/plugin`, MIT, its own `LICENSE`): the SDK. The `Plugin` trait,
+  `Host` (one method per host call), every type that crosses (`Event`, `Screen` and its blocks,
+  `PlayRequest`, `DownloadJob`, `Playing`, `ControlOp`, `HostCall` and `HostAnswer`), `export!`,
+  and the C boundary (`abi.rs`: two C tables, JSON both ways, panics caught at every entry, at
+  most 16 MiB a message). Feature `testkit` is a stand-in host for a plugin's own tests; feature
+  `host` is the host's side (`LoadedPlugin`). `API_VERSION = 1`: within a version, fields may only
+  be added (optional, `#[serde(default)]`); enums are `{"kind": ..., "value": ...}`.
+- `prestissimo-pluginhost` (`crates/pluginhost`): finds plugins (`discover`, `manifest.rs`), loads
+  their DLLs (`load`, which asks the DLL's API version before resolving its start), runs each on a
+  thread of its own (`Runner`: panics stop one plugin; quitting gives every plugin Quit at once and
+  2 s in all) and answers their calls (`Services`, `calls.rs`). The services: the player service
+  (`player.rs`, over `prestissimo-bookplayer`, one plugin holding it at a time), downloads
+  (`downloads/`: resume, `job.json` written last, a stopped job never writes again), watching
+  (`watch.rs`, one rule for what is news), storage (`storage.rs`, secrets owner-only through
+  `private_file.rs`) and acting (searches and playlists on the plugin's own thread through
+  `prestissimo-sources`, the rest to the UI). The UI's side is the `Bridge` trait: the host never
+  calls into the UI thread or waits on it.
+- `prestissimo-plugin-fixture` (`crates/plugin-fixture`, MIT): the stand-in plugin, built as a DLL
+  beside the test programs, which load it like any plugin; its crate docs list what each action
+  and setting does. `prestissimo-plugin-fixture-api2`: a DLL that reports API version 2, for the
+  loader's own check.
+- `prestissimo-sources` (`crates/sources`): the library (`library.db` read only, a connection per
+  call) and the Apple Music catalogue as remote control and plugins search them, and
+  `pick_playlist`. Shared by `prestissimo-mcp` and the plugin host, so a query means the same to
+  both.
+- `prestissimo-inproc` (`crates/inproc`): the TUI's in-process mode interface, which compiled-in
+  plugins implement and DLL plugins are adapted onto (`Plugin` trait, `Mailbox` from a plugin's
+  threads, transport `Command`s, `look` drawing kit shared with the player). Its crate docs state
   the rules: the player has modes (Apple Music's, then one per plugin, `0` to the next), each a
   whole screen of its own under the player's top row; switching modes never changes what is
-  heard; one source plays at a time (a plugin that starts playing pauses Apple Music, and any
-  Apple Music Play or Resume sent to the engine first pauses the plugin playing, in `App::send`);
-  media keys, the media overlay and AI transport reach the source that last started playing.
-- The player's side is `crates/tui/src/plugins.rs` (tests in `plugins_tests.rs`, with a stand-in
-  plugin). The player names no plugin: `main.rs` registers them, each behind a cargo feature
-  (`audiobooks`, on by default); `--no-default-features` builds the bare player.
+  heard; one source plays at a time (a plugin that starts playing pauses Apple Music and every
+  other plugin playing, and any Apple Music Play or Resume sent to the engine first pauses every
+  plugin playing, in `App::send`); media keys, the media overlay and AI transport reach the source
+  that last started playing.
+- The player's side, in `crates/tui/src`: `plugins.rs` (modes, the speakers, acting on the player,
+  telling watchers what Apple Music and compiled-in plugins play; tests in `plugins_tests.rs`),
+  `plugins_dll.rs` (`DllPlugin`, a `Runner` and a `BlockView` as an in-process plugin; loading;
+  the plugins log), `plugin_bridge.rs` (`TuiBridge`: what plugins send arrives through the inbox,
+  one screen, notice, question, audio change and settings page waiting per plugin), `blocks.rs` and
+  `blocks_ui.rs` (building blocks: lists, pages, forms and text, drawn in the player's look),
+  `settings_plugins.rs` (Settings › Plugins and each plugin's page) and `hand_over.rs`.
+  `crates/tui/tests/dll_plugins.rs` and `hand_over.rs` load the stand-in's DLL.
+- How plugins load: only the player that serves the control pipe runs DLL plugins, so none runs
+  twice. That is the window, after its compiled-in plugins, or a headless player (no mode opens
+  there; a question is answered no at once). A window takes the pipe over from a headless player
+  before it loads any. A window without the pipe lists the plugins in Settings as not running
+  here. Plugins turned off are kept in the state file (`plugins_off`), and a folder plugin with a
+  compiled-in plugin's id is skipped. The player names no compiled-in plugin: `main.rs` registers
+  them, each behind a cargo feature (`audiobooks`, on by default); `--no-default-features` builds
+  the bare player.
+- Budgets the plugin tests hold: start with 20 plugins within 150 ms; a 5,000-row list block
+  scrolls and searches within 16 ms per key, frame included; a key in a plugin's mode to its
+  redrawn screen within 16 ms; a watch event reaches 20 watchers within 16 ms; a downloaded book
+  of 500 files resolves within 50 ms; a search of a 50,000-song library through the host within
+  100 ms; a plugin's queue request over a 50,000-song queue within 16 ms; a 50,000-song queue
+  handed over within 500 ms.
 - `prestissimo-audiobooks` (`crates/audiobooks`): the Audiobooks plugin. Screens in `lib.rs` and
   `ui.rs`; all network and audio on its worker thread (`worker.rs`), which reports the place as
   Audiobookshelf listening sessions (that is what Prologue reads back). Its live test is ignored
@@ -116,26 +171,32 @@ Inside the TUI:
 - `App<C: Catalog, E: EngineLink>` is generic so tests run it with `FakeCatalog` and `RecordingEngine`
   on ratatui's `TestBackend` (`crates/tui/tests/ui.rs`, 50,000 songs, wall-clock budgets). Production
   uses the real catalogue and `ProcessEngine`.
-- `app.rs` pulls in `actions`, `pages`, `search`, `settings` and `plugins` as child modules via
-  `#[path]`; most have a `*_ui.rs` file for their drawing.
+- `app.rs` pulls in `actions`, `pages`, `search`, `settings`, `plugins`, `blocks`, `blocks_ui` and
+  `hand_over` as child modules via `#[path]`; most have a `*_ui.rs` file for their drawing.
 - The event loop sleeps until a key, a resize, an engine event or an inbox update (background
   threads such as `browse_worker` and `online` post to the inbox via a `Notifier`). It ticks at 4 Hz
   only while a song plays, redraws only on change and draws only visible rows. The UI thread never
   waits on the network, and idle CPU is 0%: do not add polling timers.
 
 User data: `%APPDATA%\prestissimo\` holds `user-token.txt` (readable only by the user's account;
-`PRESTISSIMO_USER_TOKEN` overrides it), `relay.json` and the Audiobooks plugin's
-`audiobookshelf.json` and `audiobooks.json`. `%LOCALAPPDATA%\prestissimo\` holds `library.db`,
-`headless.log`, `relay.log` and `audiobooks\` (downloaded books, one folder per book).
+`PRESTISSIMO_USER_TOKEN` overrides it), `relay.json`, the Audiobooks plugin's
+`audiobookshelf.json` and `audiobooks.json`, and `plugin-data\<id>\` for each DLL plugin
+(`settings.json`, the owner-only `secrets.json`, and `downloads\`). `%LOCALAPPDATA%\prestissimo\`
+holds `library.db`, `headless.log`, `relay.log`, `plugins.log`, `plugins\` (the DLL plugins) and
+`audiobooks\` (downloaded books, one folder per book).
 
 ## Conventions
 
 - Speed is the product. The README publishes measured latencies, and tests assert wall-clock budgets
   against a 50,000-song library. Keep that pattern for anything on a hot path. Budget tests in
   `prestissimo-mcp` take `budget_lock()` so they never share the CPU with another heavy test.
-- The Apple user token is never printed, logged or returned. Lyrics never reach AI clients or the
-  relay. Live tests print counts and field presence only. Relay logs never hold message bodies,
-  tool arguments or secrets.
+- The Apple user token is never printed, logged or returned. Lyrics never reach AI clients, the
+  relay or plugins. Live tests print counts and field presence only. Relay logs never hold message
+  bodies, tool arguments or secrets, and no Debug form of a plugin type shows a secret, a form's
+  values or an address's token.
+- The UI thread never calls into plugin code or waits on it. `prestissimo_protocol::control`
+  changes land in the same commit as both ends; the plugin API's types change only by adding
+  optional fields within an API version.
 - `docs/parity.md` is the feature checklist against music.apple.com (have, todo, n/a); update it when
   a feature lands. The README's Keys section lists every key; keep it in sync with the TUI.
   `docs/radio.md` records how Apple serves radio.

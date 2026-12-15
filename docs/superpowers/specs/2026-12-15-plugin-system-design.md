@@ -397,3 +397,28 @@ Settings gets a **Plugins** section:
   5. Audiobooks ported,
   6. Settings and the marketplace,
   7. the template and index repos (with the owner's OK).
+
+## Changed while building (plan 1, the host and SDK)
+
+The plan records each change under its task. The ones that change what this document says:
+
+- The host is a crate of its own, `prestissimo-pluginhost`, rather than modules in `crates/tui`.
+  The TUI adapts each DLL plugin onto its in-process mode interface, which became
+  `prestissimo-inproc` so the SDK could take the name `prestissimo-plugin`. Library and catalogue
+  searches moved to `prestissimo-sources`, shared by prestissimo-mcp and the host.
+- A screen says where going back leads (`Screen::back`), and the plugin hears `Event::Back`: a
+  form needs a way back.
+- The player service sends position events at most four a second while it plays, always, not
+  only while the plugin's mode shows or it asked. Left for later.
+- `Playing` has a `speed`, so a book at 2x playing on is no seek to watchers. Watchers also hear
+  the plugins compiled into the player.
+- A download's file has no length in seconds. A redirect is reported, not followed, since the
+  plugin's headers would go with it, and a 401 fails the job: renewing a sign-in is the plugin's.
+- The development loop is the plugins folder only. Pointing Prestissimo at a build folder is not
+  built.
+- The hand-over: a headless player refuses requests that reach it after it handed over, saying
+  why. A player with a window refuses to hand over. The window waits at most 3 seconds for the
+  pipe; the music plays on there even if it never frees, without plugins. A window that does not
+  get the pipe lists the plugins in Settings as not running there.
+- The plugin exception's wording is in PLUGIN-EXCEPTION.md, as the plan gives it, for the owner to
+  check before the SDK tag is published.

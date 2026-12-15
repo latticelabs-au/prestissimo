@@ -616,6 +616,16 @@ Built as planned, with these differences:
 - Modify: `CLAUDE.md`: architecture for `crates/plugin` (SDK, MIT), `crates/plugin-fixture`, `crates/pluginhost`, `crates/sources` and `crates/inproc`; how plugins load; the budgets.
 - Modify: `docs/superpowers/specs/2026-12-15-plugin-system-design.md`: none, unless something changed while building; note it there if so.
 
-- [ ] **Step 1:** Write the files. Check for em dashes: `rg "\x{2014}" README.md CLAUDE.md docs/plugins.md PLUGIN-EXCEPTION.md crates/plugin crates/pluginhost` finds nothing.
-- [ ] **Step 2:** Run `.\build.ps1 test --release --workspace --no-fail-fast`. Expected: 0 failed; the count printed.
-- [ ] **Step 3:** Commit: "Plugins: the SDK is MIT, Prestissimo gains a plugin exception, and an authoring guide".
+- [x] **Step 1:** Write the files. Check for em dashes: `rg "\x{2014}" README.md CLAUDE.md docs/plugins.md PLUGIN-EXCEPTION.md crates/plugin crates/pluginhost` finds nothing.
+- [x] **Step 2:** Run `.\build.ps1 test --release --workspace --no-fail-fast`. Expected: 0 failed; the count printed.
+- [x] **Step 3:** Commit: "Plugins: the SDK is MIT, Prestissimo gains a plugin exception, and an authoring guide".
+
+Built as planned, with these differences:
+
+- `PLUGIN-EXCEPTION.md` holds the wording as given, under a heading naming AGPL section 7, with a few plain lines after it on what it means. The owner still checks the wording before the SDK tag is published (plan 3).
+- `crates/plugin` was already MIT with its own `LICENSE` (Task 2), as is `crates/plugin-fixture`.
+- `docs/plugins.md` describes the API as built: the manifest and its id rules, `Plugin` and `export!`, every event, each `Host` method in a line, the building blocks (with `Screen::back` and `Event::Back`) and the keys the player handles, the player service (and playing one's own audio), downloads, watching, acting, storage and settings pages, where plugins run (the headless player and the hand-over), the development loop with the test kit, the wire shape across the boundary, and the rules. Its SDK dependency names the tag `plugin-api-v1`, which plan 3 publishes.
+- The README's "Plugins" section is for users (the folder, Settings › Plugins, the log, where plugins run); the licence line went into its existing "License" section.
+- `CLAUDE.md` also gained two conventions: no lyrics and no secrets through the plugin API or its Debug forms, and the plugin API changes only by adding optional fields within a version.
+- The spec gained a section, "Changed while building", for what this plan changed in it.
+- The whole workspace: 984 passed, 0 failed, 20 ignored.
