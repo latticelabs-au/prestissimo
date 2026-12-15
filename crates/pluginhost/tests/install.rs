@@ -8,7 +8,7 @@
 
 mod support;
 
-use prestissimo_pluginhost::market::{read_source, tidy, Index, IndexEntry, Installed, Market, Removed, Source};
+use prestissimo_pluginhost::market::{read_source, tidy, Home, Index, IndexEntry, Installed, Market, Removed, Source};
 use prestissimo_pluginhost::{discover, load};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -110,6 +110,7 @@ impl Releases {
             author: "someone".into(),
             description: "A stand-in".into(),
             repository: format!("https://github.com/{owner_repo}"),
+            repo_id: None,
             version: version.into(),
             api,
             manifest: format!("{}/files/{owner_repo}/manifest.toml", self.base()),
@@ -237,7 +238,7 @@ fn installing_checks_the_sha256_the_api_and_the_id_before_anything_is_placed() {
     assert_eq!(installed, Installed { id: "fixture".into(), name: "Plugin fixture".into(), version: "1.0.0".into(), before: None });
     assert_eq!(plugins.listing(), placed("fixture"));
     assert_eq!(plugins.read("fixture/fixture.dll"), dll("1.0.0"));
-    assert_eq!(read_source(&plugins.file("fixture")), Some(Source::List("https://github.com/someone/prestissimo-fixture".into())), "where it came from, recorded");
+    assert_eq!(read_source(&plugins.file("fixture")), Some(Source::List { repository: "https://github.com/someone/prestissimo-fixture".into(), repo_id: None }), "where it came from, recorded");
     let found = discover(&plugins.root());
     drop(load(&found[0]).unwrap());
 }
@@ -324,7 +325,7 @@ fn an_update_never_swaps_a_plugin_for_another_repositorys_with_its_id() {
     // over it.
     let grace = releases.release("grace/prestissimo-recent-too", "recent", "9.0.0", 1, &dll("9.0.0"));
     let index = index_of(vec![grace.clone()]);
-    assert_eq!(index.listed_from("recent", "https://github.com/alice/prestissimo-recent"), None);
+    assert_eq!(index.listed_from("recent", &Home::at("https://github.com/alice/prestissimo-recent")), None);
     let why = market.update("recent", &index).unwrap_err();
     assert_eq!(why, "The plugin list's recent is another plugin, from https://github.com/grace/prestissimo-recent-too, so Plugin recent was not updated. To switch to that one, remove Plugin recent first.");
     let why = market.install(&grace).unwrap_err();
@@ -343,6 +344,47 @@ fn an_update_never_swaps_a_plugin_for_another_repositorys_with_its_id() {
     let next = releases.release("grace/prestissimo-recent-too", "recent", "9.1.0", 1, &dll("9.1.0"));
     let next = IndexEntry { repository: "https://github.com/GRACE/prestissimo-recent-too".into(), ..next };
     assert_eq!(market.update("recent", &index_of(vec![next])).unwrap().map(|i| i.version), Some("9.1.0".into()));
+}
+
+#[test]
+fn a_plugin_whose_repository_was_renamed_updates_from_the_list_under_its_new_address() {
+    let releases = Releases::start();
+    let plugins = Plugins::new("renamed");
+    let market = releases.market(&plugins);
+    // The list gives GitHub's id for alice's repository, and the install records it.
+    let first = IndexEntry { repo_id: Some(1001), ..releases.release("alice/prestissimo-recent", "recent", "1.0.0", 1, &dll("1.0.0")) };
+    market.install(&first).unwrap();
+    let recorded = read_source(&plugins.file("recent")).unwrap();
+    assert_eq!(recorded, Source::List { repository: "https://github.com/alice/prestissimo-recent".into(), repo_id: Some(1001) });
+
+    // Alice renames the repository. The list holds the id by GitHub's id for the repository, so
+    // her next release is listed under the new address: it is this plugin's update.
+    let renamed = IndexEntry { repo_id: Some(1001), ..releases.release("alice/recently-played", "recent", "1.1.0", 1, &dll("1.1.0")) };
+    let index = index_of(vec![renamed.clone()]);
+    assert_eq!(index.listed_from("recent", &recorded.home()), Some(&renamed));
+    let updated = market.update("recent", &index).unwrap();
+    assert_eq!(updated.map(|i| (i.version, i.before)), Some(("1.1.0".into(), Some("1.0.0".into()))));
+    assert_eq!(plugins.read("recent/recent.dll"), dll("1.1.0"));
+    assert_eq!(read_source(&plugins.file("recent")), Some(Source::List { repository: "https://github.com/alice/recently-played".into(), repo_id: Some(1001) }), "the new address recorded, with the same id");
+    assert_eq!(market.update("recent", &index).unwrap(), None, "the newest already");
+    assert_eq!(market.install(&renamed).unwrap().version, "1.1.0", "installing it again is no other repository's either");
+
+    // Without GitHub's id on one side, the old address is not the new one.
+    let unknown = IndexEntry { repo_id: None, ..renamed.clone() };
+    let plain = Plugins::new("renamed-no-id");
+    let plain_market = releases.market(&plain);
+    plain_market.install(&IndexEntry { repo_id: None, ..first.clone() }).unwrap_or_else(|why| panic!("{why}"));
+    assert!(plain_market.update("recent", &index_of(vec![unknown])).unwrap_err().starts_with("The plugin list's recent is another plugin"));
+
+    // A new repository made at the address since, with another id, is another plugin: never this
+    // one's update, and never installed over it.
+    let newcomer = IndexEntry { repo_id: Some(2002), ..releases.release("alice/recently-played", "recent", "9.0.0", 1, &dll("9.0.0")) };
+    let why = market.update("recent", &index_of(vec![newcomer.clone()])).unwrap_err();
+    assert_eq!(why, "The plugin list's recent is another plugin, from https://github.com/alice/recently-played, so Plugin recent was not updated. To switch to that one, remove Plugin recent first.");
+    let why = market.install(&newcomer).unwrap_err();
+    assert!(why.starts_with("Plugin recent is installed as recent from another repository"), "{why}");
+    assert_eq!(plugins.version("recent"), "1.1.0");
+    assert_eq!(plugins.read("recent/recent.dll"), dll("1.1.0"));
 }
 
 #[test]
@@ -402,7 +444,7 @@ fn a_plugin_installed_by_hand_updates_only_from_the_list_and_only_from_its_own_r
     // The list's entry from the repository its manifest names is its update.
     let listed = releases.release("someone/prestissimo-fixture", "fixture", "1.5.0", 1, &dll("1.5.0"));
     assert_eq!(market.update("fixture", &index_of(vec![listed])).unwrap().map(|i| i.version), Some("1.5.0".into()));
-    assert_eq!(read_source(&plugins.file("fixture")), Some(Source::List("https://github.com/someone/prestissimo-fixture".into())));
+    assert_eq!(read_source(&plugins.file("fixture")), Some(Source::List { repository: "https://github.com/someone/prestissimo-fixture".into(), repo_id: None }));
 }
 
 #[test]

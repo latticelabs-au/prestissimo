@@ -10,7 +10,8 @@
 # 3. its latest release has manifest.toml and the DLL among its files;
 # 4. the manifest has an id Prestissimo takes, a name, a version, an author, a description,
 #    api = 1, the repository's own address as its repository, and the version the tag names
-#    (v<version>);
+#    (v<version>), and none of the template's placeholders (the id example, the author
+#    your-github-name, the description "Say in one line what your plugin does");
 # 5. the DLL has an attestation that the repository's own workflow built it from that tag, on
 #    GitHub's runners (gh attestation verify);
 # 6. no other repository holds its id.
@@ -28,8 +29,9 @@
 # script stops with an error and writes nothing.
 #
 # Entries are sorted by id. Each holds the manifest's id, name, author, description and version,
-# the repository, the API version, the release's manifest and DLL addresses and the DLL's
-# SHA-256, as Prestissimo reads them.
+# the repository and GitHub's id for it (repo_id), the API version, the release's manifest and
+# DLL addresses and the DLL's SHA-256, as Prestissimo reads them. A repository keeps its GitHub id
+# when it is renamed, so Prestissimo matches a renamed plugin's updates by it.
 #
 # Needs bash, gh signed in (GH_TOKEN), jq and sha256sum. INDEX (index.json) and HELD
 # (held-ids.json) name the last list and the ids held; either may be missing. GH names another gh
@@ -73,12 +75,13 @@ said() {
 }
 
 # Keeps the entries the last list had for repository $1 (GitHub's id $2), whose call failed, or
-# leaves it out for now when the last list had none. $3 says what failed.
+# leaves it out for now when the last list had none. $3 says what failed. A kept entry gets
+# repo_id, should the last list be from before entries had it.
 keep() {
     local kept=0 id repo_id _rest
     while read -r id repo_id _rest; do
         [ "$repo_id" = "$2" ] || continue
-        if jq -e -c --arg id "$id" 'select(.id == $id)' "$work/previous.jsonl" >> "$work/entries.jsonl"; then
+        if jq -e -c --arg id "$id" --argjson repo_id "$2" 'select(.id == $id) | .repo_id = $repo_id' "$work/previous.jsonl" >> "$work/entries.jsonl"; then
             kept=1
         fi
     done < "$work/held.txt"
@@ -188,6 +191,10 @@ while IFS= read -r line <&3; do
         leave "$repo" "its manifest's id \"$id\" is not one Prestissimo takes"
         continue
     fi
+    if [ "$id" = example ]; then
+        leave "$repo" "its manifest keeps the template's id, example: set id to the plugin's own id, and the lib name in Cargo.toml with it"
+        continue
+    fi
     holder=$(awk -v id="$id" '$1 == id { print $2 " " $3; exit }' "$work/held.txt")
     if [ -n "$holder" ] && [ "${holder%% *}" != "$repo_id" ]; then
         leave "$repo" "the id $id belongs to ${holder#* }, which was listed first"
@@ -199,6 +206,15 @@ while IFS= read -r line <&3; do
     done
     if [ -n "$missing" ]; then
         leave "$repo" "its manifest has no $missing (each a value on one line, in quotes)"
+        continue
+    fi
+    # The template's placeholders, in any case and with or without a last full stop.
+    if [ "${author,,}" = your-github-name ]; then
+        leave "$repo" "its manifest keeps the template's author, your-github-name: set author to the author's name or GitHub name"
+        continue
+    fi
+    if [ "$(printf '%s' "${description,,}" | sed 's/^[[:space:]]*//;s/[[:space:].]*$//')" = "say in one line what your plugin does" ]; then
+        leave "$repo" "its manifest keeps the template's description: set description to one line on what the plugin does"
         continue
     fi
     # GitHub's names are in any case.
@@ -250,9 +266,9 @@ while IFS= read -r line <&3; do
 
     jq -n -c \
         --arg id "$id" --arg name "$name" --arg author "$author" --arg description "$description" \
-        --arg repository "https://github.com/$repo" --arg version "$version" \
+        --arg repository "https://github.com/$repo" --argjson repo_id "$repo_id" --arg version "$version" \
         --arg manifest "$manifest_url" --arg dll "$dll_url" --arg sha256 "$sum" \
-        '{id: $id, name: $name, author: $author, description: $description, repository: $repository, version: $version, api: 1, manifest: $manifest, dll: $dll, sha256: $sha256}' \
+        '{id: $id, name: $name, author: $author, description: $description, repository: $repository, repo_id: $repo_id, version: $version, api: 1, manifest: $manifest, dll: $dll, sha256: $sha256}' \
         >> "$work/entries.jsonl"
 done 3< "$work/repos.jsonl"
 

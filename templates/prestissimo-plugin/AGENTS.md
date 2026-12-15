@@ -44,7 +44,8 @@ plugin logs is in `%LOCALAPPDATA%\prestissimo\plugins.log`.
 - Nothing waits in `Plugin::event`, and no thread polls on a timer when nothing happens.
 - No secret, password or token reaches a log, a screen, an error or a setting.
 - `manifest.toml`'s version matches `Cargo.toml`'s, its `repository` is this repository's
-  address (not the template's placeholder), it has an author and a description, and
+  address, it has an id, an author and a description of its own (none of the template's
+  placeholders: the id `example`, the author `your-github-name`, its description), and
   `Cargo.lock` is committed, written by a build after the last change to `Cargo.toml`. The
   release builds with `--locked`, and stops when `Cargo.lock` is behind `Cargo.toml`, a new
   version included.

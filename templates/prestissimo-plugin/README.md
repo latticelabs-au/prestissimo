@@ -25,7 +25,8 @@ list. Then:
 
 - `manifest.toml`: set `id`, `name` (what Prestissimo shows), `version`, `author`,
   `description` (one line) and `repository` (this repository's address,
-  `https://github.com/<you>/<repo>`: the release refuses the template's placeholder). Keep
+  `https://github.com/<you>/<repo>`). The release refuses the template's placeholders: the id
+  `example`, the author `your-github-name`, its description and its repository. Keep
   `api = 1`. Set `mode = false` if your plugin has no screen of its own. Each value goes on one
   line, in quotes.
 - `Cargo.toml`: set the package's `name` and `version`, and set `[lib] name` to your id, so

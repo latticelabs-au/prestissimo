@@ -5,9 +5,11 @@
 //!   DLL, whose SHA-256 must be the list's. Nothing is placed before all of that holds.
 //! - By `owner/repo` ([`Market::install_repo`]): the repo's latest release on GitHub, with only
 //!   its manifest and API version checked, as for a plugin not in the list (yet).
-//! - Each records where it came from in the plugin's folder ([`Source`]), and an update comes only
-//!   from there (see source.rs). A plugin installed here from one repository is never replaced by
-//!   another repository's plugin with the same id: that one is refused until it is removed.
+//! - Each records where it came from in the plugin's folder ([`Source`]), with GitHub's id for the
+//!   repository when the list gives one, and an update comes only from there (see source.rs). A
+//!   plugin installed here from one repository is never replaced by another repository's plugin
+//!   with the same id: that one is refused until it is removed. A repository renamed since is
+//!   still the same one, by its id.
 //! - One Prestissimo at a time changes the plugins folder: installing, updating, removing and
 //!   tidying hold `<plugins>\.lock`, and another that finds it held says so and changes nothing.
 //! - A download collects in `<plugins>\.incoming\<id>\`, never where a plugin loads from, and is
@@ -26,7 +28,7 @@
 //! - [`tidy`], as the player starts and before any plugin loads, finishes what was cut off: an
 //!   install stopped between its steps, `.old` files, a removed plugin's folder and `.incoming`.
 
-use super::source::{home, read_source, same_repository, Source, NEW_SOURCE, SOURCE};
+use super::source::{read_source, same_repository, Home, Source, NEW_SOURCE, SOURCE};
 use super::{github_repo, length, open, owner_repo, size, Index, IndexEntry, Market};
 use crate::manifest::{check_id, Manifest};
 use prestissimo_plugin::API_VERSION;
@@ -125,7 +127,7 @@ impl Market {
     /// order of its checks. Blocking.
     pub fn install(&self, entry: &IndexEntry) -> Result<Installed, String> {
         let _held = hold(&self.root)?;
-        self.install_entry(entry, Source::List(entry.repository.clone()))
+        self.install_entry(entry, Source::List { repository: entry.repository.clone(), repo_id: entry.repo_id })
     }
 
     /// Installs (or reinstalls) the latest release of the GitHub repo `owner/repo`: its manifest
@@ -135,29 +137,29 @@ impl Market {
         let _held = hold(&self.root)?;
         let repository = format!("https://github.com/{owner}/{repo}");
         let (manifest, text, base) = self.latest_release(owner, repo)?;
-        self.check_place(&manifest.id, &repository)?;
+        self.check_place(&manifest.id, &Home::at(&repository))?;
         let dll = format!("{base}{}", encode(&manifest.dll_name()));
         self.fetch_and_place(&manifest, &text, &dll, None, &Source::Repo(repository))
     }
 
     /// Updates plugin `id` from where it came from (see source.rs): the plugin list when it lists
-    /// the plugin from the same repository (and a newer version), or, for a plugin installed by
-    /// `owner/repo`, that repository's latest release. None when the installed version is the
-    /// newest. A plugin the list no longer has, or has from another repository, is not updated,
-    /// and the error says why. Blocking.
+    /// the plugin from the same repository (and a newer version), also under a new address once
+    /// that repository was renamed, or, for a plugin installed by `owner/repo`, that repository's
+    /// latest release. None when the installed version is the newest. A plugin the list no longer
+    /// has, or has from another repository, is not updated, and the error says why. Blocking.
     pub fn update(&self, id: &str, index: &Index) -> Result<Option<Installed>, String> {
         check_id(id)?;
         let installed = self.installed(id)?;
         let _held = hold(&self.root)?;
         let source = read_source(&self.root.join(id));
-        if let Some(entry) = index.listed_from(id, home(&installed, source.as_ref())) {
+        if let Some(entry) = index.listed_from(id, &Home::of(&installed, source.as_ref())) {
             if !newer(&entry.version, &installed.version) {
                 return Ok(None);
             }
             // One installed by owner/repo stays so, for when the list no longer has it.
             let record = match &source {
                 Some(Source::Repo(repository)) => Source::Repo(repository.clone()),
-                _ => Source::List(entry.repository.clone()),
+                _ => Source::List { repository: entry.repository.clone(), repo_id: entry.repo_id },
             };
             return self.install_entry(entry, record).map(Some);
         }
@@ -165,7 +167,7 @@ impl Market {
         match (&source, index.get(id)) {
             (Some(Source::Repo(repository)), _) => self.update_from_repo(id, &installed, repository),
             (_, Some(entry)) => Err(format!("The plugin list's {id} is another plugin, from {}, so {name} was not updated. To switch to that one, remove {name} first.", entry.repository)),
-            (Some(Source::List(_)), None) => Err(format!("{name} is no longer in the plugin list, so it was not updated.")),
+            (Some(Source::List { .. }), None) => Err(format!("{name} is no longer in the plugin list, so it was not updated.")),
             (None, None) => Err(format!("{name} is not in the plugin list, and was installed by hand, so it is not updated here.")),
         }
     }
@@ -226,7 +228,7 @@ impl Market {
             return Err(format!("{} is made for plugin API {}; this Prestissimo speaks {API_VERSION}.", entry.name, entry.api));
         }
         check_id(&entry.id)?;
-        self.check_place(&entry.id, &entry.repository)?;
+        self.check_place(&entry.id, &Home::of_entry(entry))?;
         let (manifest, text) = fetch_manifest(&entry.manifest)?;
         for (field, release, list) in [("id", manifest.id.clone(), entry.id.clone()), ("API", manifest.api.to_string(), entry.api.to_string()), ("version", manifest.version.clone(), entry.version.clone())] {
             if release != list {
@@ -239,18 +241,18 @@ impl Market {
         self.fetch_and_place(&manifest, &text, &entry.dll, Some(&entry.sha256), &record)
     }
 
-    /// Whether plugin `id` from `repository` may be placed: its folder is not a link to one
-    /// elsewhere, and no plugin of another repository is installed with that id.
-    fn check_place(&self, id: &str, repository: &str) -> Result<(), String> {
+    /// Whether plugin `id` from the repository `from` may be placed: its folder is not a link to
+    /// one elsewhere, and no plugin of another repository is installed with that id.
+    fn check_place(&self, id: &str, from: &Home) -> Result<(), String> {
         let dir = self.root.join(id);
         if is_link(&dir) {
             return Err(format!("The plugins folder's {id} is a link to a folder elsewhere, so Prestissimo leaves it be. Remove the link first to install there."));
         }
         if let Ok(installed) = self.installed(id) {
             let source = read_source(&dir);
-            if !same_repository(home(&installed, source.as_ref()), repository) {
+            if !Home::of(&installed, source.as_ref()).is(&from.repository, from.repo_id) {
                 let name = &installed.name;
-                return Err(format!("{name} is installed as {id} from another repository, so nothing was installed. To install the one from {repository}, remove {name} first."));
+                return Err(format!("{name} is installed as {id} from another repository, so nothing was installed. To install the one from {}, remove {name} first.", from.repository));
             }
         }
         Ok(())

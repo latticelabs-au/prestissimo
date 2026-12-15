@@ -33,7 +33,7 @@ use crate::plugins_dll::{plugin_key, LoadState};
 use crate::state::{load_plugins_off, save_plugins_off};
 use crossterm::event::KeyEvent;
 use prestissimo_plugin::{Body, Event, Form, Screen};
-use prestissimo_pluginhost::market::{home, Fetched, Source};
+use prestissimo_pluginhost::market::{Fetched, Home, Source};
 use prestissimo_pluginhost::Found;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -57,9 +57,9 @@ pub struct PluginEntry {
     pub removed: bool,
     /// Where Prestissimo installed it from (None: by hand).
     pub source: Option<Source>,
-    /// The repository its updates come from: the one it was installed from, or, installed by
-    /// hand, the one its manifest names.
-    pub home: String,
+    /// The repository its updates come from: the one it was installed from (with GitHub's id for
+    /// it, from the plugin list), or, installed by hand, the one its manifest names.
+    pub home: Home,
 }
 
 /// A folder the player found, as Settings lists it, with what became of it.
@@ -68,11 +68,11 @@ pub(super) fn entry_of(found: &Found, state: LoadState) -> PluginEntry {
     let source = found.source.clone();
     match &found.manifest {
         Ok(m) => {
-            let home = home(m, source.as_ref()).to_owned();
+            let home = Home::of(m, source.as_ref());
             PluginEntry { key, name: m.name.clone(), version: m.version.clone(), author: m.author.clone(), description: m.description.clone(), state, stopped: None, removed: false, source, home }
         }
         Err(_) => {
-            let home = source.as_ref().map_or(String::new(), |s| s.repository().to_owned());
+            let home = source.as_ref().map_or_else(Home::default, Source::home);
             PluginEntry { name: key.clone(), key, version: String::new(), author: String::new(), description: String::new(), state, stopped: None, removed: false, source, home }
         }
     }

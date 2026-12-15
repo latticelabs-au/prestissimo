@@ -17,9 +17,10 @@
 //!   installed, updated or removed here takes effect at the next start
 //!   ([`LoadState::NextStart`]). One that could not be changed keeps what it was.
 //! - A plugin in the list is an update for one installed only when it comes from the repository
-//!   the installed one came from (prestissimo_pluginhost's market, source.rs). Another
-//!   repository's plugin with the same id is never offered as an update, and is not installed
-//!   over it: the marketplace says to remove the installed one first.
+//!   the installed one came from, also under a new address once that repository was renamed
+//!   (prestissimo_pluginhost's market, source.rs). Another repository's plugin with the same id
+//!   is never offered as an update, and is not installed over it: the marketplace says to remove
+//!   the installed one first.
 //!
 //! A child module of settings (declared there), like settings_plugins.rs.
 
@@ -30,9 +31,9 @@ use crate::app::App;
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::plugins_dll::{plugin_key, LoadState};
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyEvent, KeyModifiers};
 use prestissimo_plugin::{Action, Body, Event, Line, List, Page, Row, Screen, Search, Section, Span, Tone};
-use prestissimo_pluginhost::market::{newer, same_repository, Fetched, IndexEntry, Source};
+use prestissimo_pluginhost::market::{newer, Fetched, IndexEntry, Source};
 use prestissimo_pluginhost::Found;
 use std::time::SystemTime;
 
@@ -64,7 +65,7 @@ fn rows(fetched: &Fetched, entries: &[PluginEntry], working: &[String]) -> Vec<R
                 Some("working...".to_owned())
             } else {
                 match installed(entries, &p.id) {
-                    Some(e) if !same_repository(&p.repository, &e.home) => Some("another one installed".to_owned()),
+                    Some(e) if !e.home.lists(p) => Some("another one installed".to_owned()),
                     Some(e) if newer(&p.version, &e.version) => Some(format!("update {}", p.version)),
                     Some(_) => Some("installed".to_owned()),
                     None => (!p.author.is_empty()).then(|| p.author.clone()),
@@ -138,7 +139,7 @@ fn details(p: &IndexEntry, installed: Option<&PluginEntry>, working: bool) -> Sc
     }
     info.push(p.repository.clone());
     info.push(match installed {
-        Some(e) if !same_repository(&p.repository, &e.home) => {
+        Some(e) if !e.home.lists(p) => {
             format!("Version {}; another plugin with the id {} is installed, from elsewhere: remove it first to install this one", p.version, p.id)
         }
         Some(e) if e.version == p.version => format!("Version {}, installed", p.version),
@@ -227,7 +228,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// A key while the marketplace is open: its screen takes it. False when it is not open, for a
-    /// Ctrl or Alt key, and while the keys overlay or a question is open.
+    /// Ctrl or Alt key, and while the keys overlay or a question is open. Every other key stays
+    /// here, also one the screen has no use for: Settings' cursor is still on "Browse plugins"
+    /// under it, so Space, Enter, Left or Right there would open the marketplace again, and `h`
+    /// would close Settings. Esc goes back.
     pub(super) fn market_key(&mut self, key: KeyEvent) -> bool {
         if !self.settings.open || self.settings.keys.is_some() || self.settings.confirm.is_some() {
             return false;
@@ -236,7 +240,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let outcome = page.view.key(key);
         let detail = page.detail.clone();
         match outcome {
-            KeyOutcome::Ignored => return false,
+            KeyOutcome::Ignored => {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+                // Both together is AltGr on Windows: a plain key.
+                if ctrl != alt {
+                    return false;
+                }
+            }
             KeyOutcome::Send(Event::Back) => match detail {
                 Some(id) => {
                     if let Some(page) = self.settings.plugins.market.as_mut() {
@@ -286,7 +297,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     fn install_from_market(&mut self, id: &str) {
         let Some(p) = self.listed(id) else { return };
         if let Some(e) = installed(&self.settings.plugins.entries, id) {
-            let said = if !same_repository(&p.repository, &e.home) {
+            let said = if !e.home.lists(&p) {
                 other_installed(&p, e)
             } else if newer(&p.version, &e.version) {
                 format!("{} {} is installed: u updates it to {}.", p.name, e.version, p.version)
@@ -302,7 +313,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let Some(p) = self.listed(id) else { return };
         match installed(&self.settings.plugins.entries, id) {
             None => self.market_says(format!("{} is not installed: i installs it.", p.name)),
-            Some(e) if !same_repository(&p.repository, &e.home) => {
+            Some(e) if !e.home.lists(&p) => {
                 let said = other_installed(&p, e);
                 self.market_says(said);
             }
@@ -345,7 +356,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             (Some(list), _) if list.index.listed_from(key, &e.home).is_some() => format!("{name} {} is the newest in the plugin list", e.version),
             (Some(_), Some(Source::Repo(_))) => format!("{name} came from its repository: `prestissimo plugin update {key}` updates it from there"),
             (Some(list), _) if list.index.get(key).is_some() => format!("The plugin list's {key} is another plugin, from elsewhere, so it is no update for {name}"),
-            (Some(_), Some(Source::List(_))) => format!("{name} is no longer in the plugin list, so it is not updated"),
+            (Some(_), Some(Source::List { .. })) => format!("{name} is no longer in the plugin list, so it is not updated"),
             (Some(_), None) => format!("{name} was installed by hand and is not in the plugin list, so it is not updated here"),
         });
         self.dirty = true;
@@ -460,7 +471,7 @@ mod tests {
 
     /// Plugin `id` in the plugins folder, installed from the plugin list (from someone's repository).
     fn found(id: &str, version: &str) -> Found {
-        Found { dir: PathBuf::from(format!(r"C:\plugins\{id}")), manifest: Ok(manifest(id, version)), source: Some(Source::List(format!("https://github.com/someone/{id}"))) }
+        Found { dir: PathBuf::from(format!(r"C:\plugins\{id}")), manifest: Ok(manifest(id, version)), source: Some(Source::List { repository: format!("https://github.com/someone/{id}"), repo_id: None }) }
     }
 
     fn listed(id: &str, version: &str) -> IndexEntry {
@@ -470,6 +481,7 @@ mod tests {
             author: "someone".into(),
             description: format!("What {id} does"),
             repository: format!("https://github.com/someone/{id}"),
+            repo_id: None,
             version: version.into(),
             api: 1,
             manifest: format!("https://github.com/someone/{id}/releases/download/v{version}/manifest.toml"),
@@ -804,6 +816,29 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_whose_repository_was_renamed_is_offered_its_update() {
+        // Beta came from the list, which gave GitHub's id for someone's repository.
+        let beta = Found { source: Some(Source::List { repository: "https://github.com/someone/beta".into(), repo_id: Some(1001) }), ..found("beta", "1.0.0") };
+        // The repository was renamed: the list has beta under its new address, with the same id.
+        let renamed = IndexEntry { repository: "https://github.com/someone/beta-player".into(), repo_id: Some(1001), ..listed("beta", "2.0.0") };
+        let jobs = MarketJobs::new(list_of(vec![listed("alpha", "1.0.0"), renamed]), vec![beta.clone()]);
+        let mut app = market_app(&jobs, vec![(beta, LoadState::Loaded)]);
+        ch(&mut app, ',');
+        pump(&mut app, "the list kept", |a| a.settings.plugins.index.is_some());
+        select(&mut app, Item::Plugin(0));
+        let row = line_with(&app, "Plugin beta");
+        assert!(row.contains("On · 1.0.0 · someone · update 2.0.0 (u)"), "{row}");
+
+        browse(&mut app);
+        key(&mut app, KeyCode::Down);
+        let row = line_with(&app, "Plugin beta");
+        assert!(row.contains("update 2.0.0") && !row.contains("another one installed"), "{row}");
+        ch(&mut app, 'u');
+        pump(&mut app, "the update", |a| a.settings.plugins.working.is_empty() && jobs.asked().iter().any(|c| c == "update beta"));
+        assert!(screen(&app).contains("Updated Plugin beta from 1.0.0 to 2.0.0."), "{}", screen(&app));
+    }
+
+    #[test]
     fn the_remove_question_removes_the_plugin_it_named_after_the_list_moves() {
         let jobs = MarketJobs::new(list_of(vec![listed("alpha", "1.0.0")]), vec![found("beta", "1.0.0"), found("gamma", "1.0.0")]);
         let mut app = market_app(&jobs, vec![(found("beta", "1.0.0"), LoadState::Loaded), (found("gamma", "1.0.0"), LoadState::Off)]);
@@ -859,6 +894,51 @@ mod tests {
         let text = screen(&app);
         assert!(text.contains("2 plugins, from the list fetched 2 days ago: it could not be fetched now"), "{text}");
         assert!(text.contains("Plugin alpha"));
+    }
+
+    #[test]
+    fn every_key_but_ctrl_and_alt_ones_stays_with_the_marketplace() {
+        let mut jobs = MarketJobs::new(list_of(vec![listed("alpha", "1.0.0"), listed("beta", "2.0.0")]), Vec::new());
+        jobs.slow = Duration::from_millis(400);
+        let mut app = market_app(&jobs, Vec::new());
+        ch(&mut app, ',');
+        pump(&mut app, "the list kept", |a| a.settings.plugins.index.is_some());
+        select(&mut app, Item::BrowsePlugins);
+        let under = app.settings.cursor.selected;
+
+        // While the list is fetched, Enter and the keys of the Settings row under it do nothing:
+        // the list is not asked for again, and Settings stays open.
+        key(&mut app, KeyCode::Enter);
+        for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Left, KeyCode::Right, KeyCode::Char('h')] {
+            key(&mut app, code);
+            assert!(app.market_open(), "{code:?} left the marketplace");
+            assert_eq!(app.settings.plugins.asked, [true], "{code:?} asked for the list again");
+            assert!(screen(&app).contains("Fetching the list of plugins..."), "{code:?}:\n{}", screen(&app));
+        }
+        pump(&mut app, "the list", |a| a.settings.plugins.market.as_ref().is_some_and(|m| m.fetched.is_some()));
+
+        // On the list, with the cursor on Beta: Space, Left, Right and h, and the player's and
+        // Settings' plain keys, leave the marketplace open and its cursor where it was.
+        key(&mut app, KeyCode::Down);
+        let keys = [KeyCode::Char(' '), KeyCode::Left, KeyCode::Right, KeyCode::Char('h'), KeyCode::Char('q'), KeyCode::Char(','), KeyCode::Char('?'), KeyCode::Char('1'), KeyCode::Tab, KeyCode::Delete];
+        for code in keys {
+            key(&mut app, code);
+            assert!(app.market_open(), "{code:?} left the marketplace");
+            assert_eq!(app.settings.plugins.market.as_ref().unwrap().view.selected_row(), Some("beta"), "{code:?} moved the cursor, or opened the marketplace again");
+            assert!(app.settings.keys.is_none() && !app.should_quit(), "{code:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        app.poll_inbox();
+        assert_eq!(jobs.asked(), ["plugin list, fetch false", "plugin list, fetch true"], "the list was asked for once");
+        assert_eq!(app.settings.cursor.selected, under, "Settings' cursor did not move");
+
+        // Esc goes back to Settings. A Ctrl or Alt key stays Settings' own: Alt+, closes it.
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.market_open() && app.settings_open());
+        key(&mut app, KeyCode::Enter);
+        assert!(app.market_open());
+        app.handle_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT));
+        assert!(!app.settings_open() && !app.market_open());
     }
 
     #[test]

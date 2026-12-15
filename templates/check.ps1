@@ -14,8 +14,9 @@
        refuses the Cargo.lock from before, and takes the one a plain cargo build then writes.
        Then runs .github\scripts\check-release.sh against fixture manifests, Cargo.toml and
        Cargo.lock files with a stub gh: a good release (and one in single quotes), a tag that is
-       not the version, bad ids, API 2, no author, no description, the template's placeholder
-       repository, no Cargo.lock, a version set after the last build (and one built since), a
+       not the version, bad ids, API 2, no author, no description, each of the template's
+       placeholders (the id, the author, the description and the repository, and the template's
+       manifest unchanged), no Cargo.lock, a version set after the last build (and one built since), a
        package renamed after the last build, a version from a workspace, a repository not made
        from the template, and no topic.
 
@@ -169,9 +170,14 @@ exit 1
 $checkRelease = ConvertTo-Posix (Join-Path $template '.github\scripts\check-release.sh')
 $templateManifest = [System.IO.File]::ReadAllText((Join-Path $template 'manifest.toml')).Replace("`r`n", "`n")
 $placeholder = 'repository = "https://github.com/your-github-name/your-plugin-repo"'
-if ($templateManifest.Contains($placeholder)) { Write-Pass "the template's manifest names a placeholder repository, which the check refuses below" } else { Write-Fail "the template's manifest has no line $placeholder." }
-# As an author fills it in: this repository's own address.
-$goodManifest = $templateManifest.Replace($placeholder, 'repository = "https://github.com/someone/prestissimo-example"')
+$placeholders = @('id = "example"', 'author = "your-github-name"', 'description = "Say in one line what your plugin does"', $placeholder)
+foreach ($line in $placeholders) {
+    if ($templateManifest.Contains($line)) { Write-Pass "the template's manifest has the placeholder $line, which the check refuses below" } else { Write-Fail "the template's manifest has no line $line." }
+}
+# As an author fills it in: an id, an author and a description of their own, and this
+# repository's own address.
+$goodRepository = 'repository = "https://github.com/someone/prestissimo-example"'
+$goodManifest = $templateManifest.Replace('id = "example"', 'id = "recent"').Replace('author = "your-github-name"', 'author = "someone"').Replace('description = "Say in one line what your plugin does"', 'description = "Lists what you played, newest first"').Replace($placeholder, $goodRepository)
 $quoted = $goodManifest.Replace('name = "Example"', "name = 'Example'").Replace('version = "0.1.0"', "version = '0.1.0'").Replace('repository = "https://github.com/someone/prestissimo-example"', "repository = 'https://github.com/Someone/prestissimo-example/'")
 $templateRepo = 'latticelabs-au/prestissimo-plugin'
 
@@ -213,13 +219,17 @@ $again = 'Run cargo build, commit Cargo.lock, and move the tag to that commit: g
 $cases = @(
     @{ Name = 'a good release'; Tag = 'v0.1.0'; Manifest = $goodManifest; Topics = 'rust prestissimo-plugin'; Lock = $true; Says = '' },
     @{ Name = 'a good release in single quotes'; Tag = 'v0.1.0'; Manifest = $quoted; Topics = 'prestissimo-plugin'; Lock = $true; Says = '' },
-    @{ Name = "the template's placeholder repository"; Tag = 'v0.1.0'; Manifest = $templateManifest; Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml says repository = "https://github.com/your-github-name/your-plugin-repo", but this repository is https://github.com/someone/prestissimo-example. Set repository = "https://github.com/someone/prestissimo-example"' },
-    @{ Name = 'no author'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace("author = `"your-github-name`"`n", ''); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has no author.' },
-    @{ Name = 'no description'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('description = "Say in one line what your plugin does"', 'description = ""'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has no description.' },
+    @{ Name = "the template's manifest unchanged"; Tag = 'v0.1.0'; Manifest = $templateManifest; Topics = 'prestissimo-plugin'; Lock = $true; Says = "manifest.toml still has the template's id, example." },
+    @{ Name = "the template's id"; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('id = "recent"', 'id = "example"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = "manifest.toml still has the template's id, example. Set id to your plugin's own id, and the lib name in Cargo.toml with it." },
+    @{ Name = "the template's author"; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('author = "someone"', 'author = "Your-GitHub-Name"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = "manifest.toml still has the template's author, your-github-name. Set author to your name or your GitHub name." },
+    @{ Name = "the template's description"; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('description = "Lists what you played, newest first"', 'description = "Say in one line what your plugin does."'); Topics = 'prestissimo-plugin'; Lock = $true; Says = "manifest.toml still has the template's description. Set description to one line on what your plugin does." },
+    @{ Name = "the template's placeholder repository"; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace($goodRepository, $placeholder); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml says repository = "https://github.com/your-github-name/your-plugin-repo", but this repository is https://github.com/someone/prestissimo-example. Set repository = "https://github.com/someone/prestissimo-example"' },
+    @{ Name = 'no author'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace("author = `"someone`"`n", ''); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has no author.' },
+    @{ Name = 'no description'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('description = "Lists what you played, newest first"', 'description = ""'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has no description.' },
     @{ Name = 'not made from the template'; Tag = 'v0.1.0'; Manifest = $goodManifest; Topics = 'prestissimo-plugin'; Lock = $true; Template = ''; Says = 'This repository was not made with "Use this template" on latticelabs-au/prestissimo-plugin, so the plugin list will not take it' },
     @{ Name = 'a tag that is not the version'; Tag = 'v0.2.0'; Manifest = $goodManifest; Topics = 'prestissimo-plugin'; Lock = $true; Says = 'The tag is v0.2.0, but manifest.toml says version 0.1.0. Tag the release v0.1.0, or set version = "0.2.0" in manifest.toml and tag again.' },
-    @{ Name = 'a bad id'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('id = "example"', 'id = "My Plugin"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has the id "My Plugin", but an id is lowercase letters, digits, - and _ only' },
-    @{ Name = 'an id Windows uses'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('id = "example"', 'id = "com1"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has the id "com1", which Prestissimo or Windows uses itself.' },
+    @{ Name = 'a bad id'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('id = "recent"', 'id = "My Plugin"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has the id "My Plugin", but an id is lowercase letters, digits, - and _ only' },
+    @{ Name = 'an id Windows uses'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('id = "recent"', 'id = "com1"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has the id "com1", which Prestissimo or Windows uses itself.' },
     @{ Name = 'API 2'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('api = 1', 'api = 2'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml says api = 2, but Prestissimo speaks plugin API 1. Set api = 1' },
     @{ Name = 'no Cargo.lock'; Tag = 'v0.1.0'; Manifest = $goodManifest; Topics = 'prestissimo-plugin'; Lock = $false; Says = 'Cargo.lock is not in the repository, but the release builds with --locked, so that it builds what you tested. Run cargo build, commit Cargo.lock, and move the tag to that commit: git tag -f v0.1.0, then git push -f origin v0.1.0.' },
     @{ Name = 'a version set after the last build'; Tag = 'v1.0.0'; Manifest = $oneManifest; Cargo = $oneCargo; Topics = 'prestissimo-plugin'; Lock = $true; Says = "Cargo.lock has prestissimo-example at version 0.1.0, but Cargo.toml says version 1.0.0, so the build with --locked would stop. $again" },
@@ -250,7 +260,7 @@ foreach ($case in $cases) {
     $said = ($ran.Out + $ran.Err).Trim()
     $written = [System.IO.File]::ReadAllText($output)
     if ($case.Says -eq '') {
-        if ($ran.Code -eq 0 -and $written -match '(?m)^id=example$' -and $written -match '(?m)^dll=example\.dll$') { Write-Pass "$($case.Name) passes: $said" } else { Write-Fail "$($case.Name) did not pass (exit code $($ran.Code)): $said" }
+        if ($ran.Code -eq 0 -and $written -match '(?m)^id=recent$' -and $written -match '(?m)^dll=recent\.dll$') { Write-Pass "$($case.Name) passes: $said" } else { Write-Fail "$($case.Name) did not pass (exit code $($ran.Code)): $said" }
     } else {
         if ($ran.Code -ne 0 -and $said.Contains($case.Says) -and $written.Trim() -eq '') { Write-Pass "$($case.Name) fails: $said" } else { Write-Fail "$($case.Name) did not fail as it should (exit code $($ran.Code)): $said" }
     }

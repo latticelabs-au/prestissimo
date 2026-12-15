@@ -162,8 +162,11 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   `owner/repo`; update; remove). A download goes to `plugins\.incoming` and is placed so a
   running Prestissimo's loaded DLL is never overwritten: the old DLL is renamed `.old`, and
   `manifest.toml.new` is renamed over the manifest. `source.rs`: where each plugin came from
-  (`source.toml` in its folder); an update comes only from there, and another repository's
-  plugin with the same id is never an update or installed over one. `plugins\.lock` keeps two
+  (`source.toml` in its folder, with GitHub's number for the repository, `repo_id`, when the
+  list gave one); an update comes only from there, and another repository's plugin with the
+  same id is never an update or installed over one. `Home` decides "the same repository": by
+  `repo_id` when both sides have one (so a renamed repository's plugin still updates), by
+  address otherwise. `plugins\.lock` keeps two
   Prestissimos from changing the folder at once, and a plugin folder that is a link is never
   written to. `tidy` finishes what was left, as the player that runs plugins starts, before any
   loads. Everything there blocks: workers only. Prestissimo
@@ -233,11 +236,15 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   its tests, `manifest.toml`, `install-dev.ps1`, and two workflows (tests; a release on a `v*`
   tag, checked by `.github/scripts/check-release.sh`, built on GitHub's Windows runner and
   attested). Its SDK dependency is the `plugin-api-v1` tag of this repo. `prestissimo-plugins/`
-  is the plugin list repo (`latticelabs-au/prestissimo-plugins`): `index.json`, and an hourly
-  workflow running `scripts/build-index.sh` (bash, `gh`, `jq`), which lists a plugin only when
-  its repo was made from the template, has the topic `prestissimo-plugin`, and its release's DLL
-  is attested; the earliest repo claiming an id keeps it. No JavaScript is written anywhere:
-  the workflows clone with `git`, and the one action used is GitHub's attest-build-provenance.
+  is the plugin list repo (`latticelabs-au/prestissimo-plugins`): `index.json`, `held-ids.json`,
+  and an hourly workflow running `scripts/build-index.sh` (bash, `gh`, `jq`), which lists a
+  plugin only when its repo was made from the template, has the topic `prestissimo-plugin`, its
+  manifest keeps none of the template's placeholders, and its release's DLL is attested. A repo
+  holds an id once a release of it is listed, and keeps it for good (`held-ids.json`, by GitHub's
+  number for the repo), so another repo with that id is left out and a release never listed
+  holds nothing; of two repos that pass every check in one run, the one made earlier is listed.
+  Each entry carries the repo's `repo_id`. No JavaScript is written anywhere: the workflows
+  clone with `git`, and the one action used is GitHub's attest-build-provenance.
 
 Inside the TUI:
 

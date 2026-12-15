@@ -1,0 +1,7 @@
+id = "vague"
+name = "Vague"
+version = "1.0.0"
+api = 1
+author = "nora"
+description = "Say in one line what your plugin does."
+repository = "https://github.com/nora/prestissimo-vague"

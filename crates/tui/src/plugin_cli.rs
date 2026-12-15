@@ -15,7 +15,7 @@
 //! hold a terminal's escape sequences, and each becomes a space.
 
 use crate::plugins_dll::plugin_key;
-use prestissimo_pluginhost::market::{home, Index, Installed, Market, Removed};
+use prestissimo_pluginhost::market::{Home, Index, Installed, Market, Removed};
 use prestissimo_pluginhost::{check_id, discover};
 use std::io::Write;
 use std::path::Path;
@@ -87,7 +87,7 @@ fn list(market: &Market, state: &Path) -> String {
             Ok(m) => {
                 let on = if off.iter().any(|o| o.eq_ignore_ascii_case(&key)) { "off" } else { "on" };
                 // Only the list's plugin from the repository this one came from is its update.
-                let listed = kept.as_ref().and_then(|k| k.index.listed_from(&m.id, home(m, f.source.as_ref())));
+                let listed = kept.as_ref().and_then(|k| k.index.listed_from(&m.id, &Home::of(m, f.source.as_ref())));
                 let newer = listed.filter(|e| prestissimo_pluginhost::market::newer(&e.version, &m.version));
                 match newer {
                     Some(e) => format!("{} {} ({}), {on}. Version {} is out.", m.name, m.version, m.id, e.version),

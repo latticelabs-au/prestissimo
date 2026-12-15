@@ -6,7 +6,7 @@
 
 mod support;
 
-use prestissimo_pluginhost::market::{Index, Market, CACHE_FOR, INDEX_MAX};
+use prestissimo_pluginhost::market::{Home, Index, Market, CACHE_FOR, INDEX_MAX};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,11 +76,18 @@ fn an_index_reads_and_drops_what_is_not_sound() {
         local,
         with(entry("upper-sha"), "sha256", json!(SHA.to_uppercase())),
         with(entry("escape"), "name", json!("Bad\u{1b}[2Jname\nhere")),
+        with(entry("repo-id"), "repo_id", json!(1001)),
+        with(entry("repo-id-text"), "repo_id", json!("1001")),
+        with(entry("repo-id-minus"), "repo_id", json!(-1)),
+        with(entry("repo-id-zero"), "repo_id", json!(0)),
     ]);
 
     let index = Index::parse(&bytes).unwrap();
     let ids: Vec<&str> = index.plugins.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["fixture", "local", "upper-sha", "escape"]);
+    assert_eq!(ids, ["fixture", "local", "upper-sha", "escape", "repo-id", "repo-id-zero"]);
+    assert_eq!(index.get("repo-id").unwrap().repo_id, Some(1001), "GitHub's id for the repository");
+    assert_eq!(index.get("fixture").unwrap().repo_id, None, "a list from before repo_id has none");
+    assert_eq!(index.get("repo-id-zero").unwrap().repo_id, None, "0 is no id");
     assert_eq!(index.get("fixture").unwrap().name, "Plugin fixture", "the first fixture is kept");
     assert_eq!(index.get("upper-sha").unwrap().sha256, SHA, "kept in lower case");
     assert_eq!(index.get("escape").unwrap().name, "Bad [2Jname here", "no control character reaches the screen");
@@ -232,6 +239,11 @@ fn the_index_repos_lists_read_as_prestissimo_reads_them() {
     for (n, id) in ["clock", "recent"].into_iter().enumerate() {
         let entry = read.get(id).unwrap();
         assert_eq!(serde_json::to_value(entry).unwrap(), written["plugins"][n], "every field the script writes is one Prestissimo reads, unchanged");
-        assert_eq!(read.listed_from(id, &written["plugins"][n]["repository"].as_str().unwrap().to_uppercase()), Some(entry));
+        let repository = written["plugins"][n]["repository"].as_str().unwrap();
+        let repo_id = written["plugins"][n]["repo_id"].as_u64();
+        assert!(repo_id.is_some() && entry.repo_id == repo_id, "the entry gives GitHub's id for its repository");
+        assert_eq!(read.listed_from(id, &Home::at(&repository.to_uppercase())), Some(entry));
+        // Installed from the list before the repository was renamed: still its plugin.
+        assert_eq!(read.listed_from(id, &Home { repository: "https://github.com/someone/old-name".into(), repo_id }), Some(entry));
     }
 }

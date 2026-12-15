@@ -1,0 +1,7 @@
+id = "example"
+name = "Unrenamed"
+version = "1.0.0"
+api = 1
+author = "lee"
+description = "Keeps the template's id"
+repository = "https://github.com/lee/prestissimo-unrenamed"

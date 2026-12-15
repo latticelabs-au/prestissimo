@@ -22,6 +22,8 @@ topic, and lists one when:
 - its latest release has `manifest.toml` and the DLL;
 - the manifest has an id Prestissimo takes, a name, a version, an author, a description,
   `api = 1`, the repository's own address as `repository`, and the version the tag names;
+- the manifest keeps none of the template's placeholders: the id `example`, the author
+  `your-github-name`, the description "Say in one line what your plugin does";
 - the DLL has an attestation that the repository's own workflow built it from that tag, on
   GitHub's runners. A DLL uploaded by hand, or built elsewhere, is not listed;
 - no other repository holds its id.
@@ -54,7 +56,9 @@ plugin listed holds nothing, so an id cannot be taken by a release that is never
 
 So an id never moves from one plugin to another. Prestissimo holds to the same rule on its side:
 a plugin updates only from the repository it was installed from, and the list's plugin with the
-same id from another repository is never an update for it.
+same id from another repository is never an update for it. It knows the repository by GitHub's
+number for it (`repo_id` in `index.json`), so a plugin whose repository was renamed still
+updates from its entry under the new address.
 
 ## index.json
 
@@ -69,6 +73,7 @@ same id from another repository is never an update for it.
       "author": "alice",
       "description": "Lists what you played, newest first",
       "repository": "https://github.com/alice/prestissimo-recent",
+      "repo_id": 123456789,
       "version": "1.0.0",
       "api": 1,
       "manifest": "https://github.com/alice/prestissimo-recent/releases/download/v1.0.0/manifest.toml",
@@ -82,9 +87,9 @@ same id from another repository is never an update for it.
 - `version` is the list's format. Prestissimo refuses a list of a version it does not know.
 - `generated` is when the workflow made it, in UTC.
 - Each plugin has its manifest's `id`, `name`, `author`, `description`, `version` and `api`, its
-  `repository`, and its latest release's `manifest` and `dll` addresses with the DLL's
-  `sha256`. Prestissimo installs a DLL only when its SHA-256 is the one here. Plugins are sorted
-  by id.
+  `repository` with GitHub's number for it (`repo_id`, which a rename keeps), and its latest
+  release's `manifest` and `dll` addresses with the DLL's `sha256`. Prestissimo installs a DLL
+  only when its SHA-256 is the one here. Plugins are sorted by id.
 
 Prestissimo reads only this file, from `raw.githubusercontent.com`, never GitHub's API, so its
 users never meet GitHub's rate limits. It fetches the list when the marketplace opens or a
@@ -103,7 +108,8 @@ hour after hour:
 
 1. The first list must be `test/expected-index.json` (all but its time), and each repository
    left out must say why: not from the template, archived, no attestation, API 2, a tag that is
-   not the version, an id held, a manifest naming another repository, and no description.
+   not the version, an id held, a manifest naming another repository, no description, and each
+   of the template's placeholders (the id, the author, the description).
 2. The holder of an id archived: its plugin leaves the list, and its id stays held.
 3. GitHub failing each call for a listed repository in turn: its entry stays as it was.
 4. The search failing, or incomplete: the run stops and writes nothing.

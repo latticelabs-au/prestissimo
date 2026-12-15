@@ -1,0 +1,7 @@
+id = "anonymous"
+name = "Anonymous"
+version = "1.0.0"
+api = 1
+author = "Your-GitHub-Name"
+description = "Keeps the template's author"
+repository = "https://github.com/mia/prestissimo-anonymous"

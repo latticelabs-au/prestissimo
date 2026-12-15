@@ -494,6 +494,11 @@ ones that change what this document says:
   be fetched and none is kept, installing and updating by id fail, saying why: they never go
   around the list. (Review round 1: before, an update of a plugin the list lacked went to the
   repository its downloaded manifest named, with no checks, and an update matched by id alone.)
+  "The same repository" is GitHub's: each list entry carries `repo_id`, GitHub's number for the
+  repository, which an install from the list records, and the two are compared when both sides
+  have one, so a plugin whose repository was renamed still updates from the list under its new
+  address; without one, the addresses are compared. (Review round 3: before, a renamed plugin
+  never updated.)
 - One Prestissimo at a time changes the plugins folder: installing, updating, removing and
   `tidy` hold `<plugins>\.lock`, opened shared with nobody. A plugin folder that is a link to one
   elsewhere is never written to or emptied: removing it removes the link alone. A first install
@@ -514,8 +519,10 @@ ones that change what this document says:
 - The index verifies each DLL's attestation with `--repo`, `--source-ref refs/tags/<tag>` and
   `--deny-self-hosted-runners`: built by the repository's own workflow, from the tag its release
   names, on GitHub's runners. It also requires an author, a description, and the repository's
-  own address as the manifest's `repository` (so does the template's release check, with the
-  template as the repository's origin). A repository holds an id once a release of it is
+  own address as the manifest's `repository`, and refuses the template's placeholders (the id
+  `example`, the author `your-github-name`, its description), each with a sentence saying what
+  to change (so does the template's release check, with the template as the repository's
+  origin). A repository holds an id once a release of it is
   listed, and keeps it for good, recorded in the index repo's `held-ids.json` by GitHub's id for
   the repository, so an id never moves from one plugin to another, and a release that is never
   listed holds nothing. (Review round 1: before, the earliest repository whose latest release

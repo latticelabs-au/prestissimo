@@ -537,7 +537,9 @@ and two workflows:
   pull request.
 - The release workflow runs when a tag `v<version>` is pushed. It checks that the tag is the
   manifest's version, that the id is one Prestissimo takes, that the manifest has a name, an
-  author and a description, that `api = 1`, that `repository` is the repository's own address,
+  author and a description, none of them the template's placeholders (the id `example`, the
+  author `your-github-name`, its description), that `api = 1`, that `repository` is the
+  repository's own address,
   that `Cargo.lock` is committed with the version `Cargo.toml` has, and that the repository was
   made from the template and has the topic `prestissimo-plugin`, each failure saying how to fix
   it. Then it builds the DLL with `cargo build --release --locked`, attests how it was built with
@@ -564,7 +566,8 @@ which a workflow rebuilds every hour. Within the hour, it lists the plugin when:
 - its repository has the topic, was made from the template, and is not archived;
 - its latest release has `manifest.toml` and the DLL;
 - the manifest has an id Prestissimo takes, a name, a version, an author, a description,
-  `api = 1`, its own repository as `repository`, and the version its tag names;
+  `api = 1`, its own repository as `repository`, and the version its tag names, and keeps none
+  of the template's placeholders;
 - the DLL has an attestation that the repository's own workflow built it from that tag, on
   GitHub's runners. A DLL uploaded by hand, or built anywhere else, is never listed;
 - no other repository holds its id.
@@ -610,6 +613,12 @@ update comes only from there:
   otherwise from that repository's latest release;
 - copied in by hand: from the list, when it has the plugin from the repository its manifest
   names, and from nowhere else.
+
+The same repository is GitHub's: the list gives GitHub's number for each plugin's repository
+(`repo_id`), which a rename or a move to another owner keeps, and installing from the list
+records it. So a plugin whose repository was renamed, or moved, still updates from the list
+under its new address. Without that number (installed by `owner/repo` or by hand), the address
+must be the same.
 
 The list's plugin with the same id from another repository is never an update, and is never
 installed over yours: remove yours first to switch. Its data folder would otherwise pass to

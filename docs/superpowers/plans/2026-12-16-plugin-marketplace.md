@@ -349,14 +349,23 @@ Also:
   `--deny-self-hosted-runners`: the DLL was built from the tag the release names, on GitHub's
   runners, by the repository's own workflow (`--repo`). The stub passes an attestation only for
   the file's SHA-256 and that ref, and refuses a call without these flags.
-- An id is held by the earliest repository whose latest release names it (after the template,
-  archive and id checks), even while that release is left out for another reason. So an id never
-  moves from one plugin to another between hours, and an update from the list never swaps one
-  plugin for someone else's. The fixture gains an eighth case for it, a later repository whose
-  id an earlier one left out for API 2 holds: the dry run passes with one listed and seven left
-  out, each with its reason.
-- The entry's `repository` is the repository the release came from, not the manifest's field,
-  and its `author` is the repository's owner when the manifest gives none.
+- A repository holds an id once a release of it is listed, and keeps it for good: the script
+  records it in `held-ids.json` by GitHub's number for the repository, so archived, deleted,
+  renamed or left out later, it still holds it, and another repository with that id is left
+  out. A repository whose release was never listed holds nothing; of two that pass every check
+  in one run, the one made earlier is listed. So an id never moves from one plugin to another,
+  and an update from the list never swaps one plugin for someone else's. In the fixture, erin's
+  earlier repository names `clock` but is left out for API 2, so ivan's later one is listed and
+  holds it from then on. (Review round 1 made it so: at first, the earliest repository whose
+  latest release merely named an id held it, and only within one run.)
+- The entry's `repository` is the repository the release came from, not the manifest's field.
+  The manifest must give an author (review round 1; at first the repository's owner stood in).
+- Review round 3: each entry also carries `repo_id`, GitHub's number for the repository, which
+  Prestissimo records at install, so a plugin whose repository was renamed still updates from
+  the list under its new address. The script and the template's release check refuse the
+  template's placeholders (the id `example`, the author `your-github-name`, its description),
+  each with a sentence saying what to change. The dry run lists two and leaves eleven out, each
+  with its reason.
 - The search reads at most 1,000 repositories (GitHub's search limit), and each listed plugin
   costs a few API calls an hour, within the workflow token's 1,000 an hour for some 150 plugins.
   Keeping unchanged entries without reading their releases again is left for when the list grows.

@@ -4,6 +4,8 @@
 # - manifest.toml's version is the tag without its v.
 # - Its id is one Prestissimo takes, and so is its DLL's name.
 # - It has a name, an author and a description, and says api = 1.
+# - It keeps none of the template's placeholders: the id example, the author your-github-name, the
+#   description "Say in one line what your plugin does". The plugin list refuses them too.
 # - Its repository is this repository's address: Prestissimo installs the manifest as it is, and
 #   the plugin list takes only a manifest that names the repository it came from.
 # - Cargo.lock is committed, and has the package at the version Cargo.toml gives it, so the
@@ -72,9 +74,14 @@ case $id in
         fail "manifest.toml has the id \"$id\", which Prestissimo or Windows uses itself. Choose another, and change the lib name in Cargo.toml with it."
         ;;
 esac
+[ "$id" != example ] || fail "manifest.toml still has the template's id, example. Set id to your plugin's own id, and the lib name in Cargo.toml with it."
 [ -n "$name" ] || fail "manifest.toml has no name. Set name to what Prestissimo shows for the plugin."
 [ -n "$author" ] || fail "manifest.toml has no author. Set author to your name or your GitHub name."
+[ "${author,,}" != your-github-name ] || fail "manifest.toml still has the template's author, your-github-name. Set author to your name or your GitHub name."
 [ -n "$description" ] || fail "manifest.toml has no description. Set description to one line on what the plugin does."
+# In any case, and with or without a last full stop.
+plain_description=$(printf '%s' "${description,,}" | sed 's/^[[:space:]]*//;s/[[:space:].]*$//')
+[ "$plain_description" != "say in one line what your plugin does" ] || fail "manifest.toml still has the template's description. Set description to one line on what your plugin does."
 own="https://github.com/$repo"
 named=${repository%/}
 if [ "${named,,}" != "${own,,}" ]; then

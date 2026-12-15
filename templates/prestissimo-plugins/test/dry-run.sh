@@ -3,7 +3,8 @@
 # test/gh-stub.sh, with nothing reaching GitHub. Hour by hour:
 #
 # 1. The first list. It must be test/expected-index.json (all but the time it was made), each
-#    repository left out must say why, and the ids held after it must be the listed plugins'.
+#    repository left out must say why (among them, each of the template's placeholders left in a
+#    manifest), and the ids held after it must be the listed plugins'.
 # 2. Alice archives her repository: her plugin leaves the list, but her id stays hers, so grace's
 #    plugin with that id is still left out. And ivan, listed first, keeps clock from erin, whose
 #    repository is older.
@@ -78,7 +79,7 @@ if [[ $generated =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]];
 else
     fail "its time is \"$generated\", not a UTC time"
 fi
-said_lines 1 8 <<'LINES'
+said_lines 1 11 <<'LINES'
 left out bob/prestissimo-elsewhere: it was not made from the template latticelabs-au/prestissimo-plugin
 left out carol/prestissimo-archived: it is archived
 left out dave/prestissimo-unattested: unattested.dll has no attestation that this repository's own workflow built it from v1.0.0 on GitHub's runners
@@ -87,6 +88,9 @@ left out frank/prestissimo-mistagged: its tag is v1.0.1, but its manifest says v
 left out grace/prestissimo-recent-too: the id recent belongs to alice/prestissimo-recent, which was listed first
 left out judy/prestissimo-borrowed: its manifest names the repository https://github.com/your-github-name/your-plugin-repo, not https://github.com/judy/prestissimo-borrowed
 left out kim/prestissimo-terse: its manifest has no description (each a value on one line, in quotes)
+left out lee/prestissimo-unrenamed: its manifest keeps the template's id, example: set id to the plugin's own id, and the lib name in Cargo.toml with it
+left out mia/prestissimo-anonymous: its manifest keeps the template's author, your-github-name: set author to the author's name or GitHub name
+left out nora/prestissimo-vague: its manifest keeps the template's description: set description to one line on what the plugin does
 LINES
 expected_held='[{"id":"clock","repo_id":1008,"repository":"ivan/prestissimo-clock-too"},{"id":"recent","repo_id":1001,"repository":"alice/prestissimo-recent"}]'
 [ "$(jq -c . "$held")" = "$expected_held" ] && pass "the listed plugins hold their ids: erin's clock, never listed, held nothing" || fail "the ids held are $(jq -c . "$held")"
@@ -98,7 +102,7 @@ jq '.items |= map(if .full_name == "alice/prestissimo-recent" then .archived = t
 hour 2 "$out/archived" "$out/1.json" "$held"
 [ "$(cat "$out/2.code")" = 0 ] || fail "build-index.sh stopped with exit code $(cat "$out/2.code")."
 [ "$(jq -c '[.plugins[].id]' "$out/2.json")" = '["clock"]' ] && pass "alice's plugin left the list" || fail "listed: $(jq -c '[.plugins[].id]' "$out/2.json")"
-said_lines 2 9 <<'LINES'
+said_lines 2 12 <<'LINES'
 left out alice/prestissimo-recent: it is archived
 left out grace/prestissimo-recent-too: the id recent belongs to alice/prestissimo-recent, which was listed first
 left out erin/prestissimo-clock: the id clock belongs to ivan/prestissimo-clock-too, which was listed first
@@ -117,7 +121,7 @@ while IFS='|' read -r pattern why; do
     else
         fail "with \"$pattern\" failing, the list changed"
     fi
-    said_lines "3.$n" 9 <<LINES
+    said_lines "3.$n" 12 <<LINES
 kept alice/prestissimo-recent as the last list had it: $why (gh: Server Error (HTTP 502))
 left out grace/prestissimo-recent-too: the id recent belongs to alice/prestissimo-recent, which was listed first
 left out kim/prestissimo-terse: it could not be read from GitHub now (gh: Server Error (HTTP 502))
@@ -146,7 +150,7 @@ grep -Fqx "GitHub's search came back incomplete, so no list was made." "$out/5.l
 cmp -s "$held" "$out/held-after-1.json" && pass "the ids held are as they were" || fail "the ids held changed"
 
 if [ "$failed" -eq 0 ]; then
-    echo "PASS: 2 listed and 8 left out with their reasons; an archived holder keeps its id; GitHub failing keeps the last entries; a failed search writes nothing."
+    echo "PASS: 2 listed and 11 left out with their reasons; an archived holder keeps its id; GitHub failing keeps the last entries; a failed search writes nothing."
     exit 0
 fi
 echo "$failed checks failed."

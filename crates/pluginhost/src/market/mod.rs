@@ -13,8 +13,9 @@
 //!   Redirects are followed, at most [`MAX_REDIRECTS`], each held to the same rule.
 //! - An entry that is not sound is dropped: an id the manifest's rules refuse ([`check_id`]), an
 //!   address that breaks the rule above, a repository that is not `https://github.com/<owner>/<repo>`,
-//!   a SHA-256 that is not 64 hex digits, an empty name or version, or a second entry with an id
-//!   already taken. Control characters in its text become spaces, so none reaches the screen.
+//!   a SHA-256 that is not 64 hex digits, a `repo_id` that is not a whole number, an empty name
+//!   or version, or a second entry with an id already taken. Control characters in its text
+//!   become spaces, so none reaches the screen.
 //!
 //! Everything here blocks: call it from a worker thread, never from a UI thread.
 
@@ -23,7 +24,7 @@ mod source;
 
 pub use install::{newer, tidy, Installed, Removed, DLL_MAX, MANIFEST_MAX};
 pub(crate) use install::REMOVED;
-pub use source::{home, read_source, same_repository, Source};
+pub use source::{read_source, same_repository, Home, Source};
 
 use crate::manifest::check_id;
 use serde::{Deserialize, Serialize};
@@ -64,6 +65,10 @@ pub struct IndexEntry {
     pub description: String,
     /// `https://github.com/<owner>/<repo>`.
     pub repository: String,
+    /// GitHub's id for the repository, which stays the same when it is renamed or moves to
+    /// another owner. A list from before it was given has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<u64>,
     pub version: String,
     /// The plugin API version it was built against.
     pub api: u32,
@@ -113,10 +118,11 @@ impl Index {
         self.plugins.iter().find(|p| p.id == id)
     }
 
-    /// The plugin with this id, when it comes from `repository`: the list's version of a plugin
-    /// installed from there. A plugin of another repository with the same id is never one.
-    pub fn listed_from(&self, id: &str, repository: &str) -> Option<&IndexEntry> {
-        self.get(id).filter(|p| same_repository(&p.repository, repository))
+    /// The plugin with this id, when it comes from the repository `home`: the list's version of a
+    /// plugin installed from there, also under a new address once that repository was renamed
+    /// (see [`Home::is`]). A plugin of another repository with the same id is never one.
+    pub fn listed_from(&self, id: &str, home: &Home) -> Option<&IndexEntry> {
+        self.get(id).filter(|p| home.lists(p))
     }
 }
 
@@ -131,6 +137,8 @@ impl IndexEntry {
             return None;
         }
         self.sha256.make_ascii_lowercase();
+        // GitHub's ids start at 1.
+        self.repo_id = self.repo_id.filter(|&id| id > 0);
         for text in [&mut self.name, &mut self.author, &mut self.description, &mut self.version] {
             *text = clean(text);
         }

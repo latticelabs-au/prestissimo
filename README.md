@@ -232,10 +232,10 @@ runs is swapped or removed then, before any plugin loads. Installing checks the 
 version, and that its DLL is the one the plugin list names (its SHA-256). The list holds only
 plugins built and attested by their own repository's release workflow; `owner/repo` installs
 check the manifest and the API version alone. A plugin updates only from where it came from:
-the list, or the repository named at install. Another repository's plugin with the same id is
-never offered as an update, and never installed over yours. The list is fetched only when the marketplace
-opens or a command needs it, and kept for a day. Making a plugin starts with "Use this template"
-on [latticelabs-au/prestissimo-plugin](https://github.com/latticelabs-au/prestissimo-plugin).
+the list, or the repository named at install (a repository renamed since is still the same one).
+Another repository's plugin with the same id is never offered as an update, and never installed
+over yours. The list is fetched only when the marketplace opens or a command needs it, and kept
+for a day. Making a plugin starts with "Use this template" on [latticelabs-au/prestissimo-plugin](https://github.com/latticelabs-au/prestissimo-plugin).
 
 Plugins run in one Prestissimo at a time: the window, or the one an AI client started without a
 window. Opening the window takes over from that one: its plugins stop there and start again in
