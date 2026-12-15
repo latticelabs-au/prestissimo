@@ -1,0 +1,25 @@
+[package]
+# Rename these three when you make your plugin: the package, its version (keep it the same as
+# manifest.toml's) and, under [lib], the name that makes the DLL <id>.dll.
+name = "prestissimo-example"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+# Cargo names the DLL after this: example.dll. Make it your plugin's id.
+name = "example"
+# The DLL (cdylib) is what Prestissimo loads. The rlib lets the tests link the plugin directly.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The SDK, pinned to the tag for plugin API version 1.
+prestissimo-plugin = { git = "https://github.com/latticelabs-au/prestissimo", tag = "plugin-api-v1" }
+
+[dev-dependencies]
+# The same SDK with its test kit: TestHost, drive and check_rules.
+prestissimo-plugin = { git = "https://github.com/latticelabs-au/prestissimo", tag = "plugin-api-v1", features = ["testkit"] }
+
+# The plugin is a workspace of its own, wherever it is checked out.
+[workspace]

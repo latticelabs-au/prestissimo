@@ -1,0 +1,204 @@
+<#
+.SYNOPSIS
+    Checks the plugin template (templates\prestissimo-plugin) on this PC, against this repo's SDK.
+
+.DESCRIPTION
+    1. Copies the template to %TEMP%\prs-template\plugin, with its SDK dependency pointed at this
+       repo's crates\plugin by path, in place of the plugin-api-v1 tag.
+    2. Runs its tests and builds its DLL through build.ps1.
+    3. Loads the DLL as Prestissimo would, with the probe_plugin example of prestissimo-pluginhost,
+       which says "loaded example 0.1.0, first screen list".
+    4. Checks the scripts read: bash -n on each .sh file, PowerShell's parser on each .ps1 file,
+       and no action in the workflows but GitHub's attest-build-provenance.
+    5. Runs .github\scripts\check-release.sh against fixture manifests with a stub gh: a good
+       release, a tag that is not the version, bad ids, API 2, no Cargo.lock and no topic.
+
+    It reaches nothing outside this PC. bash is Git for Windows' bash, found beside git (the bash
+    on PATH may be WSL's). Exits 0 when every check passes, and 1 otherwise.
+
+.EXAMPLE
+    powershell -NoProfile -ExecutionPolicy Bypass -File templates\check.ps1 > $env:TEMP\prs-template.txt 2>&1
+#>
+
+# Works in Windows PowerShell 5.1 and PowerShell 7. Failures are counted, not thrown, so every
+# check runs.
+$ErrorActionPreference = 'Continue'
+
+$repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$template = Join-Path $PSScriptRoot 'prestissimo-plugin'
+$build = Join-Path $repo 'build.ps1'
+$work = Join-Path $env:TEMP 'prs-template'
+$copy = Join-Path $work 'plugin'
+$script:failed = 0
+
+function Write-Pass([string]$what) { Write-Host "ok: $what" }
+function Write-Fail([string]$what) {
+    Write-Host "FAIL: $what"
+    $script:failed++
+}
+
+# A Windows path as Git's bash reads it: C:/Users/...
+function ConvertTo-Posix([string]$path) { return $path -replace '\\', '/' }
+
+# Runs a program, and gives its exit code, stdout and stderr.
+function Invoke-Captured([string]$file, [string]$arguments, [hashtable]$environment, [string]$directory) {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $file
+    $info.Arguments = $arguments
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    if ($directory) { $info.WorkingDirectory = $directory }
+    if ($environment) {
+        foreach ($key in $environment.Keys) { $info.EnvironmentVariables[$key] = [string]$environment[$key] }
+    }
+    $process = [System.Diagnostics.Process]::Start($info)
+    $out = $process.StandardOutput.ReadToEndAsync()
+    $err = $process.StandardError.ReadToEndAsync()
+    $process.WaitForExit()
+    return [pscustomobject]@{ Code = $process.ExitCode; Out = $out.Result; Err = $err.Result }
+}
+
+# Writes text with LF line endings and no BOM, as bash wants it.
+function Write-Lf([string]$path, [string]$text) {
+    [System.IO.File]::WriteAllText($path, $text.Replace("`r`n", "`n"))
+}
+
+# Git for Windows' bash: beside git, or where Git for Windows installs.
+$bash = $null
+$git = Get-Command git -ErrorAction SilentlyContinue
+if ($git) {
+    $candidate = Join-Path (Split-Path (Split-Path $git.Source)) 'bin\bash.exe'
+    if (Test-Path -LiteralPath $candidate) { $bash = $candidate }
+}
+if (-not $bash -and (Test-Path -LiteralPath 'C:\Program Files\Git\bin\bash.exe')) { $bash = 'C:\Program Files\Git\bin\bash.exe' }
+if (-not $bash) {
+    Write-Host 'Git for Windows is not installed, so there is no bash to check the scripts with.'
+    exit 1
+}
+
+Write-Host "== 1. The template, copied to $copy, with the SDK from this repo"
+New-Item -ItemType Directory -Force -Path $copy | Out-Null
+# Everything but target goes, so the build reuses what it built last time.
+Get-ChildItem -LiteralPath $copy -Force | Where-Object { $_.Name -ne 'target' } | Remove-Item -Recurse -Force
+Get-ChildItem -LiteralPath $template -Force | Copy-Item -Destination $copy -Recurse -Force
+$cargoToml = Join-Path $copy 'Cargo.toml'
+$toml = [System.IO.File]::ReadAllText($cargoToml)
+$tagged = 'git = "https://github.com/latticelabs-au/prestissimo", tag = "plugin-api-v1"'
+$found = ([regex]::Matches($toml, [regex]::Escape($tagged))).Count
+if ($found -eq 2) {
+    $sdk = ConvertTo-Posix (Join-Path $repo 'crates\plugin')
+    Write-Lf $cargoToml $toml.Replace($tagged, "path = `"$sdk`"")
+    Write-Pass 'the SDK dependency and dev-dependency are on the plugin-api-v1 tag, here pointed at crates\plugin'
+} else {
+    Write-Fail "Cargo.toml names the SDK on the plugin-api-v1 tag $found times, not twice (the dependency and the dev-dependency)."
+}
+
+Write-Host '== 2. Its tests, and its DLL'
+& $build test --release --manifest-path $cargoToml
+if ($LASTEXITCODE -eq 0) { Write-Pass "the template's tests pass" } else { Write-Fail "the template's tests failed (exit code $LASTEXITCODE)." }
+& $build build --release --manifest-path $cargoToml
+$dll = Join-Path $copy 'target\release\example.dll'
+if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dll)) { Write-Pass 'the template builds example.dll' } else { Write-Fail "the template did not build $dll (exit code $LASTEXITCODE)." }
+
+Write-Host '== 3. The DLL, loaded as Prestissimo loads it'
+& $build build --release -p prestissimo-pluginhost --example probe_plugin
+$probe = Join-Path $repo 'target\release\examples\probe_plugin.exe'
+$plugins = Join-Path $work 'plugins'
+if (Test-Path -LiteralPath $plugins) { Remove-Item -LiteralPath $plugins -Recurse -Force }
+New-Item -ItemType Directory -Force -Path (Join-Path $plugins 'example') | Out-Null
+if ((Test-Path -LiteralPath $probe) -and (Test-Path -LiteralPath $dll)) {
+    Copy-Item -LiteralPath (Join-Path $copy 'manifest.toml') -Destination (Join-Path $plugins 'example\manifest.toml')
+    Copy-Item -LiteralPath $dll -Destination (Join-Path $plugins 'example\example.dll')
+    $probed = Invoke-Captured $probe "`"$plugins`"" $null $null
+    Write-Host $probed.Out.TrimEnd()
+    if ($probed.Err) { Write-Host $probed.Err.TrimEnd() }
+    if ($probed.Code -eq 0 -and $probed.Out -match 'loaded example 0\.1\.0, first screen list') { Write-Pass 'the probe loaded it, and its mode showed a list' } else { Write-Fail "the probe said otherwise (exit code $($probed.Code))." }
+} else {
+    Write-Fail 'the probe or the DLL is missing, so nothing was probed.'
+}
+
+Write-Host '== 4. The scripts and workflows read'
+foreach ($sh in @(Get-ChildItem -LiteralPath $template -Recurse -Force -Filter '*.sh')) {
+    $read = Invoke-Captured $bash "-n `"$(ConvertTo-Posix $sh.FullName)`"" $null $null
+    if ($read.Code -eq 0) { Write-Pass "bash -n $($sh.Name)" } else { Write-Fail "bash -n $($sh.Name): $($read.Err.Trim())" }
+    if ([System.IO.File]::ReadAllText($sh.FullName).Contains("`r")) { Write-Fail "$($sh.Name) has CRLF line endings: bash on GitHub's runners wants LF." }
+}
+foreach ($ps1 in @(Get-ChildItem -LiteralPath $template -Recurse -Force -Filter '*.ps1')) {
+    $tokens = $null
+    $errors = $null
+    [System.Management.Automation.Language.Parser]::ParseFile($ps1.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+    if ($errors.Count -eq 0) { Write-Pass "PowerShell reads $($ps1.Name)" } else { Write-Fail "PowerShell cannot read $($ps1.Name): $($errors[0].Message)" }
+}
+$attests = 0
+foreach ($yml in @(Get-ChildItem -LiteralPath (Join-Path $template '.github\workflows') -Filter '*.yml')) {
+    foreach ($line in [System.IO.File]::ReadAllLines($yml.FullName)) {
+        if ($line -match '^\s*(-\s*)?uses:\s*(\S+)') {
+            $action = $Matches[2]
+            if ($action -eq 'actions/attest-build-provenance@v2') { $attests++ } else { Write-Fail "$($yml.Name) uses $action, but the workflows clone with git and use no action but attest-build-provenance." }
+        }
+    }
+}
+if ($attests -eq 1) { Write-Pass 'the workflows use no action but attest-build-provenance, once' } else { Write-Fail "attest-build-provenance is used $attests times, not once." }
+
+Write-Host '== 5. check-release.sh, against fixture manifests and a stub gh'
+$release = Join-Path $work 'release'
+if (Test-Path -LiteralPath $release) { Remove-Item -LiteralPath $release -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $release | Out-Null
+$stub = Join-Path $release 'gh-stub.sh'
+Write-Lf $stub @'
+#!/usr/bin/env bash
+# Stands in for gh: answers `gh api repos/<this repo> --jq '.topics[]'` with STUB_TOPICS, one a
+# line, and fails anything else.
+if [ "$1" = api ] && [ "$2" = "repos/$GITHUB_REPOSITORY" ] && [ "$3" = --jq ] && [ "$4" = '.topics[]' ]; then
+    for topic in $STUB_TOPICS; do echo "$topic"; done
+    exit 0
+fi
+echo "gh-stub: not expected: $*" >&2
+exit 1
+'@
+$checkRelease = ConvertTo-Posix (Join-Path $template '.github\scripts\check-release.sh')
+$goodManifest = [System.IO.File]::ReadAllText((Join-Path $template 'manifest.toml'))
+
+# name, tag, manifest, topics, whether Cargo.lock is there, and what it must say (empty: it passes)
+$cases = @(
+    @{ Name = 'a good release'; Tag = 'v0.1.0'; Manifest = $goodManifest; Topics = 'rust prestissimo-plugin'; Lock = $true; Says = '' },
+    @{ Name = 'a tag that is not the version'; Tag = 'v0.2.0'; Manifest = $goodManifest; Topics = 'prestissimo-plugin'; Lock = $true; Says = 'The tag is v0.2.0, but manifest.toml says version 0.1.0. Tag the release v0.1.0, or set version = "0.2.0" in manifest.toml and tag again.' },
+    @{ Name = 'a bad id'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('id = "example"', 'id = "My Plugin"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has the id "My Plugin", but an id is lowercase letters, digits, - and _ only' },
+    @{ Name = 'an id Windows uses'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('id = "example"', 'id = "com1"'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml has the id "com1", which Prestissimo or Windows uses itself.' },
+    @{ Name = 'API 2'; Tag = 'v0.1.0'; Manifest = $goodManifest.Replace('api = 1', 'api = 2'); Topics = 'prestissimo-plugin'; Lock = $true; Says = 'manifest.toml says api = 2, but Prestissimo speaks plugin API 1. Set api = 1' },
+    @{ Name = 'no Cargo.lock'; Tag = 'v0.1.0'; Manifest = $goodManifest; Topics = 'prestissimo-plugin'; Lock = $false; Says = 'Cargo.lock is not in the repository. Run cargo build, commit Cargo.lock, and tag again' },
+    @{ Name = 'no topic'; Tag = 'v0.1.0'; Manifest = $goodManifest; Topics = 'rust'; Lock = $true; Says = 'Add the topic prestissimo-plugin to this repository, so the plugin list finds it.' }
+)
+$n = 0
+foreach ($case in $cases) {
+    $n++
+    $dir = Join-Path $release "case$n"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    Write-Lf (Join-Path $dir 'manifest.toml') $case.Manifest
+    if ($case.Lock) { Write-Lf (Join-Path $dir 'Cargo.lock') "version = 4`n" }
+    $output = Join-Path $dir 'github-output.txt'
+    Write-Lf $output ''
+    $environment = @{
+        GITHUB_REF_NAME = $case.Tag
+        GITHUB_REPOSITORY = 'someone/prestissimo-example'
+        GITHUB_OUTPUT = (ConvertTo-Posix $output)
+        GH = (ConvertTo-Posix $stub)
+        STUB_TOPICS = $case.Topics
+    }
+    $ran = Invoke-Captured $bash "`"$checkRelease`"" $environment $dir
+    $said = ($ran.Out + $ran.Err).Trim()
+    $written = [System.IO.File]::ReadAllText($output)
+    if ($case.Says -eq '') {
+        if ($ran.Code -eq 0 -and $written -match '(?m)^id=example$' -and $written -match '(?m)^dll=example\.dll$') { Write-Pass "$($case.Name) passes: $said" } else { Write-Fail "$($case.Name) did not pass (exit code $($ran.Code)): $said" }
+    } else {
+        if ($ran.Code -ne 0 -and $said.Contains($case.Says) -and $written.Trim() -eq '') { Write-Pass "$($case.Name) fails: $said" } else { Write-Fail "$($case.Name) did not fail as it should (exit code $($ran.Code)): $said" }
+    }
+}
+
+if ($script:failed -eq 0) {
+    Write-Host 'The template checks passed.'
+    exit 0
+}
+Write-Host "$($script:failed) template checks failed."
+exit 1

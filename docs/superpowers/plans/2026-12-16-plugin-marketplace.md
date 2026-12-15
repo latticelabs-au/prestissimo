@@ -267,11 +267,49 @@ Also:
 - Create: `crates/pluginhost/examples/probe_plugin.rs`: loads each plugin in a folder with silent services, sends `Started` and `ModeOpened`, waits up to 1 s for a screen, prints `loaded <id> <version>, first screen <kind>`, and quits within 2 s.
 - Create: `templates/check.ps1`: copies the template to `%TEMP%\prs-template\`, points the SDK dependency at this repo's `crates/plugin` by path, runs `build.ps1 test --release --manifest-path ...` and `build --release`, probes the DLL with `probe_plugin`, runs `bash -n` on the scripts, and runs `check-release.sh` against fixture manifests with a stub `gh` (a good release; the tag not the version; a bad id; API 2; no topic).
 
-- [ ] **Step 1: Write the failing tests:** `check_rules` tests in `crates/plugin/tests/testkit.rs`, with plugins written in the test (one that keeps the rules passes; one that blocks in `event`, and one with a mode that shows nothing, each fail with a sentence), and `the_templates_guide_is_docs_plugins_md`.
-- [ ] **Step 2:** Run `test --release -p prestissimo-plugin --all-features` (`prs-sdk`). Expected: FAIL.
-- [ ] **Step 3:** Write the template and the rest.
-- [ ] **Step 4:** Run the same, `test --release -p prestissimo-audiobooks` (`prs-ab`), then `powershell -NoProfile -ExecutionPolicy Bypass -File templates\check.ps1 > $env:TEMP\prs-template.txt 2>&1`. Expected: PASS; the template's tests pass; `loaded example 0.1.0, first screen list`; the five `check-release.sh` cases pass or fail as they should (Review Focus 5).
-- [ ] **Step 5:** Commit: "The plugin template: instructions, an example plugin with a test, and the release workflow".
+- [x] **Step 1: Write the failing tests:** `check_rules` tests in `crates/plugin/tests/testkit.rs`, with plugins written in the test (one that keeps the rules passes; one that blocks in `event`, and one with a mode that shows nothing, each fail with a sentence), and `the_templates_guide_is_docs_plugins_md`.
+- [x] **Step 2:** Run `test --release -p prestissimo-plugin --all-features` (`prs-sdk`). Expected: FAIL.
+- [x] **Step 3:** Write the template and the rest.
+- [x] **Step 4:** Run the same, `test --release -p prestissimo-audiobooks` (`prs-ab`), then `powershell -NoProfile -ExecutionPolicy Bypass -File templates\check.ps1 > $env:TEMP\prs-template.txt 2>&1`. Expected: PASS; the template's tests pass; `loaded example 0.1.0, first screen list`; the five `check-release.sh` cases pass or fail as they should (Review Focus 5).
+- [x] **Step 5:** Commit: "The plugin template: instructions, an example plugin with a test, and the release workflow".
+
+**Deviations (Task 5):**
+- `check_rules` also sends `ModeClosed` after the screen came (a plugin with a mode), and sends
+  `Quit` after a failed check too, so the plugin's threads stop; the first failure is the one
+  given. A panic fails it, and none of the plugin's code runs after it, its drop included. It
+  watches 250 ms after the Pause for a report of playing, and lets be a report stamped before the
+  Pause was sent, as Prestissimo does. Quit's 2 seconds include the plugin's drop. The limits are
+  public: `EVENT_LIMIT`, `SCREEN_LIMIT` and `QUIT_LIMIT`. `drive` and `check_rules` share how a
+  plugin is started.
+- `crates/plugin/tests/testkit.rs` also has a plugin that plays on after a Pause, one slow to
+  quit and one that panics, each failing with its sentence, and checks a plugin without a mode
+  never hears `ModeOpened`.
+- The template's `Cargo.toml` also has `publish = false`, and comments on what to rename. Its
+  tests add `ten_thousand_songs_keep_the_newest_50_within_budget` (a budget at the largest
+  plausible size: under 500 ms in all, each event within `EVENT_LIMIT`; 1.6 ms measured).
+- The template has no `Cargo.lock`: one cannot be made until the `plugin-api-v1` tag exists.
+  Task 8 Step 4 makes it (`cargo generate-lockfile` once the tag is pushed) and commits it in the
+  template repo, since the release builds with `--locked`.
+- `check-release.sh` also checks that `name` is set, that the DLL's name (the manifest's `dll`,
+  or `<id>.dll`) is a plain name of letters, digits, `.`, `-` and `_` (as the index requires), and
+  that `Cargo.lock` is committed (the release builds with `--locked`). It reads `gh` from `GH`
+  when set, as the index script does, and prints each failure as a `::error::` line, which GitHub
+  shows on the run.
+- `release.yml` checks the build made the DLL the manifest names before attesting it, and
+  publishes with `gh release create --verify-tag --generate-notes`. Both workflows clone with the
+  job's token in an `http.extraheader`, as GitHub's checkout does, so a private repository
+  works while it is developed. `test.yml` runs on pushes to branches, since a tag's push is the
+  release's.
+- The template's `install-dev.ps1` builds with `cargo build --release` in the plugin's folder (the
+  template has no `build.ps1`) and reads `dll` from the manifest as well as `id`.
+- `templates/check.ps1` finds Git for Windows' bash beside `git`: the `bash` on PATH in
+  PowerShell here is WSL's. It also reads each `.ps1` with PowerShell's parser, checks the `.sh`
+  files have LF endings, and checks the workflows use no action but attest-build-provenance,
+  once. Its `check-release.sh` cases add an id Windows uses and a missing `Cargo.lock` to the
+  five. It keeps the copy's `target` between runs.
+- `probe_plugin` sends no `ModeOpened` to a plugin without a mode (Prestissimo never does) and
+  says "no mode". It exits 1 when a plugin did not load, showed no screen in time or did not
+  quit within 2 seconds, and writes the plugins' log lines to stderr.
 
 ### Task 6: The index repo's content
 

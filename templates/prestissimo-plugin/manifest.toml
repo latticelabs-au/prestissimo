@@ -1,0 +1,8 @@
+id = "example"
+name = "Example"
+version = "0.1.0"
+api = 1
+author = "your-github-name"
+description = "Say in one line what your plugin does"
+repository = "https://github.com/your-github-name/your-plugin-repo"
+mode = true

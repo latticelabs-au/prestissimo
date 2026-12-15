@@ -1,7 +1,8 @@
 //! The plugin's screens, as building blocks, from its own worker: the sign-in form, the library,
 //! a book's page and the questions, against the fake Audiobookshelf (tests/support) through the
 //! SDK's test host. The worker never makes the event thread wait: a hanging server holds up no
-//! event, and a library of 5,000 books is built and shown within a frame.
+//! event, and a library of 5,000 books is built and shown within a frame. And the plugin keeps
+//! the rules every plugin keeps (`check_rules`).
 
 mod kit;
 mod support;
@@ -292,4 +293,13 @@ fn a_library_of_5000_books_is_published_within_a_frame() {
     assert_eq!(marked, [("li-00003", Some("▶"), Some("9 h 43 min left")), ("li-00007", None, Some("↓  9 h 43 min left"))]);
     println!("5,000 books built and shown through the boundary: the worst of 20 took {worst:?} (budget 16 ms)");
     assert!(worst < Duration::from_millis(16), "{worst:?}");
+}
+
+/// The rules every plugin keeps, as the template's example checks them: quick events, a screen
+/// (the sign-in form) within a second of the mode opening, a Pause reflected at once, and a quit
+/// within 2 seconds.
+#[test]
+fn it_keeps_the_rules() {
+    let _budget = budget_lock();
+    assert_eq!(prestissimo_plugin::testkit::check_rules::<audiobooks::Audiobooks>(&TestHost::new(), true), Ok(()));
 }

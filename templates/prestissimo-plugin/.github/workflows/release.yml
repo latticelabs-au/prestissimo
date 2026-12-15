@@ -1,0 +1,60 @@
+# Publishes a release when a tag v<version> is pushed. It checks manifest.toml, the tag and the
+# topic, builds the DLL on GitHub's Windows runner, attests how the DLL was built, and publishes
+# manifest.toml and the DLL. The plugin list takes only releases made this way.
+#
+# The commit is cloned with git: the only action used is GitHub's own attest-build-provenance,
+# since nothing else can make an attestation.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Clone the tagged commit
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Check the manifest, the tag and the topic
+        id: check
+        run: bash .github/scripts/check-release.sh
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Find the DLL
+        env:
+          DLL: ${{ steps.check.outputs.dll }}
+        run: |
+          if [ ! -f "target/release/$DLL" ]; then
+            echo "::error::The build made no $DLL. Name the lib in Cargo.toml after the id, or set dll in manifest.toml."
+            exit 1
+          fi
+
+      - name: Attest how the DLL was built
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: target/release/${{ steps.check.outputs.dll }}
+
+      - name: Publish the release
+        env:
+          DLL: ${{ steps.check.outputs.dll }}
+        run: gh release create "$GITHUB_REF_NAME" manifest.toml "target/release/$DLL" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

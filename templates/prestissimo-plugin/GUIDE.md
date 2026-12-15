@@ -1,0 +1,536 @@
+# Writing a plugin for Prestissimo
+
+A plugin adds to Prestissimo without changing it. It is a Rust DLL that Prestissimo loads as it
+starts. It can have a mode of its own (a whole screen, next to Apple Music's, on `0`), play audio
+through Prestissimo's player, download files, watch what plays from every source, act on the
+player as AI clients do, and keep settings and secrets. It is native code, so it can also use any
+crate, the network, files and Windows' own APIs. There are no permissions and no prompts: every
+plugin gets the whole host API.
+
+You build against the SDK, the `prestissimo-plugin` crate (`crates/plugin` in Prestissimo's
+repository). The SDK is MIT, and Prestissimo's licence carries a plugin exception
+(PLUGIN-EXCEPTION.md), so your plugin may use any licence you like, closed source included.
+
+Prestissimo has no plugin built in. The Audiobooks plugin (`plugins/audiobooks`, MIT) is made
+the way yours would be, through the SDK alone, and shows most of what follows at work: a mode
+from building blocks, books through the player service, downloads, a secret, and tests against
+`TestHost`.
+
+Windows on x86-64 with the MSVC toolchain only.
+
+## A plugin on disk
+
+Prestissimo finds plugins in `%LOCALAPPDATA%\prestissimo\plugins\`, one folder each:
+
+```
+%LOCALAPPDATA%\prestissimo\plugins\
+  scrobbler\
+    manifest.toml
+    scrobbler.dll
+```
+
+`manifest.toml`:
+
+```toml
+id = "scrobbler"            # the folder's name too, and `prestissimo <id>`
+name = "Last.fm Scrobbler"  # shown in the mode label and in Settings
+version = "1.0.0"
+api = 1                     # the plugin API version it was built against
+author = "you"
+description = "Scrobbles everything you play, books too"
+repository = "https://github.com/you/prestissimo-scrobbler"
+mode = false                # optional: true gives it a mode of its own (default false)
+# dll = "other.dll"         # optional: the DLL's file name, when it is not <id>.dll
+```
+
+- `id` is lowercase letters, digits, `-` and `_`, starting with a letter or digit, at most 64
+  characters. A few are taken: `apple-music` (the source name watchers see), Prestissimo's
+  subcommands (`setup`, `connect`, `signin`, `plugin`) and Windows' device names (`con`, `nul`,
+  `com1` and the like).
+- The folder's name must be the `id`. A folder named otherwise is skipped, with a notice naming
+  both. Two folders claiming one id: the one whose name matches loads.
+- `name` and `version` cannot be empty. Unknown fields are ignored, so a newer manifest still
+  reads.
+- `api` must be the version Prestissimo speaks (1). Prestissimo checks it, and then asks the DLL
+  itself (`prestissimo_plugin_api`) before starting it. A plugin built for another version is
+  skipped, with a notice naming both versions.
+- `dll`, when given, is a plain file name in the plugin's folder that ends in `.dll`.
+
+A plugin's own files go in its data folder, `%APPDATA%\prestissimo\plugin-data\<id>\`
+([`Host::data_dir`](#storage-and-settings-pages)). Which plugins are on is kept in Prestissimo's
+own settings.
+
+Every plugin in the plugins folder that is on loads, whoever built it. A plugin that could not
+load is listed in Settings › Plugins with the reason, and Prestissimo carries on.
+
+## The `Plugin` trait and `export!`
+
+A plugin is a `cdylib`:
+
+```toml
+[package]
+name = "prestissimo-scrobbler"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+prestissimo-plugin = { git = "https://github.com/latticelabs-au/prestissimo", tag = "plugin-api-v1" }
+
+[dev-dependencies]
+prestissimo-plugin = { git = "https://github.com/latticelabs-au/prestissimo", tag = "plugin-api-v1", features = ["testkit"] }
+```
+
+Pin the SDK to the tag for the API version you build against: `plugin-api-v1` for version 1.
+
+```rust
+use prestissimo_plugin::{export, Body, Event, Host, Line, Plugin, Screen, Span, Tone};
+
+struct Hello {
+    host: Host,
+}
+
+impl Plugin for Hello {
+    fn new(host: Host) -> Self {
+        Hello { host }
+    }
+
+    fn event(&mut self, event: Event) {
+        if event == Event::ModeOpened {
+            let line = Line { spans: vec![Span { text: "Hello from a plugin".into(), tone: Tone::Accent }] };
+            self.host.show(Screen { header: None, body: Body::Text(vec![line]), actions: Vec::new(), back: None });
+        }
+    }
+}
+
+export!(Hello);
+```
+
+Hello does its work when its mode opens, so its manifest needs `mode = true`. Only a plugin whose
+manifest says so gets a mode, and with it `Event::ModeOpened`. With `mode = false` it loads, but
+never shows on `0`, and `prestissimo <id>` starts in Apple Music instead.
+
+- `Plugin::new(host)` runs once, on the plugin's own thread, before any event. Keep the `Host`:
+  it is how the plugin reaches Prestissimo, from any of its threads (it is `Clone`, `Send` and
+  `Sync`).
+- `Plugin::event(event)` gets each event on that same thread, one at a time, in order.
+- `export!(T)`, once, at the crate root, writes the two functions Prestissimo looks for.
+
+Each plugin runs on a thread of its own, which Prestissimo owns. Prestissimo's UI thread never
+calls into a plugin and never waits on one: it draws from the last screen the plugin published.
+A busy or stuck plugin only holds itself up.
+
+## Events
+
+| Event | When |
+|---|---|
+| `Started` | First, once the plugin runs. It comes at every start, in a headless player too. |
+| `PlayOn` | Right after `Started`, only in a window that took over from a headless player while this plugin played there. Play on from the place you noted at `Quit`. |
+| `ModeOpened` | Its mode came on screen (only for a plugin whose manifest has `mode = true`). Publish a screen with `Host::show`. |
+| `ModeClosed` | Another mode came on screen. What the plugin plays plays on. |
+| `Row { list, row }` | Enter on a row of a list. |
+| `Action { key, row }` | One of its action keys, with the row under the cursor when the action is `on_row`. |
+| `Form { form, values }` | A form was submitted: each field's id and value. |
+| `Search { list, query }` | The query in a list that searches remotely, after each change. |
+| `Answer { id, yes }` | The answer to `Host::ask`. |
+| `Back` | Esc, or Backspace on a list, a page or text, on a screen with `back` set. |
+| `Player(PlayerEvent)` | What the player service did for this plugin. |
+| `Download(DownloadEvent)` | What the download service did for this plugin. |
+| `Watch(Playing)` | What plays changed, from any source, while the plugin watches. |
+| `Transport(TransportCommand)` | A media key or an AI client's transport, for a plugin that plays its own audio. |
+| `Settings { values }` | Its settings page was submitted. |
+| `Quit` | Prestissimo is quitting, or a headless player is handing over to a window. Note your place and finish quickly. |
+
+The Debug form of `Event::Form` and `Event::Settings` names the fields and never shows their
+values, so a password typed on a form never reaches a log through `{:?}`.
+
+## The host, method by method
+
+Each `Host` method sends one call across the boundary and gets the answer on the calling thread.
+Every call is answered at once, except `act`, which waits for Prestissimo's player. A call that
+Prestissimo refuses (after the plugin stopped, say) comes back at once: as an `Err` where the
+method returns a `Result`, and otherwise as nothing or an empty value.
+
+Screens:
+
+- `show(screen)`: publishes its screen. Prestissimo draws the latest one it has.
+- `notice(text)`: a one-line notice in its mode, until the next key. While another mode is on
+  screen, it shows there after the plugin's name (on Apple Music's status line, say).
+- `ask(id, question)`: a yes or no question in its mode, answered as `Event::Answer`.
+- `settings_form(form)`: its page under Settings › Plugins, answered as `Event::Settings`.
+
+The player service:
+
+- `play(request) -> Result<(), String>`: plays these tracks; whatever else plays stops first.
+- `player(command) -> Result<(), String>`: pause, resume, seek, speed, volume or stop what it plays.
+- `position() -> Option<f64>`: where the service is in what it plays, in seconds.
+- `report_playing(playing)`: for a plugin that plays its own audio, what plays now (`None` when
+  it stopped).
+
+The download service:
+
+- `download(job) -> Result<(), String>`: starts a job, or queues it behind its running one.
+- `stop_download(job)`: stops a job; what arrived stays, to carry on or remove.
+- `remove_download(job) -> Result<(), String>`: deletes a job's files. A file still open (a book
+  stopped just before, whose player is closing) is waited for, up to 2 seconds.
+- `downloads() -> Vec<DownloadStatus>`: every job it has on disk, under way or waiting.
+- `local_file(job_id, file_id) -> Option<PathBuf>`: the path of the file whose `DownloadFile` id
+  is `file_id` (its id, not its name), once its job is whole on disk.
+
+Watching and acting:
+
+- `watch(on)`: turns `Event::Watch` on or off.
+- `act(op) -> ControlAnswer`: acts on Prestissimo's own player. It waits for the player for up to
+  5 seconds, so call it from a thread the plugin starts, never from `Plugin::event`.
+
+Storage:
+
+- `data_dir() -> Result<PathBuf, String>`: its own folder, made when asked.
+- `setting(key) -> Option<Value>`: one of its settings (a `serde_json::Value`).
+- `set_setting(key, value)`: keeps a setting; `Value::Null` removes it.
+- `secret(key) -> Option<String>`: one of its secrets.
+- `set_secret(key, value)`: keeps a secret, or removes it with `None`.
+
+And `log(line)`: a line in Prestissimo's plugins log, `%LOCALAPPDATA%\prestissimo\plugins.log`,
+stamped with the time and the plugin's id. The log moves aside to `plugins.log.old` at 4 MB.
+
+`Host::call(&HostCall)` sends any call as it is, for what the methods do not cover.
+
+## Building blocks
+
+A plugin with a mode publishes whole screens, and Prestissimo draws them in its own look, under
+its top row (the brand and the mode label). It handles the cursor, scrolling, typing into fields,
+searching a loaded list as the user types, and the question. The plugin hears only what matters.
+
+```rust
+pub struct Screen {
+    pub header: Option<String>,  // a line above the body, for example the account
+    pub body: Body,              // List, Page, Form or Text
+    pub actions: Vec<Action>,    // single keys in the hint row
+    pub back: Option<String>,    // where going back leads, shown as `Esc <back>`
+}
+```
+
+- **`Body::List(List)`**: rows in sections. `List { id, sections, search, cursor }`. Each
+  `Section { title, rows }` has an optional heading ("Continue Listening"). Each
+  `Row { id, text, detail, mark, dim, search }` has an id sent back in events, a right-hand
+  `detail`, a short `mark` before the text (`▶`, `↓`), a `dim` style, and `search`, the text a
+  local search matches when it differs from `text`.
+  - While each new screen has a list with the same `id`, the cursor stays on its row and a
+    search box stays open. A list with another id starts afresh: the cursor on its first row, or
+    on `cursor` (a row's id), and the search box closed.
+  - `search`: `Search::Off` (no search box), `Search::Local` (Prestissimo keeps the rows in which
+    every word of the query appears, case and accents aside) or `Search::Remote` (Prestissimo
+    sends each query as `Event::Search`, and the plugin publishes the results in a list with the
+    same id).
+- **`Body::Page(Page)`**: `Page { title, byline, info, status, list }`. A title, a byline, a few
+  info lines and a status line, then a list (a book's chapters).
+- **`Body::Form(Form)`**: `Form { id, title, fields, submit, message, busy }`, with
+  `Field { id, label, value, secret }`. A secret field draws as dots, and its Debug form never
+  shows its value. `message` is a line under the fields (why a sign-in failed), and `busy` shows
+  the form as working, with submit off.
+- **`Body::Text(Vec<Line>)`**: styled lines, for anything else. `Line { spans }`, with
+  `Span { text, tone }` and `Tone` one of `Normal`, `Muted`, `Dim`, `Accent`, `Warn` and `Bold`.
+- **`Action { key, label, on_row }`**: a key with a label in the hint row (`D download`). With
+  `on_row`, the event carries the id of the row under the cursor. On a form screen, and while a
+  search box is open, actions are neither shown nor sent: their keys are typed as text. Give a
+  form `back` for a way out, and put other choices on a list screen.
+- **`back`**: with it set, Esc sends `Event::Back` (once no search box is open), and so does
+  Backspace on a list, a page or text. Without it, neither goes back. A form needs it to have a
+  way back.
+
+Keys, as Prestissimo handles them:
+
+- Up, Down, PageUp, PageDown, Home and End move the cursor, and so do `j`, `k`, `g` and `G` unless
+  the screen has an action on them. The cursor steps over section headings.
+- `/` opens the search box of a list that searches. Esc closes it, the cursor kept on its row.
+- Enter on a row sends `Event::Row`. An action's key sends `Event::Action`, on a list, a page or
+  text with no search box open.
+- In a form, typing goes into the focused field; Tab and Down go to the next field, Shift+Tab and
+  Up to the one before; Enter sends `Event::Form` with every field's value. A secret field's
+  value is dropped from the screen once sent; the next screen with the form brings back the
+  plugin's value for it, unless something new was typed there meanwhile.
+- With a question open, `y` answers yes and any other key no.
+- While the player service plays for the plugin (playing or paused), a key the screen does not
+  use is the player's for books: Space plays or pauses, Left and Right skip back and forward
+  (`back_secs`, `forward_secs`), `n` and `p` go to the next and previous chapter, `[` and `]`
+  change the speed by a tenth (0.5 to 3.0), and `+` (or `=`) and `-` (or `_`) the volume by 5. An
+  action on one of these keys keeps it for the plugin.
+- A key the screen does not use goes to Prestissimo: `q` quits and `0` moves to the next mode, so
+  keep actions off them. Typed into a form or a search box, they are text. Ctrl and Alt keys are
+  Prestissimo's (`Alt+0` moves to the next mode even while typing); Ctrl and Alt together are
+  AltGr, typing a plain character.
+
+The hint row at the bottom shows the actions, `/ search` on a list that searches, `Esc` with
+where it goes back to, and `0` with the next mode. On a form it shows `Tab`, `Enter` with the
+submit label, `Esc` and `Alt+0` instead, and with a search box open, the search's own keys. A notice or a question takes its place. While
+the player service plays for the plugin, its now-playing line and progress show above the hints:
+the chapter (or the title), the book (or the author), and the place. The hints then name the
+player's keys after the actions: `Space pause` (or `play`), `←/→ skip`, `n/p chapter` (with
+chapters), `[ ] speed` and `+/- volume`. A hint whose key the screen has an action on is left
+out, as that key stays the plugin's.
+
+A question waits in the mode until the user answers it; while another mode is on screen, a notice
+there says the plugin asks. A newer question replaces one still waiting, which then gets no
+answer. A plugin without a mode, or one running in a headless player, gets `no` at once.
+
+## The player service
+
+Prestissimo's own book player, for whichever plugin played last. `Host::play` takes a
+`PlayRequest`:
+
+```rust
+pub struct PlayRequest {
+    pub tracks: Vec<TrackSpec>,     // one timeline: TrackSpec { source, start, length }
+    pub at: f64,                    // where to start, seconds into the whole timeline
+    pub speed: f64,                 // 0.5 to 3.0, the voice keeps its pitch (default 1.0)
+    pub volume: u8,                 // 0 to 100 (default 100)
+    pub chapters: Vec<ChapterSpec>, // ChapterSpec { title, start, end }
+    pub back_secs: f64,             // what Back skips (default 10)
+    pub forward_secs: f64,          // what Forward skips (default 30)
+    pub title: String,              // for the now-playing line, the media overlay and watchers
+    pub author: String,
+}
+```
+
+- A track's `source` is a full path or an http or https address. An address may carry a token:
+  the Debug form of `TrackSpec` shows only its scheme and host, or a path's file name.
+- Give each track's `length` in seconds. Without one, a track plays from its start, and a seek
+  anywhere but the start does nothing. A request that starts partway, or has more than one track,
+  without lengths is refused.
+- A request is checked at once: no tracks, tracks out of order, a path that is not full or a file
+  that is not there is refused, in one sentence that names the track by number, never its source.
+- `Host::player` takes `Pause`, `Resume`, `Seek(seconds into the timeline)`, `Speed`, `Volume`
+  and `Stop`.
+
+Events come back as `Event::Player`: `Playing { at }`, `Paused { at }`, `Position { at }` (at most
+four a second while it plays), `Track { index }` (when it moves to another track), `Ended`,
+`Error { message, fatal }`, `Stopped { at }`, and `Speed { speed }` and `Volume { volume }` once
+for each change of speed or volume, whoever made it (the plugin's own command, a key in its mode,
+a media key or an AI client), clamped to the range. Asking for what it is already is no change.
+After 10
+minutes paused, the service lets go of the audio device and opens it again on resume; the plugin
+hears nothing of it.
+
+One source plays at a time. A plugin that plays pauses Apple Music and every other plugin playing.
+Apple Music about to play pauses the plugin (it hears `Paused`), which keeps its place. Another
+plugin playing through the service stops it (it hears `Stopped`). Prestissimo handles the media
+keys, the media overlay, AI clients' transport and the `▶` in the mode label for the source that
+last started. For books: Back and Forward skip `back_secs` and `forward_secs`, Next goes to the
+next chapter's start, and Previous to the current chapter's start, or to the chapter before within
+its first 3 seconds.
+
+### Playing your own audio
+
+A plugin may play audio its own way instead. It then tells Prestissimo what plays with
+`Host::report_playing(Some(playing))`, so watchers and the media overlay see it, and
+`report_playing(None)` when it stops. The `source` is set to the plugin's id whatever it says, and
+an `at_ms` of 0 is stamped as now. Report as often as you like: only news reaches the player and
+the watchers.
+
+Media keys and AI clients' transport then reach the plugin as `Event::Transport(command)`: `Play`,
+`Pause`, `PlayPause`, `Next`, `Previous`, `Back`, `Forward`, `Seek(seconds)` and `Volume(0 to
+100)`. Prestissimo takes a Pause (or a Play) as done at once. Until the plugin has handled the
+command, a report that says otherwise is out of date and is dropped, so a report already on its
+way never undoes the pause.
+
+## The download service
+
+`Host::download` fetches a job's files over HTTP into the plugin's own folder,
+`<data folder>\downloads\<job>\`.
+
+```rust
+pub struct DownloadJob { pub id: String, pub files: Vec<DownloadFile> }
+pub struct DownloadFile {
+    pub id: String,                     // the plugin's id for the file
+    pub url: String,
+    pub headers: Vec<(String, String)>, // sent with each request, for example a bearer token
+    pub size: Option<u64>,              // the expected size in bytes, when known
+    pub name: String,                   // its name on disk, made safe by Prestissimo
+}
+```
+
+- One job at a time per plugin; its other jobs wait, in order. A job's files share one
+  connection.
+- A file resumes where an earlier try stopped, while the server's file is still the same version.
+  Files already whole are not fetched again, those without a size given included.
+- A job is whole once every file is there at its size. `local_file(job_id, file_id)` gives a
+  file's path only then, and only while the file on disk still has that size. It looks the file
+  up by its `id`, not its `name`: for `{ id: "ino-123", name: "01.mp3" }`, ask for `"ino-123"`.
+- Events come as `Event::Download`: `Progress { job, done, total }` (at most four a second, and at
+  the end of each file; a file without a size counts at the size its server gives), then
+  `Done { job }`, `Stopped { job }` or `Failed { job, message }`.
+- A job with nothing arriving for 90 seconds has stalled: it fails, saying so, and can be started
+  again.
+- A stopped download never touches the disk again, not even to trim its partial file.
+- The plugin's headers go with each request. A redirect is reported, not followed, since the
+  headers would go with it. A 401 fails the job: renewing a sign-in is the plugin's to do.
+- `downloads()` lists each job with its state: `Whole`, `Partial`, `Active` or `Waiting`, with its
+  bytes done and total.
+- A `DownloadFile`'s Debug form shows only the headers' names and the address's scheme and host.
+
+## Watching
+
+`Host::watch(true)` turns on `Event::Watch(playing)`: what plays, each time it changes, from every
+source: Apple Music, the plugin's own audio and every other plugin.
+
+```rust
+pub struct Playing {
+    pub source: String,   // "apple-music", or a plugin's id
+    pub title: String,
+    pub artist: String,   // the artist or author
+    pub album: String,    // the album or book
+    pub length: f64,      // seconds
+    pub position: f64,    // seconds, at `at_ms`
+    pub state: PlaybackState, // Playing, Paused or Stopped
+    pub at_ms: u64,       // milliseconds since the Unix epoch when this was true
+    pub speed: f64,       // 1.0 normal, 2.0 twice as fast (missing: 1.0)
+}
+```
+
+A change is another source, title, artist, album, length, state or speed, or a place more than 2
+seconds from where the last one would be by now at its speed. The place is never sent as it
+moves: measure listening time from the states, their times and speeds. A book is heard as the
+now-playing line shows it: the chapter as the title, the book as the album, the author as the
+artist, and the place in the chapter. When a plugin stops or quits, watchers hear what it played
+stopped. Nothing carries the Apple user token or lyrics.
+
+## Acting on the player
+
+`Host::act(op)` does what AI clients do, with the same rules:
+
+| `ControlOp` | Answer |
+|---|---|
+| `NowPlaying` | `NowPlaying(Option<Playing>)`, from whichever source has the transport |
+| `Play { songs, start }` | `Ok`: the queue becomes `songs`, and `songs[start]` plays |
+| `Enqueue { songs, next }` | `Ok`: after the current song (`next`), or at the end |
+| `Pause`, `Resume`, `TogglePause`, `Next`, `Previous` | `Ok` |
+| `Seek(seconds)`, `Volume(0 to 100)` | `Ok` |
+| `Queue { limit }` | `Songs { current, songs }`: the queue from the current song on, at most 500 |
+| `SearchLibrary { query, limit }` | `Songs`: the local library, at most 1,000 |
+| `SearchCatalog { query, limit }` | `Songs`: the Apple Music catalogue, 1 to 25 |
+| `Playlists` | `Playlists(names)` |
+| `PlayPlaylist { name }` | `Ok`: picked by name as AI clients pick it, played from the top |
+
+Songs are `SongRef { id, name, artist, album, length }`, where `id` is the catalogue id (a song
+without one cannot be played). Anything that cannot be done is `ControlAnswer::Error(sentence)`.
+
+- Searches and playlists are answered on the calling thread: the library is read directly and
+  the catalogue asked directly, so the player never waits for them. A query is trimmed and cut at
+  200 characters; an empty one is refused.
+- Everything else goes to the player, which answers within 5 seconds or says it is busy. While
+  Prestissimo quits, `act` is answered with an error at once.
+
+## Storage and settings pages
+
+- `data_dir()` gives the plugin's folder, `%APPDATA%\prestissimo\plugin-data\<id>\`, made when
+  asked. Nothing is made there before something is stored or the folder is asked for.
+- Settings live in `settings.json` in that folder: JSON values by key, written whole on each
+  change through a new file renamed over it. A file that is not JSON (edited by hand) is moved
+  aside to `.bad`, and the plugin starts with no settings.
+- Secrets live in `secrets.json`, a file only the user's account can open from the moment it
+  exists. A secret's text is never logged, and its Debug form never shows it.
+- `settings_form(form)` gives the plugin a page under Settings › Plugins › <its name>, built from a
+  form block. Enter on the plugin in Settings opens it; Enter there sends `Event::Settings` with
+  every field's value, and Esc goes back. Show the form again after a submit, with a `message`
+  ("Saved.") or why it failed. Space, Left and Right still turn the plugin on or off.
+
+## Where plugins run
+
+One Prestissimo per user runs plugins: the one that serves remote control (its control pipe).
+That is the window, or a headless player that an AI client started when no window was open.
+
+- A headless player runs the plugins too, so a plugin that watches hears what an AI client plays.
+  No mode ever opens there, so every question is answered no at once.
+- When a window starts while a headless player runs, the window takes over. The headless player
+  hands over Apple Music's queue, place and volume, and the id of the plugin playing, if one is.
+  Every plugin there hears `Quit`, as at any exit, and what it plays stops. The headless player
+  then exits, the window loads the plugins again, and Apple Music carries on there as it was. A
+  plugin never runs twice at once.
+- The plugin that was playing hears `PlayOn` in the window, right after `Started`. On `Quit`,
+  note your place (`Host::position` gives it while the player service plays for you); on
+  `PlayOn`, play on from there. Nothing else means play on: `Started` comes at every start, in a
+  headless player too, so never start playing on `Started` alone. A plugin that was paused, or
+  that played nothing, hears no `PlayOn`.
+- A window started while another window runs lists the plugins in Settings without running them.
+- Plugins load once, as Prestissimo starts. Turning one on or off in Settings › Plugins takes
+  effect at the next start.
+
+## The development loop
+
+1. Build the DLL: `cargo build --release` (MSVC, x86-64).
+2. Make the folder `%LOCALAPPDATA%\prestissimo\plugins\<id>\` and copy `manifest.toml` and
+   `target\release\<id>.dll` into it. Cargo names the DLL after the crate, with `-` as `_`: name
+   the crate so the DLL is `<id>.dll`, or rename it as you copy it, or set `dll` in the manifest.
+3. Start Prestissimo (or quit it and start it again: a loaded DLL stays loaded, and Windows keeps
+   it locked, until Prestissimo exits). `prestissimo <id>` starts in the plugin's mode.
+4. Settings › Plugins says whether it loaded, and why not. What it logs, and its panics, are in
+   `%LOCALAPPDATA%\prestissimo\plugins.log`.
+
+Test it without Prestissimo with the SDK's test kit (the `testkit` feature). `TestHost` is a
+stand-in host that records every call and answers it: with an empty answer of the right shape by
+default, keeping settings and secrets in memory, or as `answer_with` says. `answer_some` answers
+only the calls it has an answer for (`Play`, say, as a player would) and leaves the rest to the
+default, settings and secrets included. `wait_until(limit, done)` waits until the calls so far
+meet `done`, waking at each call recorded, for a plugin that calls from its own threads; it is
+false once `limit` passed. `drive` builds the plugin through the same C boundary and JSON that
+Prestissimo uses.
+
+```rust
+use prestissimo_plugin::testkit::{drive, TestHost};
+use prestissimo_plugin::{Event, HostCall, Plugin};
+
+#[test]
+fn its_mode_shows_a_screen() {
+    let host = TestHost::new();
+    let mut plugin: Hello = drive(&host);
+    plugin.event(Event::ModeOpened);
+    assert!(matches!(host.calls().as_slice(), [HostCall::Show(_)]));
+}
+```
+
+## What crosses the boundary
+
+Nothing Rust-specific: a C interface, and JSON. Each side frees its own memory. You never touch
+this layer: `export!` and `Host` do. It is here for the curious, and for checking a plugin built
+some other way.
+
+- The DLL exports `prestissimo_plugin_api() -> u32` (the API version, 1) and
+  `prestissimo_plugin_start(host: *const HostVtable) -> PluginVtable`.
+- `HostVtable { api, ctx, call }`: `call(ctx, request, len, out, write) -> u8` takes a JSON
+  `HostCall` and writes the JSON `HostAnswer` back through `write(out, bytes, len)`, into a buffer
+  the plugin owns. It returns 0 (done) or 1 (refused; the answer, `Refused`, says why). The table
+  lives as long as the process.
+- `PluginVtable { api, instance, event, drop }`: `event(instance, bytes, len) -> u8` takes a JSON
+  `Event` and returns 0 (taken), 1 (unread: bad JSON, too long, or a kind it does not know) or 2
+  (panicked). `drop(instance)` ends the plugin, once, last. A plugin that panicked runs none of its
+  code again, its drop included.
+- Every function body runs inside `catch_unwind`, so a panic never crosses the boundary. A
+  plugin's DLL has its own copy of the standard library; `export!` sends its panics to the
+  plugins log as one line each, never to the console over Prestissimo's screen.
+- A message is at most 16 MiB either way. A longer one is refused with an error the plugin sees,
+  and the host logs it once.
+- Enums carry their variant in `kind` and its data, if any, in `value`:
+  `{"kind":"mode_opened"}`, `{"kind":"seek","value":61.5}`,
+  `{"kind":"row","value":{"list":"books","row":"b1"}}`.
+- Within one API version, fields may be added. An unknown field is ignored, and a field left out
+  takes its default, so an older plugin keeps working with a newer Prestissimo and the other way
+  round.
+
+## The rules
+
+- Return from `Plugin::event` quickly. Work that waits (the network, files, `Host::act`) belongs
+  on threads the plugin starts itself.
+- Prestissimo never blocks on you: it draws your last screen, and a plugin that is busy only
+  holds itself up. Keep it that way: no call the host makes into you should wait on anything.
+- Reflect a Pause at once, from `Event::Transport` or from the player service's `Paused`.
+- On `Event::Quit`, finish quickly: note your place, stop your threads. Every plugin hears Quit at
+  once, and Prestissimo waits at most 2 seconds in all, then exits anyway. After Quit, `act` is
+  refused, and what the player service plays for you stops once you have handled Quit.
+- A panic stops your plugin: its mode says so until the next start, and Prestissimo carries on.
+  Anything worse (an access violation) ends Prestissimo, as with any native code.
+- Messages are at most 16 MiB.
+- The host API never hands out the Apple user token or lyrics. Do not go looking for them.
+- Keep secrets with `set_secret`, never in settings or the log.
