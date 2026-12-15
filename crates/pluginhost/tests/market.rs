@@ -1,5 +1,6 @@
 //! The plugin list (the index): what of it is sound, fetched once a day and kept, the cache when
-//! a fetch fails, its size limit, and 2,000 plugins within the read budget.
+//! a fetch fails, its size limit, 2,000 plugins within the read budget, and the index repo's own
+//! lists (templates/prestissimo-plugins).
 //!
 //! The index is served by the fake HTTP server on localhost (tests/support).
 
@@ -214,4 +215,20 @@ fn an_index_of_2000_plugins_reads_within_budget() {
     println!("2,000 plugins: parsed in {:.2} ms, read from the cache in {:.2} ms", parsed.as_secs_f64() * 1000.0, from_cache.as_secs_f64() * 1000.0);
     assert!(parsed < Duration::from_millis(50), "parsing took {parsed:?}, over the 50 ms budget");
     assert!(from_cache < Duration::from_millis(50), "reading the cache took {from_cache:?}, over the 50 ms budget");
+}
+
+/// The index repo's files (templates/prestissimo-plugins) read as Prestissimo reads them: the
+/// empty list it starts with, and the dry run's expected list, whose one plugin is kept whole.
+#[test]
+fn the_index_repos_lists_read_as_prestissimo_reads_them() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("templates").join("prestissimo-plugins");
+    let empty = Index::parse(&std::fs::read(repo.join("index.json")).unwrap()).unwrap();
+    assert_eq!((empty.version, empty.plugins.len()), (1, 0));
+
+    let bytes = std::fs::read(repo.join("test").join("expected-index.json")).unwrap();
+    let written: Value = serde_json::from_slice(&bytes).unwrap();
+    let read = Index::parse(&bytes).unwrap();
+    assert_eq!(read.plugins.len(), 1, "the entry the index script writes is sound");
+    let entry = read.get("recent").unwrap();
+    assert_eq!(serde_json::to_value(entry).unwrap(), written["plugins"][0], "every field the script writes is one Prestissimo reads, unchanged");
 }

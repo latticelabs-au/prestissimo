@@ -1,0 +1,7 @@
+id = "elsewhere"
+name = "Elsewhere"
+version = "1.0.0"
+api = 1
+author = "bob"
+description = "Made from another template"
+repository = "https://github.com/bob/prestissimo-elsewhere"

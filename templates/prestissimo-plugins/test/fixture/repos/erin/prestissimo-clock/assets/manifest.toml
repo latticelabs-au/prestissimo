@@ -1,0 +1,7 @@
+id = "clock"
+name = "Clock"
+version = "2.0.0"
+api = 2
+author = "erin"
+description = "Built for a plugin API to come"
+repository = "https://github.com/erin/prestissimo-clock"

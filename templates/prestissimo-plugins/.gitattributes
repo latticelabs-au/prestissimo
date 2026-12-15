@@ -1,0 +1,3 @@
+*.sh text eol=lf
+# The fixture DLLs are hashed as they are: never converted.
+*.dll binary

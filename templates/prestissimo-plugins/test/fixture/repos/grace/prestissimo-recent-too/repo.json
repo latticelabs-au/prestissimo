@@ -1,0 +1,17 @@
+{
+  "full_name": "grace/prestissimo-recent-too",
+  "name": "prestissimo-recent-too",
+  "owner": {
+    "login": "grace"
+  },
+  "html_url": "https://github.com/grace/prestissimo-recent-too",
+  "created_at": "2027-02-01T09:00:00Z",
+  "archived": false,
+  "topics": [
+    "prestissimo-plugin"
+  ],
+  "template_repository": {
+    "full_name": "latticelabs-au/prestissimo-plugin",
+    "html_url": "https://github.com/latticelabs-au/prestissimo-plugin"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "generated": "",
+  "plugins": [
+    {
+      "id": "recent",
+      "name": "Recently played",
+      "author": "alice",
+      "description": "Lists what you played, newest first",
+      "repository": "https://github.com/alice/prestissimo-recent",
+      "version": "1.0.0",
+      "api": 1,
+      "manifest": "https://github.com/alice/prestissimo-recent/releases/download/v1.0.0/manifest.toml",
+      "dll": "https://github.com/alice/prestissimo-recent/releases/download/v1.0.0/recent.dll",
+      "sha256": "4b4eabafc0b32739f0db5c15c7f8ec7cd82122440359d96dd35471dbfa2bb4ac"
+    }
+  ]
+}

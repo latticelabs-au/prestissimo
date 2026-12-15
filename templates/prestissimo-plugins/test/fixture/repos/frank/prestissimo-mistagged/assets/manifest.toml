@@ -1,0 +1,7 @@
+id = "mistagged"
+name = "Mistagged"
+version = "1.0.0"
+api = 1
+author = "frank"
+description = "Its tag is not its version"
+repository = "https://github.com/frank/prestissimo-mistagged"

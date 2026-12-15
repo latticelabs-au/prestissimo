@@ -330,10 +330,43 @@ Also:
 - `test/dry-run.sh`: runs the script with `GH=test/gh-stub.sh`, compares the output with `expected-index.json` (`jq -S 'del(.generated)'`), and checks a stderr line for each case left out.
 - `.gitattributes` (`*.sh text eol=lf`).
 
-- [ ] **Step 1:** Write `test/` first and run `bash templates/prestissimo-plugins/test/dry-run.sh > $env:TEMP\prs-index.txt 2>&1`. Expected: FAIL (no script). `jq` was not on this PC on 2026-12-16: `scoop install jq` first (a local tool, nothing outward).
-- [ ] **Step 2:** Write the script and the workflow.
-- [ ] **Step 3:** Run the dry run again, and `bash -n` on every script. Expected: PASS, one entry listed, six cases left out with their reasons (Review Focus 5).
-- [ ] **Step 4:** Commit: "The plugin index: an hourly workflow in bash, gh and jq, with a dry run".
+- [x] **Step 1:** Write `test/` first and run `bash templates/prestissimo-plugins/test/dry-run.sh > $env:TEMP\prs-index.txt 2>&1`. Expected: FAIL (no script). `jq` was not on this PC on 2026-12-16: `scoop install jq` first (a local tool, nothing outward).
+- [x] **Step 2:** Write the script and the workflow.
+- [x] **Step 3:** Run the dry run again, and `bash -n` on every script. Expected: PASS, one entry listed, six cases left out with their reasons (Review Focus 5).
+- [x] **Step 4:** Commit: "The plugin index: an hourly workflow in bash, gh and jq, with a dry run".
+
+**Deviations (Task 6):**
+- `jq` 1.8.2 was installed on this PC with `scoop install jq`, a local tool. The dry run runs in
+  Git for Windows' bash: in PowerShell here, `bash` is WSL's. `jq.exe` on Windows ends lines
+  with CRLF, so the scripts call it with `-b` under MSYS or Cygwin, and as it is elsewhere.
+- GitHub's search results carry no `template_repository`, so each repository found is read with
+  `gh api repos/<repo>` for it. The search asks 100 a page (`-f per_page=100`), and a repository
+  that comes twice across pages is read once. The archived ones are left out before that call.
+- The manifest is downloaded first (`gh release download <tag> --pattern manifest.toml
+  --output ...`), since the DLL's name comes from it. Then the DLL, as `--pattern <dll>`, which
+  must be a plain name of letters, digits, `.`, `-` and `_`.
+- `gh attestation verify` also gets `--source-ref refs/tags/<tag>` and
+  `--deny-self-hosted-runners`: the DLL was built from the tag the release names, on GitHub's
+  runners, by the repository's own workflow (`--repo`). The stub passes an attestation only for
+  the file's SHA-256 and that ref, and refuses a call without these flags.
+- An id is held by the earliest repository whose latest release names it (after the template,
+  archive and id checks), even while that release is left out for another reason. So an id never
+  moves from one plugin to another between hours, and an update from the list never swaps one
+  plugin for someone else's. The fixture gains an eighth case for it, a later repository whose
+  id an earlier one left out for API 2 holds: the dry run passes with one listed and seven left
+  out, each with its reason.
+- The entry's `repository` is the repository the release came from, not the manifest's field,
+  and its `author` is the repository's owner when the manifest gives none.
+- The search reads at most 1,000 repositories (GitHub's search limit), and each listed plugin
+  costs a few API calls an hour, within the workflow token's 1,000 an hour for some 150 plugins.
+  Keeping unchanged entries without reading their releases again is left for when the list grows.
+- The workflow has a `concurrency` group, so a run never pushes over another's, and a 30-minute
+  timeout. It clones and pushes with the job's token in an `http.extraheader`.
+- `.gitattributes` also marks `*.dll` binary, so the fixture DLLs keep their SHA-256s.
+- `crates/pluginhost/tests/market.rs` gained
+  `the_index_repos_lists_read_as_prestissimo_reads_them`: `index.json` and
+  `test/expected-index.json` read with `Index::parse`, the expected entry kept whole, field for
+  field.
 
 ### Task 7: Docs
 

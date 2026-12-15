@@ -1,0 +1,7 @@
+id = "unattested"
+name = "Unattested"
+version = "1.0.0"
+api = 1
+author = "dave"
+description = "Its DLL was uploaded by hand"
+repository = "https://github.com/dave/prestissimo-unattested"

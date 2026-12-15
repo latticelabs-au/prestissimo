@@ -1,0 +1,7 @@
+id = "clock"
+name = "Clock too"
+version = "1.0.0"
+api = 1
+author = "ivan"
+description = "Claims the id of an earlier repo left out"
+repository = "https://github.com/ivan/prestissimo-clock-too"

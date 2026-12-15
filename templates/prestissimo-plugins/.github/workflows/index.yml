@@ -1,0 +1,52 @@
+# Builds the plugin list every hour, and when run by hand. It commits index.json only when a
+# plugin was added, changed or left out, not for the time alone.
+#
+# The commit is cloned with git: no action is used. scripts/build-index.sh uses gh and jq, both
+# on GitHub's Ubuntu runner.
+name: index
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One run at a time: a run never pushes over another's list.
+concurrency:
+  group: index
+  cancel-in-progress: false
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Clone the branch
+        run: |
+          git init -q .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q -B "$GITHUB_REF_NAME" FETCH_HEAD
+
+      - name: Build the list
+        run: bash scripts/build-index.sh > new-index.json
+
+      - name: Commit it when a plugin changed
+        run: |
+          if [ "$(jq -S 'del(.generated)' index.json)" = "$(jq -S 'del(.generated)' new-index.json)" ]; then
+            echo "No plugin changed."
+            exit 0
+          fi
+          mv new-index.json index.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add index.json
+          git commit -q -m "The plugin list, as of $(jq -r .generated index.json)"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" push -q origin "HEAD:$GITHUB_REF"
+          echo "The plugin list now has $(jq '.plugins | length' index.json) plugins."

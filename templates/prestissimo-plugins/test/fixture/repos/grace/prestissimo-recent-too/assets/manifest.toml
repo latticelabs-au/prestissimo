@@ -1,0 +1,7 @@
+id = "recent"
+name = "Recent too"
+version = "1.0.0"
+api = 1
+author = "grace"
+description = "Claims an id that is taken"
+repository = "https://github.com/grace/prestissimo-recent-too"

@@ -1,0 +1,7 @@
+id = "archived"
+name = "Archived"
+version = "1.0.0"
+api = 1
+author = "carol"
+description = "No longer kept up"
+repository = "https://github.com/carol/prestissimo-archived"
