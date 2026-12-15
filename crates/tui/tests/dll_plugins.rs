@@ -363,9 +363,231 @@ fn a_plugin_playing_pauses_apple_music_and_the_media_keys_reach_it() {
     assert!(p.app.engine().sent.iter().any(|c| matches!(c, Command::Resume | Command::Play { .. })), "{:?}", p.app.engine().sent);
     assert!(!p.services.player().now().unwrap().1.playing, "the book paused first");
     assert_eq!(p.services.player().holder(), Some(0), "and kept its place");
+    p.app.engine_mut().take_sent();
     p.app.handle_media_key(MediaKey::PlayPause);
-    assert!(!p.services.player().now().unwrap().1.playing, "the media key went to Apple Music");
+    assert_eq!(p.app.engine_mut().take_sent(), [Command::Pause], "the media key went to Apple Music");
+    assert!(!p.services.player().now().unwrap().1.playing, "and not to the book");
     p.services.player().command(0, prestissimo_plugin::PlayerCommand::Stop).unwrap();
+}
+
+/// What [`Speaker`] plays and was told.
+#[derive(Default)]
+struct Sound {
+    holds: bool,
+    playing: bool,
+    commands: Vec<prestissimo_inproc::Command>,
+    mailbox: Option<prestissimo_inproc::Mailbox>,
+}
+
+/// A plugin compiled into the player, without a mode, that plays audio of its own, as the
+/// Audiobooks plugin does: it starts or lets go when its thread says so, and pauses at once when
+/// told.
+#[derive(Clone, Default)]
+struct Speaker(Arc<Mutex<Sound>>);
+
+impl Speaker {
+    /// Its thread starts playing (or, with `false`, lets go), and the player hears of it.
+    fn plays(&self, p: &mut Player, on: bool) {
+        let mailbox = {
+            let mut s = self.0.lock().unwrap();
+            s.holds = on;
+            s.playing = on;
+            s.mailbox.clone().unwrap()
+        };
+        // The mailbox posts to the inbox at once.
+        mailbox.send(());
+        p.app.poll_inbox();
+    }
+
+    fn commands(&self) -> Vec<prestissimo_inproc::Command> {
+        self.0.lock().unwrap().commands.clone()
+    }
+
+    fn playing(&self) -> bool {
+        self.0.lock().unwrap().playing
+    }
+}
+
+impl prestissimo_inproc::Plugin for Speaker {
+    fn title(&self) -> &str {
+        "Speaker"
+    }
+    fn id(&self) -> &str {
+        "speaker"
+    }
+    fn attach(&mut self, mailbox: prestissimo_inproc::Mailbox) {
+        self.0.lock().unwrap().mailbox = Some(mailbox);
+    }
+    fn has_mode(&self) -> bool {
+        false
+    }
+    fn open(&mut self) {}
+    fn close(&mut self) {}
+    fn holds_audio(&self) -> bool {
+        self.0.lock().unwrap().holds
+    }
+    fn key(&mut self, _key: KeyEvent) -> prestissimo_inproc::Reply {
+        prestissimo_inproc::Reply::Ignored
+    }
+    fn message(&mut self, _message: Box<dyn std::any::Any + Send>) {}
+    fn draw(&self, _buf: &mut Buffer, _area: Rect, _now: Instant) {}
+    fn now_playing(&self, _now: Instant) -> Option<prestissimo_inproc::NowPlaying> {
+        let s = self.0.lock().unwrap();
+        s.holds.then(|| prestissimo_inproc::NowPlaying {
+            song: prestissimo_inproc::SongInfo { name: "Speaker song".into(), album: "Speaker album".into(), artist: "Speaker artist".into(), duration_ms: 300_000, catalog_id: None },
+            state: if s.playing { "playing" } else { "paused" }.into(),
+            position: 10.0,
+            duration: 300.0,
+            volume_percent: 100,
+        })
+    }
+    fn command(&mut self, command: prestissimo_inproc::Command) -> Result<(), String> {
+        use prestissimo_inproc::Command as C;
+        let mut s = self.0.lock().unwrap();
+        s.commands.push(command);
+        match command {
+            C::Pause => s.playing = false,
+            C::Play => s.playing = true,
+            C::PlayPause => s.playing = !s.playing,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Two plugins that play: a compiled-in one with audio of its own, and the stand-in through the
+/// player service. Whichever starts pauses Apple Music and the other, and takes the media keys;
+/// Apple Music about to play pauses whichever plays.
+#[test]
+fn one_source_plays_at_a_time_and_the_media_keys_follow_the_plugin_that_started_last() {
+    use prestissimo_inproc::Command as To;
+    let folder = Folder::new("two_sources");
+    folder.plugin("fixture", true);
+    let book = folder.0.join("book.wav");
+    std::fs::write(&book, wav(30)).unwrap();
+    let speaker = Speaker::default();
+    let mut p = player_with(&folder.plugins(), &[], Some(Box::new(speaker.clone())));
+    let book_playing = |p: &Player| p.services.player().now().is_some_and(|(_, now)| now.playing);
+    for (key, value) in [("track", json!(book.to_string_lossy())), ("title", json!("A Book"))] {
+        assert_eq!(p.services.answer(1, HostCall::SetSetting { key: key.into(), value }), HostAnswer::Ok);
+    }
+
+    // Apple Music plays a song, then the compiled-in plugin starts: the song pauses.
+    let first = p.app.catalog().all_songs().iter().position(|s| s.catalog_id.is_some()).unwrap();
+    for _ in 0..first {
+        p.key(KeyCode::Char('j'));
+    }
+    p.key(KeyCode::Enter);
+    let id = p.app.now_playing().and_then(|n| n.song.catalog_id).unwrap();
+    p.app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
+    p.app.engine_mut().take_sent();
+    speaker.plays(&mut p, true);
+    assert_eq!(p.app.engine_mut().take_sent(), [Command::Pause]);
+    assert_eq!(p.app.now_playing().unwrap().song.name, "Speaker song");
+
+    // The stand-in, numbered after it, plays a book: the compiled-in plugin pauses, and the media
+    // keys reach the book.
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    p.key(KeyCode::Char('p'));
+    p.until(Duration::from_secs(5), |p| book_playing(p) && p.app.now_playing().is_some_and(|n| n.song.name == "A Book"));
+    assert_eq!(speaker.commands(), [To::Pause], "the compiled-in plugin paused for the book");
+    assert!(!speaker.playing());
+    assert!(p.screen()[0].contains("Stand-in fixture ▶"), "{}", p.screen()[0]);
+    p.app.handle_media_key(MediaKey::PlayPause);
+    assert!(!book_playing(&p), "the media key paused the book");
+    p.app.handle_media_key(MediaKey::PlayPause);
+    assert!(book_playing(&p));
+    assert_eq!(speaker.commands(), [To::Pause], "nothing more reached the compiled-in plugin");
+
+    // The compiled-in plugin starts again on its own: the book pauses, and the keys follow it.
+    speaker.plays(&mut p, true);
+    assert!(!book_playing(&p), "the book paused for it");
+    assert_eq!(p.services.player().holder(), Some(1), "and kept its place");
+    assert_eq!(p.app.now_playing().unwrap().song.name, "Speaker song");
+    p.app.handle_media_key(MediaKey::PlayPause);
+    assert_eq!(speaker.commands().last(), Some(&To::PlayPause));
+    assert!(!speaker.playing() && !book_playing(&p), "the key paused it, and the book stayed paused");
+    p.app.handle_media_key(MediaKey::PlayPause);
+    assert!(speaker.playing() && !book_playing(&p));
+    assert!(p.app.engine_mut().take_sent().is_empty(), "Apple Music stayed paused throughout");
+
+    // Apple Music about to play pauses what plays, and takes the keys back.
+    p.key(KeyCode::Char('0'));
+    p.key(KeyCode::Char(' '));
+    assert!(p.app.engine().sent.iter().any(|c| matches!(c, Command::Resume | Command::Play { .. })), "{:?}", p.app.engine().sent);
+    assert!(!speaker.playing() && !book_playing(&p));
+    assert!(p.app.now_playing().unwrap().song.catalog_id.is_some(), "what is heard is Apple Music's");
+    p.services.player().command(1, prestissimo_plugin::PlayerCommand::Stop).unwrap();
+}
+
+/// A plugin playing its own audio reports its place each second, its mode on screen: the player
+/// wakes only for news, and redraws only when what shows changed (the mode label's mark), never
+/// for a report its mode does not draw.
+#[test]
+fn a_plugins_own_audio_reports_wake_and_redraw_the_player_only_for_what_shows() {
+    use prestissimo_plugin::Playing;
+    let folder = Folder::new("reports");
+    folder.plugin("fixture", true);
+    let mut p = player(&folder.plugins(), &[]);
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let quiet = |p: &mut Player| {
+        p.app.poll_inbox();
+        p.app.take_dirty();
+        while p.wakes.try_recv().is_ok() {}
+    };
+    // Reports a song; true when the player woke for it, then whether it would redraw.
+    let report = |p: &mut Player, title: &str, position: f64, state: PlaybackState, at_ms: u64| -> (bool, bool) {
+        let playing = Playing { source: "fixture".into(), title: title.into(), artist: "A".into(), album: "B".into(), length: 200.0, position, state, at_ms };
+        assert_eq!(p.services.answer(0, HostCall::ReportPlaying(Some(playing))), HostAnswer::Ok);
+        let woke = p.wakes.recv_timeout(Duration::from_millis(200)).is_ok();
+        p.app.poll_inbox();
+        (woke, p.app.take_dirty())
+    };
+    quiet(&mut p);
+    assert_eq!(report(&mut p, "Song A", 0.0, PlaybackState::Playing, at), (true, true), "it plays: the mode label marks it");
+    assert!(p.screen()[0].contains("Stand-in fixture ▶"), "{}", p.screen()[0]);
+    assert_eq!(p.app.now_playing().unwrap().song.name, "Song A", "the overlay and AI clients hear it");
+    for s in 1..=5u64 {
+        assert_eq!(report(&mut p, "Song A", s as f64, PlaybackState::Playing, at + s * 1000), (false, false), "playing on, at {s} s");
+    }
+    assert_eq!(report(&mut p, "Song B", 0.0, PlaybackState::Playing, at + 6_000), (true, false), "another song: news, but nothing its mode shows changed");
+    assert_eq!(p.app.now_playing().unwrap().song.name, "Song B");
+    assert_eq!(report(&mut p, "Song B", 1.0, PlaybackState::Paused, at + 7_000), (true, true), "paused: the mark goes");
+    assert!(!p.screen()[0].contains("▶"), "{}", p.screen()[0]);
+}
+
+/// A watcher hears a plugin compiled into the player too, by its id: playing, paused, and
+/// stopped once it lets go, each once.
+#[test]
+fn a_watcher_hears_a_plugin_compiled_into_the_player() {
+    let folder = Folder::new("watch_built_in");
+    folder.plugin("listens", true);
+    let speaker = Speaker::default();
+    let mut p = player_with(&folder.plugins(), &[], Some(Box::new(speaker.clone())));
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    p.key(KeyCode::Char('w'));
+    p.until_logged(1, "watching");
+
+    let watched = |p: &Player, state: &str| logged(p, 1).iter().filter(|l| l.starts_with(r#"event {"kind":"watch""#) && l.contains(r#""source":"speaker""#) && l.contains(&format!(r#""state":{{"kind":"{state}"}}"#))).count();
+    speaker.plays(&mut p, true);
+    p.app.publish_playing();
+    p.until(Duration::from_secs(2), |p| watched(p, "playing") == 1);
+    assert!(logged(&p, 1).iter().any(|l| l == "watched Speaker song"));
+    // Nothing new: nothing more is said.
+    p.app.publish_playing();
+    p.app.handle_media_key(MediaKey::PlayPause);
+    p.app.publish_playing();
+    p.until(Duration::from_secs(2), |p| watched(p, "paused") == 1);
+    speaker.plays(&mut p, false);
+    p.app.publish_playing();
+    p.until(Duration::from_secs(2), |p| watched(p, "stopped") == 1);
+    p.app.publish_playing();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!((watched(&p, "playing"), watched(&p, "paused"), watched(&p, "stopped")), (1, 1, 1), "{:?}", logged(&p, 1));
 }
 
 /// The lines plugin `plugin` logged, in order.

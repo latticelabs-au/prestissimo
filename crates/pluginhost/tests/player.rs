@@ -374,3 +374,79 @@ fn a_request_of_500_local_tracks_starts_within_budget() {
     assert_eq!(player.now().unwrap().1.length, 500.0);
     player.command(0, PlayerCommand::Stop).unwrap();
 }
+
+/// One file with two chapters, played on from the first into the second: the place moving into
+/// the second is news, told to watchers and to `changed_by` as it happens (no other event comes:
+/// there is one track and it plays on), not at the end.
+#[test]
+fn moving_into_the_next_chapter_is_told_as_it_happens() {
+    let dir = folder("chapter_moves");
+    let (tx, log) = channel::<String>();
+    let tx = Arc::new(Mutex::new(tx));
+    let say = move |line: String| {
+        let _ = tx.lock().unwrap().send(line);
+    };
+    let (on_event, on_change, on_watch) = (say.clone(), say.clone(), say);
+    let player = PlayerService::new(paced(), move |_, event| {
+        let kind = match event {
+            PlayerEvent::Position { .. } => "position",
+            PlayerEvent::Playing { .. } => "playing",
+            _ => "other",
+        };
+        on_event(format!("event {kind}"));
+    })
+    .changed_by(move |_| on_change("changed".into()))
+    .watched_by(move |_, now, state| on_watch(format!("watched {} {state:?} at {:.2}", now.chapter.unwrap_or_default(), now.position)));
+    let chapters = vec![ChapterSpec { title: "One".into(), start: 0.0, end: 1.0 }, ChapterSpec { title: "Two".into(), start: 1.0, end: 4.0 }];
+    let started = Instant::now();
+    player.play(0, PlayRequest { chapters, at: 0.5, ..request(tracks(&dir, 1, 4), "Chapters") }).unwrap();
+    let mut lines = Vec::new();
+    let deadline = started + Duration::from_secs(5);
+    while !lines.last().is_some_and(|l: &String| l.starts_with("watched Two")) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        lines.push(log.recv_timeout(left).unwrap_or_else(|_| panic!("never told of chapter Two: {lines:?}")));
+    }
+    let took = started.elapsed();
+    let n = lines.len();
+    assert!(lines[n - 1].starts_with("watched Two Playing"), "told as it plays on: {lines:?}");
+    assert_eq!(lines[n - 3..n - 1], ["event position", "changed"], "a place in the new chapter carried it: {lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("watched One Playing")), "{lines:?}");
+    assert!(took < Duration::from_millis(2_500), "told at the crossing, not at the end: {took:?}");
+    // Within a chapter, the place as it moves is no news.
+    std::thread::sleep(Duration::from_millis(600));
+    let later: Vec<String> = log.try_iter().collect();
+    assert!(later.iter().all(|l| l == "event position"), "{later:?}");
+    player.command(0, PlayerCommand::Stop).unwrap();
+}
+
+/// A track without a length plays from its start, but nothing can place it elsewhere: a request
+/// starting partway, or of several tracks, without lengths is refused, and a skip or a seek
+/// leaves the place as it is rather than starting the track again.
+#[test]
+fn a_track_without_a_length_plays_from_its_start_and_a_skip_never_starts_it_again() {
+    let dir = folder("no_length");
+    let (player, mut heard) = service(paced());
+    let mut track = tracks(&dir, 1, 10).remove(0);
+    track.length = 0.0;
+    let why = player.play(0, PlayRequest { at: 5400.0, ..request(vec![track.clone()], "Resumed") }).unwrap_err();
+    assert!(why.contains("length"), "{why}");
+    let mut two = tracks(&dir, 2, 10);
+    two[1].length = 0.0;
+    let why = player.play(0, request(two, "Two")).unwrap_err();
+    assert!(why.contains("Track 2") && why.contains("length"), "{why}");
+    assert_eq!(player.holder(), None);
+
+    player.play(0, request(vec![track], "From the start")).unwrap();
+    heard.until(0, Duration::from_secs(5), |e| matches!(e, PlayerEvent::Playing { .. }));
+    std::thread::sleep(Duration::from_millis(400));
+    player.command(0, PlayerCommand::Pause).unwrap();
+    let at = player.position(0).unwrap();
+    assert!(at > 0.2, "{at}");
+    player.transport(TransportCommand::Forward).unwrap();
+    player.command(0, PlayerCommand::Seek(100.0)).unwrap();
+    let after = player.position(0).unwrap();
+    assert!(near(after, at, 0.05), "a seek it cannot make leaves the place: {after} against {at}");
+    player.transport(TransportCommand::Previous).unwrap();
+    assert!(near(player.position(0).unwrap(), 0.0, 0.01), "back to the start still works: {:?}", player.position(0));
+    player.command(0, PlayerCommand::Stop).unwrap();
+}

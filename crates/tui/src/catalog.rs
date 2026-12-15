@@ -605,6 +605,7 @@ mod tests {
 
     #[test]
     fn demo_library_of_50k_builds_and_searches_within_budget() {
+        let _budget = crate::budget_lock();
         let t = Instant::now();
         let c = FakeCatalog::demo(50_000);
         let built = t.elapsed();

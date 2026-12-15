@@ -409,3 +409,20 @@ fn a_downloads_debug_form_never_shows_a_token() {
     assert!(shown.contains("Authorization") && shown.contains("https://abs.example.com/...") && shown.contains("Part 1.mp3"), "{shown}");
     assert!(!shown.contains("t0ken") && !shown.contains("s3cret") && !shown.contains("li-1"), "{shown}");
 }
+
+/// A submitted form or settings page may hold a password, and a form may come filled in with one:
+/// their Debug forms name the fields and show a secret field's value as dots, never the text.
+#[test]
+fn a_forms_debug_form_never_shows_a_secret() {
+    let values: BTreeMap<String, String> = [("server".to_string(), "abs.example".to_string()), ("password".to_string(), "q0,hunter".to_string())].into();
+    for event in [Event::Settings { values: values.clone() }, Event::Form { form: "sign-in".into(), values }] {
+        let shown = format!("{event:?}");
+        assert!(shown.contains("\"server\"") && shown.contains("\"password\""), "the fields are named: {shown}");
+        assert!(!shown.contains("q0,hunter") && !shown.contains("abs.example"), "{shown}");
+    }
+    let shown = format!("{:?}", HostCall::SettingsForm(form()));
+    assert!(!shown.contains("hunter2"), "{shown}");
+    assert!(shown.contains("https://abs.example") && shown.contains("Wrong password"), "what is not secret still shows: {shown}");
+    let shown = format!("{:?}", Event::Action { key: 'p', row: Some("b1".into()) });
+    assert_eq!(shown, r#"Action { key: 'p', row: Some("b1") }"#);
+}

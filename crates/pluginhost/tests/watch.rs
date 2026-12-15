@@ -4,9 +4,10 @@
 //! Each test loads its own copies of the stand-in plugin's DLL, which cargo builds beside this
 //! test binary. The copies go under cargo's target folder, so `cargo clean` removes them.
 
-use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, PlaybackState, Playing, Screen};
+use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostCall, PlaybackState, Playing, Screen};
 use prestissimo_pluginhost::{discover, load, Bridge, Runner, Services, APPLE_MUSIC};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -127,4 +128,46 @@ fn twenty_watchers_hear_an_event_within_a_frame() {
     for runner in runners {
         runner.finish_quit(deadline);
     }
+}
+
+/// A UI side that counts how often it hears that what a plugin plays changed.
+#[derive(Default)]
+struct Counting(AtomicUsize);
+
+impl Bridge for Counting {
+    fn screen(&self, _plugin: usize, _screen: Screen) {}
+    fn notice(&self, _plugin: usize, _text: String) {}
+    fn ask(&self, _plugin: usize, _id: String, _question: String) {}
+    fn settings_form(&self, _plugin: usize, _form: Form) {}
+    fn act(&self, _plugin: usize, _op: ControlOp, _reply: Sender<ControlAnswer>) {}
+    fn stopped(&self, _plugin: usize, _why: String) {}
+    fn audio_changed(&self, _plugin: usize) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A plugin playing its own audio may report its place each second: the UI hears only news (a
+/// first report, a seek, another song, another state, the last), never the place as it moves.
+#[test]
+fn a_report_of_a_plugins_own_audio_wakes_the_ui_only_when_it_is_news() {
+    let ui = Arc::new(Counting::default());
+    let services = Services::new(Arc::clone(&ui) as Arc<dyn Bridge>, |_, _: &str| {});
+    let at = now_ms();
+    let report = |title: &str, position: f64, state: PlaybackState, at_ms: u64| {
+        let playing = Playing { source: "anything".into(), title: title.into(), artist: "A".into(), album: "B".into(), length: 200.0, position, state, at_ms };
+        services.answer(0, HostCall::ReportPlaying(Some(playing)));
+        ui.0.load(Ordering::SeqCst)
+    };
+    assert_eq!(report("One", 0.0, PlaybackState::Playing, at), 1, "the first report");
+    for s in 1..=10u64 {
+        assert_eq!(report("One", s as f64, PlaybackState::Playing, at + s * 1000), 1, "playing on, at {s} s, is no news");
+    }
+    assert_eq!(report("One", 60.0, PlaybackState::Playing, at + 11_000), 2, "a seek");
+    assert_eq!(report("Two", 0.0, PlaybackState::Playing, at + 12_000), 3, "another song");
+    assert_eq!(report("Two", 1.0, PlaybackState::Paused, at + 13_000), 4, "paused");
+    assert_eq!(report("Two", 1.0, PlaybackState::Paused, at + 60_000), 4, "still paused");
+    services.answer(0, HostCall::ReportPlaying(None));
+    assert_eq!(ui.0.load(Ordering::SeqCst), 5, "the last report");
+    services.answer(0, HostCall::ReportPlaying(None));
+    assert_eq!(ui.0.load(Ordering::SeqCst), 5, "nothing more to stop");
 }

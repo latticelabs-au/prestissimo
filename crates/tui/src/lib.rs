@@ -267,6 +267,15 @@ where
     }
 }
 
+/// Held by this library's tests that measure time against a frame or a tight budget, so none of
+/// them shares the CPU with another (the integration suites keep their own). Taken after the
+/// setup, for the part that is measured.
+#[cfg(test)]
+pub(crate) fn budget_lock() -> std::sync::MutexGuard<'static, ()> {
+    static BUDGET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    BUDGET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,17 +8,19 @@
 //! (they are asked for when Apple Music's mode is back).
 //!
 //! Switching modes never changes what is heard. One source plays at a time: a plugin that starts
-//! playing pauses Apple Music ([`App::yield_audio`]), and Apple Music about to play pauses the
-//! plugin playing ([`App::reclaim_audio`], called on every Play or Resume sent to the engine).
-//! Each mode's screen shows and controls only its own source. The media keys, the media overlay
-//! and AI clients' transport reach what is heard: the source that last started playing.
+//! playing pauses Apple Music ([`App::yield_audio`]) and every other plugin playing, and takes
+//! the transport ([`App::settle_audio`]); Apple Music about to play pauses every plugin playing
+//! ([`App::reclaim_audio`], called on every Play or Resume sent to the engine). Each mode's
+//! screen shows and controls only its own source. The media keys, the media overlay and AI
+//! clients' transport reach what is heard: the source that last started playing.
 //!
 //! A plugin without a mode ([`Plugin::has_mode`], a DLL plugin whose manifest declares none)
 //! still runs, but is left out of the mode label and of `0`.
 //!
-//! DLL plugins that watch what plays hear Apple Music from the player itself: after each pass of
-//! its loop, next to the media overlay, the player tells the plugin host what Apple Music plays
-//! when that changed ([`App::publish_playing`]). What plugins play, the host tells them itself.
+//! DLL plugins that watch what plays hear Apple Music and the plugins compiled into the player
+//! from the player itself: after each pass of its loop, next to the media overlay, the player
+//! tells the plugin host what each of them plays when that changed ([`App::publish_playing`]).
+//! What DLL plugins play, the host tells them itself.
 //!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's private state the way app.rs itself does.
@@ -34,6 +36,7 @@ use prestissimo_plugin::{ControlAnswer, ControlOp, Event, PlaybackState, Playing
 use prestissimo_pluginhost::{changed, now_ms, Services, APPLE_MUSIC};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -48,10 +51,40 @@ fn song_ref(song: SongInfo) -> SongRef {
 }
 
 /// The DLL plugins' host, as the player keeps it: the services, and what the plugins that watch
-/// last heard of Apple Music.
+/// last heard of Apple Music and of each plugin compiled into the player.
 pub struct PluginHost {
     services: Arc<Services>,
     told: Option<Playing>,
+    /// What watchers last heard of each compiled-in plugin, by its index.
+    told_built_in: HashMap<usize, Playing>,
+    /// The plugin the player service played for at the last look (see [`App::plugin_audio`]).
+    service_holder: Option<usize>,
+}
+
+/// What watchers should hear, when `next` is news to them after `told` (what they heard last):
+/// `next` itself, or, with nothing playing any more, what they heard stopped. None when it is no
+/// news. `told` becomes what they will have heard.
+fn news(told: &mut Option<Playing>, next: Option<Playing>, at_ms: u64) -> Option<Playing> {
+    let heard = match (next, told.as_ref()) {
+        (Some(next), Some(last)) if !changed(last, &next) => return None,
+        (Some(next), _) => next,
+        // Nothing is current any more: what was heard stopped.
+        (None, Some(last)) if last.state != PlaybackState::Stopped => Playing { state: PlaybackState::Stopped, at_ms, ..last.clone() },
+        (None, _) => return None,
+    };
+    *told = Some(heard.clone());
+    Some(heard)
+}
+
+/// What plays, as a plugin sees it, from what a source says of it for AI clients.
+fn watched_from(source: String, now: NowPlaying, at_ms: u64) -> Playing {
+    let state = match now.state.as_str() {
+        "paused" => PlaybackState::Paused,
+        "stopped" => PlaybackState::Stopped,
+        // A song still loading counts as playing.
+        _ => PlaybackState::Playing,
+    };
+    Playing { source, title: now.song.name, artist: now.song.artist, album: now.song.album, length: now.duration, position: now.position, state, at_ms }
 }
 
 #[cfg(test)]
@@ -71,7 +104,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// The host of the DLL plugins running here (see crate::plugins_dll): what Apple Music plays
     /// reaches the plugins that watch through it, from now on.
     pub fn set_plugin_host(&mut self, services: Arc<Services>) {
-        self.plugin_host = Some(PluginHost { services, told: None });
+        self.plugin_host = Some(PluginHost { services, told: None, told_built_in: HashMap::new(), service_holder: None });
     }
 
     /// Hands DLL plugin `plugin` an event on its own thread (its submitted settings page), and
@@ -114,26 +147,39 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }))
     }
 
-    /// Tells the plugins that watch what Apple Music plays, when it changed since they last
-    /// heard: another song, another state, or a seek of more than 2 seconds. Never the Apple
-    /// token or lyrics. The loop calls it after each pass, next to the media overlay; it is cheap
-    /// when nothing changed, and sets no timer.
+    /// Tells the plugins that watch what Apple Music plays, and what each plugin compiled into
+    /// the player plays, when it changed since they last heard: another song or book, another
+    /// state, or a seek of more than 2 seconds. Never the Apple token or lyrics. The loop calls it
+    /// after each pass, next to the media overlay; it is cheap when nothing changed, and sets no
+    /// timer. What DLL plugins play, their host tells the watchers itself.
     pub fn publish_playing(&mut self) {
-        if self.plugin_host.is_none() {
-            return;
-        }
+        let Some(host) = &self.plugin_host else { return };
         let at_ms = now_ms();
-        let Some(next) = self.apple_music_watched(at_ms) else { return };
+        let now = Instant::now();
+        // The compiled-in plugins: what each says it plays for AI clients, while it holds audio.
+        let built_in: Vec<(usize, Option<Playing>)> = (0..self.plugins.len())
+            .filter(|&i| !host.services.hosts(i))
+            .map(|i| {
+                let p = &self.plugins[i];
+                (i, p.holds_audio().then(|| p.now_playing(now)).flatten().map(|n| watched_from(p.id().to_owned(), n, at_ms)))
+            })
+            .collect();
+        let apple_music = self.apple_music_watched(at_ms);
         let Some(host) = self.plugin_host.as_mut() else { return };
-        let told = match (next, host.told.as_ref()) {
-            (Some(next), Some(last)) if !changed(last, &next) => return,
-            (Some(next), _) => next,
-            // Nothing is current any more: what was heard stopped.
-            (None, Some(last)) if last.state != PlaybackState::Stopped => Playing { state: PlaybackState::Stopped, at_ms, ..last.clone() },
-            (None, _) => return,
-        };
-        host.told = Some(told.clone());
-        host.services.watch().publish(told);
+        let mut heard = Vec::new();
+        if let Some(next) = apple_music {
+            heard.extend(news(&mut host.told, next, at_ms));
+        }
+        for (i, next) in built_in {
+            let mut told = host.told_built_in.remove(&i);
+            heard.extend(news(&mut told, next, at_ms));
+            if let Some(told) = told {
+                host.told_built_in.insert(i, told);
+            }
+        }
+        for playing in heard {
+            host.services.watch().publish(playing);
+        }
     }
 
     /// The plugins' titles, in the order they were added, those without a mode included.
@@ -182,7 +228,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let next = self.mode_title(self.mode_after()).to_owned();
         self.plugins[index].next_mode(&next);
         self.plugins[index].open();
-        self.after_plugin();
+        self.after_plugin(Some(index));
     }
 
     /// A mode's title: Apple Music's (None) or a plugin's.
@@ -200,7 +246,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub(crate) fn close_plugin(&mut self) {
         let Some(i) = self.plugin.take() else { return };
         self.plugins[i].close();
-        self.after_plugin();
+        self.after_plugin(Some(i));
         if self.browse.is_some() {
             self.request_open_pages();
         }
@@ -227,14 +273,38 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub(crate) fn mode_heard(&self, mode: Option<usize>) -> bool {
         match mode {
             None => matches!(self.player.state, PlayState::Playing | PlayState::Loading),
-            Some(i) => self.plugin_sounding == Some(i),
+            Some(i) => self.plugin_sounding.contains(&i),
         }
     }
 
-    /// The first plugin playing or about to, by what it reports.
-    fn sounding(&self) -> Option<usize> {
+    /// The plugins playing or about to, by what they report, in order.
+    fn sounding(&self) -> Vec<usize> {
         let now = Instant::now();
-        self.plugins.iter().position(|p| p.now_playing(now).is_some_and(|n| n.state == "playing" || n.state == "loading"))
+        (0..self.plugins.len()).filter(|&i| self.plugins[i].now_playing(now).is_some_and(|n| n.state == "playing" || n.state == "loading")).collect()
+    }
+
+    /// One source at a time, after a plugin did or said something (`by`, when one did): a plugin
+    /// that has started playing since the last look pauses Apple Music and every other plugin
+    /// playing, and takes the transport. Should two have started (one out of sight), `by` wins,
+    /// else the last. True when the plugins heard changed.
+    fn settle_audio(&mut self, by: Option<usize>) -> bool {
+        let before = std::mem::take(&mut self.plugin_sounding);
+        let mut sounding = self.sounding();
+        let started: Vec<usize> = sounding.iter().copied().filter(|i| !before.contains(i)).collect();
+        if let Some(newcomer) = by.filter(|i| started.contains(i)).or(started.last().copied()) {
+            self.yield_audio();
+            for &i in sounding.iter().filter(|&&i| i != newcomer) {
+                // A plugin reports itself paused as soon as Pause returns (see Plugin::command).
+                let _ = self.plugins[i].command(Command::Pause);
+            }
+            self.transport_plugin = Some(newcomer);
+            if sounding.len() > 1 {
+                sounding = self.sounding();
+            }
+        }
+        let changed = sounding != before;
+        self.plugin_sounding = sounding;
+        changed
     }
 
     /// The plugin with the transport: the one that last started playing, while it still holds
@@ -257,15 +327,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.transport_plugin().and_then(|i| self.plugins[i].now_playing(Instant::now()))
     }
 
-    /// After every call into a plugin: the screen redraws, and a plugin that has just started
-    /// playing pauses Apple Music and takes the transport.
-    fn after_plugin(&mut self) {
-        let sounding = self.sounding();
-        if let Some(i) = sounding.filter(|&i| self.plugin_sounding != Some(i)) {
-            self.yield_audio();
-            self.transport_plugin = Some(i);
-        }
-        self.plugin_sounding = sounding;
+    /// After every call into a plugin (`by`, when it was one plugin's): the screen redraws, and a
+    /// plugin that has just started playing pauses Apple Music and the other plugins, and takes
+    /// the transport ([`App::settle_audio`]).
+    fn after_plugin(&mut self, by: Option<usize>) {
+        self.settle_audio(by);
         self.dirty = true;
     }
 
@@ -280,10 +346,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.suspend_station();
     }
 
-    /// Apple Music is about to play: a plugin playing pauses first (it keeps its place, and its
-    /// own mode plays it on), and the transport is Apple Music's again.
+    /// Apple Music is about to play: every plugin playing pauses first (each keeps its place, and
+    /// its own mode plays it on), and the transport is Apple Music's again.
     pub(super) fn reclaim_audio(&mut self) {
-        if let Some(i) = self.plugin_sounding {
+        // As they are now, not at the last look: one may have started since, out of sight.
+        for i in self.sounding() {
             // A plugin reports itself paused as soon as Pause returns (see Plugin::command).
             let _ = self.plugins[i].command(Command::Pause);
         }
@@ -295,14 +362,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Whether a plugin is heard now: Apple Music must not start by itself meanwhile (Autoplay,
     /// a station's next songs, a resume after signing in, late reports about its song).
     pub(crate) fn plugin_heard(&self) -> bool {
-        self.plugin_sounding.is_some()
+        !self.plugin_sounding.is_empty()
     }
 
     /// A message from plugin `index`'s threads, whether its mode is on screen or not.
     pub(super) fn plugin_message(&mut self, index: usize, message: Box<dyn Any + Send>) {
         let Some(plugin) = self.plugins.get_mut(index) else { return };
         plugin.message(message);
-        self.after_plugin();
+        self.after_plugin(Some(index));
     }
 
     /// What a DLL plugin sent through the inbox (see crate::plugin_bridge), for the plugin at its
@@ -384,35 +451,25 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// transport, by its id.
     fn watched_now(&self, now: NowPlaying) -> Playing {
         let source = self.transport_plugin().map_or(APPLE_MUSIC, |i| self.plugins[i].id()).to_owned();
-        let state = match now.state.as_str() {
-            "paused" => PlaybackState::Paused,
-            "stopped" => PlaybackState::Stopped,
-            _ => PlaybackState::Playing,
-        };
-        Playing {
-            source,
-            title: now.song.name,
-            artist: now.song.artist,
-            album: now.song.album,
-            length: now.duration,
-            position: now.position,
-            state,
-            at_ms: now_ms(),
-        }
+        watched_from(source, now, now_ms())
     }
 
     /// What DLL plugin `plugin` plays changed, out of the UI's sight (its player service events,
-    /// or its own report): one source at a time, as after any call into a plugin. The screen
-    /// redraws only when what shows changed: what is heard, or the plugin's own mode.
+    /// or its own report): one source at a time, as after any call into a plugin, with this
+    /// plugin first should two have started. The screen redraws only when what shows changed:
+    /// what is heard (the mode label marks it), or, in the plugin's own mode, the now-playing line
+    /// the player service gives it. Its own audio's reports draw nothing in its mode.
     fn plugin_audio(&mut self, plugin: usize) {
-        let before = self.plugin_sounding;
-        let sounding = self.sounding();
-        if let Some(i) = sounding.filter(|&i| before != Some(i)) {
-            self.yield_audio();
-            self.transport_plugin = Some(i);
-        }
-        self.plugin_sounding = sounding;
-        if before != sounding || self.plugin == Some(plugin) {
+        let heard = self.settle_audio(Some(plugin));
+        let line = match self.plugin_host.as_mut() {
+            Some(host) => {
+                let holder = host.services.player().holder();
+                let was = std::mem::replace(&mut host.service_holder, holder);
+                self.plugin == Some(plugin) && (holder == Some(plugin) || was == Some(plugin))
+            }
+            None => self.plugin == Some(plugin),
+        };
+        if heard || line {
             self.dirty = true;
         }
     }
@@ -453,7 +510,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub(super) fn plugin_key(&mut self, key: KeyEvent) {
         let Some(i) = self.plugin else { return };
         let reply = self.plugins[i].key(key);
-        self.after_plugin();
+        self.after_plugin(Some(i));
         if reply == Reply::Handled {
             return;
         }
@@ -488,7 +545,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.status = Some(message);
             }
         }
-        self.after_plugin();
+        self.after_plugin(Some(i));
     }
 
     /// Whether remote control's `request` goes to the plugin with the transport: the transport
@@ -520,7 +577,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Ok(()) => ControlResponse::Ok,
             Err(message) => ControlResponse::Error { message },
         };
-        self.after_plugin();
+        self.after_plugin(Some(i));
         answer
     }
 }

@@ -1,7 +1,8 @@
 //! Jobs on disk: one folder per job under the plugin's downloads folder, the files in it, and
 //! what makes a job whole. Moved from the Audiobooks plugin's downloads (crates/audiobooks).
 //!
-//! A job's folder is `<root>\<job>` (its id made safe as one folder name). It holds the job's
+//! A job's folder is `<root>\<job>` (its id made safe as one folder name, and one to one: see
+//! [`folder_name`]). It holds the job's
 //! files under their names (made safe too), `job.txt` (the job's id and its total bytes, written
 //! as the download starts, so a job left unfinished is known after a restart) and `job.json`,
 //! written last: a folder without it, or with a file of the wrong size, is an unfinished download
@@ -106,7 +107,7 @@ impl Store {
     }
 
     pub fn folder(&self, job: &str) -> PathBuf {
-        self.root.join(safe(job))
+        self.root.join(folder_name(job))
     }
 
     /// A job's manifest when it is downloaded whole: every file there at its size.
@@ -238,6 +239,25 @@ pub(crate) fn safe(name: &str) -> String {
     }
 }
 
+/// A job's folder name, one to one with its id. An id that is a [`safe`] name already, with no
+/// capital letters, is its own folder name (an Audiobookshelf book's id is). Any other is made
+/// safe, with a fingerprint of the whole id after a dot: `ep.1` and `ep 1` would both be `ep_1`,
+/// and Windows takes `Ep1` and `ep1` for one name. A name kept as it is never holds a dot, so it
+/// never meets one with a fingerprint.
+pub(crate) fn folder_name(job: &str) -> String {
+    let name = safe(job);
+    if name == job && !job.bytes().any(|b| b.is_ascii_uppercase()) {
+        return name;
+    }
+    format!("{name}.{:016x}", fingerprint(job))
+}
+
+/// FNV-1a over the id's bytes: the same on every PC and in every version, as a folder name must
+/// stay (the standard library's hasher may change).
+fn fingerprint(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
 /// A file's name on disk: its stem made [`safe`], and its extension, in lower case, when it is
 /// one to eight letters and digits. A name the store keeps for itself gets a `_` in front.
 pub(crate) fn safe_file_name(name: &str) -> String {
@@ -274,6 +294,26 @@ mod tests {
         assert_eq!(safe_file_name(".hidden"), "_hidden");
         for own in ["job.json", "JOB.TXT", "a.part", "a.note", "a.tmp"] {
             assert!(safe_file_name(own).starts_with('_'), "{own}");
+        }
+    }
+
+    #[test]
+    fn every_job_id_has_a_folder_of_its_own() {
+        // Ids that are safe names already keep them, as an Audiobookshelf book's do.
+        for id in ["li_8gch9ve09orgn4fdz8", "e3b0c442-98fc-1c14-9afb-4c8996fb9242", "li-00001"] {
+            assert_eq!(folder_name(id), id);
+        }
+        // Ids that safe() would give one name, or Windows would take for one, never share a folder.
+        let ids = ["ep.1", "ep 1", "ep_1", "Ep_1", "EP_1", "ep/1", "!", "?", "_", "CON", "_CON", "../../evil"];
+        let names: Vec<String> = ids.iter().map(|id| folder_name(id)).collect();
+        let unique: HashSet<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        assert_eq!(unique.len(), ids.len(), "{names:?}");
+        assert_eq!(folder_name("ep_1"), "ep_1");
+        assert!(folder_name("ep.1").starts_with("ep_1.") && folder_name("CON").starts_with("_CON."), "{names:?}");
+        assert_eq!(folder_name("ep.1"), folder_name("ep.1"), "the same id, the same folder");
+        // Still one safe path segment.
+        for name in &names {
+            assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) && !name.ends_with('.'), "{name}");
         }
     }
 }

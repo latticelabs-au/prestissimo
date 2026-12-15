@@ -425,6 +425,7 @@ fn a_plugin_over_a_large_library_stays_within_a_frame() {
     says(&mut app, &seen, "take");
     let area = Rect::new(0, 0, 200, 60);
     let mut buf = Buffer::empty(area);
+    let _budget = crate::budget_lock();
     let mut worst = Duration::ZERO;
     for n in 0..1000 {
         let t = Instant::now();

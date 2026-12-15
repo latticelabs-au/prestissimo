@@ -383,8 +383,9 @@ pub struct App<C, E> {
     pub(crate) plugins: Vec<Box<dyn prestissimo_inproc::Plugin>>,
     /// The plugin whose mode is on screen; None is Apple Music's.
     pub(crate) plugin: Option<usize>,
-    /// The plugin playing (or about to) after the last call into the plugins.
-    pub(crate) plugin_sounding: Option<usize>,
+    /// The plugins playing (or about to) after the last call into the plugins: one, or none, once
+    /// the player has had its say (see [`plugins`]).
+    pub(crate) plugin_sounding: Vec<usize>,
     /// The plugin that last started playing, which has the transport while it holds the
     /// speakers; None while Apple Music has it.
     pub(crate) transport_plugin: Option<usize>,
@@ -491,7 +492,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             view: View::Search,
             plugins: Vec::new(),
             plugin: None,
-            plugin_sounding: None,
+            plugin_sounding: Vec::new(),
             transport_plugin: None,
             plugin_host: None,
             search: SearchState::default(),
@@ -3188,6 +3189,7 @@ mod tests {
         let open = a.playlists.open.as_ref().unwrap();
         assert_eq!(open.songs.len(), 50_000);
         let first = open.songs[0].clone();
+        let _budget = crate::budget_lock();
         let t = Instant::now();
         key(&mut a, KeyCode::Enter);
         let took = t.elapsed();

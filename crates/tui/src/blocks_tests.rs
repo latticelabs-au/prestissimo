@@ -427,6 +427,7 @@ fn five_thousand_rows_scroll_and_search_within_a_frame() {
     let area = Rect::new(0, 0, 200, 60);
     let mut buf = Buffer::empty(area);
     let now = NowLine { title: "Book 0001".into(), detail: "Author 1".into(), playing: true, position: 10.0, length: 100.0 };
+    let _budget = crate::budget_lock();
     let mut frame = |view: &mut BlockView, code: KeyCode| {
         let started = Instant::now();
         let outcome = view.key(press(code));

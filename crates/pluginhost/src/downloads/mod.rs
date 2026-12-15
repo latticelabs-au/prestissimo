@@ -14,7 +14,10 @@
 //!   working download reports at least once a minute (each read waits at most that long). The
 //!   watchdog wakes only while a job runs, at most once per limit.
 //! - A stopped download never touches the disk again: not even to trim its partial file. Its
-//!   thread may still be waiting on the network; when the answer comes, it writes nothing.
+//!   thread may still be waiting on the network; when the answer comes, it writes nothing. A
+//!   job stopped and started again at once never has two threads writing its files: each thread
+//!   holds them but while it waits on the network ([`fetch::Hold`]), so the new one waits only
+//!   for a write the old one has under way, never for its network.
 //!
 //! Each plugin has its own [`Downloads`], rooted in its data folder. The plugin's number names it
 //! in the events and keeps its queue.
@@ -51,6 +54,9 @@ struct Shared {
     state: Mutex<State>,
     /// Each whole job's files, read once and dropped whenever the job changes here.
     local: Mutex<HashMap<String, Arc<LocalJob>>>,
+    /// Each job's lock on its files on disk, by its id, shared by every thread that fetches it
+    /// and by removing it (see [`fetch::Hold`]).
+    files: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -116,6 +122,11 @@ impl Shared {
         lock(&self.local).remove(job);
     }
 
+    /// Job `job`'s lock on its files on disk.
+    fn files(&self, job: &str) -> Arc<Mutex<()>> {
+        Arc::clone(lock(&self.files).entry(job.to_owned()).or_default())
+    }
+
     /// Whether `serial` is plugin `plugin`'s job still being fetched.
     fn current(st: &State, plugin: usize, serial: u64) -> bool {
         st.queues.get(&plugin).and_then(|q| q.active.as_ref()).is_some_and(|a| a.serial == serial)
@@ -137,8 +148,9 @@ impl Shared {
         st.queues.entry(plugin).or_default().active = Some(Active { job: job.id.clone(), serial, total, stop: Arc::clone(&stop), progress: Arc::clone(&progress) });
         let (alive, watched) = channel::<()>();
         let shared = Arc::clone(self);
+        let files = self.files(&job.id);
         let started = std::thread::Builder::new().name("plugin-download".into()).spawn(move || {
-            let result = shared.run(plugin, serial, &job, &stop, &progress);
+            let result = shared.run(plugin, serial, &job, &stop, &progress, &files);
             // Its watchdog rests once the job is over.
             drop(alive);
             shared.finished(plugin, serial, &job.id, result);
@@ -152,9 +164,13 @@ impl Shared {
         let _ = std::thread::Builder::new().name("plugin-download-watch".into()).spawn(move || shared.watch(plugin, serial, watched));
     }
 
-    /// Fetches one job's files, on its own thread, with one connection for them all.
-    fn run(&self, plugin: usize, serial: u64, job: &DownloadJob, stop: &AtomicBool, progress: &Progress) -> Result<bool, String> {
+    /// Fetches one job's files, on its own thread, with one connection for them all, holding the
+    /// job's `files` but while it waits on the network.
+    fn run(&self, plugin: usize, serial: u64, job: &DownloadJob, stop: &AtomicBool, progress: &Progress, files: &Mutex<()>) -> Result<bool, String> {
         let agent = fetch::agent();
+        // Before anything is read or written: a thread of this job stopped meanwhile may be in
+        // the middle of a write.
+        let mut hold = fetch::Hold::new(files);
         let stopped = || stop.load(Ordering::Acquire);
         let mut last: Option<(Instant, u64, u64)> = None;
         let mut report = |done: u64, total: u64| -> bool {
@@ -177,7 +193,7 @@ impl Shared {
             }
             !stopped()
         };
-        let mut fetch_one = |file: &prestissimo_plugin::DownloadFile, dest: &std::path::Path, on_bytes: &mut dyn FnMut(u64, Option<u64>) -> bool| fetch::fetch(&agent, file, dest, on_bytes);
+        let mut fetch_one = |file: &prestissimo_plugin::DownloadFile, dest: &std::path::Path, on_bytes: &mut dyn FnMut(u64, Option<u64>) -> bool| fetch::fetch(&agent, file, dest, &mut hold, on_bytes);
         self.store.download(job, &stopped, &mut report, &mut fetch_one)
     }
 
@@ -235,7 +251,14 @@ impl Downloads {
     /// job, with the plugin's number; it is called with the service's state locked, so it must
     /// return at once and never call the service.
     pub fn new(root: PathBuf, events: impl Fn(usize, DownloadEvent) + Send + Sync + 'static) -> Downloads {
-        let shared = Shared { store: Store::at(root), events: Box::new(events), stall_after: STALL_AFTER, state: Mutex::new(State::default()), local: Mutex::new(HashMap::new()) };
+        let shared = Shared {
+            store: Store::at(root),
+            events: Box::new(events),
+            stall_after: STALL_AFTER,
+            state: Mutex::new(State::default()),
+            local: Mutex::new(HashMap::new()),
+            files: Mutex::new(HashMap::new()),
+        };
         Downloads { shared: Arc::new(shared) }
     }
 
@@ -306,6 +329,9 @@ impl Downloads {
             }
         }
         self.shared.forget_local(job);
+        // Once a write of the job's thread under way is done: stopped, it writes nothing more.
+        let files = self.shared.files(job);
+        let _held = lock(&files);
         self.shared.store.remove(job).map_err(|e| format!("The download could not be removed: {e}"))
     }
 
@@ -371,5 +397,43 @@ impl Drop for Downloads {
                 active.stop.store(true, Ordering::Release);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prestissimo_plugin::DownloadFile;
+
+    /// A job started again while a thread of it stopped earlier is in the middle of a write (here,
+    /// the test holding the job's files) reads, trims and writes nothing until that write is done.
+    #[test]
+    fn a_job_touches_nothing_while_another_thread_of_it_writes() {
+        let root = std::env::temp_dir().join(format!("prestissimo-downloads-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (tx, heard) = channel();
+        let tx = Mutex::new(tx);
+        let downloads = Downloads::new(root.clone(), move |_, event| {
+            let _ = lock(&tx).send(event);
+        });
+        let files = downloads.shared.files("j1");
+        let writing = lock(&files);
+        // Nothing listens there: once the job may go on, it asks and fails.
+        let file = DownloadFile { id: "a".into(), url: "http://127.0.0.1:9/a".into(), headers: Vec::new(), size: Some(10), name: "a.m4b".into() };
+        downloads.start(0, DownloadJob { id: "j1".into(), files: vec![file] });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!root.join("j1").exists(), "the job wrote while another thread of it held its files");
+        assert!(heard.try_recv().is_err(), "nor did it ask the server");
+        drop(writing);
+        let ended = loop {
+            match heard.recv_timeout(Duration::from_secs(30)) {
+                Ok(DownloadEvent::Progress { .. }) => {}
+                other => break other,
+            }
+        };
+        assert!(matches!(ended, Ok(DownloadEvent::Failed { .. })), "{ended:?}");
+        assert!(root.join("j1").join("job.txt").exists(), "it went on once the files were free");
+        drop(downloads);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

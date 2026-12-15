@@ -408,8 +408,10 @@ fn a_download_let_go_while_its_connection_hangs_holds_no_file_open() {
     assert!(!part(&dest).exists());
 }
 
-/// A stopped download never touches the disk again: not when a slow answer comes after the
-/// stop, and not to trim its partial file either.
+/// A stopped download never touches the disk again when a slow answer comes after the stop, and
+/// one stopped as it began makes no file. That a stopped download never trims its partial file
+/// is the fetch's own unit test (`a_stopped_fetch_never_trims_its_partial_file`): here the trim
+/// is done before the request the stop waits for.
 #[test]
 fn a_stopped_download_never_touches_the_disk_again_even_after_a_slow_answer() {
     let server = FileServer::start();
@@ -418,8 +420,8 @@ fn a_stopped_download_never_touches_the_disk_again_even_after_a_slow_answer() {
     server.with(|f| f.slow = Some(("slow".into(), Duration::from_secs(1))));
     let mut s = service("slow");
     let dest = s.dest("li-00001", "slow.m4b");
-    // An earlier try left more bytes than it noted as safe: resuming would trim them, and the
-    // answer would add to them.
+    // An earlier try left more bytes than it noted as safe. The fetch trims them before it asks,
+    // so the length taken below is after the trim; the slow answer would add to it.
     left_partial(&dest, &data[..300_000], &etag(&data));
     std::fs::write(note(&dest), format!("{}\n200000\n", etag(&data))).unwrap();
     s.downloads.start(0, job("li-00001", vec![file(&server, "slow", "slow.m4b", &data)]));
@@ -585,16 +587,50 @@ fn a_file_of_the_wrong_size_is_refused_and_names_stay_inside_the_folder() {
     assert_ne!(s.status("li-3").map(|st| st.state), Some(DownloadState::Whole));
 
     // Windows device names, as a job and as a file, and a job whose id climbs out of the folder.
+    // A job whose id is not a safe name as it is gets a fingerprint after its safe name.
+    let folder = |local: &Path| local.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
     server.serve("PRN", &bytes(16));
     s.downloads.start(0, job("NUL", vec![file(&server, "PRN", "PRN", &bytes(16))]));
     assert_eq!(s.finished("NUL"), done("NUL"));
     let local = s.downloads.local_file(0, "NUL", "PRN").unwrap();
-    assert!(local.exists() && local.ends_with(r"_NUL\_PRN"), "{}", local.display());
+    assert!(local.exists() && local.ends_with("_PRN") && folder(&local).starts_with("_NUL."), "{}", local.display());
     s.downloads.start(0, job("../../evil", vec![file(&server, "PRN", "../../evil.exe", &bytes(16))]));
     assert_eq!(s.finished("../../evil"), done("../../evil"));
     let local = s.downloads.local_file(0, "../../evil", "PRN").unwrap();
-    assert!(local.starts_with(s.root()) && local.ends_with(r"______evil\______evil.exe"), "{}", local.display());
+    assert!(local.starts_with(s.root()) && local.ends_with("______evil.exe") && folder(&local).starts_with("______evil."), "{}", local.display());
+    assert_eq!(local.parent().unwrap().parent(), Some(s.root().as_path()), "{}", local.display());
     assert!(s.downloads.status(0).iter().any(|st| st.job == "../../evil" && st.state == DownloadState::Whole));
+}
+
+/// Two jobs whose ids would make one safe name (a podcast's episodes by title, say) keep their
+/// own folders: neither overwrites the other's files, and removing one leaves the other.
+#[test]
+fn jobs_whose_ids_make_one_safe_name_keep_their_own_folders() {
+    let server = FileServer::start();
+    let (one, two) = (bytes(500), bytes(700));
+    server.serve("1", &one);
+    server.serve("2", &two);
+    let mut s = service("job-names");
+    let ids = ["ep.1", "ep 1", "ep_1", "EP_1"];
+    for (n, id) in ids.iter().enumerate() {
+        let data = if n % 2 == 0 { &one } else { &two };
+        s.downloads.start(0, job(id, vec![file(&server, if n % 2 == 0 { "1" } else { "2" }, "episode.mp3", data)]));
+        assert_eq!(s.finished(id), done(id));
+    }
+    let paths: Vec<PathBuf> = ids.iter().enumerate().map(|(n, id)| s.downloads.local_file(0, id, if n % 2 == 0 { "1" } else { "2" }).unwrap()).collect();
+    for (n, path) in paths.iter().enumerate() {
+        assert_eq!(std::fs::read(path).unwrap(), if n % 2 == 0 { one.clone() } else { two.clone() }, "{}", path.display());
+    }
+    let folders: std::collections::HashSet<String> = paths.iter().map(|p| p.parent().unwrap().to_string_lossy().to_lowercase()).collect();
+    assert_eq!(folders.len(), ids.len(), "{paths:?}");
+    assert_eq!(paths[2].parent().unwrap().file_name().unwrap(), "ep_1", "an id that is a safe name keeps it");
+    let whole: Vec<String> = s.downloads.status(0).into_iter().filter(|st| st.state == DownloadState::Whole).map(|st| st.job).collect();
+    assert_eq!(whole, ["EP_1", "ep 1", "ep.1", "ep_1"]);
+    s.downloads.remove(0, "ep.1").unwrap();
+    assert!(s.downloads.local_file(0, "ep.1", "1").is_none());
+    for (n, id) in ids.iter().enumerate().skip(1) {
+        assert!(paths[n].exists(), "removing ep.1 removed {id}'s file");
+    }
 }
 
 /// The largest plausible collection: 500 downloaded jobs, read at start within budget.

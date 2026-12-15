@@ -6,7 +6,7 @@ use crate::storage::Storage;
 use crate::watch::{self, WatchHub};
 use prestissimo_apple::Song;
 use prestissimo_bookplayer::{AudioOutput, WasapiOutput};
-use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, PlaybackState, PlayerEvent, Playing, Screen, SongRef};
+use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, PlaybackState, Playing, Screen, SongRef};
 use prestissimo_sources::{pick_playlist, Catalogue, Library};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,9 +29,10 @@ pub trait Bridge: Send + Sync {
     /// The plugin stopped on its own (it panicked, or did not start), and why.
     fn stopped(&self, plugin: usize, why: String);
     /// What the plugin plays changed: through the player service (it started, paused, moved to
-    /// another track, ended, failed or stopped), or as it reported its own audio. The UI reads
-    /// the new state from [`Services::player`] and [`Services::reported`]. Not called for the
-    /// player's position as it moves.
+    /// another track or chapter, ended, failed or stopped), or as it reported its own audio (a
+    /// report that is news). The UI reads the new state from [`Services::player`] and
+    /// [`Services::reported`]. Not called for the player's position as it moves within a
+    /// chapter, nor for a report that only says it plays on.
     fn audio_changed(&self, plugin: usize) {
         let _ = plugin;
     }
@@ -190,17 +191,13 @@ impl Services {
         let player = {
             let (inboxes, bridge) = (Arc::clone(&inboxes), Arc::clone(&bridge));
             let (watch, ids, watched) = (Arc::clone(&watch), Arc::clone(&ids), Arc::clone(&watched));
-            PlayerService::new(output, move |plugin, event| {
-                let changed = !matches!(event, PlayerEvent::Position { .. });
-                inboxes.send(plugin, Event::Player(event));
-                if changed {
-                    bridge.audio_changed(plugin);
-                }
-            })
-            .watched_by(move |plugin, now, state| {
-                let source = lock(&ids).get(&plugin).cloned().unwrap_or_default();
-                tell_watchers(&watch, &watched, plugin, watch::from_service(source, &now, state));
-            })
+            PlayerService::new(output, move |plugin, event| inboxes.send(plugin, Event::Player(event)))
+                // Each event but the place as it moves within a chapter: the UI looks again.
+                .changed_by(move |plugin| bridge.audio_changed(plugin))
+                .watched_by(move |plugin, now, state| {
+                    let source = lock(&ids).get(&plugin).cloned().unwrap_or_default();
+                    tell_watchers(&watch, &watched, plugin, watch::from_service(source, &now, state));
+                })
         };
         Services {
             bridge,
@@ -336,26 +333,40 @@ impl Services {
 
     /// What plugin `plugin` reported of its own audio: kept, and told to the watchers when it is
     /// news. Named by the plugin's id whatever it says, and stamped now when it has no time.
-    fn report(&self, plugin: usize, playing: Option<Playing>) {
+    /// True when it is news to the player too: a first report, a last one, or a change by the
+    /// watchers' rule ([`watch::changed`]) from the one before. A plugin that reports its place
+    /// each second as it plays on is no news.
+    fn report(&self, plugin: usize, playing: Option<Playing>) -> bool {
         let source = lock(&self.ids).get(&plugin).cloned().unwrap_or_default();
-        let told = match playing {
+        let (told, news) = match playing {
             Some(mut playing) => {
                 playing.source = source;
                 if playing.at_ms == 0 {
                     playing.at_ms = watch::now_ms();
                 }
-                lock(&self.reported).insert(plugin, playing.clone());
-                Some(playing)
+                let before = lock(&self.reported).insert(plugin, playing.clone());
+                let news = before.is_none_or(|before| watch::changed(&before, &playing));
+                (Some(playing), news)
             }
-            None => lock(&self.reported).remove(&plugin).map(|mut last| {
-                last.state = PlaybackState::Stopped;
-                last.at_ms = watch::now_ms();
-                last
-            }),
+            None => match lock(&self.reported).remove(&plugin) {
+                Some(mut last) => {
+                    last.state = PlaybackState::Stopped;
+                    last.at_ms = watch::now_ms();
+                    (Some(last), true)
+                }
+                None => (None, false),
+            },
         };
         if let Some(playing) = told {
             tell_watchers(&self.watch, &self.watched, plugin, playing);
         }
+        news
+    }
+
+    /// Whether plugin `plugin` runs here, as a DLL plugin: the host itself tells the watchers
+    /// what it plays. False for a plugin compiled into the player.
+    pub fn hosts(&self, plugin: usize) -> bool {
+        lock(&self.ids).contains_key(&plugin)
     }
 
     /// The answer to a call that changed what the plugin plays.
@@ -429,8 +440,10 @@ impl Services {
             HostCall::Player(command) => self.audio(plugin, self.player.command(plugin, command)),
             HostCall::Position => HostAnswer::Position(self.player.position(plugin)),
             HostCall::ReportPlaying(playing) => {
-                self.report(plugin, playing);
-                self.bridge.audio_changed(plugin);
+                // Only news wakes the UI: a report each second as it plays on does not.
+                if self.report(plugin, playing) {
+                    self.bridge.audio_changed(plugin);
+                }
                 HostAnswer::Ok
             }
             HostCall::Watch { on } => {

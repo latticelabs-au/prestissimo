@@ -14,13 +14,46 @@
 //! - A redirect is reported, not followed: the plugin's headers would go with it.
 //! - Stopped, it never touches the disk again: `progress` is asked before every write, the
 //!   trimming of a partial file included.
+//! - It holds its job's files ([`Hold`]) except while it waits on the network, so a job stopped
+//!   and started again never has two threads writing one file: the new one waits for a write of
+//!   the old one already under way, and the old one finds out it was stopped before its next.
 //!
 //! An error is one plain sentence that never names the address (it may carry a token).
 
 use prestissimo_plugin::DownloadFile;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+/// A job's thread's hold on the job's files on disk, taken from the job's own lock (one per job
+/// id, shared by every thread fetching it). The thread holds it from its start, lets go of it
+/// only while it waits on the network ([`Hold::away`]), and takes it again before it goes on.
+/// A thread stopped in the middle of a write so finishes it before a new thread of the job reads
+/// or trims the file, and asks whether it was stopped before it writes again.
+pub(crate) struct Hold<'a> {
+    files: &'a Mutex<()>,
+    held: Option<MutexGuard<'a, ()>>,
+}
+
+fn take(files: &Mutex<()>) -> MutexGuard<'_, ()> {
+    files.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl<'a> Hold<'a> {
+    /// Takes the job's files, waiting for a write another thread of the job has under way.
+    pub(crate) fn new(files: &'a Mutex<()>) -> Hold<'a> {
+        Hold { files, held: Some(take(files)) }
+    }
+
+    /// Runs `wait`, a wait on the network, with the files let go, and takes them again after.
+    fn away<T>(&mut self, wait: impl FnOnce() -> T) -> T {
+        drop(self.held.take());
+        let out = wait();
+        self.held = Some(take(self.files));
+        out
+    }
+}
 
 /// How long a download may wait for the server to start answering. The transfer itself has no
 /// overall limit: a 700 MB book takes minutes.
@@ -189,11 +222,12 @@ fn status_text(status: u16) -> String {
     format!("The server answered {status}: {what}.")
 }
 
-/// Downloads `file` (blocking) to `dest` with the job's `agent`. `progress(done, total)` runs as
-/// bytes arrive (`total` when known), and before each wait on the server, so a working download
-/// reports at least once a minute; it is asked before every write, and returning false stops the
-/// download with nothing more written. True once `dest` holds the whole file, false when stopped.
-pub(crate) fn fetch(agent: &ureq::Agent, file: &DownloadFile, dest: &Path, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<bool, String> {
+/// Downloads `file` (blocking) to `dest` with the job's `agent`, holding the job's files through
+/// `hold` but while it waits on the network. `progress(done, total)` runs as bytes arrive
+/// (`total` when known), and before each wait on the server, so a working download reports at
+/// least once a minute; it is asked before every write, and returning false stops the download
+/// with nothing more written. True once `dest` holds the whole file, false when stopped.
+pub(crate) fn fetch(agent: &ureq::Agent, file: &DownloadFile, dest: &Path, hold: &mut Hold<'_>, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<bool, String> {
     let size = file.size;
     let part = part_path(dest);
     let note = note_path(dest);
@@ -217,7 +251,7 @@ pub(crate) fn fetch(agent: &ureq::Agent, file: &DownloadFile, dest: &Path, progr
             // The rest, but only of the same version: a file changed since comes whole.
             request = request.header("Range", &format!("bytes={have}-")).header("If-Range", r.version.as_str());
         }
-        let response = request.call().map_err(transport_error)?;
+        let response = hold.away(move || request.call()).map_err(transport_error)?;
         let status = response.status().as_u16();
         let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
         let range = header("content-range").and_then(|r| content_range(&r));
@@ -280,7 +314,7 @@ pub(crate) fn fetch(agent: &ureq::Agent, file: &DownloadFile, dest: &Path, progr
         let mut reader = response.into_body().into_reader();
         let mut buf = vec![0u8; 256 * 1024];
         loop {
-            let n = match reader.read(&mut buf) {
+            let n = match hold.away(|| reader.read(&mut buf)) {
                 Ok(n) => n,
                 Err(e) => {
                     if progress(done, total) {
@@ -306,6 +340,11 @@ pub(crate) fn fetch(agent: &ureq::Agent, file: &DownloadFile, dest: &Path, progr
                 written += pending.len() as u64;
                 pending.clear();
                 if let (true, Some(v)) = (checkpoint, &version) {
+                    // Asked again: forcing the bytes to disk can take a while. Stopped, the note
+                    // stays at the length safe before, and a later try trims back to it.
+                    if !progress(done, total) {
+                        return Ok(false);
+                    }
                     std::fs::write(&note, format!("{v}\n{written}\n")).map_err(disk)?;
                     safe = written;
                 }
@@ -353,7 +392,8 @@ mod tests {
         std::fs::write(note_path(&dest), "v1\n200\n").unwrap();
         let file = DownloadFile { id: "a".into(), url: "http://127.0.0.1:9/never-asked".into(), headers: Vec::new(), size: Some(1000), name: "a.m4b".into() };
         let mut asked = 0;
-        let got = fetch(&agent(), &file, &dest, &mut |_, _| {
+        let files = Mutex::new(());
+        let got = fetch(&agent(), &file, &dest, &mut Hold::new(&files), &mut |_, _| {
             asked += 1;
             false
         });

@@ -405,6 +405,11 @@ Built as planned, with these differences:
 - A plugin that stops after a panic, or quits, stops what it plays (after Quit, once it had its chance to note its place). A headless player counts a plugin playing as busy, so it does not exit after 15 minutes under a book.
 - Position events go to the plugin at most four a second while it plays, always; the spec's "only while its mode shows or it asked" is left for later.
 - Measured: 500 local tracks resolved and handed to the player in 10.6 ms (budget 50 ms), the first `Playing` 11.7 ms after the call.
+- Fixed in the phase 3 review (round 1):
+  - One source at a time holds between plugins too. A plugin that starts playing pauses Apple Music and every other plugin playing, and takes the transport. Which one started is told by whose update made it play, not by its number. Apple Music about to play pauses every plugin playing.
+  - The place moving into another chapter is news. Watchers hear it, and the UI looks again through `PlayerService::changed_by` (the services turn it into `Bridge::audio_changed`), so the media overlay shows each chapter of a one-file book as it starts.
+  - A request that starts partway, or has more than one track, without track lengths is refused in one sentence. Without a length, a seek anywhere but the start does nothing, since the book player would take it for the start. `TrackSpec::length` says so.
+  - The TUI library's tight budget tests take a budget lock (`budget_lock` in `lib.rs`), as the integration suites do.
 
 ### Task 9: The download service
 
@@ -447,6 +452,9 @@ Built as planned, with these differences:
 - Added: `a_download_with_nothing_arriving_is_let_go_after_the_stall_limit`, `a_plugin_downloads_through_the_host_into_its_own_data_folder` (the stand-in gains action `d`, so `run.rs` leaves `d` out of its plain keys), a unit test that a stopped fetch never trims its partial file (it fails with the trim before the check), a unit test for the names, and a test that `DownloadFile`'s Debug form shows only the headers' names and the address's scheme and host.
 - Removing a job whose files the player service plays is not stopped first, as the Audiobooks plugin did: on Windows the removal then fails with a sentence. Plan 2 decides where that belongs.
 - Measured: 64 MB in 0.41 s (budget 5 s); a job of 500 files scanned in 1 ms, and scanned with its 500 files resolved in 15.4 ms (budget 50 ms); 500 jobs found in 132 ms (budget 500 ms).
+- Fixed in the phase 3 review (round 1):
+  - A job stopped and started again at once never has two threads writing its files. Each thread of a job holds the job's files (one lock per job id) except while it waits on the network. The new thread waits only for a write the old one has under way, never for its network, and the old one, stopped, writes nothing after. Removing a job takes the same lock. The note after a checkpoint asks about the stop again.
+  - A job's folder is one to one with its id. An id that is a safe name already, with no capital letters, keeps it (an Audiobookshelf book's id does). Any other id gets its safe name with a fingerprint of the whole id after a dot (FNV-1a, 16 hex digits).
 
 ### Task 10: Watching what plays, from every source
 
@@ -477,6 +485,9 @@ Built as planned, with these differences:
 - A plugin that stops or quits watches no more, and watchers hear what it played stopped.
 - The stand-in logs `watching` after it turns watching on, so a test knows the call was made. `watch.rs` also checks that a plugin that never turned watching on, or turned it off, hears nothing.
 - Measured: a change reached 20 watchers in at worst 0.331 ms over 200 changes (budget 16 ms).
+- Fixed in the phase 3 review (round 1):
+  - Watchers hear the plugins compiled into the player too (Audiobooks until plan 2). `App::publish_playing` tells them what each one says it plays for AI clients, by its id, by the same rule, after each pass. `Services::hosts(plugin)` tells a DLL plugin from a compiled-in one.
+  - A report of a plugin's own audio wakes the UI only when it is news by the same rule (a first or last report, another state, song or place). A plugin's mode redraws for the player service's now-playing line, never for a report, which it does not draw.
 
 ### Task 11: Acting on the player
 
@@ -539,6 +550,7 @@ Built as planned, with these differences:
 - Added: `a_plugin_without_an_app_data_folder_keeps_no_settings_and_says_why`, `a_thousand_settings_read_and_write_within_budget`, and two unit tests of the storage (a file that is not JSON, and nothing made before something is stored).
 - Measured: a setting written with up to 1,000 kept, p95 4.90 ms (budget 25 ms) and worst 26.3 ms; a setting read, the worst of 10,000 0.097 ms (budget 5 ms).
 - Fixed after the commit, found in a read of the change: with a plugin's page open, the keys overlay (Alt+?) opened over it, but the next key went to the page, so Esc closed the page under the overlay. The overlay and Settings' questions now take keys first; the TUI test checks it.
+- Fixed in the phase 3 review (round 1): the Debug forms of `Event::Form` and `Event::Settings` name the fields and never show their values, and a secret `Field` shows dots, so a password typed on a page never reaches a log through `{:?}` (a test in `boundary.rs`).
 
 ### Task 13: The window takes over from a headless player
 

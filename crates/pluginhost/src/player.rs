@@ -20,7 +20,9 @@
 //!   service waits on nothing but that deadline: no polling.
 //! - Watchers ([`PlayerService::watched_by`]) are told what plays after each event but the place
 //!   as it moves, and after each call that may change it (a play, a command, the transport, a
-//!   stop), so a pause or a seek reaches them at once. Whoever is told decides what is news.
+//!   stop), so a pause or a seek reaches them at once. Whoever is told decides what is news. The
+//!   place moving into another chapter is news too (the chapter is what is heard), so they are
+//!   told then as well, and so is [`PlayerService::changed_by`].
 
 use prestissimo_bookplayer::{AudioOutput, Event as BookEvent, Player, Track, MAX_SPEED, MIN_SPEED};
 use prestissimo_plugin::{ChapterSpec, PlaybackState, PlayRequest, PlayerCommand, PlayerEvent, TransportCommand};
@@ -34,6 +36,10 @@ pub type OutputFactory = Arc<dyn Fn() -> Box<dyn AudioOutput> + Send + Sync>;
 
 /// Told what plays for a plugin, and in which state (see [`PlayerService::watched_by`]).
 type WatchFn = Box<dyn Fn(usize, NowState, PlaybackState) + Send + Sync>;
+
+/// Told which plugin's playback changed in a way the player shows (see
+/// [`PlayerService::changed_by`]).
+type ChangedFn = Box<dyn Fn(usize) + Send + Sync>;
 
 /// After this long paused, the service lets go of the device; resuming opens it again.
 pub const RELEASE_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -84,6 +90,8 @@ struct Shared {
     events: Box<dyn Fn(usize, PlayerEvent) + Send + Sync>,
     /// Told what plays after each change, with the state locked, like `events`.
     watch: Option<WatchFn>,
+    /// Told after each event the player shows, with the state locked, like `events`.
+    changed: Option<ChangedFn>,
     release_after: Duration,
     state: Mutex<State>,
 }
@@ -118,6 +126,9 @@ struct Session {
     paused_at: Option<Instant>,
     /// The track the plugin last heard of.
     track: Option<usize>,
+    /// The chapter the watchers were last told of, by its number: the place moving into another
+    /// one is news.
+    told_chapter: Option<usize>,
 }
 
 /// A request, checked and made ready for the book player.
@@ -169,7 +180,17 @@ fn resolve(request: &PlayRequest) -> Result<Resolved, String> {
         }
         tracks.push(Track { source: source.to_owned(), start_offset: t.start, duration: t.length });
     }
+    // The book player finds its place by the lengths: without them it can only play from the
+    // start, and would hear any other place as the start.
+    if tracks.len() > 1 {
+        if let Some(i) = tracks.iter().position(|t| t.duration <= 0.0) {
+            return Err(format!("Track {} has no length: each track of a request of more than one needs its length in seconds.", i + 1));
+        }
+    }
     let length = tracks.iter().map(|t| t.start_offset + t.duration).fold(0.0, f64::max);
+    if length <= 0.0 && request.at.is_finite() && request.at > 0.0 {
+        return Err("The request starts partway but gives no length: starting partway needs the track's length in seconds.".into());
+    }
     let mut chapters: Vec<ChapterSpec> = request.chapters.iter().filter(|c| c.start.is_finite() && c.end.is_finite() && c.start >= 0.0 && c.end >= c.start).cloned().collect();
     chapters.sort_by(|a, b| a.start.total_cmp(&b.start));
     let skip = |secs: f64, default: f64| if secs.is_finite() && secs > 0.0 { secs } else { default };
@@ -185,9 +206,15 @@ fn resolve(request: &PlayRequest) -> Result<Resolved, String> {
     })
 }
 
-/// The chapter `position` is in: the one it falls within, or the last one after its end.
+/// The number of the chapter `position` is in: the one it falls within, or the last one after
+/// its end.
+fn chapter_index(chapters: &[ChapterSpec], position: f64) -> Option<usize> {
+    chapters.iter().position(|c| c.start <= position && position < c.end).or_else(|| chapters.len().checked_sub(1).filter(|&last| position >= chapters[last].end))
+}
+
+/// The chapter `position` is in (see [`chapter_index`]).
 fn chapter_at(chapters: &[ChapterSpec], position: f64) -> Option<&ChapterSpec> {
-    chapters.iter().find(|c| c.start <= position && position < c.end).or_else(|| chapters.last().filter(|c| position >= c.end))
+    chapter_index(chapters, position).map(|i| &chapters[i])
 }
 
 /// The start of the chapter after the one `position` is in.
@@ -258,8 +285,10 @@ impl Session {
         }
     }
 
+    /// Moves to `to`. Without a length, only to the start: the book player would hear any other
+    /// place as the start, and a skip forward would start the track again.
     fn seek(&mut self, to: f64) {
-        if !to.is_finite() {
+        if !to.is_finite() || (self.length <= 0.0 && to > 0.0) {
             return;
         }
         let to = if self.length > 0.0 { to.clamp(0.0, self.length) } else { to.max(0.0) };
@@ -292,10 +321,24 @@ impl Shared {
         lock(&self.state)
     }
 
-    /// Tells the watchers what `s` plays, in `state`. Called with the state locked.
-    fn tell(&self, s: &Session, state: PlaybackState) {
+    /// Tells the watchers what `s` plays, in `state`, and notes the chapter they heard of. Called
+    /// with the state locked.
+    fn tell(&self, s: &mut Session, state: PlaybackState) {
+        let now = s.now();
+        s.told_chapter = chapter_index(&s.chapters, now.position);
         if let Some(watch) = &self.watch {
-            watch(s.plugin, s.now(), state);
+            watch(s.plugin, now, state);
+        }
+    }
+
+    /// Passes `event` on to plugin `plugin`, then tells `changed` when it is news the player
+    /// shows: every event but the place as it moves, and the place moving into another chapter
+    /// (`new_chapter`). Called with the state locked.
+    fn say(&self, plugin: usize, event: PlayerEvent, new_chapter: bool) {
+        let shown = new_chapter || !matches!(event, PlayerEvent::Position { .. });
+        (self.events)(plugin, event);
+        if let Some(changed) = self.changed.as_ref().filter(|_| shown) {
+            changed(plugin);
         }
     }
 
@@ -365,9 +408,12 @@ impl Shared {
         };
         if let Some(event) = out {
             let moving = matches!(event, PlayerEvent::Position { .. });
-            (self.events)(s.plugin, event);
-            if !moving {
-                self.tell(s, s.watch_state());
+            // The chapter is what is heard: moving into another one, it is news.
+            let new_chapter = moving && chapter_index(&s.chapters, s.position()) != s.told_chapter;
+            self.say(s.plugin, event, new_chapter);
+            if !moving || new_chapter {
+                let state = s.watch_state();
+                self.tell(s, state);
             }
         }
     }
@@ -405,7 +451,19 @@ impl PlayerService {
     /// service's state locked, so a plugin never hears of a player after it was stopped: it must
     /// return at once and never call the service.
     pub fn new(output: OutputFactory, events: impl Fn(usize, PlayerEvent) + Send + Sync + 'static) -> PlayerService {
-        PlayerService { shared: Arc::new(Shared { output, events: Box::new(events), watch: None, release_after: RELEASE_AFTER, state: Mutex::new(State::default()) }) }
+        PlayerService { shared: Arc::new(Shared { output, events: Box::new(events), watch: None, changed: None, release_after: RELEASE_AFTER, state: Mutex::new(State::default()) }) }
+    }
+
+    /// Tells `changed` which plugin's playback changed in a way the player shows (its state, its
+    /// track, the chapter heard, or that it stopped), after each event the plugin hears but the
+    /// place as it moves within a chapter. Like `events`, it is called with the service's state
+    /// locked: it must return at once and never call the service.
+    pub fn changed_by(mut self, changed: impl Fn(usize) + Send + Sync + 'static) -> PlayerService {
+        match Arc::get_mut(&mut self.shared) {
+            Some(shared) => shared.changed = Some(Box::new(changed)),
+            None => unreachable!("no player runs before the service is built"),
+        }
+        self
     }
 
     /// Tells `watch` what plays for which plugin, and whether it plays, after each event but the
@@ -469,6 +527,7 @@ impl PlayerService {
             position: resolved.at,
             paused_at: None,
             track: None,
+            told_chapter: None,
         });
         if let Some(mut old) = old {
             let at = old.position();
@@ -478,12 +537,12 @@ impl PlayerService {
                 close_later(player);
             }
             if old.plugin != plugin {
-                (self.shared.events)(old.plugin, PlayerEvent::Stopped { at });
+                self.shared.say(old.plugin, PlayerEvent::Stopped { at }, false);
                 old.position = at;
-                self.shared.tell(&old, PlaybackState::Stopped);
+                self.shared.tell(&mut old, PlaybackState::Stopped);
             }
         }
-        if let Some(s) = st.session.as_ref() {
+        if let Some(s) = st.session.as_mut() {
             self.shared.tell(s, PlaybackState::Playing);
         }
         Ok(())
@@ -521,11 +580,11 @@ impl PlayerService {
             close_later(player);
         }
         if tell {
-            (self.shared.events)(plugin, PlayerEvent::Stopped { at });
+            self.shared.say(plugin, PlayerEvent::Stopped { at }, false);
         }
         // Watchers hear it stopped either way, a plugin that stopped or quit included.
         s.position = at;
-        self.shared.tell(&s, PlaybackState::Stopped);
+        self.shared.tell(&mut s, PlaybackState::Stopped);
         true
     }
 
@@ -557,14 +616,15 @@ impl PlayerService {
             }
             PlayerCommand::Stop => Ok(()),
         };
-        self.tell_now(&st);
+        self.tell_now(&mut st);
         done
     }
 
     /// Tells the watchers what the session plays now. Called with the state locked.
-    fn tell_now(&self, st: &State) {
-        if let Some(s) = st.session.as_ref() {
-            self.shared.tell(s, s.watch_state());
+    fn tell_now(&self, st: &mut State) {
+        if let Some(s) = st.session.as_mut() {
+            let state = s.watch_state();
+            self.shared.tell(s, state);
         }
     }
 
@@ -573,7 +633,7 @@ impl PlayerService {
     pub fn transport(&self, command: TransportCommand) -> Result<(), String> {
         let mut st = self.shared.lock();
         let done = self.transport_locked(&mut st, command);
-        self.tell_now(&st);
+        self.tell_now(&mut st);
         done
     }
 

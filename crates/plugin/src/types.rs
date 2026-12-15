@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// What Prestissimo tells a plugin. Each arrives on the plugin's own thread, one at a time.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+///
+/// A submitted form or settings page may hold a password: the Debug form of [`Event::Form`] and
+/// [`Event::Settings`] names the fields and never shows their values.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Event {
     /// The first event, once the plugin is running.
@@ -54,6 +57,37 @@ pub enum Event {
     },
     /// Prestissimo is quitting. Finish quickly: it waits at most a short while.
     Quit,
+}
+
+/// A form's values as Debug shows them: each field's id, and never its value.
+struct Values<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for Values<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.0.keys().map(|k| (k, format_args!("..")))).finish()
+    }
+}
+
+impl std::fmt::Debug for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Event::Started => f.write_str("Started"),
+            Event::ModeOpened => f.write_str("ModeOpened"),
+            Event::ModeClosed => f.write_str("ModeClosed"),
+            Event::Row { list, row } => f.debug_struct("Row").field("list", list).field("row", row).finish(),
+            Event::Action { key, row } => f.debug_struct("Action").field("key", key).field("row", row).finish(),
+            Event::Form { form, values } => f.debug_struct("Form").field("form", form).field("values", &Values(values)).finish(),
+            Event::Search { list, query } => f.debug_struct("Search").field("list", list).field("query", query).finish(),
+            Event::Answer { id, yes } => f.debug_struct("Answer").field("id", id).field("yes", yes).finish(),
+            Event::Back => f.write_str("Back"),
+            Event::Player(e) => f.debug_tuple("Player").field(e).finish(),
+            Event::Download(e) => f.debug_tuple("Download").field(e).finish(),
+            Event::Watch(p) => f.debug_tuple("Watch").field(p).finish(),
+            Event::Transport(c) => f.debug_tuple("Transport").field(c).finish(),
+            Event::Settings { values } => f.debug_struct("Settings").field("values", &Values(values)).finish(),
+            Event::Quit => f.write_str("Quit"),
+        }
+    }
 }
 
 /// A whole screen, drawn by Prestissimo in its own look.
@@ -187,7 +221,8 @@ pub struct Form {
     pub busy: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+/// One field of a form. The Debug form of a secret field never shows its value.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
 pub struct Field {
     pub id: String,
     pub label: String,
@@ -196,6 +231,19 @@ pub struct Field {
     /// Drawn as dots.
     #[serde(default)]
     pub secret: bool,
+}
+
+impl std::fmt::Debug for Field {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("Field");
+        s.field("id", &self.id).field("label", &self.label);
+        if self.secret {
+            s.field("value", &format_args!(".."));
+        } else {
+            s.field("value", &self.value);
+        }
+        s.field("secret", &self.secret).finish()
+    }
 }
 
 /// One line of styled text.
@@ -282,7 +330,10 @@ pub struct TrackSpec {
     pub source: String,
     #[serde(default)]
     pub start: f64,
-    /// Its length in seconds.
+    /// Its length in seconds. Needed to start partway, to seek or skip, and for each track of a
+    /// request of more than one: without it, the track plays from its start, and a seek anywhere
+    /// but the start does nothing. A request that starts partway, or has several tracks, without
+    /// it is refused.
     #[serde(default)]
     pub length: f64,
 }
