@@ -45,11 +45,11 @@
 **Interfaces:**
 - `pub fn start_window_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces, compiled_in: &[String], runs: Runs, start_on: Option<&str>, handed: Option<crate::control::HandedOver>)`, in this order: `add_dll_plugins`, `App::take_handed_over` (so `PlayOn` comes right after `Started`), `open_plugin_by_id`, the note.
 
-- [ ] **Step 1: Write the failing test** in `hand_over.rs`: `a_window_started_in_a_plugins_mode_hears_play_on_before_its_mode_opens`, as `a_plugin_playing_in_the_headless_player_hears_play_on_in_the_window` with `start_on: Some("fixture")`. In the window's lines of the stand-in's log: `started`, then `play_on`, then `mode_opened`, each once.
-- [ ] **Step 2:** Run `test --release -p prestissimo-tui --test hand_over` (`prs-handover`). Expected: FAIL.
-- [ ] **Step 3:** Implement. In `CLAUDE.md`, "The rest of the repo is AGPL-3.0-only." becomes "The rest of the repo is AGPL-3.0-only with the plugin exception (`PLUGIN-EXCEPTION.md`), except the MIT crates, each with its own `LICENSE`: the SDK (`crates/plugin`) and the stand-in plugin (`crates/plugin-fixture`)."
-- [ ] **Step 4:** Run the same, then `test --release -p prestissimo-tui` (`prs-tui`). Expected: PASS.
-- [ ] **Step 5:** Commit: "A plugin told to play on hears it before its start mode opens".
+- [x] **Step 1: Write the failing test** in `hand_over.rs`: `a_window_started_in_a_plugins_mode_hears_play_on_before_its_mode_opens`, as `a_plugin_playing_in_the_headless_player_hears_play_on_in_the_window` with `start_on: Some("fixture")`. In the window's lines of the stand-in's log: `started`, then `play_on`, then `mode_opened`, each once.
+- [x] **Step 2:** Run `test --release -p prestissimo-tui --test hand_over` (`prs-handover`). Expected: FAIL.
+- [x] **Step 3:** Implement. In `CLAUDE.md`, "The rest of the repo is AGPL-3.0-only." becomes "The rest of the repo is AGPL-3.0-only with the plugin exception (`PLUGIN-EXCEPTION.md`), except the MIT crates, each with its own `LICENSE`: the SDK (`crates/plugin`) and the stand-in plugin (`crates/plugin-fixture`)."
+- [x] **Step 4:** Run the same, then `test --release -p prestissimo-tui` (`prs-tui`). Expected: PASS.
+- [x] **Step 5:** Commit: "A plugin told to play on hears it before its start mode opens".
 
 ### Task 2: The test kit answers some calls and waits for calls
 

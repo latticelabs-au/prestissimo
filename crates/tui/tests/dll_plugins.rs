@@ -958,7 +958,7 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
     let empty = Folder::new("start_note_none");
 
     let mut p = player(&empty.plugins(), &[]);
-    start_window_plugins(&mut p.app, &p._notifier.clone(), &places, &[], Runs::Window, Some("fixture"));
+    start_window_plugins(&mut p.app, &p._notifier.clone(), &places, &[], Runs::Window, Some("fixture"), None);
     assert_eq!(p.app.open_plugin_screen().map(|s| s.title()), Some("Stand-in fixture"));
     p.until_shown("Row 3", Duration::from_secs(2));
     assert!(p.hints().contains("A plugin could not load: see Settings › Plugins."), "{}", p.hints());
@@ -967,7 +967,7 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
 
     // Started in Apple Music's mode: on its status line.
     let mut q = player(&empty.plugins(), &[]);
-    start_window_plugins(&mut q.app, &q._notifier.clone(), &places, &[], Runs::Window, None);
+    start_window_plugins(&mut q.app, &q._notifier.clone(), &places, &[], Runs::Window, None, None);
     assert!(q.app.open_plugin_screen().is_none());
     q.line_with("A plugin could not load: see Settings › Plugins.");
 
@@ -975,7 +975,7 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
     let mut r = player(&empty.plugins(), &[]);
     r.app.add_plugin(Box::new(Moded), &r._notifier.clone());
     let nowhere = PluginPlaces { folder: None, ..places };
-    start_window_plugins(&mut r.app, &r._notifier.clone(), &nowhere, &[], Runs::Window, Some("moded"));
+    start_window_plugins(&mut r.app, &r._notifier.clone(), &nowhere, &[], Runs::Window, Some("moded"), None);
     assert_eq!(r.app.open_plugin_screen().map(|s| s.title()), Some("Moded"));
     assert_eq!(MODED_NOTICE.lock().unwrap().as_deref(), Some("Plugins are off: %LOCALAPPDATA% is not set to a full path."));
 }

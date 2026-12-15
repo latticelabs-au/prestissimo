@@ -112,16 +112,14 @@ fn book(state: PlaybackState) -> Playing {
 }
 
 /// A window, as `main.rs` builds one: with the folder's plugins when it serves the pipe, or only
-/// their list when it does not; then what was handed over, and why plugins are off when they are.
-fn window(root: &Path, notifier: &prestissimo_tui::Notifier, inbox: prestissimo_tui::Inbox, took: &mut control::TakeOver) -> TestApp {
+/// their list when it does not; then what was handed over, the mode it starts in (`start_on`), and
+/// why plugins are off when they are.
+fn window(root: &Path, notifier: &prestissimo_tui::Notifier, inbox: prestissimo_tui::Inbox, took: &mut control::TakeOver, start_on: Option<&str>) -> TestApp {
     let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
     app.resize(200, 60);
     app.set_inbox(inbox);
     let runs = if took.off.is_none() { Runs::Window } else { Runs::Elsewhere };
-    start_window_plugins(&mut app, notifier, &places(root), &[], runs, None);
-    if let Some(handed) = took.handed.take() {
-        app.take_handed_over(handed);
-    }
+    start_window_plugins(&mut app, notifier, &places(root), &[], runs, start_on, took.handed.take());
     if let Some(off) = &took.off {
         app.note(off.clone());
     }
@@ -185,7 +183,7 @@ fn a_window_takes_the_queue_and_position_from_a_headless_player_and_plugins_load
     let before = log(&root);
     assert_eq!(before.iter().filter(|l| l.ends_with(r#" fixture: event {"kind":"quit"}"#)).count(), 1, "{before:?}");
 
-    let app = window(&root, &n, inbox, &mut took);
+    let app = window(&root, &n, inbox, &mut took, None);
     assert_eq!(app.plugin_ids().collect::<Vec<_>>(), ["fixture"], "the window runs the plugin now");
     // The queue and the place: the fourth song plays on from where it was, at its volume.
     assert_eq!(app.queue().len(), 10);
@@ -259,7 +257,7 @@ fn a_plugin_playing_in_the_headless_player_hears_play_on_in_the_window() {
     headless.join().unwrap().unwrap();
     assert_eq!(heard_at(&log(&root), "quit").len(), 1, "the plugin quit in the headless player: {:?}", log(&root));
 
-    let app = window(&root, &n, inbox, &mut took);
+    let app = window(&root, &n, inbox, &mut took, None);
     assert_eq!(app.plugin_ids().collect::<Vec<_>>(), ["fixture"]);
     let started = Instant::now();
     loop {
@@ -280,6 +278,52 @@ fn a_plugin_playing_in_the_headless_player_hears_play_on_in_the_window() {
     assert_eq!(app.now_playing().map(|n| n.state).as_deref(), Some("paused"));
     drop(app);
     assert_eq!(heard_at(&log(&root), "play_on").len(), 1, "told once: {:?}", log(&root));
+    took.serving.take().unwrap().stop();
+}
+
+/// A window started in the playing plugin's own mode (`prestissimo <id>`): the plugin hears PlayOn
+/// right after Started, before its mode opens, so it plays on from its place before it draws.
+#[test]
+fn a_window_started_in_a_plugins_mode_hears_play_on_before_its_mode_opens() {
+    let root = folder("plugin_plays_on_in_its_mode");
+    let name = unique_name();
+    let songs = ten_songs();
+    let (ready, is_ready) = channel();
+    let headless = {
+        let (name, root, songs) = (name.clone(), root.clone(), songs.clone());
+        std::thread::spawn(move || {
+            let (n, inbox) = inbox();
+            let serving = control::serve_on(&name, n.clone()).unwrap();
+            let (mut app, services) = headless_with_host(&root, &n, inbox);
+            assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
+            assert_eq!(services.answer(0, HostCall::ReportPlaying(Some(book(PlaybackState::Playing)))), HostAnswer::Ok);
+            app.poll_inbox();
+            ready.send(()).unwrap();
+            let result = prestissimo_tui::headless::run_headless(app, None);
+            serving.stop();
+            result
+        })
+    };
+    is_ready.recv_timeout(Duration::from_secs(5)).expect("the headless player started");
+
+    let (n, inbox) = inbox();
+    let mut took = control::take_over_on(&name, &n);
+    assert_eq!(took.off, None, "the window serves the pipe");
+    assert_eq!(took.handed.as_ref().and_then(|h| h.plugin.as_deref()), Some("fixture"));
+    headless.join().unwrap().unwrap();
+    let quit_at = heard_at(&log(&root), "quit");
+    assert_eq!(quit_at.len(), 1, "the plugin quit in the headless player: {:?}", log(&root));
+
+    let app = window(&root, &n, inbox, &mut took, Some("fixture"));
+    assert_eq!(app.plugin_ids().collect::<Vec<_>>(), ["fixture"]);
+    // Quitting waits for the plugin to handle Quit, so by then it has logged all it heard.
+    drop(app);
+    let lines = log(&root);
+    // The window's lines: those after the headless player's Quit.
+    let window_lines = &lines[quit_at[0] + 1..];
+    let (started, play_on, opened) = (heard_at(window_lines, "started"), heard_at(window_lines, "play_on"), heard_at(window_lines, "mode_opened"));
+    assert_eq!((started.len(), play_on.len(), opened.len()), (1, 1, 1), "each once: {lines:?}");
+    assert!(started[0] < play_on[0] && play_on[0] < opened[0], "started, then play_on, then mode_opened: {lines:?}");
     took.serving.take().unwrap().stop();
 }
 
@@ -305,7 +349,7 @@ fn a_plugin_paused_in_the_headless_player_is_not_told_to_play_on() {
     // A window without the pipe runs no plugins, so a name handed over reaches nobody.
     let (n, its) = inbox();
     let mut took = control::TakeOver { off: Some(control::TOOK_OVER_WITHOUT_PIPE.into()), handed: Some(HandedOver { songs: ten_songs(), current: Some(0), position: 0.0, playing: false, volume: 50, plugin: Some("fixture".into()) }), serving: None };
-    let app = window(&root, &n, its, &mut took);
+    let app = window(&root, &n, its, &mut took, None);
     assert_eq!(app.plugin_ids().count(), 0);
     drop(app);
     assert!(heard_at(&log(&root), "play_on").is_empty(), "{:?}", log(&root));
@@ -506,7 +550,7 @@ fn a_headless_player_that_does_not_know_hand_over_leaves_the_window_without_plug
     assert_eq!(answered.join().unwrap(), [ControlRequest::HandOver], "it was asked once");
     assert_eq!(took.off.as_deref(), Some(COULD_NOT_HAND_OVER));
     assert!(took.handed.is_none() && took.serving.is_none());
-    let app = window(&root, &n, inbox, &mut took);
+    let app = window(&root, &n, inbox, &mut took, None);
     assert_eq!(app.plugin_ids().count(), 0, "no plugin runs in the window");
     assert_eq!(app.status(), Some(COULD_NOT_HAND_OVER), "the status line says why");
     assert!(log(&root).is_empty(), "nothing loaded the plugin: {:?}", log(&root));

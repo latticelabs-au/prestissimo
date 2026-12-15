@@ -453,11 +453,24 @@ pub fn plugins_note(added: Result<Vec<String>, String>) -> Option<String> {
 }
 
 /// The window's start, after its compiled-in plugins: the plugins folder's plugins (see
-/// [`add_dll_plugins`]), then the mode of the plugin it was started in (`prestissimo <id>`).
-/// What it has to say about plugins goes to the mode on screen, after that mode opened: a
-/// plugin's mode never draws Apple Music's status line.
-pub fn start_window_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces, compiled_in: &[String], runs: Runs, start_on: Option<&str>) {
+/// [`add_dll_plugins`]), then what a headless player handed over (see
+/// [`App::take_handed_over`]), then the mode of the plugin it was started in
+/// (`prestissimo <id>`). A plugin told to play on so hears it right after Started, before its
+/// mode opens. What the window has to say about plugins goes to the mode on screen, after that
+/// mode opened: a plugin's mode never draws Apple Music's status line.
+pub fn start_window_plugins<C: Catalog, E: EngineLink>(
+    app: &mut App<C, E>,
+    notifier: &Notifier,
+    places: &PluginPlaces,
+    compiled_in: &[String],
+    runs: Runs,
+    start_on: Option<&str>,
+    handed: Option<crate::control::HandedOver>,
+) {
     let note = plugins_note(add_dll_plugins(app, notifier, places, compiled_in, runs));
+    if let Some(handed) = handed {
+        app.take_handed_over(handed);
+    }
     if let Some(id) = start_on {
         app.open_plugin_by_id(id);
     }

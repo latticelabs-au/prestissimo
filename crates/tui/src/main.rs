@@ -23,7 +23,7 @@
 //! what an AI client plays. A window loads them only once it serves the pipe, so after a
 //! headless player's plugins have quit. Their lines go to `%LOCALAPPDATA%\prestissimo\plugins.log`.
 
-use prestissimo_tui::control::TakeOver;
+use prestissimo_tui::control::{HandedOver, TakeOver};
 use prestissimo_tui::plugins_dll::{add_dll_plugins, start_window_plugins, PluginPlaces, Runs};
 use prestissimo_tui::signin::{Finished, Kept, Trigger};
 use prestissimo_tui::{inbox, App, Catalog, EngineLink, Notifier, ProcessEngine, Update};
@@ -90,16 +90,17 @@ fn compiled_in() -> Vec<String> {
     plugins().iter().map(|p| p.id().to_owned()).collect()
 }
 
-/// The compiled-in plugins, then the plugins folder's (see [`start_window_plugins`]), and the mode
-/// the player starts in. A plugin that did not load leaves the player in Apple Music's mode. What
-/// the player says about plugins goes to the mode it starts in.
-fn add_all_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path, serving: bool, start_on: Option<&str>) {
+/// The compiled-in plugins, then the plugins folder's, what a headless player handed over, and
+/// the mode the player starts in (see [`start_window_plugins`]). A plugin that did not load leaves
+/// the player in Apple Music's mode. What the player says about plugins goes to the mode it
+/// starts in.
+fn add_all_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path, serving: bool, start_on: Option<&str>, handed: Option<HandedOver>) {
     for plugin in plugins() {
         app.add_plugin(plugin, notifier);
     }
     // Without the pipe, the mode on screen says why plugins are off (see launch).
     let runs = if serving { Runs::Window } else { Runs::Elsewhere };
-    start_window_plugins(app, notifier, &plugin_places(state_path), &compiled_in(), runs, start_on);
+    start_window_plugins(app, notifier, &plugin_places(state_path), &compiled_in(), runs, start_on, handed);
 }
 
 /// A headless player has the control pipe (it stops without it), so it runs the plugins folder's
@@ -154,10 +155,7 @@ fn run(headless: bool, start_on: Option<String>) -> anyhow::Result<()> {
         if headless {
             add_headless_plugins(&mut app, &notifier, &state_path);
         } else {
-            add_all_plugins(&mut app, &notifier, &state_path, remote_off.is_none(), start_on.as_deref());
-        }
-        if let Some(handed) = handed {
-            app.take_handed_over(handed);
+            add_all_plugins(&mut app, &notifier, &state_path, remote_off.is_none(), start_on.as_deref(), handed);
         }
         return launch(app, &state_path, headless, remote_off, media_keys);
     }
@@ -175,15 +173,13 @@ fn run(headless: bool, start_on: Option<String>) -> anyhow::Result<()> {
     let saved = start_state(&state_path);
     let mut app = App::new(library, engine, saved);
     app.set_inbox(inbox);
+    // What a headless player was playing plays on here (with the window's plugins, before the
+    // mode it starts in opens), before the warm-up below would start the engine for nothing. A
+    // headless player is never handed anything.
     if headless {
         add_headless_plugins(&mut app, &notifier, &state_path);
     } else {
-        add_all_plugins(&mut app, &notifier, &state_path, remote_off.is_none(), start_on.as_deref());
-    }
-    // What a headless player was playing plays on here, before the warm-up below would start the
-    // engine for nothing. After the plugins load: a plugin that was playing there hears PlayOn.
-    if let Some(handed) = handed {
-        app.take_handed_over(handed);
+        add_all_plugins(&mut app, &notifier, &state_path, remote_off.is_none(), start_on.as_deref(), handed);
     }
     // Started in a plugin's mode: Apple Music's sign-in and library sync wait for its own mode.
     let plugin_start = app.open_plugin_screen().is_some();
