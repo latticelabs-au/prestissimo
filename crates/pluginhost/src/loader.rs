@@ -1,6 +1,7 @@
 //! Finding plugin folders and loading their DLLs.
 
 use crate::manifest::Manifest;
+use crate::market::REMOVED;
 use prestissimo_plugin::abi::{ApiFn, StartFn};
 use prestissimo_plugin::API_VERSION;
 use std::path::{Path, PathBuf};
@@ -16,23 +17,31 @@ pub struct Found {
 }
 
 /// Every folder in `root`, sorted by name, with its manifest read. Files beside the folders are
-/// ignored, and a missing `root` holds nothing.
+/// ignored, and a missing `root` holds nothing. So are folders whose names start with `.` (where
+/// downloads collect) and the folder of a plugin removed while it ran, which goes at the next
+/// start (it holds a `removed` file and no manifest).
 pub fn discover(root: &Path) -> Vec<Found> {
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
     };
     let mut found: Vec<Found> = entries
         .filter_map(Result::ok)
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .map(|entry| entry.path())
         // `is_dir` follows links, so a folder can point at a plugin's build folder.
         .filter(|dir| dir.is_dir())
-        .map(|dir| {
+        .filter_map(|dir| {
             let manifest = match std::fs::read_to_string(dir.join("manifest.toml")) {
                 Ok(text) => Manifest::parse(&text),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("The folder has no manifest.toml.".to_string()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if dir.join(REMOVED).exists() {
+                        return None;
+                    }
+                    Err("The folder has no manifest.toml.".to_string())
+                }
                 Err(e) => Err(format!("manifest.toml could not be read: {}", sentence(&e.to_string()))),
             };
-            Found { dir, manifest }
+            Some(Found { dir, manifest })
         })
         .collect();
     found.sort_by_cached_key(|f| {

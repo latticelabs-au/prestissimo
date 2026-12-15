@@ -1,10 +1,12 @@
 //! Finding and loading plugins: manifests, the API version, missing or broken files, a folder
-//! that does not match its id, and 20 plugins within the start budget.
+//! that does not match its id, folders that are not plugins, and 20 plugins within the start
+//! budget, tidied first as the player does.
 //!
 //! Each test builds its own plugins folder with copies of the stand-in plugin's DLL, which cargo
 //! builds beside this test binary. The folders go under cargo's target folder.
 
 use prestissimo_plugin::API_VERSION;
+use prestissimo_pluginhost::market::tidy;
 use prestissimo_pluginhost::{discover, load, LoadError};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -193,6 +195,23 @@ fn a_missing_dll_and_a_bad_manifest_are_errors_not_crashes() {
 }
 
 #[test]
+fn folders_starting_with_a_dot_and_plugins_removed_while_they_ran_are_not_listed() {
+    let plugins = Plugins::new("not-listed");
+    plugins.add("fixture", &manifest("fixture", 1), Some("fixture.dll"));
+    plugins.add(".incoming", &manifest("incoming", 1), None);
+    let removed = plugins.add("gone", &manifest("gone", 1), None);
+    std::fs::remove_file(removed.join("manifest.toml")).unwrap();
+    std::fs::write(removed.join("removed"), "").unwrap();
+    std::fs::write(removed.join("gone.dll.old"), "held").unwrap();
+    // A folder with no manifest and no `removed` file is still listed, with why.
+    std::fs::create_dir_all(plugins.path().join("empty")).unwrap();
+
+    let found = discover(plugins.path());
+    let folders: Vec<String> = found.iter().map(|f| f.dir.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(folders, ["empty", "fixture"]);
+}
+
+#[test]
 fn a_folder_named_differently_from_its_id_is_skipped_and_the_matching_one_loads() {
     let plugins = Plugins::new("mismatch");
     plugins.add("fixture", &manifest("fixture", 1), Some("fixture.dll"));
@@ -220,11 +239,12 @@ fn twenty_plugins_are_found_and_loaded_within_budget() {
     }
 
     let started = Instant::now();
+    tidy(plugins.path());
     let found = discover(plugins.path());
     let loaded: Vec<_> = found.iter().map(|f| load(f).unwrap()).collect();
     let took = started.elapsed();
 
-    println!("discover and load of 20 plugins: {:.2} ms", took.as_secs_f64() * 1000.0);
+    println!("tidy, discover and load of 20 plugins: {:.2} ms", took.as_secs_f64() * 1000.0);
     assert_eq!(loaded.len(), 20);
     let ids: Vec<&str> = loaded.iter().map(|d| d.manifest.id.as_str()).collect();
     assert_eq!(ids[0], "p01");

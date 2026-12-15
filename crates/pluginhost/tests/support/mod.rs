@@ -47,6 +47,8 @@ pub struct Response {
     pub delay: Option<Duration>,
     /// Sends no Content-Length: the body ends when the connection closes.
     pub no_length: bool,
+    /// Sends this many bytes of the body, then closes the connection: a download cut off.
+    pub cut_after: Option<usize>,
 }
 
 impl Response {
@@ -54,7 +56,7 @@ impl Response {
         Response::bytes(status, "text/plain; charset=utf-8", s.as_bytes().to_vec())
     }
     pub fn bytes(status: u16, content_type: &'static str, body: Vec<u8>) -> Response {
-        Response { status, content_type, body, headers: Vec::new(), stall: None, delay: None, no_length: false }
+        Response { status, content_type, body, headers: Vec::new(), stall: None, delay: None, no_length: false, cut_after: None }
     }
     pub fn with_header(mut self, k: &str, v: &str) -> Response {
         self.headers.push((k.into(), v.into()));
@@ -180,6 +182,12 @@ fn serve(stream: TcpStream, requests: &Mutex<Vec<Request>>, handler: &(dyn Fn(&R
         }
         head.push_str("\r\n");
         if out.write_all(head.as_bytes()).is_err() {
+            return;
+        }
+        if let Some(n) = response.cut_after {
+            let _ = out.write_all(&response.body[..n.min(response.body.len())]);
+            let _ = out.flush();
+            let _ = out.shutdown(std::net::Shutdown::Both);
             return;
         }
         let sent = if let Some((n, release)) = &response.stall {

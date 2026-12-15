@@ -432,9 +432,10 @@ pub struct PluginPlaces {
 /// Starts the plugins in the plugins folder that are on, after the plugins the player has
 /// already, and tells Settings what was found. Only the player serving the control pipe runs
 /// them, so nothing loads a plugin twice for one user: the window that has it, or a headless
-/// player, which always has it. Another window ([`Runs::Elsewhere`]) lists them in Settings,
-/// where they can still be turned on or off. A folder's plugin with the id of one the player has
-/// already is skipped.
+/// player, which always has it. That player first tidies the folder
+/// ([`prestissimo_pluginhost::market::tidy`]). Another window ([`Runs::Elsewhere`]) lists them in
+/// Settings, where they can still be turned on or off. A folder's plugin with the id of one the
+/// player has already is skipped.
 ///
 /// Err when there is no plugins folder, with why. Otherwise each plugin that could not load, as
 /// its name and why.
@@ -450,6 +451,9 @@ pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier:
         app.set_plugins_state(places.state.clone());
         return Ok(Vec::new());
     }
+    // What an install, an update or a removal left for this start, finished before anything
+    // loads: only here, in the one player that runs the plugins.
+    prestissimo_pluginhost::market::tidy(&root);
     let log = Arc::new(PluginLog::new(places.log.clone()));
     let lines = Arc::clone(&log);
     // Plugins search the library and the catalogue as prestissimo-mcp does, on their own threads.

@@ -1040,6 +1040,31 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
     assert_eq!(MODED_NOTICE.lock().unwrap().as_deref(), Some("Plugins are off: %LOCALAPPDATA% is not set to a full path."));
 }
 
+#[test]
+fn the_player_that_runs_the_plugins_tidies_their_folder_first_and_another_leaves_it() {
+    let folder = Folder::new("tidy");
+    folder.plugin("fixture", true);
+    let dir = folder.plugins().join("fixture");
+    // An update cut off after its new DLL came in, and an old DLL left aside.
+    std::fs::write(dir.join("manifest.toml.new"), manifest("fixture", 1, true).replace("1.0.0", "1.1.0")).unwrap();
+    std::fs::write(dir.join("fixture.dll.old"), b"old").unwrap();
+    let places = PluginPlaces { folder: Some(folder.plugins()), state: folder.state(), log: folder.0.join("plugins.log") };
+    let empty = Folder::new("tidy_none");
+
+    // A window without the pipe leaves the folder as it is.
+    let mut p = player(&empty.plugins(), &[]);
+    start_window_plugins(&mut p.app, &p._notifier.clone(), &places, Runs::Elsewhere, None, None);
+    assert!(dir.join("manifest.toml.new").exists() && dir.join("fixture.dll.old").exists());
+
+    // The window that runs them finishes the update before it loads it.
+    let mut q = player(&empty.plugins(), &[]);
+    start_window_plugins(&mut q.app, &q._notifier.clone(), &places, Runs::Window, None, None);
+    assert!(!dir.join("manifest.toml.new").exists() && !dir.join("fixture.dll.old").exists());
+    q.select(Item::Plugin(0));
+    let row = q.line_with("Stand-in fixture");
+    assert!(row.contains("1.1.0"), "{row}");
+}
+
 /// What [`Moded`] was last told to show.
 static MODED_NOTICE: Mutex<Option<String>> = Mutex::new(None);
 

@@ -105,7 +105,7 @@
 - `pub fn tidy(root: &Path)`: a `manifest.toml.new` beside its DLL is renamed over the manifest (an install cut off between the two); `.old` and `.part` files are deleted (one still loaded stays, quietly); a folder with `removed` and no manifest is deleted; `.incoming` is emptied.
 - `pub fn newer(a: &str, b: &str) -> bool`: `a` is a newer version than `b`, comparing dotted numbers.
 
-- [ ] **Step 1: Write the failing tests** in `install.rs`:
+- [x] **Step 1: Write the failing tests** in `install.rs`:
   - `installing_checks_the_sha256_the_api_and_the_id_before_anything_is_placed` (Review Focus 1): each wrong one leaves no `<id>` folder and says why.
   - `an_interrupted_download_leaves_nothing_that_loads` (Review Focus 1): the fake cuts the DLL off; an installed earlier version still loads, unchanged.
   - `updating_a_plugin_whose_dll_is_loaded_swaps_it_for_the_next_start` (Review Focus 2): the installed DLL is held with `load`; `update` gives the new manifest and DLL, the old one as `.old`; `tidy` leaves it while held, deletes it once dropped.
@@ -115,10 +115,34 @@
   - `addresses_that_are_not_https_and_unsound_names_are_refused` (Review Focus 3): an `http` address that is not local, `owner/repo` with `..`.
   - `a_32_mb_plugin_installs_within_budget`: under 2 s from localhost, printed.
   - In `load.rs`, `twenty_plugins_are_found_and_loaded_within_budget` runs `tidy` first and stays under 150 ms.
-- [ ] **Step 2:** Run `test --release -p prestissimo-pluginhost --test install` (`prs-install`). Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run the same, then `test --release -p prestissimo-pluginhost` (`prs-host`) and `-p prestissimo-tui --test dll_plugins` (`prs-dll`). Expected: PASS.
-- [ ] **Step 5:** Commit: "Plugin host: install, update and remove plugins, checked, and never half swapped".
+- [x] **Step 2:** Run `test --release -p prestissimo-pluginhost --test install` (`prs-install`). Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run the same, then `test --release -p prestissimo-pluginhost` (`prs-host`) and `-p prestissimo-tui --test dll_plugins` (`prs-dll`). Expected: PASS.
+- [x] **Step 5:** Commit: "Plugin host: install, update and remove plugins, checked, and never half swapped".
+
+**Deviations (Task 2):**
+- Placing writes `manifest.toml.new` after the old DLL goes aside and before the new DLL comes
+  in, not after. So a `.new` beside its DLL always means the new DLL came in, and `tidy` can
+  finish it; a `.new` whose DLL is missing means the install stopped before the DLL came in, and
+  `tidy` undoes it (the `.new` deleted, the old DLL renamed back from `.old`). A `.new` that does
+  not read as a manifest is deleted.
+- The old DLL goes aside as `<dll>.old`, or `<dll>.<n>.old` while an older one is still held. An
+  aside DLL nothing holds is deleted at once; `tidy` deletes the rest.
+- `remove` leaves the `removed` file first, then deletes the manifest and the DLL (renamed `.old`
+  when it is loaded), then the rest. `discover` skips a folder with a `removed` file and no
+  manifest, so a plugin removed while it ran is not listed. Installing it again in the same run
+  deletes the `removed` file (and `tidy` deletes one beside a manifest).
+- `Market::installed(id)` gives the installed manifest, for `update` and the command line.
+- `update` takes a plugin the list has from the list alone. For one the list lacks it reads the
+  repository's latest manifest first, and fetches the DLL only when that version is newer.
+- `install` also checks the entry's id with `check_id`, for an entry made by hand.
+- A download whose length is known and that ends short is refused as cut off, whether or not a
+  SHA-256 was given (an `owner/repo` install has none).
+- The fake HTTP server's `Response` gained `cut_after`. The test versions of the stand-in differ
+  by bytes after the DLL's end, which Windows loads as before.
+- `crates/tui/tests/dll_plugins.rs` gained
+  `the_player_that_runs_the_plugins_tidies_their_folder_first_and_another_leaves_it`, and
+  `load.rs` gained `folders_starting_with_a_dot_and_plugins_removed_while_they_ran_are_not_listed`.
 
 ### Task 3: The command line
 

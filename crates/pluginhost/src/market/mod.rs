@@ -1,5 +1,6 @@
 //! The plugin marketplace's side of the host: the list of plugins (the index), fetched when asked
-//! and kept for a day.
+//! and kept for a day, and installing, updating and removing plugins ([`install`]), with [`tidy`]
+//! as the player starts.
 //!
 //! - The index is `index.json` in the index repo ([`INDEX_URL`]), which its workflow writes every
 //!   hour. Prestissimo reads only that file, never GitHub's API, so users never meet its rate
@@ -15,6 +16,11 @@
 //!   already taken. Control characters in its text become spaces, so none reaches the screen.
 //!
 //! Everything here blocks: call it from a worker thread, never from a UI thread.
+
+mod install;
+
+pub use install::{newer, tidy, Installed, Removed, DLL_MAX, MANIFEST_MAX};
+pub(crate) use install::REMOVED;
 
 use crate::manifest::check_id;
 use serde::{Deserialize, Serialize};
