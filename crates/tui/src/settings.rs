@@ -970,8 +970,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             KeyCode::Left => self.run_selected(-1),
             KeyCode::Esc | KeyCode::Backspace => self.close_settings(),
             KeyCode::Char('h') if plain => self.close_settings(),
-            // A place: Settings closes, and the key goes there.
-            KeyCode::Char('0'..='9' | '/') => {
+            // A place: Settings closes, and the key goes there (plain, AltGr or Alt; a Ctrl digit
+            // goes nowhere, so it leaves Settings open).
+            KeyCode::Char('0'..='9' | '/') if !(ctrl && !alt) => {
                 self.close_settings();
                 return false;
             }
@@ -986,8 +987,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     self.ask_remove_plugin(i);
                 }
             }
-            // Keys that act on the list under Settings do nothing here.
-            KeyCode::Char('a' | 'A' | 'x' | 'P' | 'S' | 'F' | '.') | KeyCode::Delete if plain => {}
+            // Keys that act on the list under Settings do nothing here, Delete with any modifier.
+            KeyCode::Char('a' | 'A' | 'x' | 'P' | 'S' | 'F' | '.') if plain => {}
+            KeyCode::Delete => {}
+            // A Ctrl or Alt key that is not a character (Ctrl+Up, Alt+Home) stays here too: the
+            // list under Settings is not on screen.
+            _ if !plain && !matches!(code, KeyCode::Char(_)) => {}
             // The rest are the player's own (n, p, +, -, s, r, o, m, l, b, Tab, q...).
             _ => return false,
         }
@@ -1938,6 +1943,37 @@ mod tests {
         // Left and Right never seek from Settings.
         key(&mut app, KeyCode::Right);
         assert!(!app.engine().sent.iter().any(|c| matches!(c, Command::Seek { .. })));
+    }
+
+    #[test]
+    fn ctrl_or_alt_keys_in_settings_never_reach_the_list_under_it() {
+        let mut app = app();
+        // A queue, shown, with Settings open over it.
+        key(&mut app, KeyCode::Enter);
+        ch(&mut app, '9');
+        assert_eq!(app.view(), View::Queue);
+        let queue = app.queue().len();
+        assert!(queue > 1);
+        ch(&mut app, ',');
+        assert!(app.settings_open());
+        for (code, held) in [
+            (KeyCode::Delete, KeyModifiers::CONTROL),
+            (KeyCode::Delete, KeyModifiers::ALT),
+            (KeyCode::Up, KeyModifiers::CONTROL),
+            (KeyCode::Home, KeyModifiers::ALT),
+            (KeyCode::Char('5'), KeyModifiers::CONTROL),
+            (KeyCode::Char('/'), KeyModifiers::CONTROL),
+        ] {
+            app.handle_key(KeyEvent::new(code, held));
+            app.prepare();
+            assert!(app.settings_open(), "{held:?}+{code:?} closed Settings");
+            assert_eq!(app.queue().len(), queue, "{held:?}+{code:?} reached the queue under Settings");
+            assert_eq!(app.view(), View::Queue);
+        }
+        // Alt and a digit still goes to that view.
+        alt(&mut app, '5');
+        assert!(!app.settings_open());
+        assert_eq!(app.view(), View::Songs);
     }
 
     #[test]

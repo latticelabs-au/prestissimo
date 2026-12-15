@@ -909,6 +909,25 @@ fn a_plugin_settings_page_shows_its_form_and_sends_the_values() {
     assert!(!p.app.keys_open() && p.app.plugin_page_open(), "Esc went past the keys to the page");
     assert!(p.line_with("Password").contains("•••••••••"), "what was typed stays");
     assert!(!p.screen().iter().any(|l| l.contains("hunter")));
+    // Ctrl or Alt with an arrow, Enter, Backspace or a page key stays on the page: Settings'
+    // cursor is on the plugin's row under it, where Left or Right would turn the plugin off and
+    // Backspace would close Settings with the password typed.
+    let held = [
+        (KeyCode::Left, KeyModifiers::CONTROL),
+        (KeyCode::Right, KeyModifiers::CONTROL),
+        (KeyCode::Left, KeyModifiers::ALT),
+        (KeyCode::Right, KeyModifiers::ALT),
+        (KeyCode::Backspace, KeyModifiers::CONTROL),
+        (KeyCode::Enter, KeyModifiers::CONTROL),
+        (KeyCode::PageDown, KeyModifiers::CONTROL),
+    ];
+    for (code, held) in held {
+        p.app.handle_key(KeyEvent::new(code, held));
+        assert!(p.app.plugin_page_open(), "{held:?}+{code:?} left the page");
+        assert!(state::load_plugins_off(&folder.state()).is_empty(), "{held:?}+{code:?} turned the plugin off");
+        assert!(p.line_with("Password").contains("•••••••••"), "{held:?}+{code:?} lost what was typed");
+    }
+    assert_eq!(p.app.settings_selected(), Some(Item::Plugin(0)), "Settings' cursor stayed on the plugin");
 
     // Enter sends the values to the plugin as its settings, and its new page comes back.
     p.key(KeyCode::Enter);

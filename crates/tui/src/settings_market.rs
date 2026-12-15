@@ -10,8 +10,8 @@
 //! - The marketplace is a building block screen the player draws, as a plugin's settings page is:
 //!   a list of every plugin (its name, and on the right "installed", "update <version>" or its
 //!   author), searched as you type with `/`, `i` installs and `u` updates the plugin under the
-//!   cursor, Enter shows its details, and Esc goes back. Every key goes to it but Ctrl and Alt
-//!   ones.
+//!   cursor, Enter shows its details, and Esc goes back. Every key goes to it but Settings' own
+//!   Ctrl or Alt character keys (Alt+, Alt+? Alt+digits).
 //! - Installing, updating and removing run on the settings worker. Each says what it is doing at
 //!   once, then what the worker said, and Settings lists the plugins folder anew: a plugin
 //!   installed, updated or removed here takes effect at the next start
@@ -24,14 +24,14 @@
 //!
 //! A child module of settings (declared there), like settings_plugins.rs.
 
-use super::plugins::PluginEntry;
+use super::plugins::{goes_to_settings, PluginEntry};
 use super::{ago, Request};
 use crate::app::blocks::{BlockView, KeyOutcome};
 use crate::app::App;
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::plugins_dll::{plugin_key, LoadState};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::KeyEvent;
 use prestissimo_plugin::{Action, Body, Event, Line, List, Page, Row, Screen, Search, Section, Span, Tone};
 use prestissimo_pluginhost::market::{newer, Fetched, IndexEntry, Source};
 use prestissimo_pluginhost::Found;
@@ -227,11 +227,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.dirty = true;
     }
 
-    /// A key while the marketplace is open: its screen takes it. False when it is not open, for a
-    /// Ctrl or Alt key, and while the keys overlay or a question is open. Every other key stays
-    /// here, also one the screen has no use for: Settings' cursor is still on "Browse plugins"
-    /// under it, so Space, Enter, Left or Right there would open the marketplace again, and `h`
-    /// would close Settings. Esc goes back.
+    /// A key while the marketplace is open: its screen takes it. False when it is not open, for
+    /// Settings' own Ctrl or Alt character keys ([`super::plugins::goes_to_settings`]), and while
+    /// the keys overlay or a question is open. Every other key stays here, also one the screen has
+    /// no use for: Settings' cursor is still on "Browse plugins" under it, so Space or Enter there
+    /// would open the marketplace again, and `h` or Backspace would close Settings. Esc goes back.
     pub(super) fn market_key(&mut self, key: KeyEvent) -> bool {
         if !self.settings.open || self.settings.keys.is_some() || self.settings.confirm.is_some() {
             return false;
@@ -241,13 +241,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let detail = page.detail.clone();
         match outcome {
             KeyOutcome::Ignored => {
-                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                let alt = key.modifiers.contains(KeyModifiers::ALT);
-                // Settings keeps only its Ctrl or Alt character keys (Alt+, Alt+? Alt+digits). A
-                // modified Enter, arrow, Backspace or page key stays here, as a plain one does:
-                // Ctrl+Backspace in the search box must not close Settings. Both together is AltGr
-                // on Windows: a plain key.
-                if ctrl != alt && matches!(key.code, KeyCode::Char(_)) {
+                if goes_to_settings(&key) {
                     return false;
                 }
             }

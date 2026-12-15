@@ -31,7 +31,7 @@ use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::plugins_dll::{plugin_key, LoadState};
 use crate::state::{load_plugins_off, save_plugins_off};
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use prestissimo_plugin::{Body, Event, Form, Screen};
 use prestissimo_pluginhost::market::{Fetched, Home, Source};
 use prestissimo_pluginhost::Found;
@@ -122,6 +122,18 @@ fn page_screen(entry: &PluginEntry, form: Form) -> Screen {
     let about: Vec<&str> = [entry.version.as_str(), entry.author.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
     let header = (!about.is_empty()).then(|| about.join(" · "));
     Screen { header, body: Body::Form(form), actions: Vec::new(), back: Some("Plugins".into()) }
+}
+
+/// Whether a key on a page over Settings (a plugin's settings page, or the marketplace) goes on
+/// to Settings: only its Ctrl or Alt character keys (Alt+, Alt+? Alt+digits). Every other key
+/// stays with the page, also one the page has no use for. Settings' cursor is still on the row
+/// under the page, so Left or Right there would turn a plugin on or off, Enter would open the
+/// page again, and Backspace would close Settings with whatever was typed. Ctrl and Alt together
+/// is AltGr on Windows: a plain key.
+pub(crate) fn goes_to_settings(key: &KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    ctrl != alt && matches!(key.code, KeyCode::Char(_))
 }
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
@@ -263,7 +275,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let Some(page) = self.settings.plugins.page.as_mut() else { return false };
         let plugin = page.plugin;
         match page.view.key(key) {
-            KeyOutcome::Ignored => return false,
+            KeyOutcome::Ignored if goes_to_settings(&key) => return false,
+            KeyOutcome::Ignored => {}
             KeyOutcome::Send(Event::Back) => self.settings.plugins.page = None,
             KeyOutcome::Send(Event::Form { values, .. }) => {
                 if !self.send_to_plugin(plugin, Event::Settings { values }) {

@@ -1473,7 +1473,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if self.actions_key(key.code, ctrl, alt) {
             return;
         }
-        // A plugin's page in Settings takes every key but Ctrl and Alt ones (see [`settings`]).
+        // A plugin's page in Settings takes every key but Settings' own Ctrl or Alt character keys
+        // (see [`settings`]).
         if self.plugin_page_key(key) {
             return;
         }
