@@ -457,8 +457,10 @@ ones that change what this document says:
   downloads go through the download service into the plugin's data folder.
 - A download refused with a 401 renews the plugin's token and starts again. A second 401 before
   any bytes came with the renewed token asks to sign in again; once bytes came, that token may run
-  out in turn on a long download and is renewed again. The plugin hands the service a bearer
-  header per file, and the file's address carries no token. Removing a download waits up to 2 s
+  out in turn on a long download and is renewed again. So it is when the 401 comes a minute or
+  more after the renewed token was handed over: the job may have waited in the service's queue
+  behind another book until the token ran out. The plugin hands the service a bearer header per
+  file, and the file's address carries no token. Removing a download waits up to 2 s
   for a file the player service is still closing.
 - A skip, a chapter or a seek while a book plays is reported at once: the plugin tells a jump from
   the player service's position events. A place moved while paused is reported as the book plays

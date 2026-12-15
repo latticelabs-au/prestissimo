@@ -12,7 +12,9 @@
 //! - A download refused as not signed in (the token ran out partway) is renewed and started
 //!   again. Refused again before any bytes came with the renewed token, the plugin asks to sign
 //!   in. Once bytes came, that token may run out in turn (a long download outlasts it), and it is
-//!   renewed again.
+//!   renewed again. So it is when the refusal comes [`crate::Config::renew_again_after`] or more
+//!   after the renewed token was handed over: the job may have waited in the service's queue
+//!   behind another book until the token ran out.
 
 use crate::abs::{AudioFile, Book, PlaybackSession};
 use crate::screens::OnThisPc;
@@ -21,6 +23,7 @@ use prestissimo_plugin::serde_json::{json, Map, Value};
 use prestissimo_plugin::{DownloadEvent, DownloadFile, DownloadJob, DownloadState, DownloadStatus, TrackSpec};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// The setting that keeps each downloaded file's length in seconds, by book id and ino.
 pub const LENGTHS: &str = "lengths";
@@ -193,6 +196,7 @@ impl Worker {
     fn start_job(&mut self, job: DownloadJob) {
         let id = job.id.clone();
         self.jobs.insert(id.clone(), job.clone());
+        self.handed.insert(id.clone(), Instant::now());
         if let Err(message) = self.host.download(job) {
             self.host.notice(&message);
         }
@@ -237,14 +241,17 @@ impl Worker {
 
     /// A download refused as not signed in: the token renewed on a short thread and the job
     /// started again. Refused again before any bytes came with the renewed token: the sign-in.
-    /// A renewed token that worked and ran out in turn (a long download) is renewed again.
+    /// A renewed token that worked and ran out in turn (a long download) is renewed again, and
+    /// so is one refused long after it was handed over: the job may have waited in the queue
+    /// until it ran out.
     fn renew_download(&mut self, id: &str) {
         let refused = self.jobs.get(id).and_then(|j| j.files.first()).and_then(|f| f.headers.iter().find(|(name, _)| name == "Authorization")).and_then(|(_, v)| v.strip_prefix("Bearer ").map(str::to_owned));
         let (Some(client), Some(refused)) = (self.client.clone(), refused) else {
             self.refresh_downloads();
             return self.show_downloads(id, true);
         };
-        if self.renewed.insert(id.to_owned(), None).is_some() {
+        let waited = self.handed.get(id).is_some_and(|at| at.elapsed() >= self.config.renew_again_after);
+        if self.renewed.insert(id.to_owned(), None).is_some() && !waited {
             self.renewed.remove(id);
             self.refresh_downloads();
             return self.lost_sign_in("Sign in again.");
@@ -286,6 +293,7 @@ impl Worker {
             self.host.notice(&message);
         }
         self.jobs.remove(id);
+        self.handed.remove(id);
         if let Some(Value::Object(mut all)) = self.host.setting(LENGTHS) {
             if all.remove(id).is_some() {
                 self.host.set_setting(LENGTHS, Value::Object(all));

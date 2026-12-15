@@ -39,12 +39,16 @@ pub struct Config {
     pub recheck_after: Duration,
     /// The longest `Quit` waits for the worker, within Prestissimo's 2 seconds for all plugins.
     pub quit_limit: Duration,
+    /// A download refused as not signed in this long or more after its renewed token was handed
+    /// to the download service may have waited in the service's queue until that token ran out:
+    /// it is renewed again rather than counted as a refused sign-in.
+    pub renew_again_after: Duration,
 }
 
 impl Config {
-    /// 15 s, 60 s and 1.8 s.
+    /// 15 s, 60 s, 1.8 s and 60 s.
     pub fn standard() -> Config {
-        Config { report_every: Duration::from_secs(15), recheck_after: Duration::from_secs(60), quit_limit: Duration::from_millis(1_800) }
+        Config { report_every: Duration::from_secs(15), recheck_after: Duration::from_secs(60), quit_limit: Duration::from_millis(1_800), renew_again_after: Duration::from_secs(60) }
     }
 }
 

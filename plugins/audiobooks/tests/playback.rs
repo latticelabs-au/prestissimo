@@ -21,7 +21,7 @@ const A: &str = "li-00001";
 const B: &str = "li-00002";
 
 fn config(report_every: Duration, recheck_after: Duration) -> Config {
-    Config { report_every, recheck_after, quit_limit: Duration::from_millis(1_800) }
+    Config { report_every, recheck_after, ..Config::standard() }
 }
 
 /// A plugin signed in to a fake with books to play, its mode open on the library, and the place

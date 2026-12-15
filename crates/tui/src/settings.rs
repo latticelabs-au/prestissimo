@@ -266,7 +266,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("", "Anywhere"),
     ("1 to 9", "Home, New, Radio, Search, Songs, Albums, Artists, Playlists, Queue"),
     ("Alt+1 to Alt+9", "the same, also while typing a search"),
-    ("0  Alt+0", "the next mode: Apple Music, then each plugin, such as Audiobooks (Alt+0 while typing)"),
+    ("0  Alt+0", "the next mode: Apple Music, then each plugin's (Alt+0 while typing)"),
     ("/", "search your library and Apple Music"),
     ("Space", "pause or play"),
     ("n  p", "next and previous song"),

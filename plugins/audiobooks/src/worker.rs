@@ -25,6 +25,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// What reaches the worker.
 pub(crate) enum Work {
@@ -109,6 +110,8 @@ pub(crate) struct Worker {
     /// The jobs started again with a renewed token after a 401, until bytes come with it: with
     /// where the job started again (the first progress heard after the renewal), once heard.
     pub(crate) renewed: HashMap<String, Option<u64>>,
+    /// When each job was last handed to the service, with the token it carries.
+    pub(crate) handed: HashMap<String, Instant>,
 }
 
 /// Runs `work` on a short thread of its own.
@@ -158,6 +161,7 @@ impl Worker {
             downloads: DownloadsView::default(),
             jobs: HashMap::new(),
             renewed: HashMap::new(),
+            handed: HashMap::new(),
         }
     }
 
