@@ -1,0 +1,16 @@
+[package]
+name = "prestissimo-plugin-fixture"
+edition.workspace = true
+version.workspace = true
+license = "MIT"
+repository.workspace = true
+description = "A stand-in plugin for Prestissimo's own tests."
+publish = false
+
+[lib]
+name = "prestissimo_plugin_fixture"
+# The DLL is what the host's tests load. The rlib lets a test link it directly if it wants to.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+prestissimo-plugin = { path = "../plugin" }

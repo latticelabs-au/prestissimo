@@ -1,0 +1,164 @@
+//! Finding and loading plugins: manifests, the API version, missing or broken files, a folder
+//! that does not match its id, and 20 plugins within the start budget.
+//!
+//! Each test builds its own plugins folder with copies of the stand-in plugin's DLL, which cargo
+//! builds beside this test binary.
+
+use prestissimo_plugin::API_VERSION;
+use prestissimo_pluginhost::{discover, load, LoadError};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// The stand-in plugin's DLL, built by cargo beside this test binary.
+fn fixture_dll() -> PathBuf {
+    let dll = std::env::current_exe().unwrap().parent().unwrap().join("prestissimo_plugin_fixture.dll");
+    assert!(dll.is_file(), "{} is missing: cargo builds it as a dev-dependency", dll.display());
+    dll
+}
+
+/// A plugins folder of its own for one test, removed afterwards.
+struct Plugins(PathBuf);
+
+impl Plugins {
+    fn new(name: &str) -> Plugins {
+        let dir = std::env::temp_dir().join(format!("prestissimo-pluginhost-load-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Plugins(dir)
+    }
+
+    /// A plugin folder with this manifest, and a copy of the stand-in's DLL as `dll` when given.
+    fn add(&self, folder: &str, manifest: &str, dll: Option<&str>) -> PathBuf {
+        let dir = self.0.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.toml"), manifest).unwrap();
+        if let Some(dll) = dll {
+            std::fs::copy(fixture_dll(), dir.join(dll)).unwrap();
+        }
+        dir
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Plugins {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn manifest(id: &str, api: u32) -> String {
+    format!(
+        "id = \"{id}\"\nname = \"Stand-in {id}\"\nversion = \"1.0.0\"\napi = {api}\nauthor = \"latticelabs-au\"\ndescription = \"A stand-in plugin\"\nrepository = \"https://github.com/latticelabs-au/prestissimo\"\n"
+    )
+}
+
+#[test]
+fn the_stand_in_loads_and_reports_api_1() {
+    let plugins = Plugins::new("loads");
+    plugins.add("fixture", &(manifest("fixture", 1) + "mode = true\n"), Some("fixture.dll"));
+
+    let found = discover(plugins.path());
+    assert_eq!(found.len(), 1);
+    let manifest = found[0].manifest.as_ref().unwrap();
+    assert_eq!((manifest.id.as_str(), manifest.name.as_str(), manifest.api, manifest.mode, manifest.dll.as_deref()), ("fixture", "Stand-in fixture", 1, true, None));
+
+    let dll = load(&found[0]).unwrap();
+    assert_eq!(dll.manifest.id, "fixture");
+    assert_eq!(dll.api(), API_VERSION);
+    assert_eq!(API_VERSION, 1);
+}
+
+#[test]
+fn a_plugin_built_for_another_api_is_refused_naming_both_versions() {
+    let plugins = Plugins::new("api");
+    plugins.add("fixture", &manifest("fixture", 2), Some("fixture.dll"));
+
+    let found = discover(plugins.path());
+    let err = load(&found[0]).err().expect("a plugin for API 2 loaded");
+    assert_eq!(err, LoadError::Api { plugin: 2, host: 1 });
+    let message = err.to_string();
+    assert!(message.contains('2') && message.contains('1'), "{message}");
+}
+
+#[test]
+fn a_missing_dll_and_a_bad_manifest_are_errors_not_crashes() {
+    let plugins = Plugins::new("broken");
+    let no_dll = plugins.add("nodll", &manifest("nodll", 1), None);
+    plugins.add("bad", "this is not = = a manifest", None);
+    plugins.add("partial", "id = \"partial\"\nname = \"Partial\"\n", None);
+    let named = plugins.add("named", &(manifest("named", 1) + "dll = \"other.dll\"\n"), Some("named.dll"));
+    plugins.add("outside", &(manifest("outside", 1) + "dll = \"..\\\\fixture.dll\"\n"), None);
+    plugins.add("upper", &manifest("Upper Case", 1), None);
+    let garbage = plugins.add("garbage", &manifest("garbage", 1), None);
+    std::fs::write(garbage.join("garbage.dll"), b"MZ but not really a DLL").unwrap();
+    std::fs::create_dir_all(plugins.path().join("empty")).unwrap();
+    std::fs::write(plugins.path().join("stray.txt"), "not a folder").unwrap();
+
+    let found = discover(plugins.path());
+    let folders: Vec<String> = found.iter().map(|f| f.dir.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(folders, ["bad", "empty", "garbage", "named", "nodll", "outside", "partial", "upper"], "sorted by folder name, folders only");
+
+    let result = |folder: &str| load(found.iter().find(|f| f.dir.ends_with(folder)).unwrap());
+    assert_eq!(result("nodll").err(), Some(LoadError::MissingDll(no_dll.join("nodll.dll"))));
+    assert_eq!(result("named").err(), Some(LoadError::MissingDll(named.join("other.dll"))), "the manifest's dll names the file");
+    for folder in ["bad", "partial", "empty", "outside", "upper"] {
+        match result(folder) {
+            Err(LoadError::Manifest(why)) => assert!(!why.is_empty() && !why.contains('\n'), "{folder}: {why:?}"),
+            other => panic!("{folder}: {:?}", other.map(|d| d.manifest.id.clone())),
+        }
+    }
+    match result("garbage") {
+        Err(e @ LoadError::Load(_)) => assert!(!e.to_string().is_empty()),
+        other => panic!("garbage: {:?}", other.map(|d| d.manifest.id.clone())),
+    }
+    for e in [result("nodll").err().unwrap(), result("bad").err().unwrap()] {
+        let message = e.to_string();
+        assert!(message.ends_with('.') && !message.contains('\n'), "one plain sentence: {message}");
+    }
+
+    // A folder that is not there holds no plugins.
+    assert!(discover(&plugins.path().join("missing")).is_empty());
+}
+
+#[test]
+fn a_folder_named_differently_from_its_id_is_skipped_and_the_matching_one_loads() {
+    let plugins = Plugins::new("mismatch");
+    plugins.add("fixture", &manifest("fixture", 1), Some("fixture.dll"));
+    plugins.add("copy", &manifest("fixture", 1), Some("fixture.dll"));
+
+    let found = discover(plugins.path());
+    assert_eq!(found.len(), 2);
+    assert!(found[0].dir.ends_with("copy") && found[1].dir.ends_with("fixture"));
+
+    let err = load(&found[0]).err().expect("the copy loaded");
+    assert_eq!(err, LoadError::FolderMismatch { folder: "copy".into(), id: "fixture".into() });
+    let message = err.to_string();
+    assert!(message.contains("copy") && message.contains("fixture"), "the notice names both: {message}");
+
+    let dll = load(&found[1]).unwrap();
+    assert_eq!(dll.manifest.id, "fixture");
+}
+
+#[test]
+fn twenty_plugins_are_found_and_loaded_within_budget() {
+    let plugins = Plugins::new("twenty");
+    for i in 1..=20 {
+        let id = format!("p{i:02}");
+        plugins.add(&id, &manifest(&id, 1), Some(&format!("{id}.dll")));
+    }
+
+    let started = Instant::now();
+    let found = discover(plugins.path());
+    let loaded: Vec<_> = found.iter().map(|f| load(f).unwrap()).collect();
+    let took = started.elapsed();
+
+    println!("discover and load of 20 plugins: {:.2} ms", took.as_secs_f64() * 1000.0);
+    assert_eq!(loaded.len(), 20);
+    let ids: Vec<&str> = loaded.iter().map(|d| d.manifest.id.as_str()).collect();
+    assert_eq!(ids[0], "p01");
+    assert_eq!(ids[19], "p20");
+    assert!(took < Duration::from_millis(150), "20 plugins took {took:?}, over the 150 ms budget");
+}

@@ -1,0 +1,18 @@
+[package]
+name = "prestissimo-pluginhost"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Finds, loads and runs Prestissimo's plugins, and serves them."
+
+[dependencies]
+prestissimo-plugin = { path = "../plugin", features = ["host"] }
+libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+
+[dev-dependencies]
+# Built as a DLL beside the test binaries, which load it like any plugin.
+prestissimo-plugin-fixture = { path = "../plugin-fixture" }

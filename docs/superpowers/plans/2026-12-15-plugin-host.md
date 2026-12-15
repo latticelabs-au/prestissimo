@@ -199,16 +199,16 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
   - `pub enum LoadError { Manifest(String), FolderMismatch { folder: String, id: String }, Api { plugin: u32, host: u32 }, MissingDll(PathBuf), Symbol(String), Load(String) }`, whose `Display` is one plain sentence each.
   - `pub fn plugins_dir() -> PathBuf` (`%LOCALAPPDATA%\prestissimo\plugins`) and `pub fn data_dir(id: &str) -> PathBuf` (`%APPDATA%\prestissimo\plugin-data\<id>`).
 
-- [ ] **Step 1: Write the failing tests** in `crates/pluginhost/tests/load.rs` (each builds a temp plugins folder with the fixture DLL copied in and a manifest):
+- [x] **Step 1: Write the failing tests** in `crates/pluginhost/tests/load.rs` (each builds a temp plugins folder with the fixture DLL copied in and a manifest):
   - `the_stand_in_loads_and_reports_api_1`.
   - `a_plugin_built_for_another_api_is_refused_naming_both_versions`: manifest `api = 2`; `LoadError::Api { plugin: 2, host: 1 }`, and its message contains "2" and "1".
   - `a_missing_dll_and_a_bad_manifest_are_errors_not_crashes`.
   - `a_folder_named_differently_from_its_id_is_skipped_and_the_matching_one_loads` (Review Focus 4): folders `fixture` (id `fixture`) and `copy` (id `fixture`). `copy` gives `FolderMismatch { folder: "copy", id: "fixture" }`, and `fixture` loads.
   - `twenty_plugins_are_found_and_loaded_within_budget`: 20 folders, each a copy of the fixture with a distinct id; `discover` plus `load` of all 20 under 150 ms; prints the time.
-- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-pluginhost --test load`. Expected: FAIL.
-- [ ] **Step 3:** Implement the manifest, `discover`, `load` and the fixture plugin with the signatures above. `load` checks `prestissimo_plugin_api()` before resolving `prestissimo_plugin_start`.
-- [ ] **Step 4:** Run the same command. Expected: PASS, 5 tests.
-- [ ] **Step 5:** Commit: "Plugin host: manifests, discovery and loading DLLs, with a stand-in plugin".
+- [x] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-pluginhost --test load`. Expected: FAIL.
+- [x] **Step 3:** Implement the manifest, `discover`, `load` and the fixture plugin with the signatures above. `load` checks `prestissimo_plugin_api()` before resolving `prestissimo_plugin_start`.
+- [x] **Step 4:** Run the same command. Expected: PASS, 5 tests.
+- [x] **Step 5:** Commit: "Plugin host: manifests, discovery and loading DLLs, with a stand-in plugin".
 
 ### Task 4: Running plugins: one thread each, host calls, panics and quitting
 
