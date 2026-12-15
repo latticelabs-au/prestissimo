@@ -4,11 +4,17 @@
 //! and wakes the loop through the same waker the engine link uses, so the loop stays
 //! event-driven (no polling timer for background work). The app drains its [`Inbox`] once per
 //! loop pass ([`crate::App::poll_inbox`]).
+//!
+//! A DLL plugin's screens ([`Notifier::send_screen`]) are kept one per plugin: a newer screen
+//! replaces the one still waiting, in place, so a plugin publishing in a tight loop costs the
+//! player one screen per pass and no memory beyond it.
 
 use crate::engine::Waker;
 use prestissimo_apple::LyricLine;
+use prestissimo_plugin::{ControlAnswer, ControlOp, Screen};
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug)]
 pub enum Update {
@@ -55,6 +61,17 @@ pub enum Update {
     /// A message from a plugin's own threads, for the plugin at this index (see
     /// [`crate::app::plugins`]).
     Plugin { plugin: usize, message: Box<dyn std::any::Any + Send> },
+    /// The latest screen a DLL plugin published. Sent only through [`Notifier::send_screen`],
+    /// which keeps one waiting per plugin.
+    PluginScreen { plugin: usize, screen: Screen },
+    /// A DLL plugin's one-line notice: in its mode, or on Apple Music's status line.
+    PluginNotice { plugin: usize, text: String },
+    /// A DLL plugin's yes or no question, for its mode.
+    PluginAsk { plugin: usize, id: String, question: String },
+    /// A DLL plugin stopped on its own (it panicked, or did not start), and why.
+    PluginStopped { plugin: usize, why: String },
+    /// A DLL plugin acts on the player; the answer goes to `reply`, once.
+    PluginAct { plugin: usize, op: ControlOp, reply: Sender<ControlAnswer> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,11 +85,18 @@ pub enum MediaKey {
 }
 
 type WakeSlot = Arc<Mutex<Option<Waker>>>;
+/// The screen each DLL plugin published last and the player has not taken yet.
+type Screens = Arc<Mutex<HashMap<usize, Screen>>>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Clone)]
 pub struct Notifier {
     tx: Sender<Update>,
     wake: WakeSlot,
+    screens: Screens,
 }
 
 impl Notifier {
@@ -84,22 +108,45 @@ impl Notifier {
             }
         }
     }
+
+    /// A DLL plugin's new screen. It replaces the plugin's screen still waiting for the player,
+    /// if there is one; only the first of a run queues an update and wakes the loop. The inbox
+    /// hands the latest one over as [`Update::PluginScreen`].
+    pub fn send_screen(&self, plugin: usize, screen: Screen) {
+        let first = lock(&self.screens).insert(plugin, screen).is_none();
+        if first {
+            // The screen itself is taken from the slot when the update comes out of the inbox.
+            self.send(Update::PluginScreen { plugin, screen: Screen::default() });
+        }
+    }
 }
 
 pub struct Inbox {
     rx: Receiver<Update>,
     wake: WakeSlot,
+    screens: Screens,
 }
 
 impl Inbox {
-    /// Points the notifiers at the loop's waker (done by `run_app`).
-    pub(crate) fn set_waker(&self, waker: Waker) {
+    /// Points the notifiers at the loop's waker (done by `run_app`, or by a test that runs the
+    /// loop's steps itself).
+    pub fn set_waker(&self, waker: Waker) {
         if let Ok(mut slot) = self.wake.lock() {
             *slot = Some(waker);
         }
     }
+
     pub(crate) fn try_recv(&self) -> Option<Update> {
-        self.rx.try_recv().ok()
+        loop {
+            match self.rx.try_recv().ok()? {
+                Update::PluginScreen { plugin, .. } => {
+                    if let Some(screen) = lock(&self.screens).remove(&plugin) {
+                        return Some(Update::PluginScreen { plugin, screen });
+                    }
+                }
+                update => return Some(update),
+            }
+        }
     }
 }
 
@@ -107,7 +154,8 @@ impl Inbox {
 pub fn inbox() -> (Notifier, Inbox) {
     let (tx, rx) = mpsc::channel();
     let wake: WakeSlot = Arc::new(Mutex::new(None));
-    (Notifier { tx, wake: wake.clone() }, Inbox { rx, wake })
+    let screens: Screens = Arc::new(Mutex::new(HashMap::new()));
+    (Notifier { tx, wake: wake.clone(), screens: screens.clone() }, Inbox { rx, wake, screens })
 }
 
 #[cfg(test)]
@@ -131,5 +179,44 @@ mod tests {
         assert!(inbox.try_recv().is_none());
         drop(inbox);
         n.send(Update::Status("after the UI exited".into())); // must not panic
+    }
+
+    fn headed(text: String) -> Screen {
+        Screen { header: Some(text), ..Screen::default() }
+    }
+
+    #[test]
+    fn a_plugins_screens_replace_each_other_while_they_wait() {
+        let (n, inbox) = inbox();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w = wakes.clone();
+        inbox.set_waker(Arc::new(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        }));
+        // Two plugins publish in a tight loop, with other updates between.
+        let sender = {
+            let n = n.clone();
+            std::thread::spawn(move || {
+                for i in 1..=10_000 {
+                    n.send_screen(1, headed(format!("one {i}")));
+                    n.send_screen(2, headed(format!("two {i}")));
+                }
+            })
+        };
+        sender.join().unwrap();
+        n.send(Update::Status("after".into()));
+        assert_eq!(wakes.load(Ordering::SeqCst), 3, "one wake for each plugin's first screen, one for the status");
+        let mut got = Vec::new();
+        while let Some(u) = inbox.try_recv() {
+            got.push(match u {
+                Update::PluginScreen { plugin, screen } => format!("{plugin}: {}", screen.header.unwrap_or_default()),
+                other => format!("{other:?}"),
+            });
+        }
+        assert_eq!(got, ["1: one 10000", "2: two 10000", "Status(\"after\")"]);
+        // Taken: the next screen queues again.
+        n.send_screen(1, headed("one more".into()));
+        assert!(matches!(inbox.try_recv(), Some(Update::PluginScreen { plugin: 1, screen }) if screen.header.as_deref() == Some("one more")));
+        assert!(inbox.try_recv().is_none());
     }
 }

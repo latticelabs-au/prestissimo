@@ -8,7 +8,7 @@
 
 use super::{hline, put, put_right, scrollbar, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
 use crate::app::pages::wrap;
-use crate::app::settings::{Confirm, Row, Tone, KEYS, ROWS, VERSION};
+use crate::app::settings::{Confirm, Row, Tone, KEYS, VERSION};
 use crate::app::App;
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
@@ -47,7 +47,7 @@ pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
     }
     let list = Rect { height: area.height.saturating_sub(1), ..area };
     let s = app.settings();
-    let (h, len) = (list.height as usize, ROWS.len());
+    let (h, len) = (list.height as usize, s.rows.len());
     // The app keeps the selection in view; still, never draw past the end or without it.
     let mut top = s.cursor.top.min(len.saturating_sub(h));
     if h > 0 && s.cursor.selected >= top + h {
@@ -61,7 +61,7 @@ pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
     let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
     for (n, i) in (top..(top + h).min(len)).enumerate() {
         let y = list.y + n as u16;
-        match ROWS[i] {
+        match s.rows[i] {
             Row::Gap => {}
             Row::Header(section) => {
                 let x = put(buf, area.x + 1, y, section.title(), right.saturating_sub(area.x + 1), accent);
@@ -75,17 +75,21 @@ pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
                     buf.set_style(Rect::new(area.x, y, area.width, 1), Style::new().bg(SELECTED_BG));
                     put(buf, area.x + 1, y, "›", 1, accent);
                 }
-                let label_style = if !item.selectable() {
+                // A plugin that did not load is a dim row.
+                let dim = app.settings_dim(item);
+                let label_style = if dim {
+                    Style::new().fg(DIM)
+                } else if !item.selectable() {
                     Style::new().fg(MUTED)
                 } else if selected {
                     accent
                 } else {
                     Style::new()
                 };
-                put(buf, label_x, y, item.label(), label_w.saturating_sub(1), label_style);
+                put(buf, label_x, y, app.settings_label(item), label_w.saturating_sub(1), label_style);
                 let (value, tone) = app.settings_value(item);
                 let shown = if selected && tone == Tone::Choice { format!("‹ {value} ›") } else { value };
-                let end = put(buf, value_x, y, &shown, right.saturating_sub(value_x), tone_style(tone));
+                let end = put(buf, value_x, y, &shown, right.saturating_sub(value_x), if dim { Style::new().fg(DIM) } else { tone_style(tone) });
                 if selected && tone == Tone::Action && shown.is_empty() {
                     put_right(buf, right, y, "enter", end, Style::new().fg(DIM));
                 }

@@ -882,6 +882,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
                 crate::inbox::Update::Settings(outcome) => self.settings_outcome(outcome),
                 crate::inbox::Update::Plugin { plugin, message } => self.plugin_message(plugin, message),
+                u @ (crate::inbox::Update::PluginScreen { .. }
+                | crate::inbox::Update::PluginNotice { .. }
+                | crate::inbox::Update::PluginAsk { .. }
+                | crate::inbox::Update::PluginStopped { .. }
+                | crate::inbox::Update::PluginAct { .. }) => self.dll_plugin_update(u),
             }
         }
         let wanted = self.lyrics_wanted().map(str::to_owned);
@@ -1413,7 +1418,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             return;
         }
         // 0 moves to the next mode, the first plugin's (Alt+0 also while typing a search).
-        if key.code == KeyCode::Char('0') && !ctrl && (alt || !self.search_focused()) && !self.plugins.is_empty() {
+        if key.code == KeyCode::Char('0') && !ctrl && (alt || !self.search_focused()) && self.has_modes() {
             if key.kind != KeyEventKind::Repeat {
                 self.next_mode();
             }

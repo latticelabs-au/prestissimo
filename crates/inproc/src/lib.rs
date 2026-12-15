@@ -49,6 +49,13 @@ pub trait Plugin: Send {
     /// Given once, before anything else: how the plugin's threads reach it.
     fn attach(&mut self, mailbox: Mailbox);
 
+    /// Whether it has a mode: a screen of its own in the mode label and on `0`. One without a
+    /// mode still runs (it may watch what plays, or play itself); its notices go to Apple Music's
+    /// status line.
+    fn has_mode(&self) -> bool {
+        true
+    }
+
     /// Its mode comes on screen. Start what the screen needs; nothing before this may touch a
     /// device.
     fn open(&mut self);

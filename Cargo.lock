@@ -1786,6 +1786,8 @@ dependencies = [
  "prestissimo-inproc",
  "prestissimo-library",
  "prestissimo-plugin",
+ "prestissimo-plugin-fixture",
+ "prestissimo-pluginhost",
  "prestissimo-protocol",
  "ratatui",
  "serde_json",

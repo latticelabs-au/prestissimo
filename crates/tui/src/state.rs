@@ -1,6 +1,10 @@
 //! What survives between runs (volume, the last view, whether Autoplay is on and whether the
 //! sidebar shows, and the choices made in Settings) in `%APPDATA%\prestissimo\state.json`, and
 //! where prestissimo keeps its files.
+//!
+//! The plugins turned off in Settings are in the same file, under `plugins_off`, read and written
+//! on their own ([`load_plugins_off`], [`save_plugins_off`]). Every write keeps the fields it does
+//! not write, so neither write loses the other's.
 
 use crate::app::View;
 use anyhow::{Context, Result};
@@ -202,11 +206,9 @@ pub fn load(path: &Path) -> Saved {
     saved
 }
 
-/// Writes atomically (temp file, then rename) so a crash never leaves a torn file.
+/// Writes atomically (temp file, then rename) so a crash never leaves a torn file. The fields it
+/// does not write (the plugins turned off, say) stay as they are.
 pub fn save(path: &Path, saved: &Saved) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
     let json = serde_json::json!({
         "volume": saved.volume,
         "view": saved.view.name(),
@@ -218,6 +220,36 @@ pub fn save(path: &Path, saved: &Saved) -> Result<()> {
         "auto_sync": saved.auto_sync.name(),
         "open_on": saved.open_on.name(),
     });
+    write_fields(path, json)
+}
+
+/// The plugins turned off in Settings, by id (their folders' names): every other plugin in the
+/// plugins folder loads. None when the file is missing or unreadable.
+pub fn load_plugins_off(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
+    json.get("plugins_off").and_then(|v| v.as_array()).map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+}
+
+/// Writes the plugins turned off, keeping the rest of the file.
+pub fn save_plugins_off(path: &Path, off: &[String]) -> Result<()> {
+    write_fields(path, serde_json::json!({ "plugins_off": off }))
+}
+
+/// Writes `fields` (a JSON object) into the file atomically, over what it holds: its other
+/// fields stay. A file that cannot be read as an object starts afresh.
+fn write_fields(path: &Path, fields: serde_json::Value) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut json = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let (Some(all), serde_json::Value::Object(new)) = (json.as_object_mut(), fields) {
+        all.extend(new);
+    }
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&json)?).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
@@ -331,6 +363,32 @@ mod tests {
         // Values of the wrong kind or unknown names keep the defaults too.
         std::fs::write(&path, r#"{"lyrics": "yes", "hide_explicit": 1, "warm_up": null, "auto_sync": "weekly", "open_on": 3}"#).unwrap();
         assert_eq!(load(&path), Saved::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_plugins_turned_off_round_trip_and_survive_the_rest_of_the_state() {
+        let dir = std::env::temp_dir().join(format!("prestissimo-state-plugins-test-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load_plugins_off(&path).is_empty(), "a missing file turns nothing off");
+        let s = Saved { volume: 0.3, view: View::Queue, ..Saved::default() };
+        save(&path, &s).unwrap();
+        save_plugins_off(&path, &["audiobooks".into(), "scrobbler".into()]).unwrap();
+        assert_eq!(load(&path), s, "the rest of the state stays");
+        assert_eq!(load_plugins_off(&path), ["audiobooks", "scrobbler"]);
+        save(&path, &Saved { volume: 0.9, ..s }).unwrap();
+        assert_eq!(load_plugins_off(&path), ["audiobooks", "scrobbler"], "saving the state keeps the list");
+        save_plugins_off(&path, &[]).unwrap();
+        assert!(load_plugins_off(&path).is_empty());
+        assert_eq!(load(&path), Saved { volume: 0.9, ..s });
+        // Garbage and the wrong kinds turn nothing off, and a write over garbage starts afresh.
+        std::fs::write(&path, r#"{"plugins_off": "audiobooks"}"#).unwrap();
+        assert!(load_plugins_off(&path).is_empty());
+        std::fs::write(&path, "not json").unwrap();
+        assert!(load_plugins_off(&path).is_empty());
+        save_plugins_off(&path, &["x".into()]).unwrap();
+        assert_eq!((load_plugins_off(&path), load(&path)), (vec!["x".to_string()], Saved::default()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

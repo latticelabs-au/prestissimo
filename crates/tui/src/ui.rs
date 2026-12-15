@@ -169,14 +169,14 @@ fn mode_row<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E
     mode_label(buf, x, r.right(), r.y, app);
 }
 
-/// The modes, in order: Apple Music (None), then each plugin.
+/// The modes, in order: Apple Music (None), then each plugin with a mode.
 fn modes<'a, C: Catalog, E: EngineLink>(app: &'a App<C, E>) -> impl Iterator<Item = (Option<usize>, &'a str)> + 'a {
-    std::iter::once((None, "Apple Music")).chain(app.plugin_titles().enumerate().map(|(i, t)| (Some(i), t)))
+    std::iter::once((None, "Apple Music")).chain(app.plugin_modes().map(|(i, t)| (Some(i), t)))
 }
 
 /// The width of the mode label (0 without plugins); `short` leaves out the mode on screen.
 fn mode_label_width<C: Catalog, E: EngineLink>(app: &App<C, E>, short: bool) -> u16 {
-    if app.plugins.is_empty() {
+    if !app.has_modes() {
         return 0;
     }
     let next = app.mode_after();

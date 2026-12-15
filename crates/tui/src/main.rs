@@ -13,11 +13,18 @@
 //! running: remote control is all it has, so a taken pipe is fatal there. It exits after 15
 //! minutes with nothing playing and no request. Its failures go to
 //! `%LOCALAPPDATA%\prestissimo\headless.log`, since nobody sees its stderr.
+//!
+//! The player on screen runs the plugins in `%LOCALAPPDATA%\prestissimo\plugins` that are on,
+//! after the compiled-in ones, when it serves the control pipe: one player per user runs plugins,
+//! so none loads twice. Their lines go to `%LOCALAPPDATA%\prestissimo\plugins.log`.
 
+use prestissimo_pluginhost::Services;
+use prestissimo_tui::plugin_bridge::TuiBridge;
+use prestissimo_tui::plugins_dll::{load_plugins, PluginLog};
 use prestissimo_tui::signin::{Finished, Kept, Trigger};
 use prestissimo_tui::{inbox, App, Catalog, EngineLink, Notifier, ProcessEngine, Update};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Songs in the demo library.
@@ -39,8 +46,9 @@ fn main() -> anyhow::Result<()> {
     if !headless && prestissimo_tui::launch::hand_over_to_windows_terminal(&args) {
         return Ok(());
     }
-    // `prestissimo <plugin id>` starts in that plugin's mode, without Apple Music's sign-in.
-    let start_on = args.first().filter(|a| !headless && plugins().iter().any(|p| p.id() == a.as_str())).cloned();
+    // `prestissimo <plugin id>` starts in that plugin's mode, without Apple Music's sign-in: a
+    // compiled-in plugin's, or one with a mode in the plugins folder.
+    let start_on = args.first().filter(|a| !headless && (plugins().iter().any(|p| p.id() == a.as_str()) || dll_modes().any(|id| id == **a))).cloned();
     let result = run(headless, start_on);
     if let (true, Err(e)) = (headless, &result) {
         let log = prestissimo_tui::state::local_dir().join("headless.log");
@@ -62,8 +70,61 @@ fn plugins() -> Vec<Box<dyn prestissimo_inproc::Plugin>> {
     list
 }
 
+/// The ids of the plugins in the plugins folder that have a mode, from their manifests.
+fn dll_modes() -> impl Iterator<Item = String> {
+    let found = prestissimo_pluginhost::plugins_dir().map(|root| prestissimo_pluginhost::discover(&root)).unwrap_or_default();
+    found.into_iter().filter_map(|f| f.manifest.ok()).filter(|m| m.mode).map(|m| m.id)
+}
+
+/// Starts the plugins in the plugins folder that are on, after the compiled-in ones, and tells
+/// Settings what was found. Only the player serving the control pipe (`serving`) runs them, so
+/// nothing loads a plugin twice for one user. Returns a line for the status line, if any.
+fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path, serving: bool) -> Option<String> {
+    let Some(root) = prestissimo_pluginhost::plugins_dir() else {
+        app.set_plugin_status(Vec::new());
+        return Some("Plugins are off: %LOCALAPPDATA% is not set.".into());
+    };
+    app.set_plugins_folder(root.clone());
+    if !serving {
+        return None;
+    }
+    let off = prestissimo_tui::state::load_plugins_off(state_path);
+    let log = Arc::new(PluginLog::new(prestissimo_tui::state::local_dir().join("plugins.log")));
+    let lines = Arc::clone(&log);
+    let services = Arc::new(Services::new(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| lines.write(plugin, line)));
+    let taken: Vec<String> = app.plugin_ids().map(str::to_owned).collect();
+    let (loaded, status) = load_plugins(&root, &off, &taken, &services, |index, manifest| log.name(index, &manifest.id));
+    for plugin in loaded {
+        app.add_plugin(Box::new(plugin), notifier);
+    }
+    let failed = status.iter().filter(|(_, why)| why.is_some()).count();
+    app.set_plugin_status(status);
+    let path = state_path.to_path_buf();
+    app.set_plugins_off(off, move |off: &[String]| {
+        let _ = prestissimo_tui::state::save_plugins_off(&path, off);
+    });
+    match failed {
+        0 => None,
+        1 => Some("A plugin could not load: see Settings › Plugins.".into()),
+        n => Some(format!("{n} plugins could not load: see Settings › Plugins.")),
+    }
+}
+
+/// The compiled-in plugins, then the plugins folder's (see [`add_dll_plugins`]), and the mode the
+/// player starts in. A plugin that did not load leaves the player in Apple Music's mode.
+fn add_all_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path, serving: bool, start_on: Option<&str>) {
+    for plugin in plugins() {
+        app.add_plugin(plugin, notifier);
+    }
+    if let Some(note) = add_dll_plugins(app, notifier, state_path, serving) {
+        app.set_status(note);
+    }
+    if let Some(id) = start_on {
+        app.open_plugin_by_id(id);
+    }
+}
+
 fn run(headless: bool, start_on: Option<String>) -> anyhow::Result<()> {
-    let plugin_start = start_on.is_some();
     let (notifier, inbox) = inbox();
     // Remote control first: a headless player that cannot have it stops before starting anything.
     // Requests that arrive before the loop runs wait in the inbox.
@@ -93,11 +154,8 @@ fn run(headless: bool, start_on: Option<String>) -> anyhow::Result<()> {
         let saved = prestissimo_tui::Saved { view: prestissimo_tui::View::Songs, ..start_state(&state_path) };
         let mut app = App::new(prestissimo_tui::FakeCatalog::demo(DEMO_SONGS), engine, saved);
         app.set_inbox(inbox);
-        for plugin in plugins() {
-            app.add_plugin(plugin, &notifier);
-        }
-        if let Some(id) = &start_on {
-            app.open_plugin_by_id(id);
+        if !headless {
+            add_all_plugins(&mut app, &notifier, &state_path, remote_off.is_none(), start_on.as_deref());
         }
         return launch(app, &state_path, headless, remote_off, media_keys);
     }
@@ -116,13 +174,10 @@ fn run(headless: bool, start_on: Option<String>) -> anyhow::Result<()> {
     let mut app = App::new(library, engine, saved);
     app.set_inbox(inbox);
     if !headless {
-        for plugin in plugins() {
-            app.add_plugin(plugin, &notifier);
-        }
-        if let Some(id) = &start_on {
-            app.open_plugin_by_id(id);
-        }
+        add_all_plugins(&mut app, &notifier, &state_path, remote_off.is_none(), start_on.as_deref());
     }
+    // Started in a plugin's mode: Apple Music's sign-in and library sync wait for its own mode.
+    let plugin_start = app.open_plugin_screen().is_some();
     // Warm the engine right away, silently: Windows' protected playback path takes seconds to
     // warm up the first time, and this pays that before the first Play instead of on it (unless
     // Settings turned the warm-up off).
@@ -249,7 +304,8 @@ fn launch<C: Catalog, E: EngineLink>(
         return prestissimo_tui::headless::run_headless_with(app, Some(state_path), Some(&mut media_keys));
     }
     if let Some(note) = remote_off {
-        app.set_status(note);
+        // Another player may hold the pipe, and run the plugins: they are off here.
+        app.set_status(format!("{note}. Plugins are off here too."));
     }
     // The media keys (once the first song started them) outlive the terminal session and are
     // dropped (taking prestissimo off the overlay) after the terminal is restored.

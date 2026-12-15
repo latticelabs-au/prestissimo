@@ -14,6 +14,7 @@
 //! - Action `A` acts on the player (now playing) on the plugin's own thread, then logs
 //!   `act answered <the answer's JSON> in <microseconds> us`.
 //! - Any other action shows the list again, headed `key <the key>`.
+//! - Enter on a row shows the list again, headed `row <the row's id>`.
 //! - A watch event logs `watched <title>`.
 //! - On quit, in this order:
 //!   - with the setting `act_on_quit` true, it pauses the player and logs
@@ -194,6 +195,7 @@ impl Plugin for Fixture {
             Event::Action { key: 't', row: Some(report) } => self.start_probe(report),
             Event::Action { key: 'A', .. } => self.act("act", ControlOp::NowPlaying),
             Event::Action { key, .. } => self.host.show(self.screen(format!("key {key}"), self.rows())),
+            Event::Row { row, .. } => self.host.show(self.screen(format!("row {row}"), self.rows())),
             Event::Watch(playing) => self.host.log(&format!("watched {}", playing.title)),
             Event::Quit => self.quit(),
             _ => {}

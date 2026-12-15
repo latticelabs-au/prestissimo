@@ -216,6 +216,12 @@ impl BlockView {
         self.question = Some((id, question));
     }
 
+    /// Drops the open question and the notice, unanswered.
+    pub fn clear(&mut self) {
+        self.question = None;
+        self.notice = None;
+    }
+
     /// A key, on the player's thread. See the module's documentation for the keys.
     pub fn key(&mut self, key: KeyEvent) -> KeyOutcome {
         if key.kind == KeyEventKind::Release {

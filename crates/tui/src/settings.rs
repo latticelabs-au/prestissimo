@@ -8,8 +8,9 @@
 //! explicit songs, the sound output: Windows' own per-app output setting and its sound settings),
 //! Library (when it last synced, how many songs, Sync now, Auto sync every), AI assistants (each
 //! client `prestissimo connect` knows, connected or not, and Enter connects or disconnects it),
-//! Interface (the sidebar, the screen Prestissimo opens on) and About and help (the version, the
-//! update check, the update command, the keys, the README).
+//! Interface (the sidebar, the screen Prestissimo opens on), Plugins (each plugin found in the
+//! plugins folder, on or off, see [`plugins`]) and About and help (the version, the update check,
+//! the update command, the keys, the README).
 //!
 //! The choices are saved with the rest of the state ([`Saved`]). Whatever is slow or leaves the
 //! app (the account, the AI clients' configs and programs, GitHub, the clipboard, Windows'
@@ -35,6 +36,11 @@ use serde_json::Value;
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The Plugins section: the plugins found, on or off, and why one did not load.
+#[path = "settings_plugins.rs"]
+pub mod plugins;
+pub use plugins::{PluginEntry, PluginsInfo};
 
 /// This build's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -67,6 +73,7 @@ pub enum Section {
     Library,
     Assistants,
     Interface,
+    Plugins,
     About,
 }
 
@@ -78,6 +85,7 @@ impl Section {
             Section::Library => "Library",
             Section::Assistants => "AI assistants",
             Section::Interface => "Interface",
+            Section::Plugins => "Plugins",
             Section::About => "About and help",
         }
     }
@@ -110,6 +118,10 @@ pub enum Item {
     CopyUpdateCommand,
     Keys,
     Help,
+    /// A plugin found in the plugins folder, by its place in the list.
+    Plugin(usize),
+    PluginsFolder,
+    PluginsNote,
 }
 
 impl Item {
@@ -138,12 +150,16 @@ impl Item {
             Item::CopyUpdateCommand => "Copy the update command",
             Item::Keys => "Keys",
             Item::Help => "Help",
+            // Its name is the plugin's (see App::settings_label).
+            Item::Plugin(_) => "Plugin",
+            Item::PluginsFolder => "Plugins folder",
+            Item::PluginsNote => "Turning one on or off",
         }
     }
 
     /// Whether the cursor stops on it (it does something).
     pub fn selectable(self) -> bool {
-        !matches!(self, Item::SignedIn | Item::Storefront | Item::SoundOutput | Item::LastSynced | Item::SongCount | Item::Version)
+        !matches!(self, Item::SignedIn | Item::Storefront | Item::SoundOutput | Item::LastSynced | Item::SongCount | Item::Version | Item::PluginsNote)
     }
 
     /// What it does, for the line under the page (some say more as things stand: see
@@ -171,6 +187,9 @@ impl Item {
             Item::CopyUpdateCommand => "Puts the one-line update on the clipboard: paste it into PowerShell",
             Item::Keys => "Every key, also with ? from anywhere",
             Item::Help => "Opens Prestissimo's README in your browser",
+            Item::Plugin(_) => "Enter turns it on or off; changes take effect at the next start",
+            Item::PluginsFolder => "Each plugin is a folder here, named after its id, with its manifest.toml and DLL; enter opens it",
+            Item::PluginsNote => "Plugins load when Prestissimo starts",
         }
     }
 }
@@ -183,7 +202,8 @@ pub enum Row {
     Gap,
 }
 
-/// The page, top to bottom.
+/// The page, top to bottom, without the Plugins section, which comes before About and help once
+/// the player has told Settings what it found (see [`plugins`]).
 pub const ROWS: &[Row] = &[
     Row::Header(Section::Account),
     Row::Item(Item::SignedIn),
@@ -379,7 +399,9 @@ pub struct Schedule {
 pub struct Settings {
     /// The page is on screen (over the view, which stays where it was).
     pub open: bool,
-    /// Its selected row (an index into [`ROWS`]) and first row shown.
+    /// The page's rows: [`ROWS`], with the Plugins section once there is one.
+    pub rows: Vec<Row>,
+    /// Its selected row (an index into `rows`) and first row shown.
     pub cursor: Cursor,
     /// The keys overlay, while open: its first line shown.
     pub keys: Option<usize>,
@@ -411,12 +433,15 @@ pub struct Settings {
     assistants_asked: Option<Instant>,
     /// The user asked for the update check (its answer goes to the status line too).
     update_asked: bool,
+    /// The plugins found, and which are off.
+    pub plugins: PluginsInfo,
 }
 
 impl Settings {
     pub fn new(saved: &Saved) -> Self {
         let first = (0..ROWS.len()).find(|&i| selectable(i)).unwrap_or(0);
         Settings {
+            rows: ROWS.to_vec(),
             cursor: Cursor { selected: first, top: 0 },
             lyrics: saved.lyrics,
             hide_explicit: saved.hide_explicit,
@@ -429,6 +454,32 @@ impl Settings {
 
     fn link(&self, a: Assistant) -> &Link {
         &self.assistants[index(a)]
+    }
+
+    /// The item on row `i`, when it is one.
+    pub fn item_at(&self, i: usize) -> Option<Item> {
+        match self.rows.get(i) {
+            Some(Row::Item(item)) => Some(*item),
+            _ => None,
+        }
+    }
+
+    /// Whether the cursor stops on row `i`.
+    fn selectable_at(&self, i: usize) -> bool {
+        self.item_at(i).is_some_and(Item::selectable)
+    }
+
+    /// The first row the cursor stops on.
+    fn first_selectable(&self) -> usize {
+        (0..self.rows.len()).find(|&i| self.selectable_at(i)).unwrap_or(0)
+    }
+
+    /// The section row `i` is in.
+    pub fn section_at(&self, i: usize) -> Option<Section> {
+        self.rows.get(..=i)?.iter().rev().find_map(|r| match r {
+            Row::Header(s) => Some(*s),
+            _ => None,
+        })
     }
 }
 
@@ -632,6 +683,24 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.settings.open
     }
 
+    /// The item under Settings' cursor.
+    pub fn settings_selected(&self) -> Option<Item> {
+        self.settings.item_at(self.settings.cursor.selected)
+    }
+
+    /// An item's name: a plugin's own, or the item's label.
+    pub fn settings_label(&self, item: Item) -> &str {
+        match item {
+            Item::Plugin(i) => self.plugin_label(i),
+            _ => item.label(),
+        }
+    }
+
+    /// Whether an item's row is drawn dim: a plugin that did not load.
+    pub fn settings_dim(&self, item: Item) -> bool {
+        matches!(item, Item::Plugin(i) if self.plugin_failed(i))
+    }
+
     /// Whether the keys overlay is open.
     pub fn keys_open(&self) -> bool {
         self.settings.keys.is_some()
@@ -685,6 +754,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             },
             Item::Sidebar => flag(self.sidebar.on),
             Item::OpenOn => text(s.open_on.label(), Tone::Choice),
+            Item::Plugin(i) => self.plugin_value(i),
+            Item::PluginsNote => text("takes effect at the next start", Tone::Muted),
+            Item::PluginsFolder => match &s.plugins.folder {
+                Some(folder) => (folder.display().to_string(), Tone::Muted),
+                None => text("Not known: %LOCALAPPDATA% is not set", Tone::Warn),
+            },
             Item::Version => text(VERSION, Tone::Plain),
             Item::CheckUpdates => match &s.update {
                 Check::NotChecked => text("", Tone::Action),
@@ -702,8 +777,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// The line under the page: what the selected item does, or more on where it stands.
     pub fn settings_about(&self) -> String {
         let s = &self.settings;
-        let Some(Row::Item(item)) = ROWS.get(s.cursor.selected).copied() else { return String::new() };
+        let Some(item) = s.item_at(s.cursor.selected) else { return String::new() };
         match item {
+            Item::Plugin(i) => self.plugin_about(i),
             Item::Assistant(a) => match (a, s.link(a)) {
                 (Assistant::ClaudeWeb, Link::Known(Status::Connected)) => {
                     "Enter unlinks this PC: every AI client connected through your relay is signed out (asked first)".into()
@@ -742,8 +818,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let s = &mut self.settings;
         s.open = true;
         s.keys = None;
-        if !selectable(s.cursor.selected) {
-            s.cursor.selected = (0..ROWS.len()).find(|&i| selectable(i)).unwrap_or(0);
+        if !s.selectable_at(s.cursor.selected) {
+            s.cursor.selected = s.first_selectable();
         }
         self.search.focused = false;
         self.sidebar.focused = false;
@@ -880,10 +956,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     fn settings_nav(&mut self, nav: Nav) {
         let i = self.settings.cursor.selected;
-        let last = ROWS.len().saturating_sub(1);
+        let s = &self.settings;
+        let last = s.rows.len().saturating_sub(1);
         let page = self.rows.max(1);
-        let next = |from: usize| (from..ROWS.len()).find(|&j| selectable(j));
-        let prev = |from: usize| (0..=from.min(last)).rev().find(|&j| selectable(j));
+        let next = |from: usize| (from..s.rows.len()).find(|&j| s.selectable_at(j));
+        let prev = |from: usize| (0..=from.min(last)).rev().find(|&j| s.selectable_at(j));
         let to = match nav {
             Nav::Up => i.checked_sub(1).and_then(prev),
             Nav::Down => next(i + 1),
@@ -903,18 +980,20 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// heading, the figures before it) when there is room.
     pub(crate) fn fit_settings(&mut self) {
         let rows = self.rows.max(1);
-        let c = &mut self.settings.cursor;
-        c.fit(ROWS.len(), rows);
+        let s = &mut self.settings;
+        let len = s.rows.len();
+        s.cursor.fit(len, rows);
+        let selected = s.cursor.selected;
         let mut lead = 0;
-        while lead < 4.min(rows - 1) && c.selected > lead && !selectable(c.selected - lead - 1) {
+        while lead < 4.min(rows - 1) && selected > lead && !s.selectable_at(selected - lead - 1) {
             lead += 1;
         }
-        c.top = c.top.min(c.selected - lead);
+        s.cursor.top = s.cursor.top.min(selected - lead);
     }
 
     /// The selected item's action: `step` 0 for Enter and Space, 1 for Right, -1 for Left.
     fn run_selected(&mut self, step: i8) {
-        if let Some(Row::Item(item)) = ROWS.get(self.settings.cursor.selected).copied() {
+        if let Some(item) = self.settings.item_at(self.settings.cursor.selected) {
             self.run_item(item, step);
         }
     }
@@ -945,6 +1024,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 });
             }
             Item::HideExplicit => self.toggle_hide_explicit(),
+            Item::Plugin(i) => self.toggle_plugin(i),
             Item::Sidebar => {
                 self.browse_key(KeyCode::Char('b'));
             }
@@ -990,7 +1070,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             Item::Keys => self.settings.keys = Some(0),
             Item::Help => self.open_target(HELP_URL, "Prestissimo's README is open in your browser"),
-            Item::SignedIn | Item::Storefront | Item::SoundOutput | Item::LastSynced | Item::SongCount | Item::Version => {}
+            Item::PluginsFolder => self.open_plugins_folder(),
+            Item::SignedIn | Item::Storefront | Item::SoundOutput | Item::LastSynced | Item::SongCount | Item::Version | Item::PluginsNote => {}
         }
     }
 
@@ -1141,7 +1222,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// The update check runs by itself the first time the cursor reaches About and help.
     fn maybe_check_about(&mut self) {
-        let in_about = section_of(self.settings.cursor.selected) == Some(Section::About);
+        let in_about = self.settings.section_at(self.settings.cursor.selected) == Some(Section::About);
         if in_about && self.settings.update == Check::NotChecked && self.settings.worker.is_some() {
             self.ask_update();
         }

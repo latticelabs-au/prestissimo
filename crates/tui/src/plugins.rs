@@ -13,6 +13,9 @@
 //! Each mode's screen shows and controls only its own source. The media keys, the media overlay
 //! and AI clients' transport reach what is heard: the source that last started playing.
 //!
+//! A plugin without a mode ([`Plugin::has_mode`], a DLL plugin whose manifest declares none)
+//! still runs, but is left out of the mode label and of `0`.
+//!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's private state the way app.rs itself does.
 
@@ -20,8 +23,10 @@ use super::{App, PlayState};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::inbox::{MediaKey, Notifier, Update};
+use crate::plugins_dll::Payload;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply};
+use prestissimo_plugin::ControlAnswer;
 use prestissimo_protocol::control::{ControlRequest, ControlResponse};
 use std::any::Any;
 use std::time::Instant;
@@ -40,9 +45,24 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.plugins.push(plugin);
     }
 
-    /// The plugins' titles, in mode order.
+    /// The plugins' titles, in the order they were added, those without a mode included.
     pub fn plugin_titles(&self) -> impl Iterator<Item = &str> {
         self.plugins.iter().map(|p| p.title())
+    }
+
+    /// The plugins' ids, in the order they were added.
+    pub fn plugin_ids(&self) -> impl Iterator<Item = &str> {
+        self.plugins.iter().map(|p| p.id())
+    }
+
+    /// The plugins with a mode, by index, in mode order, with their titles.
+    pub fn plugin_modes(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.plugins.iter().enumerate().filter(|(_, p)| p.has_mode()).map(|(i, p)| (i, p.title()))
+    }
+
+    /// Whether any plugin has a mode: `0` and the mode label are there only then.
+    pub(crate) fn has_modes(&self) -> bool {
+        self.plugins.iter().any(|p| p.has_mode())
     }
 
     /// The plugin whose mode is on screen, to draw it.
@@ -52,14 +72,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Switches to the mode of the plugin launched as `prestissimo <id>`; false when there is none.
     pub fn open_plugin_by_id(&mut self, id: &str) -> bool {
-        let Some(i) = self.plugins.iter().position(|p| p.id() == id) else { return false };
+        let Some(i) = self.plugins.iter().position(|p| p.id() == id && p.has_mode()) else { return false };
         self.open_plugin(i);
         true
     }
 
     /// Switches to plugin `index`'s mode. What plays plays on.
     pub fn open_plugin(&mut self, index: usize) {
-        if index >= self.plugins.len() || self.plugin == Some(index) {
+        if index >= self.plugins.len() || self.plugin == Some(index) || !self.plugins[index].has_mode() {
             return;
         }
         if let Some(i) = self.plugin.take() {
@@ -89,11 +109,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.release_deferred_sync();
     }
 
-    /// The mode `0` moves to: the plugin after the one on screen (the first one from Apple
-    /// Music), or Apple Music (None) after the last.
+    /// The mode `0` moves to: the plugin with a mode after the one on screen (the first one from
+    /// Apple Music), or Apple Music (None) after the last.
     pub(crate) fn mode_after(&self) -> Option<usize> {
-        let next = self.plugin.map_or(0, |i| i + 1);
-        (next < self.plugins.len()).then_some(next)
+        let from = self.plugin.map_or(0, |i| i + 1);
+        (from..self.plugins.len()).find(|&i| self.plugins[i].has_mode())
     }
 
     /// `0`: the next mode.
@@ -184,6 +204,28 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let Some(plugin) = self.plugins.get_mut(index) else { return };
         plugin.message(message);
         self.after_plugin();
+    }
+
+    /// What a DLL plugin sent through the inbox (see crate::plugin_bridge), for the plugin at its
+    /// index. A notice from a plugin whose mode is not on screen goes to the status line.
+    pub(super) fn dll_plugin_update(&mut self, update: Update) {
+        match update {
+            Update::PluginScreen { plugin, screen } => self.plugin_message(plugin, Box::new(Payload::Screen(screen))),
+            Update::PluginNotice { plugin, text } if self.plugin != Some(plugin) => self.background_status(text),
+            Update::PluginNotice { plugin, text } => self.plugin_message(plugin, Box::new(Payload::Notice(text))),
+            Update::PluginAsk { plugin, id, question } => self.plugin_message(plugin, Box::new(Payload::Ask { id, question })),
+            Update::PluginStopped { plugin, why } => {
+                if self.plugin != Some(plugin) {
+                    self.background_status(why.clone());
+                }
+                self.plugin_message(plugin, Box::new(Payload::Stopped(why)));
+            }
+            Update::PluginAct { reply, .. } => {
+                // Acting on the player comes with its own step of the plugin host.
+                let _ = reply.send(ControlAnswer::Error("Prestissimo does not act on the player for plugins yet.".into()));
+            }
+            _ => {}
+        }
     }
 
     /// A key in a plugin's mode: the plugin's first. Of the player's own keys only `q` (quit) and

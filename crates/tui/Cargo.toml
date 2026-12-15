@@ -29,6 +29,8 @@ prestissimo-library = { path = "../library" }
 prestissimo-inproc = { path = "../inproc" }
 # The SDK's types for DLL plugins' screens and events (crates/plugin).
 prestissimo-plugin = { path = "../plugin" }
+# Finds, loads and runs DLL plugins (crates/pluginhost).
+prestissimo-pluginhost = { path = "../pluginhost" }
 prestissimo-audiobooks = { path = "../audiobooks", optional = true }
 prestissimo-protocol = { path = "../protocol" }
 anyhow = "1"
@@ -43,3 +45,7 @@ windows = { version = "0.62", features = ["Foundation", "Media", "Storage_Stream
 # Apple's sign-in window in `prestissimo setup`, and only there (crates/tui/src/login.rs): Microsoft Edge
 # WebView2. Its loader is linked in statically and runs only when that window opens.
 webview2-com = "0.39"
+
+[dev-dependencies]
+# The stand-in plugin, built as a DLL beside the test programs, which load it like any plugin.
+prestissimo-plugin-fixture = { path = "../plugin-fixture" }

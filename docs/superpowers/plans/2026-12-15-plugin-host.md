@@ -337,16 +337,16 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
   - Settings stores the on/off list in the settings file under `plugins_off: Vec<String>` (plugins are on unless listed).
   - `App::set_plugin_status(found: Vec<(Found, Option<String>)>)` feeds the Settings section: the error text, or `None` when loaded.
 
-- [ ] **Step 1: Write the failing tests** in `crates/tui/tests/dll_plugins.rs`:
+- [x] **Step 1: Write the failing tests** in `crates/tui/tests/dll_plugins.rs`:
   - `a_dll_plugin_is_a_mode_on_zero_and_draws_its_screen`: `0`, then the screen shows the fixture's 3 rows under the player's top row, and the mode label names the fixture.
   - `turning_a_plugin_off_is_saved_and_it_is_not_loaded_next_start`.
   - `a_plugin_that_failed_to_load_is_listed_with_its_reason`.
   - `a_plugin_that_panics_shows_it_stopped_and_the_player_carries_on`.
   - `screens_published_in_a_tight_loop_keep_only_the_latest` (Review Focus 2): fixture action `s` publishes 10,000 screens; after the inbox drains, the view holds the last one, at most one redraw per batch, and the time from the first to the drawn last is under 1 s.
-- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-tui --test dll_plugins`. Expected: FAIL.
-- [ ] **Step 3:** Implement with the interfaces above. The inbox keeps one pending `PluginScreen` per plugin, replacing an older one in place.
-- [ ] **Step 4:** Run the same command, then `.\build.ps1 test --release -p prestissimo-tui`. Expected: PASS, and the existing tests are unchanged.
-- [ ] **Step 5:** Commit: "DLL plugins load at start as modes, with a Plugins section in Settings".
+- [x] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-tui --test dll_plugins`. Expected: FAIL.
+- [x] **Step 3:** Implement with the interfaces above. The inbox keeps one pending `PluginScreen` per plugin, replacing an older one in place.
+- [x] **Step 4:** Run the same command, then `.\build.ps1 test --release -p prestissimo-tui`. Expected: PASS, and the existing tests are unchanged.
+- [x] **Step 5:** Commit: "DLL plugins load at start as modes, with a Plugins section in Settings".
 
 ### Task 8: The player service
 

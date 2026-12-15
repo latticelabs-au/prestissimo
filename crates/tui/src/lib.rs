@@ -18,6 +18,10 @@ pub mod inbox;
 pub mod login;
 pub mod media_keys;
 pub mod online;
+/// The player's side of the plugin host: what DLL plugins ask of the player, through the inbox.
+pub mod plugin_bridge;
+/// DLL plugins as the player's plugins: loading them at start, their screens and their log.
+pub mod plugins_dll;
 pub mod queue;
 pub mod rng;
 pub mod setup;
