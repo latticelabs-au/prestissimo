@@ -393,3 +393,19 @@ fn a_tracks_debug_form_never_shows_a_token() {
     let shown = format!("{:?}", HostCall::Play(PlayRequest { tracks: vec![url], ..PlayRequest::default() }));
     assert!(!shown.contains("s3cret"), "{shown}");
 }
+
+/// A download's headers and address may carry a token: its Debug form names the headers only,
+/// and shows the address's scheme and host.
+#[test]
+fn a_downloads_debug_form_never_shows_a_token() {
+    let file = DownloadFile {
+        id: "f1".into(),
+        url: "https://abs.example.com/api/items/li-1/file/2?token=s3cret".into(),
+        headers: vec![("Authorization".into(), "Bearer t0ken".into())],
+        size: Some(10),
+        name: "Part 1.mp3".into(),
+    };
+    let shown = format!("{:?}", HostCall::Download(DownloadJob { id: "j1".into(), files: vec![file] }));
+    assert!(shown.contains("Authorization") && shown.contains("https://abs.example.com/...") && shown.contains("Part 1.mp3"), "{shown}");
+    assert!(!shown.contains("t0ken") && !shown.contains("s3cret") && !shown.contains("li-1"), "{shown}");
+}

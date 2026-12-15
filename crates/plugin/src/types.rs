@@ -379,7 +379,9 @@ pub struct DownloadJob {
     pub files: Vec<DownloadFile>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+/// One file of a download. Its address and headers may carry a token: the Debug form shows only
+/// the address's scheme and host, and the headers' names.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
 pub struct DownloadFile {
     pub id: String,
     pub url: String,
@@ -391,6 +393,13 @@ pub struct DownloadFile {
     pub size: Option<u64>,
     /// The file name on disk, made safe by Prestissimo.
     pub name: String,
+}
+
+impl std::fmt::Debug for DownloadFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<&str> = self.headers.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("DownloadFile").field("id", &self.id).field("url", &Shown(&self.url)).field("headers", &headers).field("size", &self.size).field("name", &self.name).finish()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

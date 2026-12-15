@@ -159,7 +159,7 @@ impl Runner {
         let vtable: &'static HostVtable = Box::leak(Box::new(HostVtable { api: API_VERSION, ctx: ctx as *const Ctx as *const c_void, call: host_call }));
         let (events, inbox) = channel::<Event>();
         // The services' events for it (the player's, say) go to its thread too.
-        ctx.services.attach(index, events.clone());
+        ctx.services.attach(index, &manifest.id, events.clone());
         let (done_tx, done) = channel::<()>();
         let name = manifest.name.clone();
         let spawned = std::thread::Builder::new().name(format!("plugin-{}", manifest.id)).spawn(move || {

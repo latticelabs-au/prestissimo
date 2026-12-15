@@ -1753,9 +1753,11 @@ dependencies = [
  "prestissimo-plugin",
  "prestissimo-plugin-fixture",
  "prestissimo-plugin-fixture-api2",
+ "rustls",
  "serde",
  "serde_json",
  "toml",
+ "ureq",
 ]
 
 [[package]]

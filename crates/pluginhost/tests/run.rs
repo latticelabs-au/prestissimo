@@ -491,8 +491,8 @@ fn a_key_to_a_new_screen_takes_well_under_a_frame() {
     runner.send(Event::ModeOpened);
     recorder.screens.recv_timeout(Duration::from_secs(1)).expect("no first screen");
 
-    // Keys the stand-in has no special meaning for (p, s, t and w do).
-    let keys: Vec<char> = "abcdefghijklmnoqruvxyz0123456789".chars().collect();
+    // Keys the stand-in has no special meaning for (d, p, s, t and w do).
+    let keys: Vec<char> = "abcefghijklmnoqruvxyz0123456789".chars().collect();
     let round_trips = |count: usize, rows_each: usize| {
         let mut worst = Duration::ZERO;
         for i in 0..count {

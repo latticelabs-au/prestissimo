@@ -11,6 +11,10 @@ prestissimo-plugin = { path = "../plugin", features = ["host"] }
 # The player service plays through the book player: Media Foundation, Sonic, WASAPI.
 prestissimo-bookplayer = { path = "../bookplayer" }
 libloading = "0.8"
+# The download service: the platform verifier trusts what Windows trusts, as Media Foundation does.
+ureq = { version = "3", features = ["platform-verifier"] }
+# Only to tell a certificate refusal from other TLS failures (the version ureq uses).
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"

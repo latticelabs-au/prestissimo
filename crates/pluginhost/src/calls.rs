@@ -1,10 +1,12 @@
 //! Answering plugins' calls: [`Services`] and the UI's side, [`Bridge`].
 
+use crate::downloads::Downloads;
 use crate::player::{OutputFactory, PlayerService};
 use prestissimo_bookplayer::{AudioOutput, WasapiOutput};
 use prestissimo_plugin::serde_json::Value;
 use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, PlaybackState, PlayerEvent, Playing, Screen};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -103,6 +105,12 @@ pub struct Services {
     player: PlayerService,
     /// What each plugin that plays its own audio last reported.
     reported: Mutex<HashMap<usize, Playing>>,
+    /// Each plugin's id, by its number.
+    ids: Mutex<HashMap<usize, String>>,
+    /// Where the plugins' data folders are, when not in `%APPDATA%` (tests).
+    data_root: Option<PathBuf>,
+    /// Each plugin's downloads, made at its first call to them.
+    downloads: Mutex<HashMap<usize, Arc<Downloads>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -130,7 +138,47 @@ impl Services {
                 }
             })
         };
-        Services { bridge, log: Box::new(log), settings: Mutex::new(HashMap::new()), inboxes, player, reported: Mutex::new(HashMap::new()) }
+        Services {
+            bridge,
+            log: Box::new(log),
+            settings: Mutex::new(HashMap::new()),
+            inboxes,
+            player,
+            reported: Mutex::new(HashMap::new()),
+            ids: Mutex::new(HashMap::new()),
+            data_root: None,
+            downloads: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Each plugin's data folder at `<root>\<id>` rather than `%APPDATA%\prestissimo\plugin-data\<id>`,
+    /// for tests.
+    pub fn with_data_root(mut self, root: PathBuf) -> Services {
+        self.data_root = Some(root);
+        self
+    }
+
+    /// Plugin `plugin`'s data folder. None when it is not known (no id, or `%APPDATA%` is not a
+    /// full path).
+    fn data_dir(&self, plugin: usize) -> Option<PathBuf> {
+        let id = lock(&self.ids).get(&plugin).cloned()?;
+        match &self.data_root {
+            Some(root) => Some(root.join(id)),
+            None => crate::data_dir(&id),
+        }
+    }
+
+    /// Plugin `plugin`'s downloads, in `<its data folder>\downloads`, made at the first call.
+    fn downloads(&self, plugin: usize) -> Result<Arc<Downloads>, String> {
+        let mut all = lock(&self.downloads);
+        if let Some(downloads) = all.get(&plugin) {
+            return Ok(Arc::clone(downloads));
+        }
+        let folder = self.data_dir(plugin).ok_or("Downloads are off: Prestissimo has no data folder for this plugin, as %APPDATA% is not set to a full path.")?;
+        let inboxes = Arc::clone(&self.inboxes);
+        let downloads = Arc::new(Downloads::new(folder.join("downloads"), move |plugin, event| inboxes.send(plugin, Event::Download(event))));
+        all.insert(plugin, Arc::clone(&downloads));
+        Ok(downloads)
     }
 
     /// The player service, which plays for whichever plugin played last.
@@ -151,13 +199,17 @@ impl Services {
         }
     }
 
-    /// How the services reach plugin `plugin`'s thread.
-    pub(crate) fn attach(&self, plugin: usize, inbox: Sender<Event>) {
+    /// How the services reach plugin `plugin`'s thread, and its id, which names its data folder.
+    pub(crate) fn attach(&self, plugin: usize, id: &str, inbox: Sender<Event>) {
+        lock(&self.ids).insert(plugin, id.to_owned());
         lock(&self.inboxes.0).insert(plugin, inbox);
     }
 
-    /// Plugin `plugin` stopped, or quit: what it plays stops, without a word to it.
+    /// Plugin `plugin` stopped, or quit: what it plays and downloads stops, without a word to it.
     pub(crate) fn plugin_gone(&self, plugin: usize) {
+        if let Some(downloads) = lock(&self.downloads).get(&plugin) {
+            downloads.stop_all(plugin);
+        }
         let played = self.player.forget(plugin);
         let reported = lock(&self.reported).remove(&plugin).is_some();
         if played || reported {
@@ -228,12 +280,26 @@ impl Services {
                 self.bridge.audio_changed(plugin);
                 HostAnswer::Ok
             }
-            HostCall::Download(_)
-            | HostCall::StopDownload { .. }
-            | HostCall::RemoveDownload { .. }
-            | HostCall::Downloads
-            | HostCall::LocalFile { .. }
-            | HostCall::Watch { .. }
+            HostCall::Download(job) => match self.downloads(plugin) {
+                Ok(downloads) => {
+                    downloads.start(plugin, job);
+                    HostAnswer::Ok
+                }
+                Err(why) => HostAnswer::Refused(why),
+            },
+            HostCall::StopDownload { job } => {
+                if let Ok(downloads) = self.downloads(plugin) {
+                    downloads.stop(plugin, &job);
+                }
+                HostAnswer::Ok
+            }
+            HostCall::RemoveDownload { job } => match self.downloads(plugin).and_then(|d| d.remove(plugin, &job)) {
+                Ok(()) => HostAnswer::Ok,
+                Err(why) => HostAnswer::Refused(why),
+            },
+            HostCall::Downloads => HostAnswer::Downloads(self.downloads(plugin).map(|d| d.status(plugin)).unwrap_or_default()),
+            HostCall::LocalFile { job, file } => HostAnswer::LocalFile(self.downloads(plugin).ok().and_then(|d| d.local_file(plugin, &job, &file))),
+            HostCall::Watch { .. }
             | HostCall::DataDir
             | HostCall::Secret { .. }
             | HostCall::SetSecret { .. } => HostAnswer::Refused("not yet".into()),

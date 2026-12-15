@@ -426,15 +426,27 @@ Built as planned, with these differences:
     - `pub fn local_file(&self, plugin: usize, job: &str, file: &str) -> Option<PathBuf>`
   - A job's files are fetched with one `ureq::Agent` built once per job, so connections are reused.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - Port every test in `crates/audiobookshelf/tests/download.rs` and `crates/audiobooks/src/downloads.rs` `mod tests` to the service API (same assertions).
   - Add `a_stopped_download_never_touches_the_disk_again_even_after_a_slow_answer`: the fake answers the first request after 1 s; `stop` arrives during the wait; the `.part` file's length and modified time are unchanged afterwards.
   - Add `one_connection_serves_every_file_of_a_job`: a keep-alive fake counts TCP accepts; a 3-file job makes 1.
   - Keep the budgets: 64 MB within 5 s, and 500 files scanned and resolved within 50 ms.
-- [ ] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-pluginhost --test downloads`. Expected: FAIL.
-- [ ] **Step 3:** Implement by moving the code; add the stop check before every write (truncation included) and the per-job agent.
-- [ ] **Step 4:** Run the same command. Expected: PASS.
-- [ ] **Step 5:** Commit: "Plugin host: downloads move into the base, with the last review's two fixes".
+- [x] **Step 2:** Run `.\build.ps1 test --release -p prestissimo-pluginhost --test downloads`. Expected: FAIL.
+- [x] **Step 3:** Implement by moving the code; add the stop check before every write (truncation included) and the per-job agent.
+- [x] **Step 4:** Run the same command. Expected: PASS.
+- [x] **Step 5:** Commit: "Plugin host: downloads move into the base, with the last review's two fixes".
+
+Built as planned, with these differences:
+
+- A `Downloads` serves one plugin's folder, the root it is given. `Services` makes one per plugin at its first download call, in `<its data folder>\downloads`; the plugin's number names it in events and keeps its queue. So `Services` now learns each plugin's id as its runner starts (`attach(plugin, id, inbox)`), and `Services::with_data_root(root)` puts the data folders elsewhere for tests. `Downloads::stall_after(limit)` injects the stall limit for a test, and `stop_all(plugin)` stops a plugin's jobs without a word when it stops or quits.
+- On disk: `<root>\<job>\<name>`, with `job.txt` (the job's id and total bytes) written as it starts and `job.json` written last. A job's id is made safe as the Audiobooks plugin made a book's; a file's name keeps a short extension (one to eight letters and digits, in lower case) after its safe stem, a name the store uses itself gets a `_` in front, and a job with two files of one name is refused.
+- The Audiobookshelf sign-in stays the plugin's: a file is fetched with the plugin's own headers, a 401 fails the job (no renewal), and a redirect is reported, not followed, since the headers would go with it.
+- `DownloadFile` has no length in seconds, so "a file replaced on the server streams" became "a file changed on disk since is not given": `local_file` checks the file's size with one look, against the job's list of files read once and kept until the job changes here. It gives nothing while the job is under way or waiting. A partial job's total comes from `job.txt`.
+- Progress goes to the plugin at most four times a second, always the first and the end of each file, never the same twice; then `Done`, `Stopped` or `Failed` (a stalled job fails, saying so).
+- The ported tests stop through the service, so they stop at a place the fake file server sets (a stall, or a slow answer) rather than at a byte count. Ten books of 500 files became one job of 500 files, since a setup through the service forces every file to disk; its scan and the resolving of its 500 files are measured together against the 50 ms.
+- Added: `a_download_with_nothing_arriving_is_let_go_after_the_stall_limit`, `a_plugin_downloads_through_the_host_into_its_own_data_folder` (the stand-in gains action `d`, so `run.rs` leaves `d` out of its plain keys), a unit test that a stopped fetch never trims its partial file (it fails with the trim before the check), a unit test for the names, and a test that `DownloadFile`'s Debug form shows only the headers' names and the address's scheme and host.
+- Removing a job whose files the player service plays is not stopped first, as the Audiobooks plugin did: on Windows the removal then fails with a sentence. Plan 2 decides where that belongs.
+- Measured: 64 MB in 0.41 s (budget 5 s); a job of 500 files scanned in 1 ms, and scanned with its 500 files resolved in 15.4 ms (budget 50 ms); 500 jobs found in 132 ms (budget 500 ms).
 
 ### Task 10: Watching what plays, from every source
 

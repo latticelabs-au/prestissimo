@@ -3,7 +3,8 @@
 //! [`Bridge`]: the host never calls into the UI thread or waits on it.
 //!
 //! The services: the player service ([`PlayerService`]), which plays for whichever plugin played
-//! last, with the usual rules for books.
+//! last, with the usual rules for books; and the download service ([`Downloads`]), which fetches
+//! a plugin's files into its own data folder.
 //!
 //! - Plugin code: `%LOCALAPPDATA%\prestissimo\plugins\<id>\`, a `manifest.toml` and the DLL
 //!   ([`plugins_dir`]).
@@ -12,12 +13,14 @@
 //! The plugin's side of the boundary is the SDK, `prestissimo-plugin`.
 
 mod calls;
+mod downloads;
 mod loader;
 mod manifest;
 mod player;
 mod runner;
 
 pub use calls::{Bridge, Services, ACT_LIMIT};
+pub use downloads::{Downloads, STALL_AFTER};
 pub use loader::{discover, load, Found, LoadError, PluginDll};
 pub use manifest::Manifest;
 pub use player::{NowState, OutputFactory, PlayerService, RELEASE_AFTER, RESTART_WITHIN};

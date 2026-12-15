@@ -7,7 +7,8 @@
 //! - When its mode opens, it shows a list of `rows` rows (a setting, 3 when unset).
 //! - Action `!` panics. Action `s` shows 10,000 screens in a loop, headed `screen 1` to
 //!   `screen 10000`, then logs `storm done`. Action `w` turns watching on. Action `p` plays the
-//!   file in the setting `track`, titled by the setting `title`.
+//!   file in the setting `track`, titled by the setting `title`. Action `d` downloads the job in
+//!   the setting `download`.
 //! - Action `t`, with a file path as its row, starts a probe thread. Action `!` wakes it before
 //!   panicking. The probe then calls the host until a call is refused and writes how long that
 //!   call took to the file: `refused in <microseconds> us, ...`.
@@ -28,7 +29,7 @@
 //!   the file named by `drop_report`, then sleeps `linger_ms` milliseconds.
 
 use prestissimo_plugin::serde_json::Value;
-use prestissimo_plugin::{export, Action, Body, ControlOp, Event, Host, HostAnswer, HostCall, List, PlayRequest, Plugin, Row, Screen, Search, Section, TrackSpec};
+use prestissimo_plugin::{export, Action, Body, ControlOp, DownloadJob, Event, Host, HostAnswer, HostCall, List, PlayRequest, Plugin, Row, Screen, Search, Section, TrackSpec};
 use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
@@ -114,6 +115,17 @@ impl Fixture {
         }
     }
 
+    fn download(&self) {
+        let job = self.host.setting("download").and_then(|v| prestissimo_plugin::serde_json::from_value::<DownloadJob>(v).ok());
+        let Some(job) = job else {
+            self.host.log("download failed: no download setting");
+            return;
+        };
+        if let Err(e) = self.host.download(job) {
+            self.host.log(&format!("download failed: {e}"));
+        }
+    }
+
     /// A thread that waits for the plugin to panic, then calls the host until a call is refused.
     fn start_probe(&mut self, report: String) {
         let host = self.host.clone();
@@ -194,6 +206,7 @@ impl Plugin for Fixture {
             }
             Event::Action { key: 'w', .. } => self.host.watch(true),
             Event::Action { key: 'p', .. } => self.play(),
+            Event::Action { key: 'd', .. } => self.download(),
             Event::Action { key: 't', row: Some(report) } => self.start_probe(report),
             Event::Action { key: 'A', .. } => self.act("act", ControlOp::NowPlaying),
             Event::Action { key, .. } => self.host.show(self.screen(format!("key {key}"), self.rows())),
