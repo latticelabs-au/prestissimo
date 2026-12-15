@@ -6,8 +6,9 @@
 //!
 //! For the plugin's playback tests it can also open each session with an id of its own that
 //! starts at the user's place (`fresh_sessions`), move the place on with each report, take a
-//! while to open a session (`session_delay`), have the place moved "from the phone"
-//! ([`FakeAbs::move_place_from_phone`]) and stop answering altogether (`hang`).
+//! while to open a session (`session_delay`) or to take a report (`sync_delay`), have the place
+//! moved "from the phone" ([`FakeAbs::move_place_from_phone`]) and stop answering altogether
+//! (`hang`).
 
 #![allow(dead_code)]
 
@@ -319,6 +320,8 @@ pub struct AbsState {
     pub fresh_sessions: bool,
     /// How long opening a session takes.
     pub session_delay: Option<std::time::Duration>,
+    /// How long a session's report (its sync) takes.
+    pub sync_delay: Option<std::time::Duration>,
     /// While set, nothing is answered (requests are still recorded).
     pub hang: Arc<AtomicBool>,
     /// Each open session's book.
@@ -421,6 +424,7 @@ impl FakeAbs {
             stall: None,
             fresh_sessions: false,
             session_delay: None,
+            sync_delay: None,
             hang: Arc::new(AtomicBool::new(false)),
             session_items: HashMap::new(),
             clock_ms: 0,
@@ -524,7 +528,8 @@ fn route(state: &Mutex<AbsState>, req: &Request) -> Response {
     let (hang, delay) = {
         let s = state.lock().unwrap();
         let opens = m == "POST" && path.starts_with("/api/items/") && path.ends_with("/play");
-        (s.hang.clone(), s.session_delay.filter(|_| opens))
+        let syncs = m == "POST" && path.starts_with("/api/session/") && path.ends_with("/sync");
+        (s.hang.clone(), s.session_delay.filter(|_| opens).or(s.sync_delay.filter(|_| syncs)))
     };
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while hang.load(Ordering::SeqCst) && std::time::Instant::now() < until {

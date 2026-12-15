@@ -165,6 +165,21 @@ fn a_download_refused_as_not_signed_in_renews_once_then_asks_to_sign_in() {
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(downloads_asked(&test).len(), 2, "started again once");
 
+    // Refused again after the service said where it started again, with no bytes since: the
+    // sign-in form too.
+    let abs = FakeAbs::start();
+    let (test, mut plugin, _place, _store) = ready(&abs);
+    open_page(&test, &mut plugin, A);
+    key(&mut plugin, 'D');
+    wait_call(&test, "the download", |c| matches!(c, HostCall::Download(_)));
+    download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The server answered 401: not signed in.".into() });
+    assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Download(_))).count() == 2), "{:#?}", test.calls());
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 1000, total: 3000 });
+    download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The server answered 401: not signed in.".into() });
+    wait_shown(&test, "the sign-in form", |s| matches!(&s.body, Body::Form(f) if f.message.as_deref() == Some("Sign in again.")));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(downloads_asked(&test).len(), 2, "started again once");
+
     // Another failure says why.
     let abs = FakeAbs::start();
     let (test, mut plugin, _place, _store) = ready(&abs);
@@ -174,6 +189,39 @@ fn a_download_refused_as_not_signed_in_renews_once_then_asks_to_sign_in() {
     download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The server answered 404: not found.".into() });
     wait_call(&test, "the notice", |c| matches!(c, HostCall::Notice { text } if text == "The download stopped: The server answered 404: not found."));
     assert_eq!(downloads_asked(&test).len(), 1);
+}
+
+/// A long download: the first token runs out partway and is renewed, bytes come with the renewed
+/// one, and an hour on that one runs out in turn. It is renewed again, and the sign-in kept.
+#[test]
+fn a_renewed_token_that_worked_is_renewed_again_when_it_runs_out_in_turn() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, _place, _store) = ready(&abs);
+    open_page(&test, &mut plugin, A);
+    key(&mut plugin, 'D');
+    wait_call(&test, "the download", |c| matches!(c, HostCall::Download(_)));
+    let refused = || DownloadEvent::Failed { job: A.into(), message: "The server answered 401: not signed in.".into() };
+    let started = |n: usize| test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Download(_))).count() == n);
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 0, total: 3000 });
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 1000, total: 3000 });
+    download(&mut plugin, refused());
+    assert!(started(2), "{:#?}", test.calls());
+    // Where it starts again (said before the server is asked), then bytes with the renewed token.
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 1000, total: 3000 });
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 2000, total: 3000 });
+    download(&mut plugin, refused());
+    assert!(started(3), "renewed again: {:#?}", test.calls());
+    let tokens: Vec<String> = downloads_asked(&test).iter().map(|j| j.files[0].headers[0].1.clone()).collect();
+    assert!(tokens[0] != tokens[1] && tokens[1] != tokens[2], "a new token each time");
+    assert!(!kit::shown(&test.calls()).iter().any(is_sign_in), "the sign-in is kept");
+    assert!(abs.with(|s| s.access.contains(tokens[2].strip_prefix("Bearer ").unwrap())), "a token the server knows");
+
+    // The third refused before any bytes came with it: no endless retries, the sign-in instead.
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 2000, total: 3000 });
+    download(&mut plugin, refused());
+    wait_shown(&test, "the sign-in form", |s| matches!(&s.body, Body::Form(f) if f.message.as_deref() == Some("Sign in again.")));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(downloads_asked(&test).len(), 3);
 }
 
 /// A book downloaded whole: its files on this PC, and their lengths kept. (The store is let go

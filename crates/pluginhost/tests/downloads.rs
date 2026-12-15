@@ -601,6 +601,58 @@ fn a_job_downloads_whole_then_gives_its_local_files() {
     s.downloads.remove(0, "li-1").unwrap();
 }
 
+/// Opens a file as Media Foundation opens one it plays: shared for reading only, so Windows
+/// refuses to remove it while it is open.
+fn open_as_a_player(path: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap()
+}
+
+#[test]
+fn removing_a_job_waits_for_a_file_a_closing_player_still_holds() {
+    let server = FileServer::start();
+    let (one, two) = (bytes(500), bytes(300));
+    server.serve("111", &one);
+    server.serve("222", &two);
+    let mut s = service("job-held");
+    s.downloads.start(0, job("li-1", vec![file(&server, "111", "Part 1.mp3", &one), file(&server, "222", "Part 2.mp3", &two)]));
+    assert_eq!(s.finished("li-1"), done("li-1"));
+    let playing = s.downloads.local_file(0, "li-1", "111").unwrap();
+    // The book stopped a moment ago: its player closes on a thread of its own, 300 ms on.
+    let held = open_as_a_player(&playing);
+    assert!(std::fs::remove_file(&playing).is_err(), "Windows refuses while it is open");
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    let started = Instant::now();
+    s.downloads.remove(0, "li-1").unwrap();
+    let took = started.elapsed();
+    closer.join().unwrap();
+    println!("removed once the file was let go, in {took:?}");
+    assert!(took >= Duration::from_millis(250), "it waited for the file: {took:?}");
+    assert!(!playing.exists() && !s.root().join("li-1").exists());
+    assert!(s.downloads.status(0).is_empty());
+
+    // Held past the wait: it fails with why, and what is still held stays to remove later.
+    let mut s = service("job-held-long");
+    s.downloads = s.downloads.in_use_wait(Duration::from_millis(200));
+    s.downloads.start(0, job("li-1", vec![file(&server, "111", "Part 1.mp3", &one)]));
+    assert_eq!(s.finished("li-1"), done("li-1"));
+    let playing = s.downloads.local_file(0, "li-1", "111").unwrap();
+    let held = open_as_a_player(&playing);
+    let started = Instant::now();
+    let refused = s.downloads.remove(0, "li-1").unwrap_err();
+    let took = started.elapsed();
+    assert!(refused.starts_with("The download could not be removed:"), "{refused}");
+    assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(2), "{took:?}");
+    assert!(playing.exists());
+    drop(held);
+    s.downloads.remove(0, "li-1").unwrap();
+    assert!(!playing.exists());
+}
+
 #[test]
 fn an_unfinished_or_damaged_download_never_counts_and_resumes() {
     let server = FileServer::start();

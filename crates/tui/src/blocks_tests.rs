@@ -546,7 +546,8 @@ fn the_hints_name_the_mode_that_0_moves_to() {
 
 /// While the player service plays for the plugin (there is a now line), the hints name the
 /// player's keys in its mode: Space, the skips, the chapters when the book has them, the speed
-/// and the volume. Where keys are typed (a form, the search box), none is named.
+/// and the volume, but none the screen has an action on. Where keys are typed (a form, the
+/// search box), none is named.
 #[test]
 fn the_hints_name_the_player_keys_while_the_service_plays_for_the_plugin() {
     let mut view = BlockView::new();
@@ -566,6 +567,25 @@ fn the_hints_name_the_player_keys_while_the_service_plays_for_the_plugin() {
     let paused = hints(&view, Some(&now));
     assert!(paused.contains("P play   Space play   ←/→ skip   [ ] speed   +/- volume   / search"), "{paused}");
     assert!(!paused.contains("chapter"), "no chapters, no chapter keys: {paused}");
+
+    // A player key with an action on it stays the plugin's, so the hints never name it for the
+    // player: `p` plays here, and `n/p chapter` goes; Space, `]` and `-` likewise.
+    now.chapters = true;
+    let with_actions = |keys: &[char]| {
+        let mut screen = view.screen.clone();
+        screen.actions = keys.iter().map(|&key| Action { key, label: format!("act{key}"), on_row: false }).collect();
+        let mut v = BlockView::new();
+        v.set(screen);
+        hints(&v, Some(&now))
+    };
+    let p = with_actions(&['p']);
+    assert!(p.contains("p actp   Space play   ←/→ skip   [ ] speed   +/- volume   / search"), "{p}");
+    assert!(!p.contains("chapter"), "{p}");
+    let n = with_actions(&['n']);
+    assert!(!n.contains("chapter"), "{n}");
+    let all = with_actions(&[' ', ']', '-']);
+    assert!(all.contains("- act-   ←/→ skip   n/p chapter   / search"), "{all}");
+    assert!(!all.contains("Space") && !all.contains("speed") && !all.contains("volume"), "{all}");
 
     // Typing takes the keys in the search box and in a form.
     key(&mut view, KeyCode::Char('/'));

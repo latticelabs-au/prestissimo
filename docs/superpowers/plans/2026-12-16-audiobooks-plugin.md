@@ -93,6 +93,7 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
 - The keys go to the service only while it holds what this plugin plays (playing or paused), so Space also plays a paused book on. A held Space toggles nothing; the other keys repeat.
 - The hints name the player's keys after the actions, from the now line the mode draws (not only when it has room to show). `n/p chapter` shows only for a book with chapters.
 - The README's Plugins section names the player's keys in a plugin's mode, as CLAUDE.md keeps the README's keys in sync with the TUI. The pluginhost test that said "Speed and volume have no event" now says where their events are tested.
+- Fixed in the review (round 1): the hints leave out a player key the screen has an action on (`Space`, `n/p chapter`, `[ ] speed`, `+/- volume`), as that key stays the plugin's: the stand-in's `p` plays, so `n/p chapter` named a key that never went to a chapter. `docs/plugins.md` says so. Test: `the_hints_name_the_player_keys_while_the_service_plays_for_the_plugin`.
 
 ### Task 4: The plugin crate, with the Audiobookshelf client moved in
 
@@ -178,6 +179,7 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
 - Another source "starting to play" is noted only when it goes from not playing to playing: a song changing in Apple Music while it plays is no start.
 - A sign-in that could not be kept says "Signed in, but the sign-in could not be kept: you will be asked again next time." (the old notice said saved).
 - Dropped without a `Quit` (a test's plugin), the plugin sends its worker a `Quit` and does not wait.
+- Fixed in the review (round 1): `kit::config` said it shortened the quit limit; it says what it is, the standard timings.
 
 ### Task 7: Books play through the player service, by the place rules
 
@@ -219,6 +221,10 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
 - `P` on the book playing (or opening) does nothing; Enter on a chapter plays the book from there as before (its session closes by the rules and a new one opens).
 - The fake gains, besides `session_delay` and the place moved from the phone: sessions of their own that start at the user's place (`fresh_sessions`), reports and closes that move the place, `lose_sessions`, and `hang`.
 - `events_return_at_once_while_the_server_hangs` (Task 6) ends with Quit returning within its limit while a play holds the worker up on the server, rather than a page opening afterwards: plays wait on the server on the worker, as they did in the old worker.
+- Fixed in the review (round 1):
+  - A skip, a chapter or a seek while a book plays is reported at once, as the old worker's `seek` did, rather than up to 15 s later. The player service does the seek now, so the plugin tells it from the position events: a place 2 s or more (the watchers' `SEEK_SLACK`) from where playing on would have put it is a jump. Playing on is measured by when each event was handed over (`Work::Event`'s `at_ms`), not by when the worker got to it, so position events queued behind a slow report are never taken for jumps (which would report back to back). A place moved while paused is still held to the paused rules, and is reported as the book plays on (Space, a media key, an AI client, or `P`), unless that waits on the server's place after a long pause. Tests: `a_skip_while_playing_is_reported_at_once`, `a_skip_while_paused_is_reported_as_the_book_plays_on`, `a_worker_held_up_on_the_server_never_takes_playing_on_for_a_skip` (a 3 s report while 4 s of position events queue: one report).
+  - A Stop the service refused while the plugin held a book counts as a stop whose `Stopped` is on the way: the service had let the book go to another plugin, whose play said `Stopped` to this one. Before, that late `Stopped` could close the next book with the old book's place. Test: `a_stopped_book_heard_late_never_closes_the_next_one_when_another_plugin_took_the_player`.
+  - The page of the book playing follows it again, as the old one did from `Update::Now`: it is shown again when what it says of the place changes (the chapter marked, or the status line's minute), never for each position event. `screens::page_place` is what the page says of a place. Test: `the_page_of_the_book_playing_follows_its_chapter_and_time_left`.
 
 ### Task 8: Downloads through the download service
 
@@ -250,6 +256,10 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
 - The view is the service's list (`downloads()`), read at Started (moved here from Task 6) and again after a job is started, ends, stops, fails or goes; `Progress` updates it in place. A partial job with no bytes yet shows as nothing here.
 - `x` asks to remove only while something of the book is here. Signing out stops the downloads under way or waiting, as before.
 - The test kit gains a stand-in download service (`Store`, `answer_as_services`) that the tests move on themselves.
+- Fixed in the review (round 1):
+  - A renewal is limited per token, not per start: a renewed token that brought bytes (progress past where the job started again, which the service says before it asks the server) may run out in turn on a long download, and is renewed again. Refused before any bytes came with it, the plugin asks to sign in, as before, so it never retries without end. Before, a download outlasting its renewed token (about an hour) dropped a sign-in that still worked. Tests: `a_renewed_token_that_worked_is_renewed_again_when_it_runs_out_in_turn`, and `a_download_refused_as_not_signed_in_renews_once_then_asks_to_sign_in` gains the case of a refusal after only that first progress.
+  - Removing the download of the book playing from it no longer fails on the file its player still holds: the player service closes a player on a thread of its own, and Media Foundation opens a file without sharing its removal. The download service's `remove` waits up to 2 s for a file still open (`IN_USE_WAIT`, `Downloads::in_use_wait` for tests). Test: `removing_a_job_waits_for_a_file_a_closing_player_still_holds` (pluginhost), with a file opened as Media Foundation opens it and let go 300 ms on, and one held past the wait.
+  - A book's page and the `downloads` module docs no longer say a download makes the book open at once (Task 12 took that from the README): "D downloads it (N MB) to play from this PC."
 
 ### Task 9: The live tests, and the plugin as a whole
 

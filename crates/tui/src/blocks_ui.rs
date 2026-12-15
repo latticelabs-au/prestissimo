@@ -68,7 +68,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView, now_playing: Option<
 }
 
 /// The hint row: the question, the notice, or the keys. While the plugin plays something
-/// (`now_playing`), the player's keys for it come after the actions.
+/// (`now_playing`), the player's keys for it come after the actions, but for a key the screen
+/// has an action on, which stays the plugin's.
 fn hints(buf: &mut Buffer, r: Rect, view: &BlockView, now_playing: Option<&NowLine>) {
     if let Some((_, question)) = &view.question {
         let end = put(buf, r.x, r.y, question, r.width, Style::new().fg(WARN).add_modifier(Modifier::BOLD));
@@ -102,12 +103,21 @@ fn hints(buf: &mut Buffer, r: Rect, view: &BlockView, now_playing: Option<&NowLi
                 let _ = write!(line, "{} {}   ", action.key, action.label);
             }
             if let Some(now) = now_playing {
-                line.push_str(if now.playing { "Space pause   " } else { "Space play   " });
+                // A key with an action on it stays the plugin's: its hint names the action only.
+                let free = |keys: &[char]| !view.screen.actions.iter().any(|a| keys.contains(&a.key));
+                if free(&[' ']) {
+                    line.push_str(if now.playing { "Space pause   " } else { "Space play   " });
+                }
                 line.push_str("←/→ skip   ");
-                if now.chapters {
+                if now.chapters && free(&['n', 'p']) {
                     line.push_str("n/p chapter   ");
                 }
-                line.push_str("[ ] speed   +/- volume   ");
+                if free(&['[', ']']) {
+                    line.push_str("[ ] speed   ");
+                }
+                if free(&['+', '-']) {
+                    line.push_str("+/- volume   ");
+                }
             }
             if list_of(&view.screen).is_some_and(|l| l.search != Search::Off) {
                 line.push_str("/ search   ");

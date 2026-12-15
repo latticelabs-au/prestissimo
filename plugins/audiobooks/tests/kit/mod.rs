@@ -16,7 +16,7 @@ use std::time::Duration;
 /// How long a test waits for the plugin's worker to get somewhere.
 pub const WAIT: Duration = Duration::from_secs(5);
 
-/// The standard timings, with a quit limit that keeps a hanging test short.
+/// The standard timings.
 pub fn config() -> Config {
     Config::standard()
 }

@@ -2,7 +2,9 @@
 //! Audiobookshelf listening session, by the place rules of [`crate::places`]:
 //!
 //! - A playing session always reports: each [`crate::Config::report_every`] while position events
-//!   come, on each pause (whoever paused it), and as it closes.
+//!   come, at once on a skip, a chapter or a seek (a place [`JUMP_SLACK`] or more from where
+//!   playing on would have put it), on each pause (whoever paused it), and as it closes. A place
+//!   moved while paused is reported as the book plays on.
 //! - A paused one writes its place as it closes only when the server's place is ours (it moved
 //!   here since its last report, and nobody moved it on elsewhere meanwhile).
 //! - A newer place set elsewhere wins: playing on after a pause of
@@ -11,7 +13,9 @@
 //!
 //! Reports take the place from the player service (`Host::position`). The plugin stops its own
 //! book before it plays another, and drops the player's events until the `Stopped` of each stop
-//! the service took has come: until then they are the stopped book's.
+//! has come: until then they are the stopped book's. A stop the service refused while the
+//! plugin held a book counts too: another plugin took the player service, and the book's
+//! `Stopped` is on its way.
 
 use crate::abs::{AbsError, Client, ListeningReport, PlaybackSession, Progress};
 use crate::places::Ours;
@@ -28,6 +32,9 @@ pub(crate) const BACK: f64 = 15.0;
 pub(crate) const FORWARD: f64 = 30.0;
 /// The setting that names the book playing when Prestissimo quit, to play on after a hand-over.
 pub(crate) const PLAY_ON: &str = "play_on";
+/// A place this many seconds or more from where playing on would have put it is a jump (a skip,
+/// a chapter, a seek), as Prestissimo's watchers count it.
+pub(crate) const JUMP_SLACK: f64 = 2.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum State {
@@ -43,6 +50,9 @@ pub(crate) struct Playback {
     pub(crate) title: String,
     /// The place as last heard, in book seconds.
     pub(crate) position: f64,
+    /// When the place was last heard from the player (milliseconds since 1970, as its event was
+    /// handed over), to tell a jump from playing on.
+    heard_ms: u64,
     pub(crate) state: State,
     /// Since when it has been playing, for the listened time.
     playing_since: Option<Instant>,
@@ -93,6 +103,23 @@ impl Playback {
     /// being read after a long pause.
     fn surely_playing(&self) -> bool {
         self.state == State::Playing && !self.rechecking
+    }
+
+    /// The place `at`, heard from the player in an event handed over at `at_ms`. True when it
+    /// jumped: [`JUMP_SLACK`] or more from where playing on at `speed` since the place last heard
+    /// would have put it. Measured by when the events were handed over, not by when the worker
+    /// got to them, so a worker held up on the server never takes playing on for a jump.
+    fn heard(&mut self, at: f64, at_ms: u64, speed: f64) -> bool {
+        let moved = if self.state == State::Playing { at_ms.saturating_sub(self.heard_ms) as f64 / 1000.0 * speed } else { 0.0 };
+        let jumped = (at - (self.position + moved)).abs() >= JUMP_SLACK;
+        self.position = at;
+        self.heard_ms = self.heard_ms.max(at_ms);
+        jumped
+    }
+
+    /// Moved since the last report sent by a jump's worth: a skip while paused, say.
+    fn moved_since_sent(&self) -> bool {
+        (self.position - self.sent).abs() >= JUMP_SLACK
     }
 }
 
@@ -197,6 +224,7 @@ impl Worker {
             title: session.display_title.clone(),
             session,
             position: start,
+            heard_ms: crate::now_ms(),
             state: State::Opening,
             playing_since: None,
             listened: 0.0,
@@ -254,7 +282,12 @@ impl Worker {
                 p.state = State::Playing;
                 p.playing_since = Some(Instant::now());
                 p.paused_at = None;
+                p.heard_ms = crate::now_ms();
                 p.dirty = true;
+                // Moved while paused (a skip): reported now it plays on.
+                if p.moved_since_sent() {
+                    self.report();
+                }
                 return self.show_page();
             }
         }
@@ -266,8 +299,8 @@ impl Worker {
         }
     }
 
-    /// What the player service did for the plugin.
-    pub(crate) fn player_event(&mut self, event: PlayerEvent) {
+    /// What the player service did for the plugin, in an event handed over at `at_ms`.
+    pub(crate) fn player_event(&mut self, event: PlayerEvent, at_ms: u64) {
         if self.pending_stops > 0 {
             // The book stopped is still being heard from, up to its Stopped.
             if matches!(event, PlayerEvent::Stopped { .. }) {
@@ -287,14 +320,15 @@ impl Worker {
             }
             _ => {}
         }
-        let (recheck_after, report_every) = (self.config.recheck_after, self.config.report_every);
+        let (recheck_after, report_every, speed) = (self.config.recheck_after, self.config.report_every, self.settings.speed);
         let Some(p) = self.playback.as_mut() else { return };
         match event {
             PlayerEvent::Playing { at } => {
-                p.position = at;
+                p.heard(at, at_ms, speed);
                 if p.state == State::Playing {
                     return;
                 }
+                let paused = p.state == State::Paused;
                 let long_pause = p.paused_at.is_some_and(|t| t.elapsed() >= recheck_after);
                 p.state = State::Playing;
                 p.playing_since = Some(Instant::now());
@@ -312,11 +346,15 @@ impl Worker {
                 }
                 if long_pause {
                     self.recheck();
+                } else if paused && p.moved_since_sent() {
+                    // Moved while paused (a skip, a media key, an AI client): reported now it
+                    // plays on.
+                    self.report();
                 }
                 self.show_page();
             }
             PlayerEvent::Paused { at } => {
-                p.position = at;
+                p.heard(at, at_ms, speed);
                 if p.state == State::Paused {
                     return;
                 }
@@ -330,10 +368,13 @@ impl Worker {
                 self.show_page();
             }
             PlayerEvent::Position { at } => {
-                p.position = at;
-                if p.state == State::Playing && !p.rechecking && p.last_report.elapsed() >= report_every {
+                // A jump (a skip, a chapter, a seek, by a key, a media key or an AI client) is
+                // reported at once; playing on, each report interval.
+                let jumped = p.heard(at, at_ms, speed);
+                if p.surely_playing() && (jumped || p.last_report.elapsed() >= report_every) {
                     self.report();
                 }
+                self.follow_page();
             }
             PlayerEvent::Track { .. } => {}
             PlayerEvent::Ended => {
@@ -457,8 +498,11 @@ impl Worker {
             return;
         }
         let place = if by_service { None } else { self.host.position() };
-        if !by_service && self.host.player(PlayerCommand::Stop).is_ok() {
-            // Its events until the Stopped are the stopped book's.
+        if !by_service {
+            // Its events until the Stopped are the stopped book's. Refused, the service let the
+            // book go already (another plugin played) and its Stopped is still on the way: had it
+            // come, no book would be held here.
+            let _ = self.host.player(PlayerCommand::Stop);
             self.pending_stops += 1;
         }
         let Some(mut p) = self.playback.take() else { return };

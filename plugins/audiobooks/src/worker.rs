@@ -17,11 +17,12 @@ use crate::abs::{AbsError, Book, Client, Credentials, Progress};
 use crate::carry_over::{carry_over, CREDENTIALS};
 use crate::downloads::DownloadsView;
 use crate::playback::Playback;
-use crate::screens::{self, Shelf, SignIn};
+use crate::screens::{self, PagePlace, Shelf, SignIn};
 use crate::settings::{Settings, DEFAULT_SPEED, DEFAULT_VOLUME};
 use crate::{Config, Shared};
 use prestissimo_plugin::{DownloadJob, Event, Host, Screen};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
@@ -88,6 +89,8 @@ pub(crate) struct Worker {
     shelf: Option<Shelf>,
     /// The book of the page open, once read.
     book: Option<Box<Book>>,
+    /// What the page last shown says of the place, when a book's page was shown last.
+    page_place: RefCell<Option<PagePlace>>,
     pub(crate) question: Option<Question>,
     /// The plugin's mode is on screen: only then is a screen shown.
     mode_open: bool,
@@ -103,8 +106,9 @@ pub(crate) struct Worker {
     pub(crate) downloads: DownloadsView,
     /// The jobs handed to the download service, by book id, to start again with a renewed token.
     pub(crate) jobs: HashMap<String, DownloadJob>,
-    /// The jobs started again after a 401 since the user last started them.
-    pub(crate) renewed: HashSet<String>,
+    /// The jobs started again with a renewed token after a 401, until bytes come with it: with
+    /// where the job started again (the first progress heard after the renewal), once heard.
+    pub(crate) renewed: HashMap<String, Option<u64>>,
 }
 
 /// Runs `work` on a short thread of its own.
@@ -144,6 +148,7 @@ impl Worker {
             form: SignIn::default(),
             shelf: None,
             book: None,
+            page_place: RefCell::new(None),
             question: None,
             mode_open: false,
             restored: false,
@@ -152,7 +157,7 @@ impl Worker {
             pending_stops: 0,
             downloads: DownloadsView::default(),
             jobs: HashMap::new(),
-            renewed: HashSet::new(),
+            renewed: HashMap::new(),
         }
     }
 
@@ -210,7 +215,7 @@ impl Worker {
                     self.play_intent(&book, None, epoch, at_ms);
                 }
             }
-            Event::Player(event) => self.player_event(event),
+            Event::Player(event) => self.player_event(event, at_ms),
             // D and x on a book's page.
             Event::Action { key: 'D', .. } => {
                 if let View::Book(id) = self.view.clone() {
@@ -480,7 +485,23 @@ impl Worker {
     /// one shown, and the mode opening shows it again.
     pub(crate) fn show(&self) {
         if self.mode_open {
+            *self.page_place.borrow_mut() = self.place_on_page();
             self.host.show(self.screen());
+        }
+    }
+
+    /// What the page of the book open says of the place now, once the book is read.
+    fn place_on_page(&self) -> Option<PagePlace> {
+        let View::Book(id) = &self.view else { return None };
+        self.book.as_ref().map(|book| screens::page_place(book, self.playing_at(id)))
+    }
+
+    /// The page of the book playing, while it is on screen, shown again when what it says of the
+    /// place changed (another chapter, another minute left): not for each place heard.
+    pub(crate) fn follow_page(&self) {
+        let on_page = self.playing_book().is_some_and(|id| self.page_of(id));
+        if on_page && self.place_on_page() != *self.page_place.borrow() {
+            self.show();
         }
     }
 

@@ -173,7 +173,8 @@ The download service:
 
 - `download(job) -> Result<(), String>`: starts a job, or queues it behind its running one.
 - `stop_download(job)`: stops a job; what arrived stays, to carry on or remove.
-- `remove_download(job) -> Result<(), String>`: deletes a job's files.
+- `remove_download(job) -> Result<(), String>`: deletes a job's files. A file still open (a book
+  stopped just before, whose player is closing) is waited for, up to 2 seconds.
 - `downloads() -> Vec<DownloadStatus>`: every job it has on disk, under way or waiting.
 - `local_file(job_id, file_id) -> Option<PathBuf>`: the path of the file whose `DownloadFile` id
   is `file_id` (its id, not its name), once its job is whole on disk.
@@ -268,7 +269,8 @@ submit label, `Esc` and `Alt+0` instead, and with a search box open, the search'
 the player service plays for the plugin, its now-playing line and progress show above the hints:
 the chapter (or the title), the book (or the author), and the place. The hints then name the
 player's keys after the actions: `Space pause` (or `play`), `←/→ skip`, `n/p chapter` (with
-chapters), `[ ] speed` and `+/- volume`.
+chapters), `[ ] speed` and `+/- volume`. A hint whose key the screen has an action on is left
+out, as that key stays the plugin's.
 
 A question waits in the mode until the user answers it; while another mode is on screen, a notice
 there says the plugin asks. A newer question replaces one still waiting, which then gets no

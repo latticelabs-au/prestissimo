@@ -16,11 +16,17 @@ use prestissimo_plugin::{DownloadFile, DownloadJob};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Written last: the job is whole when every file it names is there at its size.
 const MANIFEST: &str = "job.json";
 /// The job's id and total bytes, written as the download starts.
 const STARTED: &str = "job.txt";
+
+/// How long removing a job waits for a file of it that is still open: the player service closes
+/// a player on a thread of its own, so a book stopped just before its download goes may hold its
+/// file a moment longer (Media Foundation opens a file it plays without sharing its removal).
+pub(crate) const IN_USE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Manifest {
@@ -145,11 +151,16 @@ impl Store {
         Some(LocalJob { folder: self.folder(job), files: manifest.files.into_iter().map(|f| (f.id.clone(), f)).collect() })
     }
 
-    /// Removes a job's folder, finished or not.
-    pub fn remove(&self, job: &str) -> std::io::Result<()> {
-        match std::fs::remove_dir_all(self.folder(job)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
+    /// Removes a job's folder, finished or not. A file still open elsewhere is waited for, up to
+    /// `wait`.
+    pub fn remove(&self, job: &str, wait: Duration) -> std::io::Result<()> {
+        let deadline = Instant::now() + wait;
+        loop {
+            match std::fs::remove_dir_all(self.folder(job)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) if in_use(&e) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                other => return other,
+            }
         }
     }
 
@@ -251,6 +262,14 @@ impl Store {
         fetch::replace_file(&temporary, &folder.join(MANIFEST)).map_err(disk)?;
         Ok(true)
     }
+}
+
+/// Whether a file could not be removed because it is open elsewhere: Windows refuses to remove a
+/// file opened without sharing its removal (a sharing or lock violation), and a folder whose
+/// removed file another handle still holds is not empty yet (access denied, or not empty).
+fn in_use(e: &std::io::Error) -> bool {
+    // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, ERROR_DIR_NOT_EMPTY.
+    matches!(e.raw_os_error(), Some(5 | 32 | 33 | 145))
 }
 
 /// A name safe as a single path segment: letters, digits, `-` and `_` kept, the rest `_`. A

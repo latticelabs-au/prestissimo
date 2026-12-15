@@ -166,7 +166,8 @@ impl Host {
         self.call(&HostCall::StopDownload { job: job.into() });
     }
 
-    /// Deletes a job's files.
+    /// Deletes a job's files. A file still open (a book stopped just before, whose player is
+    /// closing) is waited for, up to 2 seconds.
     pub fn remove_download(&self, job: &str) -> Result<(), String> {
         self.done(HostCall::RemoveDownload { job: job.into() })
     }

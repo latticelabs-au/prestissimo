@@ -14,6 +14,8 @@
 //!   closing, after sleep or a network change): it is let go, fails, and can be started again. A
 //!   working download reports at least once a minute (each read waits at most that long). The
 //!   watchdog wakes only while a job runs, at most once per limit.
+//! - Removing a job waits up to 2 seconds for a file of it that is still open: a book stopped just
+//!   before its download goes may be closing on the player service's own thread.
 //! - A stopped download never touches the disk again: not even to trim its partial file. Its
 //!   thread may still be waiting on the network; when the answer comes, it writes nothing. A
 //!   job stopped and started again at once never has two threads writing its files: each thread
@@ -52,6 +54,8 @@ struct Shared {
     /// must return at once and never call the service.
     events: Box<dyn Fn(usize, DownloadEvent) + Send + Sync>,
     stall_after: Duration,
+    /// How long removing a job waits for a file of it still open elsewhere.
+    in_use_wait: Duration,
     state: Mutex<State>,
     /// Each whole job's files, read once and dropped whenever the job changes here.
     local: Mutex<HashMap<String, Arc<LocalJob>>>,
@@ -258,6 +262,7 @@ impl Downloads {
             store: Store::at(root),
             events: Box::new(events),
             stall_after: STALL_AFTER,
+            in_use_wait: store::IN_USE_WAIT,
             state: Mutex::new(State::default()),
             local: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
@@ -269,6 +274,16 @@ impl Downloads {
     pub fn stall_after(mut self, limit: Duration) -> Downloads {
         match Arc::get_mut(&mut self.shared) {
             Some(shared) => shared.stall_after = limit,
+            None => unreachable!("no job runs before the service is built"),
+        }
+        self
+    }
+
+    /// Waits up to `limit` for a file still open elsewhere when removing a job, rather than 2
+    /// seconds, for tests.
+    pub fn in_use_wait(mut self, limit: Duration) -> Downloads {
+        match Arc::get_mut(&mut self.shared) {
+            Some(shared) => shared.in_use_wait = limit,
             None => unreachable!("no job runs before the service is built"),
         }
         self
@@ -318,7 +333,8 @@ impl Downloads {
     }
 
     /// Removes a job's files, whole or not, stopping it first if it is under way or waiting
-    /// (without a word: the plugin asked).
+    /// (without a word: the plugin asked). A file of it still open elsewhere (a player closing on
+    /// a thread of its own) is waited for, up to 2 seconds, on the plugin's thread.
     pub fn remove(&self, plugin: usize, job: &str) -> Result<(), String> {
         {
             let mut st = self.shared.lock();
@@ -335,7 +351,7 @@ impl Downloads {
         // Once a write of the job's thread under way is done: stopped, it writes nothing more.
         let files = self.shared.files(job);
         let _held = lock(&files);
-        self.shared.store.remove(job).map_err(|e| format!("The download could not be removed: {e}"))
+        self.shared.store.remove(job, self.shared.in_use_wait).map_err(|e| format!("The download could not be removed: {e}"))
     }
 
     /// Plugin `plugin`'s jobs: the one under way, those waiting, and those on disk, whole or

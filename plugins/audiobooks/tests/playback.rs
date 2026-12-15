@@ -275,6 +275,178 @@ fn events_of_a_stopped_book_never_reach_the_next_one() {
     assert!(abs.requests_to("/api/session/ses-2/close").is_empty());
 }
 
+/// Four position events a second from `from`, playing on for `n` events, as the player sends
+/// them. Returns the last place.
+fn play_on(plugin: &mut audiobooks::Audiobooks, place: &Mutex<Option<f64>>, from: f64, n: usize) -> f64 {
+    let mut at = from;
+    for _ in 0..n {
+        std::thread::sleep(Duration::from_millis(250));
+        at += 0.25;
+        set(place, at);
+        player(plugin, PlayerEvent::Position { at });
+    }
+    at
+}
+
+#[test]
+fn a_skip_while_playing_is_reported_at_once() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    // Playing on: nothing is due inside the report interval.
+    let at = play_on(&mut plugin, &place, 1800.0, 4);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(reported(&abs, "ses-1").is_empty(), "{:?}", reported(&abs, "ses-1"));
+    // Right, by the player's key: the service moves on 30 s, and its next position says so.
+    let skipped = at + 30.0;
+    set(&place, skipped);
+    player(&mut plugin, PlayerEvent::Position { at: skipped });
+    requests(&abs, "/api/session/ses-1/sync", 1);
+    assert_eq!(reported(&abs, "ses-1"), [skipped]);
+    // p, back to the chapter's start, by a media key or an AI client as well.
+    set(&place, 1500.25);
+    player(&mut plugin, PlayerEvent::Position { at: 1500.25 });
+    requests(&abs, "/api/session/ses-1/sync", 2);
+    assert_eq!(reported(&abs, "ses-1"), [skipped, 1500.25]);
+    assert_eq!(abs.with(|s| s.place_of(A)).map(|p| p.0), Some(1500.25));
+    // Playing on from there: nothing more inside the interval.
+    play_on(&mut plugin, &place, 1500.25, 4);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(reported(&abs, "ses-1").len(), 2, "{:?}", reported(&abs, "ses-1"));
+}
+
+#[test]
+fn a_skip_while_paused_is_reported_as_the_book_plays_on() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1830.0);
+    player(&mut plugin, PlayerEvent::Paused { at: 1830.0 });
+    pause_reported(&abs, 1830.0);
+    // Left while paused: the paused rules hold, so nothing is written yet.
+    set(&place, 1815.0);
+    player(&mut plugin, PlayerEvent::Position { at: 1815.0 });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(reported(&abs, "ses-1"), [1830.0]);
+    // Space: it plays on from there, written at once.
+    player(&mut plugin, PlayerEvent::Playing { at: 1815.0 });
+    requests(&abs, "/api/session/ses-1/sync", 2);
+    assert_eq!(reported(&abs, "ses-1"), [1830.0, 1815.0]);
+
+    // P on the book paused after a skip: the same.
+    set(&place, 1820.0);
+    player(&mut plugin, PlayerEvent::Paused { at: 1820.0 });
+    requests(&abs, "/api/session/ses-1/sync", 3);
+    set(&place, 1900.0);
+    player(&mut plugin, PlayerEvent::Position { at: 1900.0 });
+    plugin.event(Event::Action { key: 'P', row: Some(A.into()) });
+    requests(&abs, "/api/session/ses-1/sync", 4);
+    assert_eq!(reported(&abs, "ses-1"), [1830.0, 1815.0, 1820.0, 1900.0]);
+    // Paused and played on where it was: no report but the pause's.
+    player(&mut plugin, PlayerEvent::Playing { at: 1900.0 });
+    set(&place, 1910.0);
+    player(&mut plugin, PlayerEvent::Paused { at: 1910.0 });
+    requests(&abs, "/api/session/ses-1/sync", 5);
+    player(&mut plugin, PlayerEvent::Playing { at: 1910.0 });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(reported(&abs, "ses-1"), [1830.0, 1815.0, 1820.0, 1900.0, 1910.0]);
+}
+
+/// The worker held up on a slow server while position events queue: playing on is still not a
+/// jump, so the reports keep to the interval.
+#[test]
+fn a_worker_held_up_on_the_server_never_takes_playing_on_for_a_skip() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    // A skip, reported at once: the server takes 3 s to answer, while the book plays on and its
+    // position events queue behind it.
+    abs.with(|s| s.sync_delay = Some(Duration::from_secs(3)));
+    set(&place, 1830.0);
+    player(&mut plugin, PlayerEvent::Position { at: 1830.0 });
+    play_on(&mut plugin, &place, 1830.0, 16);
+    abs.with(|s| s.sync_delay = None);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(reported(&abs, "ses-1").len(), 1, "the skip's only: {:?}", reported(&abs, "ses-1"));
+}
+
+#[test]
+fn the_page_of_the_book_playing_follows_its_chapter_and_time_left() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    plugin.event(Event::Row { list: "library".into(), row: A.into() });
+    wait_shown(&test, "the page", |s| page_of(s).is_some_and(|p| p.list.id == format!("book/{A}")));
+    plugin.event(Event::Action { key: 'P', row: None });
+    wait_call(&test, "the play", |c| matches!(c, HostCall::Play(_)));
+    // Chapters: One to 1000 s, Two to 2000 s, Three to 3000.5 s.
+    let place_shown = |s: &prestissimo_plugin::Screen| page_of(s).map(|p| (p.list.sections[0].rows.iter().position(|r| r.mark.is_some()), p.status.clone().unwrap_or_default()));
+    player(&mut plugin, PlayerEvent::Playing { at: 1830.0 });
+    wait_shown(&test, "chapter two", |s| place_shown(s) == Some((Some(1), "Chapter 2 of 3, 19 min left of 50 min".into())));
+    // Playing on within the chapter and the minute: the page is not sent again.
+    let shows = kit::shown(&test.calls()).len();
+    play_on(&mut plugin, &place, 1830.0, 4);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(kit::shown(&test.calls()).len(), shows, "nothing changed on the page");
+    // Into the next chapter: marked, with its time left.
+    set(&place, 2000.25);
+    player(&mut plugin, PlayerEvent::Position { at: 2000.25 });
+    wait_shown(&test, "chapter three", |s| place_shown(s) == Some((Some(2), "Chapter 3 of 3, 16 min left of 50 min".into())));
+    // Another minute left.
+    set(&place, 2041.0);
+    player(&mut plugin, PlayerEvent::Position { at: 2041.0 });
+    wait_shown(&test, "a minute on", |s| place_shown(s) == Some((Some(2), "Chapter 3 of 3, 15 min left of 50 min".into())));
+    let shows = kit::shown(&test.calls()).len();
+    play_on(&mut plugin, &place, 2041.0, 4);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(kit::shown(&test.calls()).len(), shows);
+    // In the library, nothing is sent for the place.
+    plugin.event(Event::Back);
+    wait_shown(&test, "the library", is_library);
+    let shows = kit::shown(&test.calls()).len();
+    set(&place, 2500.0);
+    player(&mut plugin, PlayerEvent::Position { at: 2500.0 });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(kit::shown(&test.calls()).len(), shows);
+}
+
+/// Another plugin takes the player service while the worker is busy, and its `P` on the next
+/// book comes before the stopped book's `Stopped`: the plugin's own Stop is refused, and that
+/// late `Stopped` still never closes the next book.
+#[test]
+fn a_stopped_book_heard_late_never_closes_the_next_one_when_another_plugin_took_the_player() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::ZERO, Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1801.0);
+    player(&mut plugin, PlayerEvent::Position { at: 1801.0 });
+    requests(&abs, "/api/session/ses-1/sync", 1);
+    // Another plugin plays: the service lets the book go, so it refuses the plugin's Stop.
+    *place.lock().unwrap() = None;
+    let next = press_play(&test, &mut plugin, B);
+    assert!(next.tracks[0].source.contains("/ses-2/"), "{next:?}");
+    requests(&abs, "/api/session/ses-1/close", 1);
+    // The stopped book's Stopped, then the next book's own events.
+    player(&mut plugin, PlayerEvent::Stopped { at: 1900.0 });
+    set(&place, 1800.0);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    set(&place, 1801.0);
+    player(&mut plugin, PlayerEvent::Position { at: 1801.0 });
+    requests(&abs, "/api/session/ses-2/sync", 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(reported(&abs, "ses-2").iter().all(|&p| p < 1850.0), "{:?}", reported(&abs, "ses-2"));
+    assert!(abs.with(|s| s.sessions.contains("ses-2")), "the next book stays open");
+    assert!(abs.requests_to("/api/session/ses-2/close").is_empty());
+    // And its own Stopped still closes it.
+    *place.lock().unwrap() = None;
+    player(&mut plugin, PlayerEvent::Stopped { at: 1802.0 });
+    requests(&abs, "/api/session/ses-2/close", 1);
+    assert_eq!(reported(&abs, "ses-2").last(), Some(&1802.0));
+}
+
 #[test]
 fn a_finished_book_closes_at_its_end() {
     let abs = FakeAbs::start();

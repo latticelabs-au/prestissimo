@@ -204,6 +204,33 @@ pub(crate) fn chapter_index(book: &Book, position: f64) -> Option<usize> {
     chapters.iter().position(|c| c.start <= position && position < c.end).or_else(|| chapters.len().checked_sub(1).filter(|&last| position >= chapters[last].end))
 }
 
+/// What a book's page says of the place: the chapter it marks, its status line, and whether `P`
+/// resumes. The page of the book playing is shown again when this changes (another chapter,
+/// another minute left), never for each place heard.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PagePlace {
+    pub chapter: Option<usize>,
+    pub status: String,
+    pub resume: bool,
+}
+
+/// What the page of `book` says of the place. `playing_at` is the place while it plays here.
+pub fn page_place(book: &Book, playing_at: Option<f64>) -> PagePlace {
+    let s = &book.summary;
+    let place = playing_at.or(book.progress.as_ref().map(|p| p.current_time)).unwrap_or(0.0);
+    let finished = book.progress.as_ref().is_some_and(|p| p.is_finished) && playing_at.is_none();
+    let chapter = chapter_index(book, place);
+    let status = if finished {
+        "Finished.".to_owned()
+    } else if place > 0.0 {
+        let at = chapter.map(|i| format!("Chapter {} of {}, ", i + 1, book.chapters.len())).unwrap_or_default();
+        format!("{at}{} left of {}", hours((s.duration - place).max(0.0)), hours(s.duration))
+    } else {
+        format!("{} · {} chapters", hours(s.duration), book.chapters.len())
+    };
+    PagePlace { chapter, status, resume: place > 0.0 && !finished }
+}
+
 /// A book's page: its byline, where the user is, what of it is on this PC, and its chapters with
 /// the place marked. `playing_at` is the place while it plays here.
 pub fn book_page(header: Option<String>, book: &Book, playing_at: Option<f64>, here: OnThisPc) -> Screen {
@@ -215,24 +242,14 @@ pub fn book_page(header: Option<String>, book: &Book, playing_at: Option<f64>, h
     if let Some(series) = s.series.first() {
         byline.push_str(&format!(" · {}{}", series.name, series.sequence.as_deref().map(|q| format!(" #{q}")).unwrap_or_default()));
     }
-    let place = playing_at.or(book.progress.as_ref().map(|p| p.current_time)).unwrap_or(0.0);
-    let finished = book.progress.as_ref().is_some_and(|p| p.is_finished) && playing_at.is_none();
-    let current = chapter_index(book, place);
-    let state = if finished {
-        "Finished.".to_owned()
-    } else if place > 0.0 {
-        let chapter = current.map(|i| format!("Chapter {} of {}, ", i + 1, book.chapters.len())).unwrap_or_default();
-        format!("{chapter}{} left of {}", hours((s.duration - place).max(0.0)), hours(s.duration))
-    } else {
-        format!("{} · {} chapters", hours(s.duration), book.chapters.len())
-    };
+    let PagePlace { chapter: current, status: state, resume } = page_place(book, playing_at);
     let size: u64 = book.audio_files.iter().map(|f| f.size).sum();
     let download = match here {
         OnThisPc::Whole => "Downloaded: plays from this PC. D removes the download.".to_owned(),
         OnThisPc::Downloading { done, total } => format!("Downloading {}% ({} of {}). D stops.", percent(done, total), megabytes(done), megabytes(total.max(size))),
         OnThisPc::Waiting => "Waiting to download. D cancels.".to_owned(),
         OnThisPc::Partial(bytes) => format!("Download stopped with {} of {} here. D carries on, x removes it.", megabytes(bytes), megabytes(size.max(bytes))),
-        OnThisPc::Nothing => format!("D downloads it ({}) so it opens at once and plays from this PC.", megabytes(size)),
+        OnThisPc::Nothing => format!("D downloads it ({}) to play from this PC.", megabytes(size)),
     };
     let rows = book
         .chapters
@@ -241,7 +258,7 @@ pub fn book_page(header: Option<String>, book: &Book, playing_at: Option<f64>, h
         .map(|(i, c)| Row { id: i.to_string(), text: c.title.clone(), detail: Some(clock(c.end - c.start)), mark: (Some(i) == current).then(|| "▶".to_owned()), dim: false, search: None })
         .collect();
     let list = List { id: format!("{BOOK_LIST}{}", s.id), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: current.map(|i| i.to_string()) };
-    let mut actions = vec![action('P', if place > 0.0 && !finished { "resume" } else { "play" }, false)];
+    let mut actions = vec![action('P', if resume { "resume" } else { "play" }, false)];
     actions.push(action(
         'D',
         match here {

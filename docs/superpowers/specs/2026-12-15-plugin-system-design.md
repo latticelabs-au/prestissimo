@@ -445,7 +445,8 @@ ones that change what this document says:
   `look.rs`, and `prestissimo-inproc` is gone.
 - In a plugin's mode, while the player service holds what that plugin plays, the keys its screen
   leaves free are the player's: `Space`, `Left` and `Right` (the request's skips), `n` and `p`,
-  `[` and `]` (speed, in tenths) and `+` and `-` (volume). The hints name them. A plugin hears
+  `[` and `]` (speed, in tenths) and `+` and `-` (volume). The hints name those the screen has no
+  action on. A plugin hears
   `PlayerEvent::Speed` and `PlayerEvent::Volume` when either changes, whoever changed it.
 - The plugin's place rules (`Ours`) moved verbatim. The plugin pauses its book itself as it hears
   Quit, so a busy worker never holds the sound, and writes its place within 1.8 s. A book playing
@@ -454,7 +455,12 @@ ones that change what this document says:
   from beside the plugin's data folder and removed only after the host holds them. Books
   downloaded by the compiled-in plugin (`%LOCALAPPDATA%\prestissimo\audiobooks`) are not read:
   downloads go through the download service into the plugin's data folder.
-- A download refused with a 401 renews the plugin's token and starts again once; a second 401 asks
-  to sign in again. The plugin hands the service a bearer header per file, and the file's address
-  carries no token.
+- A download refused with a 401 renews the plugin's token and starts again. A second 401 before
+  any bytes came with the renewed token asks to sign in again; once bytes came, that token may run
+  out in turn on a long download and is renewed again. The plugin hands the service a bearer
+  header per file, and the file's address carries no token. Removing a download waits up to 2 s
+  for a file the player service is still closing.
+- A skip, a chapter or a seek while a book plays is reported at once: the plugin tells a jump from
+  the player service's position events. A place moved while paused is reported as the book plays
+  on.
 - `Delete` no longer removes a download in Audiobooks: `x` does, asked first, as before.

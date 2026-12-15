@@ -1,6 +1,6 @@
 //! Downloaded books, through Prestissimo's download service: a book's audio files on this PC, so
-//! it opens at once and plays from disk instead of streaming. Playing still goes through the
-//! server: the listening session keeps the place there, as for any book.
+//! it plays from disk instead of streaming. Its page and its listening session still come from
+//! the server, which keeps the place, as for any book.
 //!
 //! - `D` on a book's page downloads it as one job (its id is the book's): each audio file by its
 //!   inode number, from `/api/items/<book>/file/<ino>`, with the sign-in as a bearer token in its
@@ -10,7 +10,9 @@
 //!   changes the page's line only: the library shows `↓ downloading` without a percentage, so a
 //!   library of 5,000 books is never sent four times a second.
 //! - A download refused as not signed in (the token ran out partway) is renewed and started
-//!   again, once for each time the user started it. Refused again, the plugin asks to sign in.
+//!   again. Refused again before any bytes came with the renewed token, the plugin asks to sign
+//!   in. Once bytes came, that token may run out in turn (a long download outlasts it), and it is
+//!   renewed again.
 
 use crate::abs::{AudioFile, Book, PlaybackSession};
 use crate::screens::OnThisPc;
@@ -162,7 +164,7 @@ impl Worker {
     /// Reads the book and a token on a short thread, then hands the job to the service.
     fn start_download(&mut self, id: &str) {
         let Some(client) = self.client.clone() else { return };
-        // A start by the user: one renewal of the sign-in again.
+        // A start by the user: its sign-in may be renewed again.
         self.renewed.remove(id);
         let (me, gen, id) = (self.me.clone(), self.client_gen, id.to_owned());
         spawn("audiobooks-download", move || {
@@ -202,10 +204,12 @@ impl Worker {
     pub(crate) fn download_event(&mut self, event: DownloadEvent) {
         match event {
             DownloadEvent::Progress { job, done, total } => {
+                self.arrived(&job, done);
                 let marked = self.downloads.progress(&job, done, total);
                 self.show_downloads(&job, marked);
             }
             DownloadEvent::Done { job } | DownloadEvent::Stopped { job } => {
+                self.renewed.remove(&job);
                 self.refresh_downloads();
                 self.show_downloads(&job, true);
             }
@@ -218,15 +222,30 @@ impl Worker {
         }
     }
 
+    /// Bytes heard of job `id` at `done`. For a job started again with a renewed token: the
+    /// first progress after the renewal is where it started again (the service says it before it
+    /// asks the server), and more than that came with the renewed token, which then worked.
+    fn arrived(&mut self, id: &str, done: u64) {
+        match self.renewed.get_mut(id) {
+            Some(from @ None) => *from = Some(done),
+            Some(Some(from)) if done > *from => {
+                self.renewed.remove(id);
+            }
+            _ => {}
+        }
+    }
+
     /// A download refused as not signed in: the token renewed on a short thread and the job
-    /// started again, once for each start. Refused again: the sign-in.
+    /// started again. Refused again before any bytes came with the renewed token: the sign-in.
+    /// A renewed token that worked and ran out in turn (a long download) is renewed again.
     fn renew_download(&mut self, id: &str) {
         let refused = self.jobs.get(id).and_then(|j| j.files.first()).and_then(|f| f.headers.iter().find(|(name, _)| name == "Authorization")).and_then(|(_, v)| v.strip_prefix("Bearer ").map(str::to_owned));
         let (Some(client), Some(refused)) = (self.client.clone(), refused) else {
             self.refresh_downloads();
             return self.show_downloads(id, true);
         };
-        if !self.renewed.insert(id.to_owned()) {
+        if self.renewed.insert(id.to_owned(), None).is_some() {
+            self.renewed.remove(id);
             self.refresh_downloads();
             return self.lost_sign_in("Sign in again.");
         }

@@ -121,7 +121,7 @@ fn a_books_page_shows_its_chapters_place_and_download_line() {
     assert_eq!(page.title, "The Lost Way");
     assert_eq!(page.byline.as_deref(), Some("Smith, Jr., Anne, Bo Li · read by Reader One · Wanderers #1"));
     assert_eq!(page.status.as_deref(), Some("Chapter 2 of 3, 30 min left of 50 min"));
-    assert_eq!(page.info, ["D downloads it (0 MB) so it opens at once and plays from this PC."]);
+    assert_eq!(page.info, ["D downloads it (0 MB) to play from this PC."]);
     assert_eq!(page.list.id, "book/li-00001");
     assert_eq!(page.list.cursor.as_deref(), Some("1"), "the cursor at the place");
     let rows = &page.list.sections[0].rows;
