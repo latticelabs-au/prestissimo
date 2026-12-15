@@ -456,7 +456,7 @@ impl Services {
     }
 
     /// Whether plugin `plugin` runs here, as a DLL plugin: the host itself tells the watchers
-    /// what it plays. False for a plugin compiled into the player.
+    /// what it plays. False for a plugin the player runs in its own process.
     pub fn hosts(&self, plugin: usize) -> bool {
         lock(&self.ids).contains_key(&plugin)
     }

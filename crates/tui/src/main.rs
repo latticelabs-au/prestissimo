@@ -19,9 +19,10 @@
 //!
 //! The player that serves the control pipe runs the plugins in `%LOCALAPPDATA%\prestissimo\plugins`
 //! that are on: one player per user runs plugins, so none loads twice. That is the player on
-//! screen (after its compiled-in plugins) or a headless one, so plugins watching what plays hear
-//! what an AI client plays. A window loads them only once it serves the pipe, so after a
-//! headless player's plugins have quit. Their lines go to `%LOCALAPPDATA%\prestissimo\plugins.log`.
+//! screen or a headless one, so plugins watching what plays hear what an AI client plays. A
+//! window loads them only once it serves the pipe, so after a headless player's plugins have
+//! quit. Their lines go to `%LOCALAPPDATA%\prestissimo\plugins.log`. The player has no plugin
+//! compiled in: Audiobooks is a plugin in that folder like any other.
 
 use prestissimo_tui::control::{HandedOver, TakeOver};
 use prestissimo_tui::plugins_dll::{add_dll_plugins, start_window_plugins, PluginPlaces, Runs};
@@ -50,9 +51,9 @@ fn main() -> anyhow::Result<()> {
     if !headless && prestissimo_tui::launch::hand_over_to_windows_terminal(&args) {
         return Ok(());
     }
-    // `prestissimo <plugin id>` starts in that plugin's mode, without Apple Music's sign-in: a
-    // compiled-in plugin's, or one with a mode in the plugins folder.
-    let start_on = args.first().filter(|a| !headless && (plugins().iter().any(|p| p.id() == a.as_str()) || dll_modes().any(|id| id == **a))).cloned();
+    // `prestissimo <plugin id>` starts in that plugin's mode, without Apple Music's sign-in: one
+    // with a mode in the plugins folder.
+    let start_on = args.first().filter(|a| !headless && dll_modes().any(|id| id == **a)).cloned();
     let result = run(headless, start_on);
     if let (true, Err(e)) = (headless, &result) {
         let log = prestissimo_tui::state::local_dir().join("headless.log");
@@ -62,16 +63,6 @@ fn main() -> anyhow::Result<()> {
         prestissimo_tui::engine::log_line(&log, &format!("{} prestissimo --headless (pid {}) failed: {e:#}", now_unix(), std::process::id()));
     }
     result
-}
-
-/// The plugins this program ships with (see prestissimo_inproc). The player itself names none of
-/// them; each comes in through a cargo feature.
-fn plugins() -> Vec<Box<dyn prestissimo_inproc::Plugin>> {
-    #[allow(unused_mut)]
-    let mut list: Vec<Box<dyn prestissimo_inproc::Plugin>> = Vec::new();
-    #[cfg(feature = "audiobooks")]
-    list.push(Box::new(prestissimo_audiobooks::Audiobooks::new()));
-    list
 }
 
 /// The ids of the plugins in the plugins folder that have a mode, from their manifests.
@@ -85,31 +76,21 @@ fn plugin_places(state_path: &Path) -> PluginPlaces {
     PluginPlaces { folder: prestissimo_pluginhost::plugins_dir(), state: state_path.to_path_buf(), log: prestissimo_tui::state::local_dir().join("plugins.log") }
 }
 
-/// The ids of the plugins this program ships with.
-fn compiled_in() -> Vec<String> {
-    plugins().iter().map(|p| p.id().to_owned()).collect()
-}
-
-/// The compiled-in plugins, then the plugins folder's, what a headless player handed over, and
-/// the mode the player starts in (see [`start_window_plugins`]). A plugin that did not load leaves
-/// the player in Apple Music's mode. What the player says about plugins goes to the mode it
-/// starts in.
+/// The plugins folder's plugins, what a headless player handed over, and the mode the player
+/// starts in (see [`start_window_plugins`]). A plugin that did not load leaves the player in Apple
+/// Music's mode. What the player says about plugins goes to the mode it starts in.
 fn add_all_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path, serving: bool, start_on: Option<&str>, handed: Option<HandedOver>) {
-    for plugin in plugins() {
-        app.add_plugin(plugin, notifier);
-    }
     // Without the pipe, the mode on screen says why plugins are off (see launch).
     let runs = if serving { Runs::Window } else { Runs::Elsewhere };
-    start_window_plugins(app, notifier, &plugin_places(state_path), &compiled_in(), runs, start_on, handed);
+    start_window_plugins(app, notifier, &plugin_places(state_path), runs, start_on, handed);
 }
 
 /// A headless player has the control pipe (it stops without it), so it runs the plugins folder's
-/// plugins. The compiled-in ones stay out, as before: each does its work in its mode, and a
-/// headless player shows none. What could not load goes to headless.log, as nobody sees Settings
-/// there. A window that starts may take over from it.
+/// plugins. What could not load goes to headless.log, as nobody sees Settings there. A window
+/// that starts may take over from it.
 fn add_headless_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path) {
     app.set_headless();
-    match add_dll_plugins(app, notifier, &plugin_places(state_path), &compiled_in(), Runs::Headless) {
+    match add_dll_plugins(app, notifier, &plugin_places(state_path), Runs::Headless) {
         Err(note) => log_headless(&note),
         Ok(failed) => {
             for line in failed {

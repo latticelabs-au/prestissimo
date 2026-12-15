@@ -277,9 +277,15 @@ Any book-like plugin needs these keys, and Left and Right cannot be actions.
 - Modify: `crates/tui/src/plugins_dll.rs`: `add_dll_plugins` and `start_window_plugins` lose `compiled_in` (the app's own ids still count as taken); callers and tests follow.
 - Modify: comments naming the compiled-in Audiobooks (`rg -n "plan 2|compiled-in|compiled into" crates`). The test stand-ins' in-process paths stay.
 
-- [ ] **Step 1:** Make the change. `rg -n "prestissimo_audiobooks|audiobooks-builtin" crates Cargo.toml` finds nothing.
-- [ ] **Step 2:** Run `test --release -p prestissimo-tui` (`prs-tui`), then `--workspace --no-fail-fast` (`prs-ws`). Expected: 0 failed.
-- [ ] **Step 3:** Commit: "The player keeps no compiled-in plugin: Audiobooks is a DLL plugin now".
+- [x] **Step 1:** Make the change. `rg -n "prestissimo_audiobooks|audiobooks-builtin" crates Cargo.toml` finds nothing.
+- [x] **Step 2:** Run `test --release -p prestissimo-tui` (`prs-tui`), then `--workspace --no-fail-fast` (`prs-ws`). Expected: 0 failed.
+- [x] **Step 3:** Commit: "The player keeps no compiled-in plugin: Audiobooks is a DLL plugin now".
+
+**Results:** `prs-tui`: 492 passed, 5 ignored, 0 failed. `prs-ws`: 994 passed, 20 ignored, 0 failed, in 68 test binaries (the two removed crates held 95 tests, 2 of them ignored, in 8).
+
+**Deviations:**
+- The headless test of a folder plugin with a taken id (`it_runs_the_plugins_and_what_they_send_never_holds_off_the_idle_exit`) passed the taken id as `compiled_in`. It now adds an in-process stand-in (`SlowToQuit`, id `slow`) first, as the player's own ids are what count as taken; what the stand-in publishes goes to plugin 1.
+- The in-process kind stays (the DLL plugins are adapted onto it, and the tests' stand-ins use it), so comments that called it "compiled-in" now say "in-process": `plugins.rs`, `settings_plugins.rs`, the host's `Services::hosts`, the in-process crate's docs and the test stand-ins. Two test names follow: `a_watcher_hears_an_in_process_plugin` and `a_folder_skipped_for_an_in_process_plugins_id_shows_off_once_turned_off`. Comments in the plugin host that named the removed crates' paths say where the code came from without them.
 
 ### Task 11: The in-process mode interface folds into the TUI
 

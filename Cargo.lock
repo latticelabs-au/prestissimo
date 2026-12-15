@@ -1637,32 +1637,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prestissimo-audiobooks-builtin"
-version = "0.2.2"
-dependencies = [
- "anyhow",
- "crossterm",
- "prestissimo-audiobookshelf",
- "prestissimo-bookplayer",
- "prestissimo-inproc",
- "ratatui",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "prestissimo-audiobookshelf"
-version = "0.2.2"
-dependencies = [
- "anyhow",
- "rustls",
- "serde",
- "serde_json",
- "ureq",
- "windows",
-]
-
-[[package]]
 name = "prestissimo-bookplayer"
 version = "0.2.2"
 dependencies = [
@@ -1802,7 +1776,6 @@ dependencies = [
  "anyhow",
  "crossterm",
  "prestissimo-apple",
- "prestissimo-audiobooks-builtin",
  "prestissimo-inproc",
  "prestissimo-library",
  "prestissimo-plugin",

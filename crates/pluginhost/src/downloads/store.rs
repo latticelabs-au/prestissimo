@@ -1,5 +1,6 @@
 //! Jobs on disk: one folder per job under the plugin's downloads folder, the files in it, and
-//! what makes a job whole. Moved from the Audiobooks plugin's downloads (crates/audiobooks).
+//! what makes a job whole. Moved from the Audiobooks plugin's downloads, before it was a DLL
+//! plugin.
 //!
 //! A job's folder is `<root>\<job>` (its id made safe as one folder name, and one to one: see
 //! [`folder_name`]). It holds the job's

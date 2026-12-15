@@ -6,8 +6,8 @@
 //! folder). The budgets: 64 MB within 5 s, 500 jobs found within 500 ms, and a job of 500 files
 //! scanned and resolved within 50 ms.
 //!
-//! Ported from crates/audiobookshelf/tests/download.rs and the tests of
-//! crates/audiobooks/src/downloads.rs, with the same assertions, through the service.
+//! Ported from the download tests of the Audiobookshelf client and of the Audiobooks plugin, as
+//! they were before it was a DLL plugin, with the same assertions, through the service.
 //!
 //! A job's files are at `<root>\<job>\<name>`; one being fetched collects in `<name>.part`, and
 //! what is safely on disk of it is noted in `<name>.part.note`.

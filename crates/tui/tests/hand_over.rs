@@ -119,7 +119,7 @@ fn window(root: &Path, notifier: &prestissimo_tui::Notifier, inbox: prestissimo_
     app.resize(200, 60);
     app.set_inbox(inbox);
     let runs = if took.off.is_none() { Runs::Window } else { Runs::Elsewhere };
-    start_window_plugins(&mut app, notifier, &places(root), &[], runs, start_on, took.handed.take());
+    start_window_plugins(&mut app, notifier, &places(root), runs, start_on, took.handed.take());
     if let Some(off) = &took.off {
         app.note(off.clone());
     }
@@ -142,7 +142,7 @@ fn a_window_takes_the_queue_and_position_from_a_headless_player_and_plugins_load
             let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
             app.set_inbox(inbox);
             app.set_headless();
-            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), &[], Runs::Headless), Ok(Vec::new()));
+            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Headless), Ok(Vec::new()));
             assert_eq!(app.handle_control(ControlRequest::SetVolume { percent: 35 }), ControlResponse::Ok);
             assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
             let id = songs[3].catalog_id.clone().unwrap();
@@ -397,7 +397,7 @@ fn a_hand_over_the_headless_player_comes_to_too_late_is_dropped_and_it_plays_on(
             let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
             app.set_inbox(inbox);
             app.set_headless();
-            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), &[], Runs::Headless), Ok(Vec::new()));
+            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Headless), Ok(Vec::new()));
             assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
             let id = songs[3].catalog_id.clone().unwrap();
             app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });

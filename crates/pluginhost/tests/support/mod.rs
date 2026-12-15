@@ -1,5 +1,5 @@
 //! A fake file server on localhost for the download service: the HTTP server of the
-//! Audiobookshelf fake (crates/audiobookshelf/tests/support), a std TcpListener on a thread
+//! Audiobookshelf fake (now plugins/audiobooks/tests/support), a std TcpListener on a thread
 //! speaking just enough HTTP/1.1, plus keep-alive: a connection serves one request after another
 //! until the client closes it. It records every request and counts the connections it accepted.
 //!

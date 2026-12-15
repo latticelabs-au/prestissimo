@@ -1,5 +1,5 @@
 //! One file over HTTP, into its place on disk. Moved from the Audiobookshelf client's
-//! `download_file` (crates/audiobookshelf/src/client.rs), with the plugin's own headers in place
+//! `download_file` (before Audiobooks was a DLL plugin), with the plugin's own headers in place
 //! of the Audiobookshelf sign-in.
 //!
 //! - The bytes collect in `<file>.part` and take the file's name once whole and on disk.

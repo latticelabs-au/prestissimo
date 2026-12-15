@@ -17,10 +17,10 @@
 //! A plugin without a mode ([`Plugin::has_mode`], a DLL plugin whose manifest declares none)
 //! still runs, but is left out of the mode label and of `0`.
 //!
-//! DLL plugins that watch what plays hear Apple Music and the plugins compiled into the player
-//! from the player itself: after each pass of its loop, next to the media overlay, the player
-//! tells the plugin host what each of them plays when that changed ([`App::publish_playing`]).
-//! What DLL plugins play, the host tells them itself.
+//! DLL plugins that watch what plays hear Apple Music and any in-process plugin (the tests'
+//! stand-ins) from the player itself: after each pass of its loop, next to the media overlay, the
+//! player tells the plugin host what each of them plays when that changed
+//! ([`App::publish_playing`]). What DLL plugins play, the host tells them itself.
 //!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's private state the way app.rs itself does.
@@ -51,11 +51,11 @@ fn song_ref(song: SongInfo) -> SongRef {
 }
 
 /// The DLL plugins' host, as the player keeps it: the services, and what the plugins that watch
-/// last heard of Apple Music and of each plugin compiled into the player.
+/// last heard of Apple Music and of each in-process plugin.
 pub struct PluginHost {
     services: Arc<Services>,
     told: Option<Playing>,
-    /// What watchers last heard of each compiled-in plugin, by its index.
+    /// What watchers last heard of each in-process plugin, by its index.
     told_built_in: HashMap<usize, Playing>,
     /// The plugin the player service played for at the last look (see [`App::plugin_audio`]).
     service_holder: Option<usize>,
@@ -148,16 +148,16 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }))
     }
 
-    /// Tells the plugins that watch what Apple Music plays, and what each plugin compiled into
-    /// the player plays, when it changed since they last heard: another song or book, another
-    /// state, or a seek of more than 2 seconds. Never the Apple token or lyrics. The loop calls it
+    /// Tells the plugins that watch what Apple Music plays, and what each in-process plugin
+    /// plays, when it changed since they last heard: another song or book, another state, or a
+    /// seek of more than 2 seconds. Never the Apple token or lyrics. The loop calls it
     /// after each pass, next to the media overlay; it is cheap when nothing changed, and sets no
     /// timer. What DLL plugins play, their host tells the watchers itself.
     pub fn publish_playing(&mut self) {
         let Some(host) = &self.plugin_host else { return };
         let at_ms = now_ms();
         let now = Instant::now();
-        // The compiled-in plugins: what each says it plays for AI clients, while it holds audio.
+        // The in-process plugins: what each says it plays for AI clients, while it holds audio.
         let built_in: Vec<(usize, Option<Playing>)> = (0..self.plugins.len())
             .filter(|&i| !host.services.hosts(i))
             .map(|i| {

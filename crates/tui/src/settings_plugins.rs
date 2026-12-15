@@ -149,7 +149,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
         let Some(id) = self.plugins.get(plugin).map(|p| p.id().to_owned()) else { return };
         let entries = &mut self.settings.plugins.entries;
-        // Only a plugin loaded from its folder: a compiled-in one may have the same id.
+        // Only a plugin loaded from its folder: an in-process one may have the same id.
         if let Some(e) = entries.iter_mut().find(|e| e.state == LoadState::Loaded && e.key.eq_ignore_ascii_case(&id)) {
             e.stopped = Some(why.to_owned());
             self.dirty = true;

@@ -1,6 +1,6 @@
 //! The download service: a plugin's files fetched over HTTP into its own downloads folder, as
-//! jobs. Moved from the Audiobooks plugin (its downloads and its worker's queue) and the
-//! Audiobookshelf client (one file over HTTP), which keep their own copies until plan 2.
+//! jobs. Moved from the Audiobooks plugin as it was before it was a DLL plugin (its downloads and
+//! its worker's queue) and its Audiobookshelf client (one file over HTTP).
 //!
 //! - One job at a time per plugin, on a thread of its own; the plugin's other jobs wait, in
 //!   order. A job's files share one connection ([`fetch::agent`], made once per job).

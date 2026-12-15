@@ -14,14 +14,8 @@ name = "prestissimo"
 path = "src/main.rs"
 
 [features]
-# The plugins the `prestissimo` program ships with come in through features (see plugins() in
-# main.rs). The player itself (the library) knows none of them: --no-default-features builds it
-# alone.
-default = ["audiobooks"]
 # Start with the generated 50,000-song demo library instead of the real one.
 demo = []
-# Audiobooks from an Audiobookshelf server (crates/audiobooks).
-audiobooks = ["dep:prestissimo-audiobooks"]
 
 [dependencies]
 prestissimo-apple = { path = "../apple" }
@@ -33,7 +27,6 @@ prestissimo-plugin = { path = "../plugin" }
 prestissimo-pluginhost = { path = "../pluginhost" }
 # The library and the catalogue as plugins search them (crates/sources).
 prestissimo-sources = { path = "../sources" }
-prestissimo-audiobooks = { path = "../audiobooks", package = "prestissimo-audiobooks-builtin", optional = true }
 prestissimo-protocol = { path = "../protocol" }
 anyhow = "1"
 crossterm = "0.29"

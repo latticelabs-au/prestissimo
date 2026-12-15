@@ -1,7 +1,7 @@
 //! DLL plugins in the player: each found in the plugins folder, loaded at start, run on its own
-//! thread by the plugin host ([`Runner`]), and seen by the player as one more plugin of the
-//! in-process kind ([`prestissimo_inproc::Plugin`]), so the modes, the speakers and the transport
-//! work for it as for a compiled-in one.
+//! thread by the plugin host ([`Runner`]), and seen by the player as a plugin of the in-process
+//! kind ([`prestissimo_inproc::Plugin`]), through which the modes, the speakers and the transport
+//! work.
 //!
 //! The plugin's screen is a [`BlockView`] the player keeps and draws: keys move its cursor and
 //! type into it on the UI thread, and only what matters goes to the plugin ([`Runner::send`],
@@ -367,8 +367,8 @@ pub fn plugin_key(found: &Found) -> String {
 }
 
 /// Finds the plugins in `root`, and loads and starts each one that is on (its folder is not named
-/// in `off`), in the folders' order. `taken` holds the ids of the plugins compiled into the
-/// player: a plugin with one of them is skipped. The ones that load are the player's plugins
+/// in `off`), in the folders' order. `taken` holds the ids of the plugins the player has already:
+/// a plugin with one of them is skipped. The ones that load are the player's plugins
 /// number `first` (how many it has already), the one after, and on. `starting` hears each one's
 /// number and manifest just before it starts. Returns them, and every folder found with what
 /// became of it.
@@ -433,12 +433,12 @@ pub struct PluginPlaces {
 /// already, and tells Settings what was found. Only the player serving the control pipe runs
 /// them, so nothing loads a plugin twice for one user: the window that has it, or a headless
 /// player, which always has it. Another window ([`Runs::Elsewhere`]) lists them in Settings,
-/// where they can still be turned on or off. `compiled_in` holds the ids of the plugins compiled
-/// into this program, added to the player or not: a folder's plugin with one of them is skipped.
+/// where they can still be turned on or off. A folder's plugin with the id of one the player has
+/// already is skipped.
 ///
 /// Err when there is no plugins folder, with why. Otherwise each plugin that could not load, as
 /// its name and why.
-pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces, compiled_in: &[String], runs: Runs) -> Result<Vec<String>, String> {
+pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces, runs: Runs) -> Result<Vec<String>, String> {
     let Some(root) = places.folder.clone() else {
         app.set_plugin_status(Vec::new());
         return Err("Plugins are off: %LOCALAPPDATA% is not set to a full path.".into());
@@ -464,8 +464,7 @@ pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier:
     let services = Services::new(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| lines.write(plugin, line))
         .with_sources(LocalLibrary::new(prestissimo_library::default_path()), AppleCatalogue::new(sign_in));
     let services = Arc::new(services);
-    let mut taken: Vec<String> = app.plugin_ids().map(str::to_owned).collect();
-    taken.extend(compiled_in.iter().cloned());
+    let taken: Vec<String> = app.plugin_ids().map(str::to_owned).collect();
     let first = app.plugin_ids().count();
     let (loaded, status) = load_plugins(&root, &off, &taken, first, &services, |index, manifest| log.name(index, &manifest.id));
     for mut plugin in loaded {
@@ -501,22 +500,20 @@ pub fn plugins_note(added: Result<Vec<String>, String>) -> Option<String> {
     }
 }
 
-/// The window's start, after its compiled-in plugins: the plugins folder's plugins (see
-/// [`add_dll_plugins`]), then what a headless player handed over (see
-/// [`App::take_handed_over`]), then the mode of the plugin it was started in
-/// (`prestissimo <id>`). A plugin told to play on so hears it right after Started, before its
-/// mode opens. What the window has to say about plugins goes to the mode on screen, after that
+/// The window's start: the plugins folder's plugins (see [`add_dll_plugins`]), then what a
+/// headless player handed over (see [`App::take_handed_over`]), then the mode of the plugin it
+/// was started in (`prestissimo <id>`). A plugin told to play on so hears it right after Started,
+/// before its mode opens. What the window has to say about plugins goes to the mode on screen, after that
 /// mode opened: a plugin's mode never draws Apple Music's status line.
 pub fn start_window_plugins<C: Catalog, E: EngineLink>(
     app: &mut App<C, E>,
     notifier: &Notifier,
     places: &PluginPlaces,
-    compiled_in: &[String],
     runs: Runs,
     start_on: Option<&str>,
     handed: Option<crate::control::HandedOver>,
 ) {
-    let note = plugins_note(add_dll_plugins(app, notifier, places, compiled_in, runs));
+    let note = plugins_note(add_dll_plugins(app, notifier, places, runs));
     if let Some(handed) = handed {
         app.take_handed_over(handed);
     }

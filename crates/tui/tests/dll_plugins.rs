@@ -105,7 +105,7 @@ fn player(plugins: &Path, off: &[String]) -> Player {
     player_with(plugins, off, None)
 }
 
-/// [`player`], with a compiled-in plugin added first when given.
+/// [`player`], with an in-process plugin added first when given.
 fn player_with(plugins: &Path, off: &[String], built_in: Option<Box<dyn prestissimo_inproc::Plugin>>) -> Player {
     let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved { view: View::Songs, sidebar: false, ..Saved::default() });
     app.resize(W, H);
@@ -219,7 +219,7 @@ impl Player {
     }
 }
 
-/// A plugin compiled into the player, with this id and no mode.
+/// An in-process plugin, with this id and no mode.
 struct BuiltIn(&'static str);
 
 impl prestissimo_inproc::Plugin for BuiltIn {
@@ -443,9 +443,8 @@ struct Sound {
     pace: Option<(f64, Instant)>,
 }
 
-/// A plugin compiled into the player, without a mode, that plays audio of its own, as the
-/// Audiobooks plugin does: it starts or lets go when its thread says so, and pauses at once when
-/// told.
+/// An in-process plugin, without a mode, that plays audio of its own, as the Audiobooks plugin
+/// once did: it starts or lets go when its thread says so, and pauses at once when told.
 #[derive(Clone, Default)]
 struct Speaker(Arc<Mutex<Sound>>);
 
@@ -525,7 +524,7 @@ impl prestissimo_inproc::Plugin for Speaker {
     }
 }
 
-/// Two plugins that play: a compiled-in one with audio of its own, and the stand-in through the
+/// Two plugins that play: an in-process one with audio of its own, and the stand-in through the
 /// player service. Whichever starts pauses Apple Music and the other, and takes the media keys;
 /// Apple Music about to play pauses whichever plays.
 #[test]
@@ -542,7 +541,7 @@ fn one_source_plays_at_a_time_and_the_media_keys_follow_the_plugin_that_started_
         assert_eq!(p.services.answer(1, HostCall::SetSetting { key: key.into(), value }), HostAnswer::Ok);
     }
 
-    // Apple Music plays a song, then the compiled-in plugin starts: the song pauses.
+    // Apple Music plays a song, then the in-process plugin starts: the song pauses.
     let first = p.app.catalog().all_songs().iter().position(|s| s.catalog_id.is_some()).unwrap();
     for _ in 0..first {
         p.key(KeyCode::Char('j'));
@@ -555,22 +554,22 @@ fn one_source_plays_at_a_time_and_the_media_keys_follow_the_plugin_that_started_
     assert_eq!(p.app.engine_mut().take_sent(), [Command::Pause]);
     assert_eq!(p.app.now_playing().unwrap().song.name, "Speaker song");
 
-    // The stand-in, numbered after it, plays a book: the compiled-in plugin pauses, and the media
+    // The stand-in, numbered after it, plays a book: the in-process plugin pauses, and the media
     // keys reach the book.
     p.key(KeyCode::Char('0'));
     p.until_shown("Row 3", Duration::from_secs(2));
     p.key(KeyCode::Char('p'));
     p.until(Duration::from_secs(5), |p| book_playing(p) && p.app.now_playing().is_some_and(|n| n.song.name == "A Book"));
-    assert_eq!(speaker.commands(), [To::Pause], "the compiled-in plugin paused for the book");
+    assert_eq!(speaker.commands(), [To::Pause], "the in-process plugin paused for the book");
     assert!(!speaker.playing());
     assert!(p.screen()[0].contains("Stand-in fixture ▶"), "{}", p.screen()[0]);
     p.app.handle_media_key(MediaKey::PlayPause);
     assert!(!book_playing(&p), "the media key paused the book");
     p.app.handle_media_key(MediaKey::PlayPause);
     assert!(book_playing(&p));
-    assert_eq!(speaker.commands(), [To::Pause], "nothing more reached the compiled-in plugin");
+    assert_eq!(speaker.commands(), [To::Pause], "nothing more reached the in-process plugin");
 
-    // The compiled-in plugin starts again on its own: the book pauses, and the keys follow it.
+    // The in-process plugin starts again on its own: the book pauses, and the keys follow it.
     speaker.plays(&mut p, true);
     assert!(!book_playing(&p), "the book paused for it");
     assert_eq!(p.services.player().holder(), Some(1), "and kept its place");
@@ -685,10 +684,10 @@ fn a_report_sent_before_a_plugin_handled_its_pause_never_pauses_apple_music_agai
     assert!(top.contains("Apple Music ▶") && !top.contains("Stand-in fixture ▶"), "the mode label marks Apple Music only: {top}");
 }
 
-/// A watcher hears a plugin compiled into the player too, by its id: playing, paused, and
-/// stopped once it lets go, each once.
+/// A watcher hears an in-process plugin too, by its id: playing, paused, and stopped once it lets
+/// go, each once.
 #[test]
-fn a_watcher_hears_a_plugin_compiled_into_the_player() {
+fn a_watcher_hears_an_in_process_plugin() {
     let folder = Folder::new("watch_built_in");
     folder.plugin("listens", true);
     let speaker = Speaker::default();
@@ -716,8 +715,8 @@ fn a_watcher_hears_a_plugin_compiled_into_the_player() {
     assert_eq!((watched(&p, "playing"), watched(&p, "paused"), watched(&p, "stopped")), (1, 1, 1), "{:?}", logged(&p, 1));
 }
 
-/// A compiled-in plugin playing a book at 3x, as the Audiobooks plugin can, moves three seconds
-/// each second: the watchers hear it start, with its speed, and nothing more while it plays on,
+/// An in-process plugin playing a book at 3x, as a book plugin can, moves three seconds each
+/// second: the watchers hear it start, with its speed, and nothing more while it plays on,
 /// however often the player looks.
 #[test]
 fn a_watcher_hears_a_book_at_speed_play_on_without_a_seek() {
@@ -1019,7 +1018,7 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
     let empty = Folder::new("start_note_none");
 
     let mut p = player(&empty.plugins(), &[]);
-    start_window_plugins(&mut p.app, &p._notifier.clone(), &places, &[], Runs::Window, Some("fixture"), None);
+    start_window_plugins(&mut p.app, &p._notifier.clone(), &places, Runs::Window, Some("fixture"), None);
     assert_eq!(p.app.open_plugin_screen().map(|s| s.title()), Some("Stand-in fixture"));
     p.until_shown("Row 3", Duration::from_secs(2));
     assert!(p.hints().contains("A plugin could not load: see Settings › Plugins."), "{}", p.hints());
@@ -1028,7 +1027,7 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
 
     // Started in Apple Music's mode: on its status line.
     let mut q = player(&empty.plugins(), &[]);
-    start_window_plugins(&mut q.app, &q._notifier.clone(), &places, &[], Runs::Window, None, None);
+    start_window_plugins(&mut q.app, &q._notifier.clone(), &places, Runs::Window, None, None);
     assert!(q.app.open_plugin_screen().is_none());
     q.line_with("A plugin could not load: see Settings › Plugins.");
 
@@ -1036,7 +1035,7 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
     let mut r = player(&empty.plugins(), &[]);
     r.app.add_plugin(Box::new(Moded), &r._notifier.clone());
     let nowhere = PluginPlaces { folder: None, ..places };
-    start_window_plugins(&mut r.app, &r._notifier.clone(), &nowhere, &[], Runs::Window, Some("moded"), None);
+    start_window_plugins(&mut r.app, &r._notifier.clone(), &nowhere, Runs::Window, Some("moded"), None);
     assert_eq!(r.app.open_plugin_screen().map(|s| s.title()), Some("Moded"));
     assert_eq!(MODED_NOTICE.lock().unwrap().as_deref(), Some("Plugins are off: %LOCALAPPDATA% is not set to a full path."));
 }
@@ -1044,7 +1043,7 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
 /// What [`Moded`] was last told to show.
 static MODED_NOTICE: Mutex<Option<String>> = Mutex::new(None);
 
-/// A compiled-in plugin with a mode, which keeps the notice it is given.
+/// An in-process plugin with a mode, which keeps the notice it is given.
 struct Moded;
 
 impl prestissimo_inproc::Plugin for Moded {
@@ -1107,7 +1106,7 @@ fn a_plugin_that_failed_to_load_is_listed_with_its_reason() {
     assert_eq!(colour_of("empty"), Color::DarkGray);
     assert_ne!(colour_of("Stand-in fixture"), Color::DarkGray);
 
-    // A plugin with the id of one the player has already (compiled in) is skipped.
+    // A plugin with the id of one the player has already (in process) is skipped.
     let taken = ["fixture".to_string()];
     let (loaded, status) = load_plugins(&folder.plugins(), &[], &taken, taken.len(), &p.services, |_, _| {});
     assert!(loaded.is_empty());
@@ -1115,7 +1114,7 @@ fn a_plugin_that_failed_to_load_is_listed_with_its_reason() {
 }
 
 #[test]
-fn a_folder_skipped_for_a_compiled_in_plugins_id_shows_off_once_turned_off() {
+fn a_folder_skipped_for_an_in_process_plugins_id_shows_off_once_turned_off() {
     let folder = Folder::new("taken");
     folder.plugin("fixture", true);
     let path = folder.state();
@@ -1517,7 +1516,7 @@ fn plugins_flooding_the_inbox_never_hold_up_the_player() {
     assert!(!p.app.take_dirty(), "something was left for a later pass");
 }
 
-/// A compiled-in plugin that sends itself a message as it attaches, and another each time it
+/// An in-process plugin that sends itself a message as it attaches, and another each time it
 /// hears one, up to a thousand: as a plugin publishing again as soon as the player took its last.
 struct Echo {
     mailbox: Option<prestissimo_inproc::Mailbox>,

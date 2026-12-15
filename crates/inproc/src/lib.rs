@@ -1,5 +1,6 @@
-//! The in-process mode interface: what the player offers a plugin compiled into it, and what it
-//! asks of one.
+//! The in-process mode interface: what the player offers a plugin in its own process, and what it
+//! asks of one. The player sees each DLL plugin through it (the TUI's `plugins_dll`), and the
+//! TUI's tests add stand-ins of their own.
 //!
 //! The player is the harness, and Apple Music is its own, built-in source. The player has modes:
 //! Apple Music's, the default, and one for each plugin. A plugin's mode is its own whole screen,

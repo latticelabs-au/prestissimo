@@ -510,7 +510,7 @@ mod tests {
         assert_eq!((with.wakes, with.ticks), (without.wakes, without.ticks), "with {with:?}, without {without:?}");
     }
 
-    /// A compiled-in plugin slow to quit: its drop sleeps for the time it holds.
+    /// An in-process plugin slow to quit: its drop sleeps for the time it holds.
     struct SlowToQuit(Duration);
 
     impl prestissimo_inproc::Plugin for SlowToQuit {
@@ -594,21 +594,23 @@ mod tests {
     }
 
     /// A headless player serves the control pipe, so it runs the plugins folder's plugins. It
-    /// adds none of the compiled-in ones, yet skips a folder's plugin with one of their ids, as
-    /// the window does. What plugins send wakes it and is handled, but never holds off the idle
-    /// exit, and they hear Quit as it exits.
+    /// skips a folder's plugin with the id of one it has already, as the window does. What
+    /// plugins send wakes it and is handled, but never holds off the idle exit, and they hear
+    /// Quit as it exits.
     #[test]
     fn it_runs_the_plugins_and_what_they_send_never_holds_off_the_idle_exit() {
         use crate::plugin_bridge::TuiBridge;
         use crate::plugins_dll::{add_dll_plugins, PluginPlaces, Runs};
         use prestissimo_pluginhost::Bridge;
 
-        let root = plugins_folder("idle", &["fixture", "taken"]);
+        let root = plugins_folder("idle", &["fixture", "slow"]);
         let (mut app, n) = app_with_inbox(10);
+        // The player has a plugin with the id `slow` already.
+        app.add_plugin(Box::new(SlowToQuit(Duration::ZERO)), &n);
         let places = PluginPlaces { folder: Some(root.join("plugins")), state: root.join("state.json"), log: root.join("plugins.log") };
-        let failed = add_dll_plugins(&mut app, &n, &places, &["taken".to_string()], Runs::Headless);
-        assert_eq!(failed, Ok(vec!["Stand-in taken: Prestissimo already has a plugin with the id taken, so this one was skipped.".to_string()]));
-        assert_eq!(app.plugin_ids().collect::<Vec<_>>(), ["fixture"]);
+        let failed = add_dll_plugins(&mut app, &n, &places, Runs::Headless);
+        assert_eq!(failed, Ok(vec!["Stand-in slow: Prestissimo already has a plugin with the id slow, so this one was skipped.".to_string()]));
+        assert_eq!(app.plugin_ids().collect::<Vec<_>>(), ["slow", "fixture"]);
 
         // The plugin's threads publish without end, as a plugin with a clock on its screen would.
         let stop = Arc::new(AtomicBool::new(false));
@@ -618,8 +620,8 @@ mod tests {
                 let mut i = 0u64;
                 while !stop.load(Ordering::Acquire) {
                     i += 1;
-                    bridge.screen(0, prestissimo_plugin::Screen { header: Some(format!("{i}")), ..Default::default() });
-                    bridge.notice(0, format!("notice {i}"));
+                    bridge.screen(1, prestissimo_plugin::Screen { header: Some(format!("{i}")), ..Default::default() });
+                    bridge.notice(1, format!("notice {i}"));
                     std::thread::sleep(Duration::from_millis(20));
                 }
             })
@@ -652,7 +654,7 @@ mod tests {
         let root = plugins_folder("asks", &["fixture"]);
         let (mut app, n) = app_with_inbox(10);
         let places = PluginPlaces { folder: Some(root.join("plugins")), state: root.join("state.json"), log: root.join("plugins.log") };
-        assert_eq!(add_dll_plugins(&mut app, &n, &places, &[], Runs::Headless), Ok(Vec::new()));
+        assert_eq!(add_dll_plugins(&mut app, &n, &places, Runs::Headless), Ok(Vec::new()));
         // The stand-in asks, as its call to the host does.
         TuiBridge::new(n.clone()).ask(0, "remove".into(), "Remove this book?".into());
         app.poll_inbox();

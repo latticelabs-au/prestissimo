@@ -2,8 +2,8 @@
 //! access list names the current user, full control, and nobody else, with nothing inherited from
 //! the folder, from the moment the file exists. Plugins' secrets are kept in such files.
 //!
-//! Moved here from `prestissimo-audiobookshelf`, which keeps its own copy until the Audiobooks
-//! plugin is ported.
+//! Moved here from the Audiobookshelf client the player had before Audiobooks became a DLL
+//! plugin.
 
 /// Whether an SDDL access list (`D:` part) lets exactly one account do everything, with nothing
 /// inherited, and `is_me` says that account is the current user. Windows writes some accounts as
