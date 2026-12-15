@@ -522,6 +522,12 @@ fn a_plugin_settings_page_shows_its_form_and_sends_the_values() {
     }
     assert!(!p.app.should_quit() && p.app.settings_open());
     assert!(p.line_with("Password").contains("•••••••••"), "{}", p.line_with("Password"));
+    // Alt+? shows every key over the page, and Esc closes only that.
+    p.app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::ALT));
+    assert!(p.app.keys_open());
+    p.key(KeyCode::Esc);
+    assert!(!p.app.keys_open() && p.app.plugin_page_open(), "Esc went past the keys to the page");
+    assert!(p.line_with("Password").contains("•••••••••"), "what was typed stays");
     assert!(!p.screen().iter().any(|l| l.contains("hunter")));
 
     // Enter sends the values to the plugin as its settings, and its new page comes back.

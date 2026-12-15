@@ -538,6 +538,7 @@ Built as planned, with these differences:
 - The stand-in shows its page as it starts when its setting `settings_form` is true. Submitted, it keeps `password` as a secret and the rest as settings, logs `settings <the field ids>` (never the event, which holds the secret), and shows its page again with "Saved.".
 - Added: `a_plugin_without_an_app_data_folder_keeps_no_settings_and_says_why`, `a_thousand_settings_read_and_write_within_budget`, and two unit tests of the storage (a file that is not JSON, and nothing made before something is stored).
 - Measured: a setting written with up to 1,000 kept, p95 4.90 ms (budget 25 ms) and worst 26.3 ms; a setting read, the worst of 10,000 0.097 ms (budget 5 ms).
+- Fixed after the commit, found in a read of the change: with a plugin's page open, the keys overlay (Alt+?) opened over it, but the next key went to the page, so Esc closed the page under the overlay. The overlay and Settings' questions now take keys first; the TUI test checks it.
 
 ### Task 13: The window takes over from a headless player
 

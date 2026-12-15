@@ -211,9 +211,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// A key while a plugin's settings page is open: its form takes it, as in a plugin's mode.
     /// Enter sends the values to the plugin as [`Event::Settings`], and Esc goes back to the
-    /// section. False when no page is open, or for a Ctrl or Alt key, which is Settings' own.
+    /// section. False when no page is open, for a Ctrl or Alt key, which is Settings' own, and
+    /// while the keys overlay or a question is over the page, which takes every key first.
     pub(crate) fn plugin_page_key(&mut self, key: KeyEvent) -> bool {
-        if !self.settings.open {
+        if !self.settings.open || self.settings.keys.is_some() || self.settings.confirm.is_some() {
             return false;
         }
         let Some(page) = self.settings.plugins.page.as_mut() else { return false };
