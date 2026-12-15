@@ -18,37 +18,71 @@ pub use loader::{discover, load, Found, LoadError, PluginDll};
 pub use manifest::Manifest;
 pub use runner::{RunState, Runner};
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-/// `%LOCALAPPDATA%\prestissimo\plugins`.
-pub fn plugins_dir() -> PathBuf {
-    env_dir("LOCALAPPDATA").join("prestissimo").join("plugins")
+/// `%LOCALAPPDATA%\prestissimo\plugins`. None when `%LOCALAPPDATA%` is unset, empty or not a full
+/// path: then no plugin loads, rather than plugins from a folder relative to wherever Prestissimo
+/// started.
+pub fn plugins_dir() -> Option<PathBuf> {
+    under(std::env::var_os("LOCALAPPDATA"), &["prestissimo", "plugins"])
 }
 
-/// `%APPDATA%\prestissimo\plugin-data\<id>`.
-pub fn data_dir(id: &str) -> PathBuf {
-    env_dir("APPDATA").join("prestissimo").join("plugin-data").join(id)
+/// `%APPDATA%\prestissimo\plugin-data\<id>`. None when `%APPDATA%` is unset, empty or not a full
+/// path.
+pub fn data_dir(id: &str) -> Option<PathBuf> {
+    under(std::env::var_os("APPDATA"), &["prestissimo", "plugin-data", id])
 }
 
-fn env_dir(name: &str) -> PathBuf {
-    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+/// `parts` under the folder `base` names, when it names a full path.
+fn under(base: Option<OsString>, parts: &[&str]) -> Option<PathBuf> {
+    let base = PathBuf::from(base?);
+    base.is_absolute().then(|| parts.iter().fold(base, |path, part| path.join(part)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    /// Set in a child copy of this test program, which then checks the folders it was given.
+    const CHILD: &str = "PRESTISSIMO_PLUGINHOST_DIRS_CHILD";
 
     #[test]
     fn plugin_code_is_in_local_app_data_and_plugin_data_in_app_data() {
-        let code = plugins_dir();
-        assert!(code.ends_with(r"prestissimo\plugins"), "{}", code.display());
-        let data = data_dir("audiobooks");
-        assert!(data.ends_with(r"prestissimo\plugin-data\audiobooks"), "{}", data.display());
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            assert!(code.starts_with(local));
+        if std::env::var_os(CHILD).is_some() {
+            return;
         }
-        if let Some(roaming) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
-            assert!(data.starts_with(roaming));
+        let code = plugins_dir().expect("LOCALAPPDATA is set on a Windows account");
+        assert!(code.ends_with(r"prestissimo\plugins"), "{}", code.display());
+        let data = data_dir("audiobooks").expect("APPDATA is set on a Windows account");
+        assert!(data.ends_with(r"prestissimo\plugin-data\audiobooks"), "{}", data.display());
+        assert!(code.starts_with(std::env::var_os("LOCALAPPDATA").unwrap()));
+        assert!(data.starts_with(std::env::var_os("APPDATA").unwrap()));
+    }
+
+    /// Without `%LOCALAPPDATA%` or `%APPDATA%`, or with one empty or not a full path, there is no
+    /// plugins folder and no data folder, so no plugin loads: never from a folder relative to
+    /// wherever Prestissimo started.
+    #[test]
+    fn without_a_full_app_data_path_there_is_no_plugin_folder() {
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(plugins_dir(), None);
+            assert_eq!(data_dir("audiobooks"), None);
+            return;
+        }
+        let me = std::env::current_exe().unwrap();
+        for value in [None, Some(""), Some("."), Some(r"prestissimo-relative\folder")] {
+            let mut child = Command::new(&me);
+            child.args(["--exact", "tests::without_a_full_app_data_path_there_is_no_plugin_folder", "--test-threads=1"]).env(CHILD, "1");
+            match value {
+                None => child.env_remove("LOCALAPPDATA").env_remove("APPDATA"),
+                Some(v) => child.env("LOCALAPPDATA", v).env("APPDATA", v),
+            };
+            let out = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "with {value:?}: {stdout}{}", String::from_utf8_lossy(&out.stderr));
+            assert!(stdout.contains("1 passed"), "the check ran with {value:?}: {stdout}");
         }
     }
 }

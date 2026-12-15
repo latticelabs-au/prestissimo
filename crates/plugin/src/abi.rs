@@ -341,7 +341,8 @@ macro_rules! export {
             $crate::API_VERSION
         }
 
-        /// Starts the plugin.
+        /// Starts the plugin. When Prestissimo loaded this DLL, the first start also sends the
+        /// DLL's panics to the plugin's log, as one line each, instead of to the console.
         ///
         /// # Safety
         ///

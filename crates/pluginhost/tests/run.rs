@@ -204,6 +204,41 @@ fn a_panic_stops_only_that_plugin() {
     carries_on.quit(QUIT);
 }
 
+/// Set in a child copy of this test program, which then runs only the panic below.
+const PANIC_CHILD: &str = "PRESTISSIMO_PLUGINHOST_PANIC_CHILD";
+
+/// A plugin's DLL has its own copy of the standard library. Its panic goes to the host's log as
+/// one line, and never to the console, where it would land on top of Prestissimo's screen. The
+/// panic runs in a child copy of this program, so its console can be read.
+#[test]
+fn a_plugins_panic_goes_to_its_log_and_never_to_the_console() {
+    const NAME: &str = "a_plugins_panic_goes_to_its_log_and_never_to_the_console";
+    if std::env::var_os(PANIC_CHILD).is_some() {
+        let plugins = Plugins::new("panic_console");
+        let (services, recorder) = services();
+        let runner = plugins.start("console", 0, &services);
+        runner.send(Event::Action { key: '!', row: None });
+        recorder.stopped.recv_timeout(Duration::from_secs(2)).expect("the plugin did not stop");
+        for (_, line) in recorder.logs().iter().filter(|(_, line)| line.starts_with("The plugin panicked at ")) {
+            // On a line of its own: the test harness has written the test's name without one.
+            println!("\nlogged: {line}");
+        }
+        runner.quit(QUIT);
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+        .env(PANIC_CHILD, "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let logged: Vec<&str> = stdout.lines().filter_map(|line| line.strip_prefix("logged: ")).collect();
+    assert_eq!(logged.len(), 1, "{stdout}");
+    assert!(logged[0].ends_with(": the fixture was asked to panic"), "{}", logged[0]);
+    assert!(!stderr.contains("panicked") && !stderr.contains("asked to panic"), "the panic reached the console: {stderr}");
+}
+
 /// Whether `file` appears within `within`.
 fn appears(file: &Path, within: Duration) -> bool {
     let deadline = Instant::now() + within;
