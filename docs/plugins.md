@@ -455,8 +455,12 @@ That is the window, or a headless player that an AI client started when no windo
 
 Test it without Prestissimo with the SDK's test kit (the `testkit` feature). `TestHost` is a
 stand-in host that records every call and answers it: with an empty answer of the right shape by
-default, keeping settings and secrets in memory, or as `answer_with` says. `drive` builds the
-plugin through the same C boundary and JSON that Prestissimo uses.
+default, keeping settings and secrets in memory, or as `answer_with` says. `answer_some` answers
+only the calls it has an answer for (`Play`, say, as a player would) and leaves the rest to the
+default, settings and secrets included. `wait_until(limit, done)` waits until the calls so far
+meet `done`, waking at each call recorded, for a plugin that calls from its own threads; it is
+false once `limit` passed. `drive` builds the plugin through the same C boundary and JSON that
+Prestissimo uses.
 
 ```rust
 use prestissimo_plugin::testkit::{drive, TestHost};

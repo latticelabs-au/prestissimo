@@ -59,13 +59,13 @@
 - `TestHost::answer_some(&self, f: impl Fn(&HostCall) -> Option<HostAnswer> + Send + Sync + 'static)`: `None` gives the default answer, settings and secrets kept.
 - `TestHost::wait_until(&self, limit: Duration, done: impl Fn(&[HostCall]) -> bool) -> bool`: wakes on each recorded call (a `Condvar`, never a sleep loop); false at the limit.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `an_answer_for_some_calls_keeps_the_defaults_for_the_rest`: `Play` refused, while a secret set is still read back.
   - `waiting_wakes_on_the_call_and_gives_up_at_its_limit`: a `notice` from a thread after 50 ms is seen within 200 ms; a condition never met is false after 100 to 150 ms.
-- [ ] **Step 2:** Run `test --release -p prestissimo-plugin --all-features` (`prs-sdk`). Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run the same. Expected: PASS.
-- [ ] **Step 5:** Commit: "The SDK test kit answers some calls and waits for calls".
+- [x] **Step 2:** Run `test --release -p prestissimo-plugin --all-features` (`prs-sdk`). Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run the same. Expected: PASS.
+- [x] **Step 5:** Commit: "The SDK test kit answers some calls and waits for calls".
 
 ### Task 3: The player keys in a plugin's mode, and speed and volume events
 

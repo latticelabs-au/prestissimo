@@ -29,12 +29,16 @@ use crate::{ControlAnswer, ControlOp, Hidden, Host, HostAnswer, HostCall, Plugin
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
 
-type Answer = Arc<dyn Fn(&HostCall) -> HostAnswer + Send + Sync>;
+/// A test's own answer: `None` leaves the call to the default answer.
+type Answer = Arc<dyn Fn(&HostCall) -> Option<HostAnswer> + Send + Sync>;
 
 /// A stand-in host. It records every call and answers it: by default with an empty answer of the
-/// right shape, keeping settings and secrets in memory; or as [`TestHost::answer_with`] says.
+/// right shape, keeping settings and secrets in memory; or as [`TestHost::answer_with`] or
+/// [`TestHost::answer_some`] says. [`TestHost::wait_until`] waits for a call that a plugin's own
+/// thread makes.
 pub struct TestHost {
     inner: Arc<Inner>,
     vtable: &'static HostVtable,
@@ -43,6 +47,8 @@ pub struct TestHost {
 #[derive(Default)]
 struct Inner {
     calls: Mutex<Vec<HostCall>>,
+    /// Woken at each call recorded.
+    called: Condvar,
     answer: RwLock<Option<Answer>>,
     settings: Mutex<BTreeMap<String, serde_json::Value>>,
     secrets: Mutex<BTreeMap<String, String>>,
@@ -86,7 +92,36 @@ impl TestHost {
 
     /// Answers every later call with `f`.
     pub fn answer_with(&self, f: impl Fn(&HostCall) -> HostAnswer + Send + Sync + 'static) {
-        *self.inner.answer.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(f));
+        self.set_answer(Arc::new(move |call: &HostCall| Some(f(call))));
+    }
+
+    /// Answers the later calls `f` has an answer for with it. The rest get the default answer,
+    /// with settings and secrets kept as before.
+    pub fn answer_some(&self, f: impl Fn(&HostCall) -> Option<HostAnswer> + Send + Sync + 'static) {
+        self.set_answer(Arc::new(f));
+    }
+
+    fn set_answer(&self, answer: Answer) {
+        *self.inner.answer.write().unwrap_or_else(|e| e.into_inner()) = Some(answer);
+    }
+
+    /// Waits until the calls so far meet `done`, for up to `limit`. It checks at once, then again
+    /// at each call recorded, never on a timer. False when `limit` passed first.
+    ///
+    /// `done` runs while the calls are locked, so it must not call the host itself.
+    pub fn wait_until(&self, limit: Duration, done: impl Fn(&[HostCall]) -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut calls = lock(&self.inner.calls);
+        loop {
+            if done(&calls) {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            calls = self.inner.called.wait_timeout(calls, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+        }
     }
 }
 
@@ -161,9 +196,7 @@ unsafe fn answer(ctx: *const c_void, req: *const u8, len: usize) -> HostAnswer {
         Err(e) => return HostAnswer::Refused(format!("The call could not be read: {e}")),
     };
     lock(&inner.calls).push(call.clone());
+    inner.called.notify_all();
     let custom = inner.answer.read().unwrap_or_else(|e| e.into_inner()).clone();
-    match custom {
-        Some(answer) => answer(&call),
-        None => inner.default_answer(&call),
-    }
+    custom.and_then(|answer| answer(&call)).unwrap_or_else(|| inner.default_answer(&call))
 }
