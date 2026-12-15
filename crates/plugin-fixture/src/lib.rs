@@ -12,8 +12,9 @@
 //! - Action `t`, with a file path as its row, starts a probe thread. Action `!` wakes it before
 //!   panicking. The probe then calls the host until a call is refused and writes how long that
 //!   call took to the file: `refused in <microseconds> us, ...`.
-//! - Action `A` acts on the player (now playing) on the plugin's own thread, then logs
-//!   `act answered <the answer's JSON> in <microseconds> us`.
+//! - Action `A` acts on the player on the plugin's own thread, with the operation in the setting
+//!   `act` (now playing when unset), then logs `act answered <the answer's JSON> in
+//!   <microseconds> us`.
 //! - Any other action shows the list again, headed `key <the key>`.
 //! - Enter on a row shows the list again, headed `row <the row's id>`.
 //! - A watch event logs `watched <title>`.
@@ -98,6 +99,7 @@ impl Fixture {
                 Action { key: 'w', label: "watch".into(), on_row: false },
                 Action { key: 's', label: "storm".into(), on_row: false },
                 Action { key: '!', label: "panic".into(), on_row: false },
+                Action { key: 'A', label: "act".into(), on_row: false },
             ],
             back: None,
         }
@@ -211,7 +213,10 @@ impl Plugin for Fixture {
             Event::Action { key: 'p', .. } => self.play(),
             Event::Action { key: 'd', .. } => self.download(),
             Event::Action { key: 't', row: Some(report) } => self.start_probe(report),
-            Event::Action { key: 'A', .. } => self.act("act", ControlOp::NowPlaying),
+            Event::Action { key: 'A', .. } => {
+                let op = self.host.setting("act").and_then(|v| prestissimo_plugin::serde_json::from_value::<ControlOp>(v).ok());
+                self.act("act", op.unwrap_or(ControlOp::NowPlaying));
+            }
             Event::Action { key, .. } => self.host.show(self.screen(format!("key {key}"), self.rows())),
             Event::Row { row, .. } => self.host.show(self.screen(format!("row {row}"), self.rows())),
             Event::Watch(playing) => self.host.log(&format!("watched {}", playing.title)),

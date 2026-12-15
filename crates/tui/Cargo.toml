@@ -31,6 +31,8 @@ prestissimo-inproc = { path = "../inproc" }
 prestissimo-plugin = { path = "../plugin" }
 # Finds, loads and runs DLL plugins (crates/pluginhost).
 prestissimo-pluginhost = { path = "../pluginhost" }
+# The library and the catalogue as plugins search them (crates/sources).
+prestissimo-sources = { path = "../sources" }
 prestissimo-audiobooks = { path = "../audiobooks", optional = true }
 prestissimo-protocol = { path = "../protocol" }
 anyhow = "1"

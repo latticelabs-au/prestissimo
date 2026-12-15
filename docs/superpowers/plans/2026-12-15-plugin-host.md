@@ -491,13 +491,23 @@ Built as planned, with these differences:
 - Consumes: `prestissimo_sources` (Task 6), `App::handle_control`.
 - Note: the catalogue is `AppleCatalogue::new(open_sign_in)` (see Task 6). The host is given the player's own sign-in trigger to pass to it, as `prestissimo-mcp` passes `player::open_sign_in`.
 
-- [ ] **Step 1: Write the failing tests:**
+- [x] **Step 1: Write the failing tests:**
   - `a_plugin_can_play_queue_and_pause_apple_music` (TUI): `Play` of two `SongRef`s makes the `RecordingEngine` see `Play` of the first, and `Pause` makes it see `Pause`.
   - `a_plugin_searching_the_library_gets_songs_without_the_ui_thread` (host): a temp `library.db` with 50,000 songs; `SearchLibrary { query: "love", limit: 20 }` returns 20 within 100 ms; the bridge saw no call.
-- [ ] **Step 2:** Run. Expected: FAIL.
-- [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run. Expected: PASS.
-- [ ] **Step 5:** Commit: "Plugins can act on the player: play, queue, transport, search and playlists".
+- [x] **Step 2:** Run. Expected: FAIL.
+- [x] **Step 3:** Implement.
+- [x] **Step 4:** Run. Expected: PASS.
+- [x] **Step 5:** Commit: "Plugins can act on the player: play, queue, transport, search and playlists".
+
+Built as planned, with these differences:
+
+- `PlayPlaylist` is read on the plugin's thread through `prestissimo_sources`, as prestissimo-mcp's `play_playlist` reads it, and reaches the UI as `Play` of its songs from the first. `pick_playlist` moved from the MCP tools into `prestissimo-sources`, which both use now, so a name means the same to a plugin and to an AI client, and the UI thread never reads a playlist for a plugin. The TUI answers a search or playlist operation that reaches it anyway with an error.
+- `Services::with_sources(library, catalogue)` gives the host its library and catalogue; without them, a search is refused with a sentence. `add_dll_plugins` passes `LocalLibrary` on `prestissimo_library::default_path()` and `AppleCatalogue::new` with the player's own sign-in trigger (`signin::request(Trigger::Background, ...)`, whose outcome comes back as `Update::SignInFinished`).
+- A library search gives at most 1,000 songs (`SEARCH_MAX`), the catalogue its own 1 to 25. A query is trimmed and cut at 200 characters, and an empty one is refused.
+- `NowPlaying` names its source: `apple-music`, or the id of the plugin that has the transport. A song still loading counts as playing.
+- The stand-in's `A` acts with the operation in its setting `act` (now playing when unset), and its screen lists `A act`, so a test can press it in its mode.
+- `run.rs` gained a budget lock, held by the key test and the search test, whose 50,000-song sync is heavy. Both tests check a little more: the host test also lists the playlists, refuses an empty query, and sends a playlist to the UI as `Play`; the TUI test also reads the queue and what plays, and gets an error for a volume of 101.
+- Measured: 20 searches of a 50,000-song library through the host, the worst 2.12 ms (budget 100 ms).
 
 ### Task 12: Storage, secrets and settings pages
 

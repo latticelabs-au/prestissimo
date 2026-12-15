@@ -3,9 +3,11 @@
 use crate::downloads::Downloads;
 use crate::player::{OutputFactory, PlayerService};
 use crate::watch::{self, WatchHub};
+use prestissimo_apple::Song;
 use prestissimo_bookplayer::{AudioOutput, WasapiOutput};
 use prestissimo_plugin::serde_json::Value;
-use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, PlaybackState, PlayerEvent, Playing, Screen};
+use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, PlaybackState, PlayerEvent, Playing, Screen, SongRef};
+use prestissimo_sources::{pick_playlist, Catalogue, Library};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +39,38 @@ pub trait Bridge: Send + Sync {
 
 /// How long a call acting on the player waits for the UI before giving up.
 pub const ACT_LIMIT: Duration = Duration::from_secs(5);
+
+/// The most songs a library search gives a plugin.
+pub const SEARCH_MAX: usize = 1_000;
+
+/// The longest query searched, in characters.
+const QUERY_MAX: usize = 200;
+
+/// Where plugins' searches and playlists come from (see [`Services::with_sources`]).
+struct Sources {
+    library: Box<dyn Library>,
+    catalogue: Box<dyn Catalogue>,
+}
+
+/// A song as acting on the player sees it.
+fn song_ref(song: &Song) -> SongRef {
+    SongRef { id: song.catalog_id.clone(), name: song.name.clone(), artist: song.artist.clone(), album: song.album.clone(), length: song.duration_ms as f64 / 1000.0 }
+}
+
+/// Whether a song can be played: it has a catalogue id.
+fn playable(song: &Song) -> bool {
+    song.catalog_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+}
+
+/// A query as searched: trimmed, at most [`QUERY_MAX`] characters. Err when there is nothing to
+/// search for.
+fn query(text: &str) -> Result<String, String> {
+    let q: String = text.trim().chars().take(QUERY_MAX).collect();
+    if q.is_empty() {
+        return Err("Give words to search for.".into());
+    }
+    Ok(q)
+}
 
 /// The calls acting on the player that one plugin has waiting on the UI. Closing them answers
 /// each at once and refuses later ones, so a plugin never waits on a UI that is busy quitting it.
@@ -116,6 +150,8 @@ pub struct Services {
     data_root: Option<PathBuf>,
     /// Each plugin's downloads, made at its first call to them.
     downloads: Mutex<HashMap<usize, Arc<Downloads>>>,
+    /// The library and the catalogue, for searches and playlists; none in tests that need none.
+    sources: Option<Sources>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -175,7 +211,16 @@ impl Services {
             watched,
             data_root: None,
             downloads: Mutex::new(HashMap::new()),
+            sources: None,
         }
+    }
+
+    /// Where plugins' searches and playlists come from: the library and the Apple Music
+    /// catalogue, read on the plugin's own thread as prestissimo-mcp reads them (the player's
+    /// `library.db` read only, a connection per call). Without them, searches are refused.
+    pub fn with_sources(mut self, library: impl Library + 'static, catalogue: impl Catalogue + 'static) -> Services {
+        self.sources = Some(Sources { library: Box::new(library), catalogue: Box::new(catalogue) });
+        self
     }
 
     /// Each plugin's data folder at `<root>\<id>` rather than `%APPDATA%\prestissimo\plugin-data\<id>`,
@@ -369,7 +414,65 @@ impl Services {
         }
     }
 
+    /// The library and the catalogue, or why there are none.
+    fn sources(&self) -> Result<&Sources, String> {
+        self.sources.as_ref().ok_or_else(|| "Prestissimo has no library or catalogue to search here.".to_string())
+    }
+
+    /// A search or the playlists, answered here, on the plugin's thread: the UI never waits on
+    /// the library or the network.
+    fn look_up(&self, op: &ControlOp) -> Option<ControlAnswer> {
+        let songs = |found: Vec<Song>| ControlAnswer::Songs { current: None, songs: found.iter().map(song_ref).collect() };
+        let answer = match op {
+            ControlOp::SearchLibrary { query: text, limit } => (|| {
+                let q = query(text)?;
+                let found = self.sources()?.library.search(&q, (*limit).clamp(1, SEARCH_MAX)).map_err(|e| format!("The library search failed: {e:#}"))?;
+                Ok(songs(found))
+            })(),
+            ControlOp::SearchCatalog { query: text, limit } => (|| {
+                let q = query(text)?;
+                let found = self.sources()?.catalogue.search_songs(&q, *limit).map_err(|e| format!("The Apple Music catalogue search failed: {e:#}"))?;
+                Ok(songs(found))
+            })(),
+            ControlOp::Playlists => (|| {
+                let all = self.sources()?.library.playlists().map_err(|e| format!("The library could not be read: {e:#}"))?;
+                Ok(ControlAnswer::Playlists(all.into_iter().map(|p| p.name).collect()))
+            })(),
+            _ => return None,
+        };
+        Some(answer.unwrap_or_else(ControlAnswer::Error))
+    }
+
+    /// A playlist's songs by its name, read here, as prestissimo-mcp's play_playlist reads them.
+    fn playlist(&self, name: &str) -> Result<Vec<SongRef>, String> {
+        let wanted = name.trim();
+        if wanted.is_empty() {
+            return Err("Give the playlist's name.".into());
+        }
+        let library = &self.sources()?.library;
+        let all = library.playlists().map_err(|e| format!("The library could not be read: {e:#}"))?;
+        let playlist = pick_playlist(&all, wanted)?;
+        let songs = library.playlist_songs(playlist).map_err(|e| format!("The playlist could not be read: {e:#}"))?;
+        if !songs.iter().any(playable) {
+            return Err(format!("The playlist \"{}\" has no playable songs.", playlist.name));
+        }
+        Ok(songs.iter().map(song_ref).collect())
+    }
+
+    /// Acting on the player. Searches and the playlists are answered here ([`Services::look_up`]),
+    /// and a playlist to play is read here and goes to the UI as its songs; everything else goes
+    /// to the UI ([`Bridge::act`]), which answers within [`ACT_LIMIT`].
     fn act(&self, plugin: usize, op: ControlOp, acts: Option<&Acts>) -> HostAnswer {
+        if let Some(answer) = self.look_up(&op) {
+            return HostAnswer::Control(answer);
+        }
+        let op = match op {
+            ControlOp::PlayPlaylist { name } => match self.playlist(&name) {
+                Ok(songs) => ControlOp::Play { songs, start: 0 },
+                Err(why) => return HostAnswer::Control(ControlAnswer::Error(why)),
+            },
+            op => op,
+        };
         let (reply, answer) = channel();
         let ticket = match acts.map(|acts| acts.enter(&reply)).transpose() {
             Ok(ticket) => ticket,

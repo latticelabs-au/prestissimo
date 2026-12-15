@@ -19,12 +19,14 @@ use crate::app::blocks_ui::{self, NowLine};
 use crate::app::App;
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
-use crate::inbox::Notifier;
+use crate::inbox::{Notifier, Update};
 use crate::plugin_bridge::TuiBridge;
+use crate::signin::Trigger;
 use crossterm::event::KeyEvent;
 use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply, SongInfo};
 use prestissimo_plugin::{Body, Event, Line, PlaybackState, Screen, Span, Tone, TransportCommand};
 use prestissimo_pluginhost::{discover, load, Found, Manifest, Runner, Services};
+use prestissimo_sources::{AppleCatalogue, LocalLibrary};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use std::any::Any;
@@ -394,7 +396,18 @@ pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier:
     }
     let log = Arc::new(PluginLog::new(places.log.clone()));
     let lines = Arc::clone(&log);
-    let services = Arc::new(Services::new(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| lines.write(plugin, line)));
+    // Plugins search the library and the catalogue as prestissimo-mcp does, on their own threads.
+    // When Apple refuses the sign-in, its window opens as for the player's own work.
+    let sign_in = {
+        let n = notifier.clone();
+        move || {
+            let n = n.clone();
+            crate::signin::request(Trigger::Background, move |f| n.send(Update::SignInFinished(f)));
+        }
+    };
+    let services = Services::new(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| lines.write(plugin, line))
+        .with_sources(LocalLibrary::new(prestissimo_library::default_path()), AppleCatalogue::new(sign_in));
+    let services = Arc::new(services);
     let mut taken: Vec<String> = app.plugin_ids().map(str::to_owned).collect();
     taken.extend(compiled_in.iter().cloned());
     let first = app.plugin_ids().count();

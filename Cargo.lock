@@ -1748,11 +1748,15 @@ version = "0.2.2"
 name = "prestissimo-pluginhost"
 version = "0.2.2"
 dependencies = [
+ "anyhow",
  "libloading",
+ "prestissimo-apple",
  "prestissimo-bookplayer",
+ "prestissimo-library",
  "prestissimo-plugin",
  "prestissimo-plugin-fixture",
  "prestissimo-plugin-fixture-api2",
+ "prestissimo-sources",
  "rustls",
  "serde",
  "serde_json",
@@ -1792,6 +1796,7 @@ dependencies = [
  "prestissimo-plugin-fixture",
  "prestissimo-pluginhost",
  "prestissimo-protocol",
+ "prestissimo-sources",
  "ratatui",
  "serde_json",
  "ureq",

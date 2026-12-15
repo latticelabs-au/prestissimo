@@ -8,7 +8,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use prestissimo_plugin::serde_json::json;
-use prestissimo_plugin::{Body, HostAnswer, HostCall, Line, Screen, Span, Tone};
+use prestissimo_plugin::{Body, ControlAnswer, ControlOp, HostAnswer, HostCall, Line, PlaybackState, Screen, SongRef, Span, Tone};
 use prestissimo_pluginhost::{AudioOutput, Bridge, Found, NullOutput, Services};
 use prestissimo_protocol::{Command, Event as EngineEvent};
 use prestissimo_tui::app::settings::Item;
@@ -431,6 +431,61 @@ fn a_watcher_sees_apple_music_and_another_plugins_book() {
     let song_playing = events.iter().filter(|e| e.contains(r#""source":"apple-music""#) && e.contains(r#""state":{"kind":"playing"}"#)).count();
     assert_eq!(song_playing, 1, "{events:?}");
     p.services.player().command(1, prestissimo_plugin::PlayerCommand::Stop).unwrap();
+}
+
+/// The stand-in acts on the player with `op` (its action `A`, from its mode), and the player
+/// answers as its loop does. Returns the answer the plugin got.
+fn act(p: &mut Player, op: ControlOp) -> ControlAnswer {
+    let before = logged(p, 0).iter().filter(|l| l.starts_with("act answered ")).count();
+    let value = prestissimo_plugin::serde_json::to_value(&op).unwrap();
+    assert_eq!(p.services.answer(0, HostCall::SetSetting { key: "act".into(), value }), HostAnswer::Ok);
+    p.key(KeyCode::Char('A'));
+    p.until(Duration::from_secs(2), |p| logged(p, 0).iter().filter(|l| l.starts_with("act answered ")).count() > before);
+    let line = logged(p, 0).into_iter().filter(|l| l.starts_with("act answered ")).nth(before).unwrap();
+    let json = line.strip_prefix("act answered ").and_then(|rest| rest.rsplit_once(" in ")).map(|(json, _)| json.to_owned()).unwrap();
+    prestissimo_plugin::serde_json::from_str(&json).unwrap_or_else(|e| panic!("{line}: {e}"))
+}
+
+#[test]
+fn a_plugin_can_play_queue_and_pause_apple_music() {
+    let folder = Folder::new("acts");
+    folder.plugin("fixture", true);
+    let mut p = player(&folder.plugins(), &[]);
+    p.key(KeyCode::Char('0'));
+    p.until_shown("A act", Duration::from_secs(2));
+    let two: Vec<SongRef> = p
+        .app
+        .catalog()
+        .all_songs()
+        .iter()
+        .filter(|s| s.catalog_id.is_some())
+        .take(2)
+        .map(|s| SongRef { id: s.catalog_id.clone(), name: s.name.clone(), artist: s.artist.clone(), album: s.album.clone(), length: s.duration_ms as f64 / 1000.0 })
+        .collect();
+    let first = two[0].id.clone().unwrap();
+
+    // Play two songs: Apple Music plays the first, with the second queued after it.
+    p.app.engine_mut().take_sent();
+    assert_eq!(act(&mut p, ControlOp::Play { songs: two.clone(), start: 0 }), ControlAnswer::Ok);
+    assert!(p.app.engine().sent.contains(&Command::Play { catalog_id: first.clone(), position: None }), "{:?}", p.app.engine().sent);
+    match act(&mut p, ControlOp::Queue { limit: 10 }) {
+        ControlAnswer::Songs { current: Some(0), songs } => assert_eq!(songs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), [two[0].name.as_str(), two[1].name.as_str()]),
+        other => panic!("{other:?}"),
+    }
+    p.app.on_engine_event(EngineEvent::Playing { catalog_id: first.clone(), position: 3.0, duration: two[0].length, first_audio_ms: None });
+
+    // Pause: the engine hears it, and what plays says so.
+    p.app.engine_mut().take_sent();
+    assert_eq!(act(&mut p, ControlOp::Pause), ControlAnswer::Ok);
+    assert_eq!(p.app.engine_mut().take_sent(), [Command::Pause]);
+    match act(&mut p, ControlOp::NowPlaying) {
+        ControlAnswer::NowPlaying(Some(now)) => {
+            assert_eq!((now.source.as_str(), now.title.as_str(), now.state), ("apple-music", two[0].name.as_str(), PlaybackState::Paused));
+        }
+        other => panic!("{other:?}"),
+    }
+    // What cannot be done says why.
+    assert!(matches!(act(&mut p, ControlOp::Volume(101)), ControlAnswer::Error(_)));
 }
 
 #[test]

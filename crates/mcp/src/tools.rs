@@ -7,8 +7,9 @@
 //! either. There is deliberately no lyrics tool.
 
 use crate::player::Player;
+pub use prestissimo_sources::pick_playlist;
 use prestissimo_sources::{Catalogue, Library};
-use prestissimo_apple::{Playlist, Song};
+use prestissimo_apple::Song;
 use prestissimo_protocol::control::{ControlRequest, ControlResponse, NowPlaying, SongInfo};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -510,29 +511,6 @@ impl<P: Player, L: Library, C: Catalogue> Tools<P, L, C> {
     }
 }
 
-/// A playlist by name: the exact name (any case) first, else the only one containing it.
-pub fn pick_playlist<'a>(all: &'a [Playlist], wanted: &str) -> Result<&'a Playlist, String> {
-    let w = wanted.trim().to_lowercase();
-    if let Some(p) = all.iter().find(|p| p.name.trim().to_lowercase() == w) {
-        return Ok(p);
-    }
-    let partial: Vec<&Playlist> = all.iter().filter(|p| p.name.to_lowercase().contains(&w)).collect();
-    match partial.as_slice() {
-        [one] => Ok(one),
-        [] => {
-            let names: Vec<&str> = all.iter().take(20).map(|p| p.name.as_str()).collect();
-            if names.is_empty() {
-                Err(format!("There is no playlist named \"{wanted}\": your library has no playlists."))
-            } else {
-                Err(format!("There is no playlist named \"{wanted}\". Some of yours: {}.", names.join(", ")))
-            }
-        }
-        many => {
-            let names: Vec<&str> = many.iter().take(20).map(|p| p.name.as_str()).collect();
-            Err(format!("Several playlists match \"{wanted}\": {}. Give the full name.", names.join(", ")))
-        }
-    }
-}
 
 fn song_list(title: &str, songs: &[Song]) -> String {
     if songs.is_empty() {
@@ -566,6 +544,7 @@ fn unexpected(r: &ControlResponse) -> String {
 mod tests {
     use super::*;
     use anyhow::Result;
+    use prestissimo_apple::Playlist;
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 

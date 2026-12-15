@@ -10,6 +10,11 @@ description = "Finds, loads and runs Prestissimo's plugins, and serves them."
 prestissimo-plugin = { path = "../plugin", features = ["host"] }
 # The player service plays through the book player: Media Foundation, Sonic, WASAPI.
 prestissimo-bookplayer = { path = "../bookplayer" }
+# Plugins' searches and playlists: the library read only, and the Apple Music catalogue, as
+# prestissimo-mcp reads them.
+prestissimo-sources = { path = "../sources" }
+# The songs those give.
+prestissimo-apple = { path = "../apple" }
 libloading = "0.8"
 # The download service: the platform verifier trusts what Windows trusts, as Media Foundation does.
 ureq = { version = "3", features = ["platform-verifier"] }
@@ -20,6 +25,9 @@ serde_json = "1"
 toml = "1"
 
 [dev-dependencies]
+# A library synced as the player syncs it, for the searches plugins make.
+prestissimo-library = { path = "../library" }
+anyhow = "1"
 # Built as a DLL beside the test binaries, which load it like any plugin.
 prestissimo-plugin-fixture = { path = "../plugin-fixture" }
 # A DLL that reports plugin API version 2, for the loader's own version check.

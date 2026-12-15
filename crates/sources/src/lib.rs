@@ -188,6 +188,30 @@ impl AppleCatalogue {
     }
 }
 
+/// A playlist by name: the exact name (any case) first, else the only one containing it.
+pub fn pick_playlist<'a>(all: &'a [Playlist], wanted: &str) -> Result<&'a Playlist, String> {
+    let w = wanted.trim().to_lowercase();
+    if let Some(p) = all.iter().find(|p| p.name.trim().to_lowercase() == w) {
+        return Ok(p);
+    }
+    let partial: Vec<&Playlist> = all.iter().filter(|p| p.name.to_lowercase().contains(&w)).collect();
+    match partial.as_slice() {
+        [one] => Ok(one),
+        [] => {
+            let names: Vec<&str> = all.iter().take(20).map(|p| p.name.as_str()).collect();
+            if names.is_empty() {
+                Err(format!("There is no playlist named \"{wanted}\": your library has no playlists."))
+            } else {
+                Err(format!("There is no playlist named \"{wanted}\". Some of yours: {}.", names.join(", ")))
+            }
+        }
+        many => {
+            let names: Vec<&str> = many.iter().take(20).map(|p| p.name.as_str()).collect();
+            Err(format!("Several playlists match \"{wanted}\": {}. Give the full name.", names.join(", ")))
+        }
+    }
+}
+
 /// A catalogue song resource (`{"id", "attributes": {...}}`); None when it is not one.
 pub fn song_from_resource(v: &serde_json::Value) -> Option<Song> {
     let id = v["id"].as_str()?;

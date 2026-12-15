@@ -30,12 +30,22 @@ use crate::inbox::{MediaKey, Notifier, Update};
 use crate::plugins_dll::Payload;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply};
-use prestissimo_plugin::{ControlAnswer, PlaybackState, Playing};
+use prestissimo_plugin::{ControlAnswer, ControlOp, PlaybackState, Playing, SongRef};
 use prestissimo_pluginhost::{changed, now_ms, Services, APPLE_MUSIC};
-use prestissimo_protocol::control::{ControlRequest, ControlResponse};
+use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
 use std::any::Any;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// A plugin's song as the control pipe has it.
+fn song_info(song: SongRef) -> SongInfo {
+    SongInfo { catalog_id: song.id, name: song.name, artist: song.artist, album: song.album, duration_ms: (song.length.max(0.0) * 1000.0).min(u32::MAX as f64) as u32 }
+}
+
+/// A song from the control pipe as a plugin has it.
+fn song_ref(song: SongInfo) -> SongRef {
+    SongRef { id: song.catalog_id, name: song.name, artist: song.artist, album: song.album, length: song.duration_ms as f64 / 1000.0 }
+}
 
 /// The DLL plugins' host, as the player keeps it: the services, and what the plugins that watch
 /// last heard of Apple Music.
@@ -323,11 +333,62 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.plugin_message(plugin, Box::new(Payload::Stopped(why)));
             }
             Update::PluginAudio { plugin } => self.plugin_audio(plugin),
-            Update::PluginAct { reply, .. } => {
-                // Acting on the player comes with its own step of the plugin host.
-                let _ = reply.send(ControlAnswer::Error("Prestissimo does not act on the player for plugins yet.".into()));
+            Update::PluginAct { op, reply, .. } => {
+                let answer = self.plugin_act(op);
+                let _ = reply.send(answer);
             }
             _ => {}
+        }
+    }
+
+    /// A DLL plugin acting on the player, as an AI client does over the control pipe: each
+    /// operation is the request of the same name ([`App::handle_control`]), so it follows the
+    /// same rules (the transport goes to the plugin that has it, say). Searches and playlists are
+    /// answered by the plugin host, on the plugin's own thread, and never come here.
+    pub(super) fn plugin_act(&mut self, op: ControlOp) -> ControlAnswer {
+        use ControlRequest as Req;
+        let request = match op {
+            ControlOp::NowPlaying => return ControlAnswer::NowPlaying(self.now_playing().map(|now| self.watched_now(now))),
+            ControlOp::Play { songs, start } => Req::Play { songs: songs.into_iter().map(song_info).collect(), start },
+            ControlOp::Enqueue { songs, next } => Req::Enqueue { songs: songs.into_iter().map(song_info).collect(), next },
+            ControlOp::Pause => Req::Pause,
+            ControlOp::Resume => Req::Resume,
+            ControlOp::TogglePause => Req::TogglePause,
+            ControlOp::Next => Req::Next,
+            ControlOp::Previous => Req::Previous,
+            ControlOp::Seek(seconds) => Req::Seek { seconds },
+            ControlOp::Volume(percent) => Req::SetVolume { percent },
+            ControlOp::Queue { limit } => Req::Queue { limit },
+            ControlOp::SearchLibrary { .. } | ControlOp::SearchCatalog { .. } | ControlOp::Playlists | ControlOp::PlayPlaylist { .. } => {
+                return ControlAnswer::Error("The plugin host answers searches and playlists, not the player.".into());
+            }
+        };
+        match self.handle_control(request) {
+            ControlResponse::Ok => ControlAnswer::Ok,
+            ControlResponse::NowPlaying { now } => ControlAnswer::NowPlaying(now.map(|now| self.watched_now(now))),
+            ControlResponse::Queue { current, songs } => ControlAnswer::Songs { current, songs: songs.into_iter().map(song_ref).collect() },
+            ControlResponse::Error { message } => ControlAnswer::Error(message),
+        }
+    }
+
+    /// What plays, as a plugin sees it: from Apple Music, or from the plugin that has the
+    /// transport, by its id.
+    fn watched_now(&self, now: NowPlaying) -> Playing {
+        let source = self.transport_plugin().map_or(APPLE_MUSIC, |i| self.plugins[i].id()).to_owned();
+        let state = match now.state.as_str() {
+            "paused" => PlaybackState::Paused,
+            "stopped" => PlaybackState::Stopped,
+            _ => PlaybackState::Playing,
+        };
+        Playing {
+            source,
+            title: now.song.name,
+            artist: now.song.artist,
+            album: now.song.album,
+            length: now.duration,
+            position: now.position,
+            state,
+            at_ms: now_ms(),
         }
     }
 

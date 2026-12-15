@@ -1,15 +1,18 @@
 //! Running plugins: each on its own thread, calls to the host, a panic that stops one plugin and
-//! runs none of its code again (its thread-local drops included), malformed and oversized calls, a plugin that hangs when asked to quit, calls acting on the
-//! player that the UI never answers or that wait while it quits, and the time from a key to the
+//! runs none of its code again (its thread-local drops included), malformed and oversized calls,
+//! a plugin that hangs when asked to quit, calls acting on the player that the UI never answers
+//! or that wait while it quits, searches answered without the UI, and the time from a key to the
 //! plugin's new screen.
 //!
 //! Each test loads its own copies of the stand-in plugin's DLL, which cargo builds beside this
 //! test binary. The copies go under cargo's target folder, so `cargo clean` removes them.
 
+use prestissimo_apple::{Playlist, Song};
 use prestissimo_plugin::abi::HostVtable;
 use prestissimo_plugin::serde_json::{self, json};
-use prestissimo_plugin::{Body, ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, Screen};
+use prestissimo_plugin::{Body, ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, Screen, SongRef};
 use prestissimo_pluginhost::{discover, load, Bridge, RunState, Runner, Services, ACT_LIMIT};
+use prestissimo_sources::{Catalogue, LocalLibrary};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -116,6 +119,11 @@ fn services() -> (Arc<Services>, Recorder) {
 }
 
 fn services_with(hold_acts: bool) -> (Arc<Services>, Recorder) {
+    services_made(hold_acts, |services| services)
+}
+
+/// The services as [`services_with`] makes them, then given to `finish` (to add the library, say).
+fn services_made(hold_acts: bool, finish: impl FnOnce(Services) -> Services) -> (Arc<Services>, Recorder) {
     let (screens_tx, screens) = channel();
     let (stopped_tx, stopped) = channel();
     let (acts_tx, acts) = channel();
@@ -123,7 +131,14 @@ fn services_with(hold_acts: bool) -> (Arc<Services>, Recorder) {
     let sink = Arc::clone(&logs);
     let bridge = Arc::new(RecordingBridge { screens: screens_tx, stopped: stopped_tx, acts: acts_tx, hold_acts, held: Mutex::new(Vec::new()) });
     let services = Services::new(bridge, move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string())));
-    (Arc::new(services), Recorder { screens, stopped, acts, logs })
+    (Arc::new(finish(services)), Recorder { screens, stopped, acts, logs })
+}
+
+/// Held by the tests that measure time, and by the heavy work before one, so a measurement never
+/// shares the CPU with another heavy test of this program.
+fn budget_lock() -> std::sync::MutexGuard<'static, ()> {
+    static BUDGET: Mutex<()> = Mutex::new(());
+    BUDGET.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Calls the host as a plugin would, with raw bytes.
@@ -483,8 +498,107 @@ fn a_call_acting_on_the_player_during_quit_is_answered_at_once() {
     assert!(recorder.acts.try_recv().is_err(), "the UI was asked while quitting");
 }
 
+/// The library a player syncs, as the player syncs it: `songs` made-up songs, every 250th of them
+/// named "Love Song <n>", and one playlist ("Everything") of the first 100.
+struct Synced {
+    songs: Vec<Song>,
+}
+
+impl prestissimo_library::LibrarySource for Synced {
+    fn songs(&self, _progress: &mut dyn FnMut(usize, Option<usize>)) -> anyhow::Result<Vec<Song>> {
+        Ok(self.songs.clone())
+    }
+    fn albums(&self) -> anyhow::Result<Vec<prestissimo_library::Album>> {
+        Ok(Vec::new())
+    }
+    fn playlists(&self) -> anyhow::Result<Vec<Playlist>> {
+        Ok(vec![Playlist { name: "Everything".into(), library_id: Some("p.1".into()), ..Default::default() }])
+    }
+    fn playlist_tracks(&self, _playlist: &Playlist) -> anyhow::Result<Vec<Song>> {
+        Ok(self.songs[..100].to_vec())
+    }
+}
+
+fn synced_library(path: &Path, count: usize) {
+    const SYLLABLES: [&str; 16] = ["ka", "lo", "mi", "ne", "ru", "sa", "to", "vi", "ba", "de", "fu", "go", "hi", "ji", "pe", "zo"];
+    let word = |n: usize| format!("{}{}{}", SYLLABLES[n % 16], SYLLABLES[n / 16 % 16], SYLLABLES[n / 256 % 16]);
+    let songs = (0..count)
+        .map(|i| Song {
+            catalog_id: Some(format!("{}", 1_500_000_000 + i)),
+            library_id: Some(format!("i.{i:08X}")),
+            name: if i % 250 == 0 { format!("Love Song {i}") } else { format!("{} {}", word(i), word(i * 7 + 3)) },
+            artist: word(i / 13),
+            album: word(i / 11 + 5),
+            duration_ms: 200_000,
+            ..Song::default()
+        })
+        .collect();
+    let mut lib = prestissimo_library::open(path).unwrap();
+    lib.sync(&Synced { songs }, &mut |_| {}).unwrap();
+}
+
+/// A catalogue no test asks: the library is searched here.
+struct NoCatalogue;
+
+impl Catalogue for NoCatalogue {
+    fn search_songs(&self, _query: &str, _limit: usize) -> anyhow::Result<Vec<Song>> {
+        anyhow::bail!("the catalogue is not searched here")
+    }
+    fn song(&self, _catalog_id: &str) -> anyhow::Result<Option<Song>> {
+        Ok(None)
+    }
+    fn recent(&self, _limit: usize) -> anyhow::Result<Vec<Song>> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn a_plugin_searching_the_library_gets_songs_without_the_ui_thread() {
+    let _budget = budget_lock();
+    let plugins = Plugins::new("search");
+    // The largest plausible library: 50,000 songs.
+    let library = plugins.path().join("library.db");
+    synced_library(&library, 50_000);
+    let path = library.clone();
+    let (services, recorder) = services_made(false, move |s| s.with_sources(LocalLibrary::new(path), NoCatalogue));
+    let runner = plugins.start("searches", 0, &services);
+    let vtable = runner.host_vtable();
+
+    let mut worst = Duration::ZERO;
+    for _ in 0..20 {
+        let started = Instant::now();
+        let answer = call(vtable, &HostCall::Act(ControlOp::SearchLibrary { query: "love".into(), limit: 20 }));
+        worst = worst.max(started.elapsed());
+        let HostAnswer::Control(ControlAnswer::Songs { current: None, songs }) = answer else { panic!("{answer:?}") };
+        assert_eq!(songs.len(), 20);
+        assert!(songs.iter().all(|s| s.name.starts_with("Love Song ") && s.id.is_some() && s.length == 200.0), "{songs:?}");
+    }
+    println!("worst of 20 searches of a 50,000-song library through the host: {:.2} ms", worst.as_secs_f64() * 1000.0);
+    assert!(worst < Duration::from_millis(100), "{worst:?}");
+
+    // The playlists, and a query of nothing.
+    assert_eq!(call(vtable, &HostCall::Act(ControlOp::Playlists)), HostAnswer::Control(ControlAnswer::Playlists(vec!["Everything".into()])));
+    let HostAnswer::Control(ControlAnswer::Error(why)) = call(vtable, &HostCall::Act(ControlOp::SearchLibrary { query: "  ".into(), limit: 20 })) else { panic!("an empty query searched") };
+    assert!(!why.is_empty());
+    assert!(recorder.acts.try_recv().is_err(), "the UI was asked");
+
+    // A playlist by name is read here too, and the UI is asked only to play its songs.
+    assert_eq!(call(vtable, &HostCall::Act(ControlOp::PlayPlaylist { name: "every".into() })), HostAnswer::Control(ControlAnswer::Ok));
+    match recorder.acts.recv_timeout(Duration::from_secs(1)).expect("the UI was not asked to play") {
+        ControlOp::Play { songs, start: 0 } => {
+            assert_eq!(songs.len(), 100);
+            assert_eq!(songs[0], SongRef { id: Some("1500000000".into()), name: "Love Song 0".into(), artist: songs[0].artist.clone(), album: songs[0].album.clone(), length: 200.0 });
+        }
+        other => panic!("{other:?}"),
+    }
+    let HostAnswer::Control(ControlAnswer::Error(why)) = call(vtable, &HostCall::Act(ControlOp::PlayPlaylist { name: "No such list".into() })) else { panic!("a playlist that is not there played") };
+    assert!(why.contains("Everything"), "{why}");
+    runner.quit(QUIT);
+}
+
 #[test]
 fn a_key_to_a_new_screen_takes_well_under_a_frame() {
+    let _budget = budget_lock();
     let plugins = Plugins::new("keys");
     let (services, recorder) = services();
     let runner = plugins.start("keys", 0, &services);
