@@ -8,7 +8,7 @@ repository.workspace = true
 [dependencies]
 prestissimo-audiobookshelf = { path = "../audiobookshelf" }
 prestissimo-bookplayer = { path = "../bookplayer" }
-prestissimo-plugin = { path = "../plugin" }
+prestissimo-inproc = { path = "../inproc" }
 anyhow = "1"
 crossterm = "0.29"
 ratatui = "0.30"

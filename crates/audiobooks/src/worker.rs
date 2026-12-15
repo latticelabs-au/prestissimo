@@ -26,7 +26,7 @@ use crate::settings::{clamp_speed, Settings};
 use crate::{chapter_at, DownloadsView, Now, Request, State, Update};
 use prestissimo_audiobookshelf::{AbsError, Chapter, Client, CredentialStore, ListeningReport, PlaybackSession};
 use prestissimo_bookplayer::{AudioOutput, Event as PlayerEvent, Player, Track, WasapiOutput};
-use prestissimo_plugin::{Command, Mailbox};
+use prestissimo_inproc::{Command, Mailbox};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

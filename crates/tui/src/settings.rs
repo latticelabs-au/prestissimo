@@ -1560,7 +1560,7 @@ impl Jobs for SystemJobs {
 }
 
 /// Opens a URL or a Windows settings page (`ms-settings:...`) with the shell, as a click would.
-pub use prestissimo_plugin::open_target;
+pub use prestissimo_inproc::open_target;
 
 // ---------------------------------------------------------------------------------------------
 // Auto sync

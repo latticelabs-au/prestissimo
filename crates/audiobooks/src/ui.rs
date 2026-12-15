@@ -1,9 +1,9 @@
-//! The Audiobooks screen, in the player's look (prestissimo_plugin::look). Only the visible rows of
+//! The Audiobooks screen, in the player's look (prestissimo_inproc::look). Only the visible rows of
 //! a list are drawn.
 
 use crate::{chapter_at, Audiobooks, Row, Screen, State};
 use prestissimo_audiobookshelf::{BookSummary, Progress};
-use prestissimo_plugin::look::{clock, hline, progress, put, put_right, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use prestissimo_inproc::look::{clock, hline, progress, put, put_right, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};

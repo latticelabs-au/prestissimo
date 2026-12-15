@@ -1622,7 +1622,7 @@ dependencies = [
  "crossterm",
  "prestissimo-audiobookshelf",
  "prestissimo-bookplayer",
- "prestissimo-plugin",
+ "prestissimo-inproc",
  "ratatui",
  "serde",
  "serde_json",
@@ -1660,6 +1660,15 @@ dependencies = [
  "serde_json",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "prestissimo-inproc"
+version = "0.2.2"
+dependencies = [
+ "crossterm",
+ "prestissimo-protocol",
+ "ratatui",
 ]
 
 [[package]]
@@ -1705,15 +1714,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prestissimo-plugin"
-version = "0.2.2"
-dependencies = [
- "crossterm",
- "prestissimo-protocol",
- "ratatui",
-]
-
-[[package]]
 name = "prestissimo-protocol"
 version = "0.2.2"
 dependencies = [
@@ -1729,8 +1729,8 @@ dependencies = [
  "crossterm",
  "prestissimo-apple",
  "prestissimo-audiobooks",
+ "prestissimo-inproc",
  "prestissimo-library",
- "prestissimo-plugin",
  "prestissimo-protocol",
  "ratatui",
  "serde_json",

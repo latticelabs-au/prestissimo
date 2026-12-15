@@ -1,4 +1,4 @@
-//! Audiobooks, a Prestissimo plugin (see prestissimo_plugin): the books on an Audiobookshelf
+//! Audiobooks, a Prestissimo plugin (see prestissimo_inproc): the books on an Audiobookshelf
 //! server, played on the PC, with the place kept on the server so the Prologue app (or any other
 //! Audiobookshelf app) carries on where Prestissimo stopped, and the other way round.
 //!
@@ -28,7 +28,7 @@ mod fake_abs;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use prestissimo_audiobookshelf::{Book, BookSummary, Chapter, Progress};
-use prestissimo_plugin::{Command, Mailbox, NowPlaying, Plugin, Reply, SongInfo};
+use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply, SongInfo};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use std::any::Any;

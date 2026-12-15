@@ -35,7 +35,7 @@ pub use search::{CatalogSection, CatalogState, SearchAlbum, SearchRow, SearchSta
 #[path = "settings.rs"]
 pub mod settings;
 
-/// Plugins (see prestissimo_plugin): their modes, their messages and the speakers.
+/// Plugins (see prestissimo_inproc): their modes, their messages and the speakers.
 #[path = "plugins.rs"]
 pub mod plugins;
 
@@ -371,7 +371,7 @@ pub struct App<C, E> {
     engine: E,
     pub(crate) view: View,
     /// The plugins (see [`plugins`]), in mode order after Apple Music.
-    pub(crate) plugins: Vec<Box<dyn prestissimo_plugin::Plugin>>,
+    pub(crate) plugins: Vec<Box<dyn prestissimo_inproc::Plugin>>,
     /// The plugin whose mode is on screen; None is Apple Music's.
     pub(crate) plugin: Option<usize>,
     /// The plugin playing (or about to) after the last call into the plugins.

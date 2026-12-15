@@ -2,7 +2,7 @@ use super::*;
 use crate::app::View;
 use crate::inbox::inbox;
 use crate::{FakeCatalog, RecordingEngine, Saved};
-use prestissimo_plugin::SongInfo;
+use prestissimo_inproc::SongInfo;
 use prestissimo_protocol::{Command as Engine, Event as EngineEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;

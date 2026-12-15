@@ -52,11 +52,11 @@ fn main() -> anyhow::Result<()> {
     result
 }
 
-/// The plugins this program ships with (see prestissimo_plugin). The player itself names none of
+/// The plugins this program ships with (see prestissimo_inproc). The player itself names none of
 /// them; each comes in through a cargo feature.
-fn plugins() -> Vec<Box<dyn prestissimo_plugin::Plugin>> {
+fn plugins() -> Vec<Box<dyn prestissimo_inproc::Plugin>> {
     #[allow(unused_mut)]
-    let mut list: Vec<Box<dyn prestissimo_plugin::Plugin>> = Vec::new();
+    let mut list: Vec<Box<dyn prestissimo_inproc::Plugin>> = Vec::new();
     #[cfg(feature = "audiobooks")]
     list.push(Box::new(prestissimo_audiobooks::Audiobooks::new()));
     list

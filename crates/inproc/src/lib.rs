@@ -1,4 +1,5 @@
-//! Plugins for Prestissimo: what the player offers a plugin, and what it asks of one.
+//! The in-process mode interface: what the player offers a plugin compiled into it, and what it
+//! asks of one.
 //!
 //! The player is the harness, and Apple Music is its own, built-in source. The player has modes:
 //! Apple Music's, the default, and one for each plugin. A plugin's mode is its own whole screen,

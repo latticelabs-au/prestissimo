@@ -1,4 +1,4 @@
-//! The player's side of plugins (see prestissimo_plugin): modes, messages and the speakers.
+//! The player's side of plugins (see prestissimo_inproc): modes, messages and the speakers.
 //!
 //! Prestissimo has modes: Apple Music, the default, and one for each plugin. Each mode is a whole
 //! screen of its own, and nothing of one shows in another; only the top row's brand and mode
@@ -21,7 +21,7 @@ use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::inbox::{MediaKey, Notifier, Update};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use prestissimo_plugin::{Command, Mailbox, NowPlaying, Plugin, Reply};
+use prestissimo_inproc::{Command, Mailbox, NowPlaying, Plugin, Reply};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse};
 use std::any::Any;
 use std::time::Instant;

@@ -63,9 +63,9 @@ Plans 2 (Audiobooks as a DLL plugin) and 3 (marketplace, template and index repo
 **Interfaces:**
 - Produces: crate `prestissimo_inproc` with the same items `prestissimo_plugin` has today.
 
-- [ ] **Step 1:** Move the folder with `git mv crates/plugin crates/inproc` and rename the package. Update the members list and both dependents.
-- [ ] **Step 2:** Replace the imports. Run: `.\build.ps1 test --release --workspace --no-fail-fast`. Expected: the same 840 passed, 0 failed as before the move.
-- [ ] **Step 3:** Commit: "Plugins: the in-process mode interface becomes prestissimo-inproc".
+- [x] **Step 1:** Move the folder with `git mv crates/plugin crates/inproc` and rename the package. Update the members list and both dependents.
+- [x] **Step 2:** Replace the imports. Run: `.\build.ps1 test --release --workspace --no-fail-fast`. Expected: the same 840 passed, 0 failed as before the move.
+- [x] **Step 3:** Commit: "Plugins: the in-process mode interface becomes prestissimo-inproc".
 
 ### Task 2: The SDK: types, the boundary, `Plugin`, `export!` and the test kit
 

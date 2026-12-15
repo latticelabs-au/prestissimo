@@ -91,8 +91,9 @@ Library crates:
 
 Plugins (the player is a harness; Apple Music is its built-in source):
 
-- `prestissimo-plugin` (`crates/plugin`): the plugin API (`Plugin` trait, `Mailbox` from a plugin's
-  threads, transport `Command`s, `look` drawing kit shared with the player). Its crate docs state
+- `prestissimo-inproc` (`crates/inproc`): the TUI's in-process mode interface, for plugins compiled
+  into the player (`Plugin` trait, `Mailbox` from a plugin's threads, transport `Command`s, `look`
+  drawing kit shared with the player). Its crate docs state
   the rules: the player has modes (Apple Music's, then one per plugin, `0` to the next), each a
   whole screen of its own under the player's top row; switching modes never changes what is
   heard; one source plays at a time (a plugin that starts playing pauses Apple Music, and any

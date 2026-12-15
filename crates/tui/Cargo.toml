@@ -26,7 +26,7 @@ audiobooks = ["dep:prestissimo-audiobooks"]
 [dependencies]
 prestissimo-apple = { path = "../apple" }
 prestissimo-library = { path = "../library" }
-prestissimo-plugin = { path = "../plugin" }
+prestissimo-inproc = { path = "../inproc" }
 prestissimo-audiobooks = { path = "../audiobooks", optional = true }
 prestissimo-protocol = { path = "../protocol" }
 anyhow = "1"
