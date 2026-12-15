@@ -20,6 +20,9 @@
 //!   action key, a submitted form, a remote search, going back).
 //! - A Pause, from [`Event::Transport`] or [`Event::Player`], is reflected at once.
 //! - On [`Event::Quit`], finish quickly. Prestissimo waits at most 2 seconds, then exits anyway.
+//!   Note your place there: a plugin that was playing when a window took over from a headless
+//!   player hears [`Event::PlayOn`] in the window, right after [`Event::Started`]. Nothing else
+//!   means play on: `Started` comes at every start, in a headless player too.
 //! - A panic in plugin code stops that plugin, and Prestissimo carries on. The panic's message
 //!   goes to the plugin's log as one line, never to the console. A worse crash ends Prestissimo,
 //!   as with any native code.

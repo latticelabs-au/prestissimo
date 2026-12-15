@@ -9,16 +9,20 @@
 //! `FakeCatalog`, a `RecordingEngine` and the stand-in plugin's DLL, serving a pipe name of the
 //! test's own. When its loop ends, it lets the pipe go, as its process would by exiting.
 
+use prestissimo_plugin::{HostAnswer, HostCall, PlaybackState, Playing};
+use prestissimo_pluginhost::{AudioOutput, NullOutput, Services};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
 use prestissimo_protocol::{Command, Event as EngineEvent};
 use prestissimo_tui::control::{self, HandedOver, COULD_NOT_HAND_OVER};
-use prestissimo_tui::plugins_dll::{add_dll_plugins, start_window_plugins, PluginPlaces, Runs};
-use prestissimo_tui::{inbox, App, FakeCatalog, RecordingEngine, Saved, Update};
+use prestissimo_tui::plugin_bridge::TuiBridge;
+use prestissimo_tui::plugins_dll::{add_dll_plugins, load_plugins, start_window_plugins, PluginLog, PluginPlaces, Runs};
+use prestissimo_tui::{inbox, App, FakeCatalog, Inbox, Notifier, RecordingEngine, Saved, Update};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type TestApp = App<FakeCatalog, RecordingEngine>;
 
@@ -65,6 +69,46 @@ fn ten_songs() -> Vec<SongInfo> {
         .take(10)
         .map(|s| SongInfo { catalog_id: s.catalog_id.clone(), name: s.name.clone(), artist: s.artist.clone(), album: s.album.clone(), duration_ms: s.duration_ms })
         .collect()
+}
+
+/// The plugins' log line for an event the stand-in heard.
+fn heard(kind: &str) -> String {
+    format!(r#" fixture: event {{"kind":"{kind}"}}"#)
+}
+
+/// The indexes of the log's lines for an event the stand-in heard.
+fn heard_at(lines: &[String], kind: &str) -> Vec<usize> {
+    let line = heard(kind);
+    lines.iter().enumerate().filter(|(_, l)| l.ends_with(&line)).map(|(i, _)| i).collect()
+}
+
+/// A headless player with the folder's stand-in running, loaded as `add_dll_plugins` loads it,
+/// but with services of its own: they play to a silent output, keep the plugins' data beside the
+/// plugins folder and write the plugins' log in the folder. They come back too, so a test can
+/// call the host as the plugin would.
+fn headless_with_host(root: &Path, notifier: &Notifier, inbox: Inbox) -> (TestApp, Arc<Services>) {
+    let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+    app.set_inbox(inbox);
+    app.set_headless();
+    let log = Arc::new(PluginLog::new(root.join("plugins.log")));
+    let lines = Arc::clone(&log);
+    let silent = Arc::new(|| Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>);
+    let services = Services::with_output(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| lines.write(plugin, line), silent).with_data_root(root.join("data"));
+    let services = Arc::new(services);
+    let (loaded, _) = load_plugins(&root.join("plugins"), &[], &[], 0, &services, |index, manifest| log.name(index, &manifest.id));
+    assert_eq!(loaded.len(), 1, "the stand-in loads");
+    for mut plugin in loaded {
+        plugin.set_headless();
+        app.add_plugin(Box::new(plugin), notifier);
+    }
+    app.set_plugin_host(Arc::clone(&services));
+    (app, services)
+}
+
+/// A book the stand-in plays with audio of its own, as it reports it.
+fn book(state: PlaybackState) -> Playing {
+    let at_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    Playing { source: "fixture".into(), title: "A Book".into(), artist: "An Author".into(), album: "The Book".into(), length: 3600.0, position: 600.0, state, at_ms, speed: 1.0 }
 }
 
 /// A window, as `main.rs` builds one: with the folder's plugins when it serves the pipe, or only
@@ -133,6 +177,7 @@ fn a_window_takes_the_queue_and_position_from_a_headless_player_and_plugins_load
     assert!(handed.playing);
     assert_eq!(handed.volume, 35);
     assert!((42.0..44.0).contains(&handed.position), "{}", handed.position);
+    assert_eq!(handed.plugin, None, "Apple Music was playing, not a plugin");
     let position = handed.position;
     assert!(took_for < Duration::from_secs(3), "{took_for:?}");
     // The headless player has exited, and its plugin quit before the window's loads.
@@ -164,8 +209,106 @@ fn a_window_takes_the_queue_and_position_from_a_headless_player_and_plugins_load
     // And remote control reaches the window now.
     let pipe = std::fs::OpenOptions::new().read(true).write(true).open(&name).expect("the window serves the pipe");
     drop(pipe);
+    // Quitting waits for the plugin to handle Quit, so by then it has logged all it heard: it was
+    // never told to play on, since it was not playing.
     drop(app);
+    let lines = log(&root);
+    assert_eq!(heard_at(&lines, "quit").len(), 2, "{lines:?}");
+    assert!(heard_at(&lines, "play_on").is_empty(), "{lines:?}");
     took.serving.take().unwrap().stop();
+}
+
+/// A plugin playing in the headless player plays on in the window. The hand-over names it, and
+/// right after Started there, it hears PlayOn (and only there, only then). Apple Music, which it
+/// had paused, waits paused on its song.
+#[test]
+fn a_plugin_playing_in_the_headless_player_hears_play_on_in_the_window() {
+    let root = folder("plugin_plays_on");
+    let name = unique_name();
+    let songs = ten_songs();
+    let (ready, is_ready) = channel();
+    let headless = {
+        let (name, root, songs) = (name.clone(), root.clone(), songs.clone());
+        std::thread::spawn(move || {
+            let (n, inbox) = inbox();
+            let serving = control::serve_on(&name, n.clone()).unwrap();
+            let (mut app, services) = headless_with_host(&root, &n, inbox);
+            // Apple Music plays, then the plugin starts audio of its own: Apple Music pauses.
+            assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
+            let id = songs[3].catalog_id.clone().unwrap();
+            app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
+            assert_eq!(services.answer(0, HostCall::ReportPlaying(Some(book(PlaybackState::Playing)))), HostAnswer::Ok);
+            app.poll_inbox();
+            let now = app.now_playing().unwrap();
+            assert_eq!((now.song.name.as_str(), now.state.as_str()), ("A Book", "playing"), "the plugin has the transport");
+            assert!(app.engine().sent.contains(&Command::Pause), "Apple Music paused for it: {:?}", app.engine().sent);
+            ready.send(()).unwrap();
+            let result = prestissimo_tui::headless::run_headless(app, None);
+            serving.stop();
+            result
+        })
+    };
+    is_ready.recv_timeout(Duration::from_secs(5)).expect("the headless player started");
+
+    let (n, inbox) = inbox();
+    let mut took = control::take_over_on(&name, &n);
+    assert_eq!(took.off, None, "the window serves the pipe");
+    let handed = took.handed.as_ref().expect("the headless player handed over");
+    assert_eq!(handed.plugin.as_deref(), Some("fixture"), "the hand-over names the plugin that was playing");
+    assert_eq!((handed.current, handed.playing), (Some(3), false), "Apple Music's song waited, paused");
+    headless.join().unwrap().unwrap();
+    assert_eq!(heard_at(&log(&root), "quit").len(), 1, "the plugin quit in the headless player: {:?}", log(&root));
+
+    let app = window(&root, &n, inbox, &mut took);
+    assert_eq!(app.plugin_ids().collect::<Vec<_>>(), ["fixture"]);
+    let started = Instant::now();
+    loop {
+        let lines = log(&root);
+        let (starts, quits, play_on) = (heard_at(&lines, "started"), heard_at(&lines, "quit"), heard_at(&lines, "play_on"));
+        if !play_on.is_empty() {
+            // Started and Quit in the headless player, then Started and PlayOn in the window.
+            assert_eq!((starts.len(), quits.len(), play_on.len()), (2, 1, 1), "{lines:?}");
+            assert!(starts[0] < quits[0] && quits[0] < starts[1] && starts[1] < play_on[0], "{lines:?}");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "the window's plugin never heard PlayOn: {lines:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Apple Music waits paused on its song: nothing plays it until asked.
+    assert_eq!(app.queue().pos(), Some(3));
+    assert!(app.engine().sent.iter().all(|c| !matches!(c, Command::Play { .. })), "{:?}", app.engine().sent);
+    assert_eq!(app.now_playing().map(|n| n.state).as_deref(), Some("paused"));
+    drop(app);
+    assert_eq!(heard_at(&log(&root), "play_on").len(), 1, "told once: {:?}", log(&root));
+    took.serving.take().unwrap().stop();
+}
+
+/// A plugin that paused in the headless player is not named in the hand-over: nothing plays on
+/// by itself in the window. Neither is one in a player that only lists the plugins.
+#[test]
+fn a_plugin_paused_in_the_headless_player_is_not_told_to_play_on() {
+    let root = folder("plugin_paused");
+    let (n, its) = inbox();
+    let (mut app, services) = headless_with_host(&root, &n, its);
+    for state in [PlaybackState::Playing, PlaybackState::Paused] {
+        assert_eq!(services.answer(0, HostCall::ReportPlaying(Some(book(state)))), HostAnswer::Ok);
+        app.poll_inbox();
+    }
+    let now = app.now_playing().unwrap();
+    assert_eq!((now.song.name.as_str(), now.state.as_str()), ("A Book", "paused"), "it keeps the transport, paused");
+    match app.handle_control(ControlRequest::HandOver) {
+        ControlResponse::HandedOver { plugin, .. } => assert_eq!(plugin, None),
+        other => panic!("{other:?}"),
+    }
+    drop(app);
+
+    // A window without the pipe runs no plugins, so a name handed over reaches nobody.
+    let (n, its) = inbox();
+    let mut took = control::TakeOver { off: Some(control::TOOK_OVER_WITHOUT_PIPE.into()), handed: Some(HandedOver { songs: ten_songs(), current: Some(0), position: 0.0, playing: false, volume: 50, plugin: Some("fixture".into()) }), serving: None };
+    let app = window(&root, &n, its, &mut took);
+    assert_eq!(app.plugin_ids().count(), 0);
+    drop(app);
+    assert!(heard_at(&log(&root), "play_on").is_empty(), "{:?}", log(&root));
 }
 
 /// Opens the pipe as a client, retrying while every instance is busy.
@@ -457,7 +600,7 @@ fn a_paused_song_handed_over_waits_paused_and_space_plays_it_from_its_place() {
     let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
     app.resize(200, 60);
     app.engine_mut().take_sent();
-    app.take_handed_over(HandedOver { songs: songs.clone(), current: Some(2), position: 30.5, playing: false, volume: 50 });
+    app.take_handed_over(HandedOver { songs: songs.clone(), current: Some(2), position: 30.5, playing: false, volume: 50, plugin: None });
     assert_eq!((app.queue().len(), app.queue().pos()), (10, Some(2)));
     assert!(app.engine().sent.iter().all(|c| !matches!(c, Command::Play { .. })), "{:?}", app.engine().sent);
     let now = app.now_playing().unwrap();

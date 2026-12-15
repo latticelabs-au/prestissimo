@@ -3,16 +3,19 @@
 //!
 //! The headless player answers [`ControlRequest::HandOver`] with what Apple Music plays: its
 //! queue in the order it plays, the song it is on and the place in it, whether it plays, and the
-//! volume. It then goes quiet at once (its engine shuts down), every plugin hears Quit (they
-//! share their limit to finish, as when the player quits) and its loop ends. Before the player
-//! exits, its answer reaches the window whole ([`App::hand_over_sent`]); a request that comes
-//! meanwhile is refused, saying why. A player with a window of its own never hands over.
+//! volume. When a plugin plays instead, the answer names it. The player then goes quiet at once
+//! (its engine shuts down), every plugin hears Quit (they share their limit to finish, as when
+//! the player quits) and its loop ends. Before the player exits, its answer reaches the window
+//! whole ([`App::hand_over_sent`]); a request that comes meanwhile is refused, saying why. A
+//! player with a window of its own never hands over.
 //!
 //! A hand-over through the pipe comes with a claim ([`App::hand_over_asked`]): the player hands
 //! over only while the pipe server still waits for its answer, so a window that was told the
 //! player is busy never finds it gone quiet afterwards.
 //!
-//! The window plays on from there ([`App::take_handed_over`]).
+//! The window plays on from there ([`App::take_handed_over`]). The plugin named, which noted its
+//! place at Quit, hears `PlayOn` in the window right after `Started`, and plays on itself. Nothing
+//! else a plugin played crosses over.
 //!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's private state the way app.rs itself does.
@@ -92,7 +95,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             _ => p.shown,
         };
-        let answer = ControlResponse::HandedOver { songs, current, position, playing, volume: self.volume };
+        // A plugin playing rather than Apple Music: named, so the window tells it to play on.
+        let plugin = self.plugin_playing();
+        let answer = ControlResponse::HandedOver { songs, current, position, playing, volume: self.volume, plugin };
         // Quiet at once: the engine shuts down, and every plugin hears Quit now.
         self.quit();
         for plugin in &mut self.plugins {
@@ -127,9 +132,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// What a headless player handed over as this window took remote control from it (see
     /// [`crate::control::take_over`]): its queue becomes this one, in the order it played, on the
     /// song it was on, at its volume. That song plays on from its place when it was playing;
-    /// otherwise it waits there, paused, and Space plays it from there.
+    /// otherwise it waits there, paused, and Space plays it from there. A plugin that was playing
+    /// there instead hears `PlayOn` here, so it is called once this window's plugins are loaded.
     pub fn take_handed_over(&mut self, handed: HandedOver) {
-        let HandedOver { songs, current, position, playing, volume } = handed;
+        let HandedOver { songs, current, position, playing, volume, plugin } = handed;
+        if let Some(id) = plugin {
+            self.play_on(&id);
+        }
         if volume <= 100 && volume != self.volume {
             self.change_volume(volume as i16 - self.volume as i16);
         }

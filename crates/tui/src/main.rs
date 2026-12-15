@@ -181,7 +181,7 @@ fn run(headless: bool, start_on: Option<String>) -> anyhow::Result<()> {
         add_all_plugins(&mut app, &notifier, &state_path, remote_off.is_none(), start_on.as_deref());
     }
     // What a headless player was playing plays on here, before the warm-up below would start the
-    // engine for nothing.
+    // engine for nothing. After the plugins load: a plugin that was playing there hears PlayOn.
     if let Some(handed) = handed {
         app.take_handed_over(handed);
     }

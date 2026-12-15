@@ -422,7 +422,9 @@ The plan records each change under its task. The ones that change what this docu
   pipe, as the window was told. The window waits for the pipe as long as a headless player's exit
   can take (4.75 seconds); the music plays on there even if it never frees, without plugins, and
   the status line says so. A window that does not get the pipe lists the plugins in Settings as
-  not running there. Only Apple Music's queue, place and volume cross over: a plugin playing in
-  the headless player hears Quit, as at any exit.
+  not running there. Apple Music's queue, place and volume cross over, and the id of the plugin
+  playing, if one is. That plugin hears Quit in the headless player, as at any exit, and notes
+  its place; in the window it hears `Event::PlayOn` right after Started, and plays on from there.
+  No other event means play on, since Started comes at every start.
 - The plugin exception's wording is in PLUGIN-EXCEPTION.md, as the plan gives it, for the owner to
   check before the SDK tag is published.

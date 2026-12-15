@@ -121,7 +121,8 @@ A busy or stuck plugin only holds itself up.
 
 | Event | When |
 |---|---|
-| `Started` | First, once the plugin runs. |
+| `Started` | First, once the plugin runs. It comes at every start, in a headless player too. |
+| `PlayOn` | Right after `Started`, only in a window that took over from a headless player while this plugin played there. Play on from the place you noted at `Quit`. |
 | `ModeOpened` | Its mode came on screen (only for a plugin whose manifest has `mode = true`). Publish a screen with `Host::show`. |
 | `ModeClosed` | Another mode came on screen. What the plugin plays plays on. |
 | `Row { list, row }` | Enter on a row of a list. |
@@ -135,7 +136,7 @@ A busy or stuck plugin only holds itself up.
 | `Watch(Playing)` | What plays changed, from any source, while the plugin watches. |
 | `Transport(TransportCommand)` | A media key or an AI client's transport, for a plugin that plays its own audio. |
 | `Settings { values }` | Its settings page was submitted. |
-| `Quit` | Prestissimo is quitting. Finish quickly. |
+| `Quit` | Prestissimo is quitting, or a headless player is handing over to a window. Note your place and finish quickly. |
 
 The Debug form of `Event::Form` and `Event::Settings` names the fields and never shows their
 values, so a password typed on a form never reaches a log through `{:?}`.
@@ -428,11 +429,15 @@ That is the window, or a headless player that an AI client started when no windo
 - A headless player runs the plugins too, so a plugin that watches hears what an AI client plays.
   No mode ever opens there, so every question is answered no at once.
 - When a window starts while a headless player runs, the window takes over. The headless player
-  hands over Apple Music's queue, place and volume, and nothing else. Every plugin there hears
-  `Quit`, as at any exit, and what it plays stops. The headless player then exits, and the window
-  loads the plugins again and plays Apple Music on. A plugin never runs twice at once.
-- Nothing a plugin plays crosses over. On `Quit`, note your place and whether you were playing;
-  on `Started` in the window, decide from that whether to play on.
+  hands over Apple Music's queue, place and volume, and the id of the plugin playing, if one is.
+  Every plugin there hears `Quit`, as at any exit, and what it plays stops. The headless player
+  then exits, the window loads the plugins again, and Apple Music carries on there as it was. A
+  plugin never runs twice at once.
+- The plugin that was playing hears `PlayOn` in the window, right after `Started`. On `Quit`,
+  note your place (`Host::position` gives it while the player service plays for you); on
+  `PlayOn`, play on from there. Nothing else means play on: `Started` comes at every start, in a
+  headless player too, so never start playing on `Started` alone. A plugin that was paused, or
+  that played nothing, hears no `PlayOn`.
 - A window started while another window runs lists the plugins in Settings without running them.
 - Plugins load once, as Prestissimo starts. Turning one on or off in Settings › Plugins takes
   effect at the next start.

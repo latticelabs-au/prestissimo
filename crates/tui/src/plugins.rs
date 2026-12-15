@@ -328,6 +328,24 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.transport_plugin().and_then(|i| self.plugins[i].now_playing(Instant::now()))
     }
 
+    /// The id of the plugin heard now: the one with the transport, while it plays or is about
+    /// to. None while Apple Music has the transport, or the plugin with it is paused. A headless
+    /// player handing over names it, so that it plays on in the window.
+    pub(super) fn plugin_playing(&self) -> Option<String> {
+        let i = self.transport_plugin()?;
+        let playing = self.plugins[i].now_playing(Instant::now()).is_some_and(|n| n.state == "playing" || n.state == "loading");
+        playing.then(|| self.plugins[i].id().to_owned())
+    }
+
+    /// After this window took over from a headless player in which DLL plugin `id` was playing:
+    /// that plugin hears [`Event::PlayOn`], after the Started it heard as it loaded here, and
+    /// plays on from the place it noted at Quit there. False when no DLL plugin with that id runs
+    /// here (it did not load, or this window runs no plugins).
+    pub(super) fn play_on(&self, id: &str) -> bool {
+        let Some(i) = self.plugins.iter().position(|p| p.id() == id) else { return false };
+        self.plugin_host.as_ref().is_some_and(|host| host.services.hosts(i)) && self.send_to_plugin(i, Event::PlayOn)
+    }
+
     /// After every call into a plugin (`by`, when it was one plugin's): the screen redraws, and a
     /// plugin that has just started playing pauses Apple Music and the other plugins, and takes
     /// the transport ([`App::settle_audio`]).

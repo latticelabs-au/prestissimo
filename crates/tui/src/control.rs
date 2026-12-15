@@ -238,6 +238,9 @@ pub struct HandedOver {
     pub playing: bool,
     /// Its volume, in percent.
     pub volume: u8,
+    /// The id of the plugin that was playing rather than Apple Music, when one was: it hears
+    /// `PlayOn` in this window, right after `Started` (see [`crate::app::App::take_handed_over`]).
+    pub plugin: Option<String>,
 }
 
 /// Asks the player serving `name` to hand over (see [`ControlRequest::HandOver`]): one line
@@ -274,7 +277,7 @@ fn ask_hand_over(name: &str) -> Result<Option<HandedOver>> {
     }
     let text = std::str::from_utf8(&answer).context("the other player's answer")?;
     match prestissimo_protocol::decode::<ControlResponse>(text).context("the other player's answer")? {
-        ControlResponse::HandedOver { songs, current, position, playing, volume } => Ok(Some(HandedOver { songs, current, position, playing, volume })),
+        ControlResponse::HandedOver { songs, current, position, playing, volume, plugin } => Ok(Some(HandedOver { songs, current, position, playing, volume, plugin })),
         // An older player's server could not read the request (see `answer`).
         ControlResponse::Error { message } if message.starts_with("malformed request") => Ok(None),
         ControlResponse::Error { message } if [HAS_A_WINDOW, HANDING_OVER, NOT_HANDED_OVER].contains(&message.as_str()) => Err(Refused(message).into()),
@@ -835,9 +838,10 @@ mod tests {
         })
     }
 
+    /// A headless player's answer: a plugin was playing, and Apple Music's song waited paused.
     fn handed_over() -> ControlResponse {
         let songs = vec![SongInfo { catalog_id: Some("1".into()), name: "Song".into(), ..Default::default() }];
-        ControlResponse::HandedOver { songs, current: Some(0), position: 12.0, playing: true, volume: 40 }
+        ControlResponse::HandedOver { songs, current: Some(0), position: 12.0, playing: false, volume: 40, plugin: Some("books".into()) }
     }
 
     /// A hand-over the loop does not come to within the server's wait is dropped: the window
@@ -936,7 +940,8 @@ mod tests {
         assert!(t.elapsed() >= Duration::from_millis(300), "{:?}", t.elapsed());
         assert_eq!(took.off.as_deref(), Some(TOOK_OVER_WITHOUT_PIPE));
         assert!(took.serving.is_none());
-        assert_eq!(took.handed.map(|h| (h.current, h.playing, h.volume)), Some((Some(0), true, 40)));
+        // All of the answer reaches the window, the plugin that was playing included.
+        assert_eq!(took.handed.map(|h| (h.current, h.playing, h.volume, h.plugin)), Some((Some(0), false, 40, Some("books".into()))));
     }
 
     #[test]

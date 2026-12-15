@@ -134,8 +134,11 @@ fn job() -> DownloadJob {
 #[test]
 fn every_type_round_trips_as_json() {
     let values = BTreeMap::from([("server".to_string(), "https://abs.example".to_string())]);
+    // Play on after a window took over from a headless player: a kind of its own, with no data.
+    assert_eq!(serde_json::to_string(&Event::PlayOn).unwrap(), r#"{"kind":"play_on"}"#);
     round_trips(&[
         Event::Started,
+        Event::PlayOn,
         Event::ModeOpened,
         Event::ModeClosed,
         Event::Row { list: "books".into(), row: "b1".into() },

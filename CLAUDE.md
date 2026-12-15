@@ -59,11 +59,12 @@ Four executables, all built into `target\release` and expected to sit in one fol
   the MCP server when no player runs; remote control is all it has, and it exits after 15 idle minutes.
   A window that starts while a headless player serves the control pipe takes over
   (`control::take_over`, `hand_over.rs`): the headless player answers `ControlRequest::HandOver`
-  with its queue, place and volume, goes quiet, lets its plugins quit and exits; the window then
-  serves the pipe, loads the plugins and plays on. A player that does not hand over (one with a
-  window, an older one, or one whose loop does not come to the request within the pipe server's
-  3 s wait, which then drops it: `HandOverClaim`) keeps the pipe, and the window runs without it
-  and without plugins. A player on its way out answers at once that it is shutting down, and the
+  with its queue, place and volume (and the id of the plugin playing, if one is), goes quiet,
+  lets its plugins quit and exits; the window then serves the pipe, loads the plugins and plays
+  on, and the plugin named hears `Event::PlayOn` after `Started`. A player that does not hand
+  over (one with a window, an older one, or one whose loop does not come to the request within
+  the pipe server's 3 s wait, which then drops it: `HandOverClaim`) keeps the pipe, and the
+  window runs without it and without plugins. A player on its way out answers at once that it is shutting down, and the
   window waits for its pipe (`HAND_OVER_WAIT`, the longest a headless player's exit takes).
 - **`prestissimo-engine`** (`crates/engine`): the playback process. The TUI drives
   `prestissimo-engine serve` over stdin/stdout, one JSON object per line (`prestissimo_protocol::Command`

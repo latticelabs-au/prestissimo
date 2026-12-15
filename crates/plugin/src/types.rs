@@ -15,8 +15,14 @@ use std::path::PathBuf;
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Event {
-    /// The first event, once the plugin is running.
+    /// The first event, once the plugin is running. It comes at every start, in a headless player
+    /// too: it never means play on by itself.
     Started,
+    /// Right after [`Event::Started`], in a window that took over from a headless player (one an
+    /// AI client started) while this plugin was playing there. Play on from the place noted at
+    /// [`Event::Quit`] there. It comes only then: never at an ordinary start, and never in a
+    /// headless player.
+    PlayOn,
     /// Its mode came on screen. Publish a screen with [`crate::Host::show`].
     ModeOpened,
     /// Another mode came on screen. What the plugin plays plays on.
@@ -55,7 +61,9 @@ pub enum Event {
         #[serde(default)]
         values: BTreeMap<String, String>,
     },
-    /// Prestissimo is quitting. Finish quickly: it waits at most a short while.
+    /// Prestissimo is quitting, or a headless player is handing over to a window. Finish quickly:
+    /// it waits at most a short while. Note your place: a plugin that was playing as a headless
+    /// player handed over hears [`Event::PlayOn`] in the window.
     Quit,
 }
 
@@ -72,6 +80,7 @@ impl std::fmt::Debug for Event {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Event::Started => f.write_str("Started"),
+            Event::PlayOn => f.write_str("PlayOn"),
             Event::ModeOpened => f.write_str("ModeOpened"),
             Event::ModeClosed => f.write_str("ModeClosed"),
             Event::Row { list, row } => f.debug_struct("Row").field("list", list).field("row", row).finish(),
