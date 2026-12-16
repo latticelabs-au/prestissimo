@@ -2207,6 +2207,35 @@ mod tests {
     // ---- loading ----
 
     #[test]
+    fn under_settings_r_is_repeat_and_leaving_from_its_sidebar_asks_a_failed_page_again() {
+        let mut t = T::new(View::Radio, 120);
+        assert_eq!(t.take_asked(), [page(RADIO)]);
+        t.answer(RADIO, Err("offline".into()));
+        // In Settings, `r` is repeat, never a retry of the page under it.
+        t.ch(',');
+        assert!(t.a.settings_open());
+        let repeat = t.a.queue().repeat();
+        t.ch('r');
+        assert!(t.take_asked().is_empty(), "r in Settings retried the page under it");
+        assert_ne!(t.a.queue().repeat(), repeat, "r in Settings is repeat");
+        assert!(t.a.settings_open());
+        // Backspace from Settings' sidebar closes Settings and brings the page up to date, as Esc
+        // on its rows does: the failed page is asked for again.
+        t.key(KeyCode::Tab);
+        assert!(t.a.sidebar.focused);
+        t.key(KeyCode::Backspace);
+        assert!(!t.a.settings_open());
+        assert_eq!(t.take_asked(), [page(RADIO)], "the page under Settings was not brought up to date");
+        // The same for Alt+, from the sidebar.
+        t.answer(RADIO, Err("offline".into()));
+        t.ch(',');
+        t.key(KeyCode::Tab);
+        t.alt(',');
+        assert!(!t.a.settings_open());
+        assert_eq!(t.take_asked(), [page(RADIO)], "Alt+, from the sidebar left the page as it was");
+    }
+
+    #[test]
     fn a_failed_page_says_why_and_r_asks_again() {
         let mut t = T::new(View::Radio, 120);
         assert_eq!(t.take_asked(), [page(RADIO)]);

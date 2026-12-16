@@ -928,7 +928,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         match code {
             KeyCode::Char(',') if anywhere => {
                 if self.settings.open {
+                    // From the sidebar nothing follows, so the view's page is brought up to date
+                    // here (close_settings leaves it to the sidebar's Enter).
+                    let from_sidebar = self.sidebar.focused;
                     self.close_settings();
+                    if from_sidebar {
+                        self.show_root(self.view);
+                    }
                 } else {
                     self.open_settings();
                 }
@@ -959,6 +965,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             self.close_settings();
             return false;
         }
+        // `r` is repeat here, never a retry of a page under Settings that failed to load.
+        if plain && code == KeyCode::Char('r') {
+            self.cycle_repeat();
+            return true;
+        }
         // The sidebar has the focus: its keys are its own, with any modifier, as outside Settings,
         // and choosing another place leaves Settings. Back keys close Settings, as on its rows,
         // rather than a page under it, and keys that act on the list under it stop here.
@@ -970,8 +981,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 return false;
             }
             if code == KeyCode::Backspace || (plain && code == KeyCode::Char('h')) {
+                // Nothing follows from the sidebar, so the view's page is brought up to date here.
                 self.close_settings();
-                self.dirty = true;
+                self.show_root(self.view);
                 return true;
             }
             return Self::list_key(code, plain);
@@ -2063,10 +2075,18 @@ mod tests {
         key(&mut app, KeyCode::Tab);
         ch(&mut app, '/');
         assert!(!app.settings_open() && app.search_focused());
-        // Alt and a digit still goes to that view.
+        // Alt and a digit closes Settings and goes to that view, from its rows or its sidebar.
+        alt(&mut app, ',');
+        assert!(app.settings_open());
         alt(&mut app, '5');
         assert!(!app.settings_open());
         assert_eq!(app.view(), View::Songs);
+        alt(&mut app, ',');
+        key(&mut app, KeyCode::Tab);
+        assert!(app.settings_open() && app.sidebar.focused);
+        alt(&mut app, '7');
+        assert!(!app.settings_open());
+        assert_eq!(app.view(), View::Artists);
     }
 
     #[test]
