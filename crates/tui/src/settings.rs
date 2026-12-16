@@ -962,7 +962,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             _ => false,
         };
         if place {
+            // From the sidebar, close_settings leaves the page under Settings to the sidebar's
+            // Enter, which does not follow here: `0` to a plugin's mode would leave it stale.
+            let from_sidebar = self.sidebar.focused;
             self.close_settings();
+            if from_sidebar {
+                self.show_root(self.view);
+            }
             return false;
         }
         // `r` is repeat here, never a retry of a page under Settings that failed to load.

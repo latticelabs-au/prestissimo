@@ -2206,6 +2206,52 @@ mod tests {
 
     // ---- loading ----
 
+    /// A plugin with a mode and nothing else, for `0`.
+    struct ModeOnly;
+
+    impl crate::inproc::Plugin for ModeOnly {
+        fn title(&self) -> &str {
+            "Mode"
+        }
+        fn id(&self) -> &str {
+            "mode"
+        }
+        fn attach(&mut self, _: crate::inproc::Mailbox) {}
+        fn open(&mut self) {}
+        fn close(&mut self) {}
+        fn holds_audio(&self) -> bool {
+            false
+        }
+        fn key(&mut self, _: KeyEvent) -> crate::inproc::Reply {
+            crate::inproc::Reply::Ignored
+        }
+        fn message(&mut self, _: Box<dyn std::any::Any + Send>) {}
+        fn draw(&self, _: &mut ratatui::buffer::Buffer, _: ratatui::layout::Rect, _: Instant) {}
+        fn now_playing(&self, _: Instant) -> Option<prestissimo_protocol::control::NowPlaying> {
+            None
+        }
+        fn command(&mut self, _: crate::inproc::Command) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn zero_from_settings_sidebar_brings_the_page_under_it_up_to_date() {
+        let mut t = T::home(120);
+        t.take_asked();
+        let n = t.n.clone();
+        t.a.add_plugin(Box::new(ModeOnly), &n);
+        // The Home page goes stale while Settings is open; `0` from Settings' sidebar leaves for
+        // the plugin's mode, and the stale page is asked for again then, as from Settings' rows.
+        t.a.pages.life = Duration::ZERO;
+        t.ch(',');
+        t.key(KeyCode::Tab);
+        assert!(t.a.settings_open() && t.a.sidebar.focused);
+        t.ch('0');
+        assert!(!t.a.settings_open() && t.a.plugin_open());
+        assert_eq!(t.take_asked(), [page(HOME)], "the page under Settings was left stale");
+    }
+
     #[test]
     fn under_settings_r_is_repeat_and_leaving_from_its_sidebar_asks_a_failed_page_again() {
         let mut t = T::new(View::Radio, 120);
