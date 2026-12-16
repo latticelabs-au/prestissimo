@@ -10,7 +10,8 @@
 //!
 //! A plugin running here may give a settings page (a form block, see prestissimo_plugin's
 //! `Host::settings_form`). Enter on it then opens Settings › Plugins › <its name>, where the form
-//! is typed into as in a plugin's mode, and every key goes to it but Ctrl and Alt ones. Enter
+//! is typed into as in a plugin's mode, and every key goes to it but Settings' own Ctrl or Alt
+//! character keys (Alt+, Alt+? Alt+digits, see [`goes_to_settings`]). Enter
 //! there sends the values to the plugin as its settings, on its own thread, and Esc goes back to
 //! the section. Space, Left and Right still turn such a plugin on or off.
 //!
@@ -262,7 +263,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// A key while a plugin's settings page is open: its form takes it, as in a plugin's mode.
     /// Enter sends the values to the plugin as [`Event::Settings`], and Esc goes back to the
-    /// section. False when no page is open, for a Ctrl or Alt key, which is Settings' own, and
+    /// section. False when no page is open, for Settings' own Ctrl or Alt character keys, and
     /// while the keys overlay or a question is over the page, which takes every key first. The
     /// marketplace takes keys the same way (see [`super::market`]).
     pub(crate) fn plugin_page_key(&mut self, key: KeyEvent) -> bool {

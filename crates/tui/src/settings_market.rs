@@ -946,7 +946,8 @@ mod tests {
         assert_eq!(jobs.asked(), ["plugin list, fetch false", "plugin list, fetch true"], "the list was asked for once");
         assert_eq!(app.settings.cursor.selected, under, "Settings' cursor did not move");
 
-        // Esc goes back to Settings. A Ctrl or Alt key stays Settings' own: Alt+, closes it.
+        // Esc goes back to Settings. Settings' own Ctrl or Alt character keys still reach it: Alt+,
+        // closes it.
         key(&mut app, KeyCode::Esc);
         assert!(!app.market_open() && app.settings_open());
         key(&mut app, KeyCode::Enter);

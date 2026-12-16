@@ -944,14 +944,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if !self.settings.open {
             return false;
         }
+        let plain = ctrl == alt;
         // The sidebar has the focus: its keys are its own; choosing another place leaves Settings.
+        // Keys that would act on the list under Settings (not on screen) stop here.
         if self.sidebar.focused && self.sidebar_shown() {
             if code == KeyCode::Enter && self.sidebar.entry(self.sidebar.cursor.selected) != Some(crate::sidebar::Entry::Settings) {
                 self.close_settings();
             }
-            return false;
+            return Self::acts_on_the_list_under(code, plain);
         }
-        let plain = ctrl == alt;
         match code {
             KeyCode::Up | KeyCode::Char('k') if plain => self.settings_nav(Nav::Up),
             KeyCode::Down | KeyCode::Char('j') if plain => self.settings_nav(Nav::Down),
@@ -970,9 +971,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             KeyCode::Left => self.run_selected(-1),
             KeyCode::Esc | KeyCode::Backspace => self.close_settings(),
             KeyCode::Char('h') if plain => self.close_settings(),
-            // A place: Settings closes, and the key goes there (plain, AltGr or Alt; a Ctrl digit
-            // goes nowhere, so it leaves Settings open).
-            KeyCode::Char('0'..='9' | '/') if !(ctrl && !alt) => {
+            // A place: Settings closes, and the key goes there. A digit plain, AltGr or Alt (0
+            // only when a plugin has a mode to go to); `/` plain or AltGr. Anything else goes
+            // nowhere, so it leaves Settings open (a plugin's settings page keeps what was typed).
+            KeyCode::Char('1'..='9') if !(ctrl && !alt) => {
+                self.close_settings();
+                return false;
+            }
+            KeyCode::Char('0') if !(ctrl && !alt) && self.has_modes() => {
+                self.close_settings();
+                return false;
+            }
+            KeyCode::Char('/') if plain => {
                 self.close_settings();
                 return false;
             }
@@ -987,17 +997,25 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     self.ask_remove_plugin(i);
                 }
             }
-            // Keys that act on the list under Settings do nothing here, Delete with any modifier.
-            KeyCode::Char('a' | 'A' | 'x' | 'P' | 'S' | 'F' | '.') if plain => {}
-            KeyCode::Delete => {}
-            // A Ctrl or Alt key that is not a character (Ctrl+Up, Alt+Home) stays here too: the
-            // list under Settings is not on screen.
-            _ if !plain && !matches!(code, KeyCode::Char(_)) => {}
+            // Keys that would act on the list under Settings (not on screen) do nothing here.
+            _ if Self::acts_on_the_list_under(code, plain) => {}
             // The rest are the player's own (n, p, +, -, s, r, o, m, l, b, Tab, q...).
             _ => return false,
         }
         self.dirty = true;
         true
+    }
+
+    /// Whether a key would act on the list under Settings, which is not on screen: `a A x P S F .`
+    /// plain, Delete with any modifier, and a Ctrl or Alt key that is not a character (Ctrl+Up,
+    /// Alt+Home), except Tab, which still moves to the sidebar and back.
+    fn acts_on_the_list_under(code: KeyCode, plain: bool) -> bool {
+        match code {
+            KeyCode::Char('a' | 'A' | 'x' | 'P' | 'S' | 'F' | '.') => plain,
+            KeyCode::Delete => true,
+            KeyCode::Char(_) | KeyCode::Tab | KeyCode::BackTab => false,
+            _ => !plain,
+        }
     }
 
     fn settings_nav(&mut self, nav: Nav) {
@@ -1953,23 +1971,47 @@ mod tests {
         ch(&mut app, '9');
         assert_eq!(app.view(), View::Queue);
         let queue = app.queue().len();
-        assert!(queue > 1);
+        assert!(queue > 2);
+        // Off the playing song, which the queue never removes, so a Delete that got through shows.
+        key(&mut app, KeyCode::Down);
+        let row = app.queue_cursor.selected;
+        assert_eq!(row, 1);
         ch(&mut app, ',');
         assert!(app.settings_open());
-        for (code, held) in [
+        let held_keys = [
             (KeyCode::Delete, KeyModifiers::CONTROL),
             (KeyCode::Delete, KeyModifiers::ALT),
             (KeyCode::Up, KeyModifiers::CONTROL),
             (KeyCode::Home, KeyModifiers::ALT),
             (KeyCode::Char('5'), KeyModifiers::CONTROL),
             (KeyCode::Char('/'), KeyModifiers::CONTROL),
-        ] {
+            (KeyCode::Char('/'), KeyModifiers::ALT),
+        ];
+        let check = |app: &TestApp, what: String| {
+            assert!(app.settings_open(), "{what} closed Settings");
+            assert_eq!(app.queue().len(), queue, "{what} reached the queue under Settings");
+            assert_eq!(app.queue_cursor.selected, row, "{what} moved the queue's cursor");
+            assert!(!app.actions_open(), "{what} opened the actions menu over Settings");
+            assert_eq!(app.view(), View::Queue);
+        };
+        for (code, held) in held_keys {
             app.handle_key(KeyEvent::new(code, held));
             app.prepare();
-            assert!(app.settings_open(), "{held:?}+{code:?} closed Settings");
-            assert_eq!(app.queue().len(), queue, "{held:?}+{code:?} reached the queue under Settings");
-            assert_eq!(app.view(), View::Queue);
+            check(&app, format!("{held:?}+{code:?}"));
         }
+        // The same with the sidebar holding the focus: Tab moves there, Ctrl+Tab too.
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL));
+        app.prepare();
+        assert!(app.sidebar.focused, "Ctrl+Tab still moves to the sidebar");
+        for code in [KeyCode::Delete, KeyCode::Char('x'), KeyCode::Char('.')] {
+            key(&mut app, code);
+            check(&app, format!("{code:?} in the sidebar"));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL));
+        app.prepare();
+        check(&app, "Ctrl+Delete in the sidebar".into());
+        key(&mut app, KeyCode::Tab);
+        assert!(!app.sidebar.focused);
         // Alt and a digit still goes to that view.
         alt(&mut app, '5');
         assert!(!app.settings_open());

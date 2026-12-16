@@ -920,6 +920,8 @@ fn a_plugin_settings_page_shows_its_form_and_sends_the_values() {
         (KeyCode::Backspace, KeyModifiers::CONTROL),
         (KeyCode::Enter, KeyModifiers::CONTROL),
         (KeyCode::PageDown, KeyModifiers::CONTROL),
+        // Alt+/ goes nowhere, so it must not close Settings with what was typed.
+        (KeyCode::Char('/'), KeyModifiers::ALT),
     ];
     for (code, held) in held {
         p.app.handle_key(KeyEvent::new(code, held));
