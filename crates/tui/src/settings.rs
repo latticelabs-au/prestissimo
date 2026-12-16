@@ -945,13 +945,36 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             return false;
         }
         let plain = ctrl == alt;
-        // The sidebar has the focus: its keys are its own; choosing another place leaves Settings.
-        // Keys that would act on the list under Settings (not on screen) stop here.
+        // A place, from Settings' rows or its sidebar: Settings closes, and the key goes there. A
+        // digit plain, AltGr or Alt (0 only when a plugin has a mode, and not with Ctrl, as the
+        // player takes it); `/` plain or AltGr. Anything else goes nowhere, so it leaves Settings
+        // open (a plugin's settings page keeps what was typed).
+        let place = match code {
+            KeyCode::Char('1'..='9') => !(ctrl && !alt),
+            KeyCode::Char('0') => !ctrl && self.has_modes(),
+            KeyCode::Char('/') => plain,
+            _ => false,
+        };
+        if place {
+            self.close_settings();
+            return false;
+        }
+        // The sidebar has the focus: its keys are its own, with any modifier, as outside Settings,
+        // and choosing another place leaves Settings. Back keys close Settings, as on its rows,
+        // rather than a page under it, and keys that act on the list under it stop here.
         if self.sidebar.focused && self.sidebar_shown() {
-            if code == KeyCode::Enter && self.sidebar.entry(self.sidebar.cursor.selected) != Some(crate::sidebar::Entry::Settings) {
-                self.close_settings();
+            if code == KeyCode::Enter {
+                if self.sidebar.entry(self.sidebar.cursor.selected) != Some(crate::sidebar::Entry::Settings) {
+                    self.close_settings();
+                }
+                return false;
             }
-            return Self::acts_on_the_list_under(code, plain);
+            if code == KeyCode::Backspace || (plain && code == KeyCode::Char('h')) {
+                self.close_settings();
+                self.dirty = true;
+                return true;
+            }
+            return Self::list_key(code, plain);
         }
         match code {
             KeyCode::Up | KeyCode::Char('k') if plain => self.settings_nav(Nav::Up),
@@ -971,21 +994,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             KeyCode::Left => self.run_selected(-1),
             KeyCode::Esc | KeyCode::Backspace => self.close_settings(),
             KeyCode::Char('h') if plain => self.close_settings(),
-            // A place: Settings closes, and the key goes there. A digit plain, AltGr or Alt (0
-            // only when a plugin has a mode to go to); `/` plain or AltGr. Anything else goes
-            // nowhere, so it leaves Settings open (a plugin's settings page keeps what was typed).
-            KeyCode::Char('1'..='9') if !(ctrl && !alt) => {
-                self.close_settings();
-                return false;
-            }
-            KeyCode::Char('0') if !(ctrl && !alt) && self.has_modes() => {
-                self.close_settings();
-                return false;
-            }
-            KeyCode::Char('/') if plain => {
-                self.close_settings();
-                return false;
-            }
             // On a plugin's row: `u` updates it, `x` removes it (asked first).
             KeyCode::Char('u') if plain && matches!(self.settings_selected(), Some(Item::Plugin(_))) => {
                 if let Some(Item::Plugin(i)) = self.settings_selected() {
@@ -997,8 +1005,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     self.ask_remove_plugin(i);
                 }
             }
-            // Keys that would act on the list under Settings (not on screen) do nothing here.
-            _ if Self::acts_on_the_list_under(code, plain) => {}
+            // Keys that would act on the list under Settings (not on screen) do nothing here, nor
+            // does a Ctrl or Alt key that is not a character (Ctrl+Up, Alt+Home), except Tab, which
+            // still moves to the sidebar and back.
+            _ if Self::list_key(code, plain) => {}
+            _ if !plain && !matches!(code, KeyCode::Char(_) | KeyCode::Tab | KeyCode::BackTab) => {}
             // The rest are the player's own (n, p, +, -, s, r, o, m, l, b, Tab, q...).
             _ => return false,
         }
@@ -1007,14 +1018,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// Whether a key would act on the list under Settings, which is not on screen: `a A x P S F .`
-    /// plain, Delete with any modifier, and a Ctrl or Alt key that is not a character (Ctrl+Up,
-    /// Alt+Home), except Tab, which still moves to the sidebar and back.
-    fn acts_on_the_list_under(code: KeyCode, plain: bool) -> bool {
+    /// plain, and Delete with any modifier.
+    fn list_key(code: KeyCode, plain: bool) -> bool {
         match code {
             KeyCode::Char('a' | 'A' | 'x' | 'P' | 'S' | 'F' | '.') => plain,
             KeyCode::Delete => true,
-            KeyCode::Char(_) | KeyCode::Tab | KeyCode::BackTab => false,
-            _ => !plain,
+            _ => false,
         }
     }
 
@@ -2012,6 +2021,48 @@ mod tests {
         check(&app, "Ctrl+Delete in the sidebar".into());
         key(&mut app, KeyCode::Tab);
         assert!(!app.sidebar.focused);
+        // From the sidebar, a digit closes Settings and goes to that view, as from its rows.
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.prepare();
+        assert!(app.sidebar.focused);
+        ch(&mut app, '5');
+        assert!(!app.settings_open(), "5 in the sidebar left Settings open");
+        assert_eq!(app.view(), View::Songs);
+        // Ctrl+Enter on another place in the sidebar opens it, as Enter does.
+        ch(&mut app, ',');
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        app.prepare();
+        let queue_row = app.sidebar.row_of(View::Queue);
+        app.sidebar.point_at(queue_row, 20);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        app.prepare();
+        assert!(!app.settings_open(), "Ctrl+Enter in the sidebar left Settings open");
+        assert_eq!(app.view(), View::Queue, "Ctrl+Enter in the sidebar did not open the place");
+    }
+
+    #[test]
+    fn back_keys_in_settings_sidebar_close_settings_not_a_page_under_it() {
+        let mut app = app();
+        // An album open in the Albums view, with Settings over it and its sidebar focused.
+        ch(&mut app, '6');
+        key(&mut app, KeyCode::Enter);
+        assert!(app.list_open(), "an album is open");
+        for back in [KeyCode::Backspace, KeyCode::Char('h')] {
+            ch(&mut app, ',');
+            key(&mut app, KeyCode::Tab);
+            assert!(app.settings_open() && app.sidebar.focused);
+            key(&mut app, back);
+            assert!(!app.settings_open(), "{back:?} in the sidebar left Settings open");
+            assert!(app.list_open(), "{back:?} in the sidebar closed the album under Settings");
+            if app.sidebar.focused {
+                key(&mut app, KeyCode::Tab);
+            }
+        }
+        // `/` from the sidebar closes Settings, then focuses the search box.
+        ch(&mut app, ',');
+        key(&mut app, KeyCode::Tab);
+        ch(&mut app, '/');
+        assert!(!app.settings_open() && app.search_focused());
         // Alt and a digit still goes to that view.
         alt(&mut app, '5');
         assert!(!app.settings_open());
