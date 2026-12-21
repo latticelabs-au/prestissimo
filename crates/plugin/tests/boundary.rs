@@ -60,6 +60,7 @@ fn list() -> List {
         search: Search::Local,
         cursor: Some("b2".into()),
         columns: vec![Column { title: "Title".into(), width: Width::Fill, align: Align::Left }, Column { title: "Length".into(), width: Width::Fixed(10), align: Align::Right }],
+        empty: vec!["D on a book's page".into(), "downloads it".into()],
     }
 }
 

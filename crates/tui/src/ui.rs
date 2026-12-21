@@ -422,11 +422,12 @@ fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>
             }
         },
         View::Queue => {
-            song_headings(buf, head);
             let q = &app.queue;
             if q.is_empty() {
-                centered(buf, rows, "The queue is empty: Enter plays a list, a adds a song", Style::new().fg(DIM));
+                // No column headings over nothing, as in every empty list.
+                crate::look::empty_list(buf, area, "The queue is empty", &["Enter plays a list,", "a adds a song"]);
             } else {
+                song_headings(buf, head);
                 queue_rows(buf, rows, q, app.queue_cursor, state, app.autoplay_on());
             }
         }

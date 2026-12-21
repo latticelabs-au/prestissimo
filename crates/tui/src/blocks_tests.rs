@@ -33,7 +33,7 @@ fn rows(ids: &[&str]) -> Vec<Row> {
 }
 
 fn list(id: &str, sections: Vec<Section>, search: Search, cursor: Option<&str>) -> List {
-    List { id: id.into(), sections, search, cursor: cursor.map(str::to_owned), columns: Vec::new() }
+    List { id: id.into(), sections, search, cursor: cursor.map(str::to_owned), columns: Vec::new(), empty: Vec::new() }
 }
 
 fn list_screen(list: List) -> Screen {
@@ -715,6 +715,35 @@ fn a_table_has_a_header_row_and_cells_aligned_in_their_columns() {
     key(&mut view, KeyCode::Char('/'));
     typed(&mut view, "frank");
     assert_eq!(shown(&view), ["b1"]);
+}
+
+/// An empty table draws no column headings: its message takes their row, with the plugin's next
+/// step under it, as Apple Music's empty lists do. A search that finds nothing says so, with no
+/// headings and no next step.
+#[test]
+fn an_empty_table_has_no_headings_and_shows_the_next_step_under_the_message() {
+    let columns = vec![
+        Column { title: "Book".into(), width: Width::Fill, align: Align::Left },
+        Column { title: "Size".into(), width: Width::Fixed(9), align: Align::Right },
+    ];
+    let empty = vec!["D on a book's page".to_owned(), "downloads it".to_owned()];
+    let mut view = BlockView::new();
+    view.set(list_screen(List { columns, empty, ..list("downloads", vec![Section { title: None, rows: Vec::new() }], Search::Local, None) }));
+    let out = text(&drawn(&view, 80, 12));
+    assert!(out.contains("Nothing here yet"), "{out}");
+    assert!(out.contains("D on a book's page downloads it"), "{out}");
+    assert!(!out.contains("Book") && !out.contains("Size"), "no headings over nothing: {out}");
+    // A box open over rows that match nothing.
+    let rows = vec![Row { cells: vec!["Dusk".into(), "1 MB".into()], ..row("b1", "Dusk") }];
+    let columns = vec![
+        Column { title: "Book".into(), width: Width::Fill, align: Align::Left },
+        Column { title: "Size".into(), width: Width::Fixed(9), align: Align::Right },
+    ];
+    view.set(list_screen(List { columns, empty: vec!["a next step".into()], ..list("downloads", vec![Section { title: None, rows }], Search::Local, None) }));
+    assert_eq!(key(&mut view, KeyCode::Char('/')), KeyOutcome::Handled);
+    typed(&mut view, "zzz");
+    let out = text(&drawn(&view, 80, 12));
+    assert!(out.contains("Nothing found") && !out.contains("a next step") && !out.contains("Size"), "{out}");
 }
 
 /// Audiobooks' Library is the one 5,000-row table, and its rows carry cells only (no `text`, no

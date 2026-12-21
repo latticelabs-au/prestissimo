@@ -237,7 +237,7 @@ pub struct Screen {
 - **`loading`.** While a screen's books or rows are on their way, publish it with `loading: true`
   (the title row and tabs as they will be): Prestissimo draws "Loading..." once, centred in the
   body, as it does for its own views, and draws no body.
-- **`Body::List(List)`**: rows in sections. `List { id, sections, search, cursor }`. Each
+- **`Body::List(List)`**: rows in sections. `List { id, sections, search, cursor, columns, empty }`. Each
   `Section { title, rows }` has an optional heading ("Continue Listening"). Each
   `Row { id, text, detail, mark, dim, search }` has an id sent back in events, a right-hand
   `detail`, a short `mark` before the text (`▶`, `↓`), a `dim` style, and `search`, the text a
@@ -255,6 +255,11 @@ pub struct Screen {
     aligned under its column. Fill columns share what the fixed ones leave. A row with no cells
     shows its `text` in the first column and its `detail` in the last. Search, the cursor and
     scrolling work as in any list.
+  - **Empty lists.** A list with no rows draws "Nothing here yet" (or "Nothing found" while a
+    search finds nothing), centred and dim, with no column headings, as Apple Music's empty lists
+    do. `List::empty` is the next step: short parts ("D on a book's page", "downloads it"), kept
+    whole and shared over as many lines as the width needs, drawn under the message. It is not
+    shown for "Nothing found".
 - **`Body::Shelves(Shelves)`**: `Shelves { id, shelves }`, with `Shelf { id, title, cards }` and
   `Card { id, title, subtitle, detail, progress, mark }`. They are drawn as Apple Music's pages
   are: each shelf is its title with a rule and "n of N", then its cards in a row with `‹` and `›`
@@ -318,12 +323,21 @@ what the player service plays for the plugin, or what the plugin reports of its 
 below).
 
 The status line, in every mode, shows the plugin's question, then a warning or a message (its
-notices too), then the key hints: the screen's own (its actions, `/ search` on a list that
-searches, `Esc` with where it goes back to, and `0` with the next mode; on a form `Tab`, `Enter`
-with the submit label, `Esc` and `Alt+0`, and with a search box open, the search's own keys),
-then the player's, which fit by importance: `space pause`, `n/p chapter` (or `next/prev`),
-`←/→ seek` (`←/→ move` where the screen's body takes the arrows, on a shelf), `[/] speed`, `+/- volume`, `m mute` and `q quit`. A hint whose key the screen has an
-action on is left out, and with a form or a search box open there are none of the player's.
+notices too), then the key hints. The hints are the screen's own (its actions, `/ search` on a
+list that searches, `Esc` with where it goes back to, and `0` with the next mode; on a form
+`Tab`, `Enter` with the submit label, `Esc` and `Alt+0`, and with a search box open, the search's
+own keys) and the player's: `space pause`, `n/p chapter` (or `next/prev`), `←/→ seek` (`←/→ move`
+where the screen's body takes the arrows, on a shelf), `[/] speed`, `+/- volume`, `m mute` and
+`q quit`. A hint whose key the screen has an action on is left out, and with a form or a search
+box open there are none of the player's.
+
+The screen's hints and the player's are fitted to the line together, by importance, so a narrow
+terminal can drop a plugin's own hints too. They go in this order, the first to go first: `m
+mute`, `←/→ seek` and `[/] speed`, `+/- volume`, the next-mode hint (`0` or `Alt+0`), `n/p
+chapter` and `q quit`, then the screen's actions and `Esc`, and last `/ search` and `space
+pause`. Of equal importance the later hint goes first, so the last of a plugin's actions goes
+before its first. On a form, `Tab` and `Enter` stay longest, and with a search box open its own
+keys do. The last hint left always shows.
 
 A question waits in the mode until the user answers it; while another mode is on screen, a notice
 there says the plugin asks. A newer question replaces one still waiting, which then gets no

@@ -330,7 +330,7 @@ pub fn library_table(ctx: &Ctx, lib: &Library, sort: Sort) -> Screen {
     Screen {
         tabs: tab_bar(Tab::Library),
         header: ctx.title("Library", &counted(lib.books.len(), "book", "books")),
-        body: Body::List(List { id: LIBRARY.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns }),
+        body: Body::List(List { id: LIBRARY.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: Vec::new() }),
         actions: library_actions(sort),
         back: None,
         loading: false,
@@ -353,7 +353,7 @@ pub fn series_table(ctx: &Ctx, lib: &Library) -> Screen {
     Screen {
         tabs: tab_bar(Tab::Series),
         header: ctx.title("Series", &counted(lib.series.len(), "series", "series")),
-        body: Body::List(List { id: SERIES.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns }),
+        body: Body::List(List { id: SERIES.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: Vec::new() }),
         actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
         back: None,
         loading: false,
@@ -377,7 +377,7 @@ pub fn series_page(ctx: &Ctx, lib: &Library, name: &str, back: &str) -> Screen {
         .collect();
     let columns = vec![right("#", 6), fill("Title"), fill("Author"), right("Length", 11), right("Left", 15)];
     let done = finished(lib, &group.books, ctx);
-    let list = List { id: SERIES_PAGE.into(), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: None, columns };
+    let list = List { id: SERIES_PAGE.into(), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: None, columns, empty: Vec::new() };
     Screen {
         tabs: tab_bar(Tab::Series),
         header: ctx.title(&format!("Series › {name}"), &counted(group.books.len(), "book", "books")),
@@ -395,7 +395,7 @@ pub fn authors_table(ctx: &Ctx, lib: &Library) -> Screen {
     Screen {
         tabs: tab_bar(Tab::Authors),
         header: ctx.title("Authors", &counted(lib.authors.len(), "author", "authors")),
-        body: Body::List(List { id: AUTHORS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns }),
+        body: Body::List(List { id: AUTHORS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: Vec::new() }),
         actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
         back: None,
         loading: false,
@@ -460,11 +460,12 @@ pub fn downloads_table(ctx: &Ctx, jobs: &[prestissimo_plugin::DownloadStatus], l
         })
         .collect();
     let columns = vec![fill("Book"), fill("Author"), right("Size", 9), right("State", 13)];
-    let (empty, count) = (rows.is_empty(), rows.len());
-    let list = List { id: DOWNLOADS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns };
+    let count = rows.len();
+    let next_step = vec!["D on a book's page".to_owned(), "downloads it".to_owned()];
+    let list = List { id: DOWNLOADS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: next_step };
     Screen {
         tabs: tab_bar(Tab::Downloads),
-        header: ctx.title("Downloads", &if empty { "nothing yet: D on a book's page downloads it".to_owned() } else { counted(count, "book", "books") }),
+        header: ctx.title("Downloads", &counted(count, "book", "books")),
         body: Body::List(list),
         actions: vec![action('D', "download or stop", true), action('x', "remove", true), action('X', "sign out", false)],
         back: None,
@@ -575,7 +576,7 @@ pub fn book_page(account: &str, summary: &BookSummary, book: Option<&Book>, plac
         })
         .unwrap_or_default();
     let columns = vec![right("#", 5), fill("Chapter"), right("Length", 9)];
-    let list = List { id: format!("{BOOK_LIST}{}", s.id), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: current.map(|i| i.to_string()), columns };
+    let list = List { id: format!("{BOOK_LIST}{}", s.id), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: current.map(|i| i.to_string()), columns, empty: Vec::new() };
     let mut actions = vec![action('P', if resume { "resume" } else { "play" }, false)];
     actions.push(action(
         'D',

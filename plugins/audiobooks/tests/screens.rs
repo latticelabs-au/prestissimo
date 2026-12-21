@@ -487,3 +487,17 @@ fn it_keeps_the_rules() {
     let _budget = budget_lock();
     assert_eq!(prestissimo_plugin::testkit::check_rules::<audiobooks::Audiobooks>(&TestHost::new(), true), Ok(()));
 }
+
+/// Nothing downloaded: the title row counts "0 books", and the next step is the list's own, which
+/// Prestissimo draws under "Nothing here yet" as it does for Apple Music's empty lists.
+#[test]
+fn an_empty_downloads_tab_gives_its_next_step_to_the_list_not_the_title_row() {
+    let places = std::collections::HashMap::new();
+    let here = |_: &str| OnThisPc::Nothing;
+    let ctx = Ctx { header: "alice · books.example", playing: None, places: &places, here: &here };
+    let screen = screens::downloads_table(&ctx, &[], None);
+    let prestissimo_plugin::Body::List(list) = &screen.body else { panic!("a list") };
+    assert!(list.sections.iter().all(|s| s.rows.is_empty()));
+    assert_eq!(list.empty.join(" "), "D on a book's page downloads it");
+    assert!(!format!("{:?}", screen.header).contains("nothing yet"), "{:?}", screen.header);
+}

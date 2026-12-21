@@ -159,6 +159,15 @@ fn list_rows(buf: &mut Buffer, r: Rect, view: &BlockView, list: &List) {
     if r.height == 0 {
         return;
     }
+    // An empty list has no column headings: its message takes their row, as in Apple Music's
+    // empty lists, with the next step the plugin gave under it.
+    if state.shown.is_empty() {
+        let empty = if state.query.as_deref().is_some_and(|q| !q.trim().is_empty()) { "Nothing found" } else { "Nothing here yet" };
+        let steps: Vec<&str> = list.empty.iter().map(String::as_str).collect();
+        state.page.set(r.height as usize);
+        look::empty_list(buf, r, empty, if empty == "Nothing found" { &[] } else { &steps });
+        return;
+    }
     // Where text starts, as in Apple Music's song lists; the last cell is the scrollbar's.
     let base = look::MARK_W + if state.mark_width > 0 { state.mark_width + 1 } else { 0 };
     let columns = layout(&list.columns, r.width.saturating_sub(base + 1));
@@ -175,11 +184,6 @@ fn list_rows(buf: &mut Buffer, r: Rect, view: &BlockView, list: &List) {
     let h = r.height as usize;
     state.page.set(h);
     let len = state.shown.len();
-    if len == 0 {
-        let empty = if state.query.as_deref().is_some_and(|q| !q.trim().is_empty()) { "Nothing found" } else { "Nothing here yet" };
-        look::empty_list(buf, r, empty, &[]);
-        return;
-    }
     let cursor = state.cursor.min(len - 1);
     // The last top, moved only as far as keeps the cursor in view.
     let mut top = state.top.get().min(len.saturating_sub(h));

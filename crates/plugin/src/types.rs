@@ -187,6 +187,11 @@ pub struct List {
     /// its column, as Apple Music's song lists are. Without columns, a row is its text and detail.
     #[serde(default)]
     pub columns: Vec<Column>,
+    /// What to do when the list has no rows, in short parts that are kept whole and shared over
+    /// as many lines as the width needs ("D on a book's page", "downloads it"). Drawn under
+    /// "Nothing here yet", as Apple Music's own empty lists do. Empty for no next step.
+    #[serde(default)]
+    pub empty: Vec<String>,
 }
 
 /// One column of a table.

@@ -330,6 +330,16 @@ fn every_empty_library_view_says_the_same_and_what_to_do() {
     }
 }
 
+#[test]
+fn an_empty_queue_says_so_with_no_headings_over_it() {
+    let (w, h) = (120, 40);
+    let app = app_at(FakeCatalog::empty(), View::Queue, false, w, h);
+    let lines = screen(&draw(&app, w, h));
+    assert!(lines.iter().any(|l| l.contains("The queue is empty")), "{lines:#?}");
+    assert!(lines.iter().any(|l| l.contains("Enter plays a list, a adds a song")), "the next step is under the line: {lines:#?}");
+    assert!(!lines.iter().skip(2).any(|l| l.contains("Title") && l.contains("Artist")), "no headings over nothing: {lines:#?}");
+}
+
 // ---- #11 ----
 
 /// Every view's title row is the one shared row: the breadcrumb's last part bold and the parts
