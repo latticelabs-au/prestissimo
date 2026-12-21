@@ -11,6 +11,9 @@
 //! .\build.ps1 test --release -p prestissimo-audiobooks --test live '--' --ignored --nocapture --test-threads=1
 //! ```
 //!
+//! `live_finds_the_local_route` needs only `PRESTISSIMO_ABS_SERVER`, and passes only where the
+//! server also answers on the local network (at home): it looks for it as the plugin does.
+//!
 //! Output is counts, places and timings only: no titles, ids, names, tokens or passwords.
 
 mod kit;
@@ -208,4 +211,30 @@ fn live_play_a_book_and_the_server_follows() {
     within("quit", quit.elapsed(), Duration::from_millis(1_900));
     let _ = check.sign_out();
     drop(plugin);
+}
+
+/// Looks for the server on the local network as the plugin does, and checks the address found
+/// with one `/ping` there and one the public way. Run it at home. Prints whether it was found
+/// and the timings only, never an address.
+#[test]
+#[ignore = "needs PRESTISSIMO_ABS_SERVER, and a network on which the server also answers"]
+fn live_finds_the_local_route() {
+    use audiobooks::local::{find, ping, LocalSearch};
+    let server = audiobooks::abs::normalize_server(&env("PRESTISSIMO_ABS_SERVER")).expect("a server address");
+    let search = LocalSearch::standard();
+    assert!(search.network.worth_looking(&server), "the address is not https with a name pointing to the internet: there is nothing to look for");
+    let t = Instant::now();
+    let found = find(&server, &search);
+    within("the look", t.elapsed(), search.scan + search.verify + Duration::from_millis(500));
+    let at = found.expect("the server was not found on this network");
+    println!("found on the local network");
+    let t = Instant::now();
+    assert!(ping(&server, at, search.verify), "it answers /ping there");
+    println!("/ping on the local network: {:?}", t.elapsed());
+    let (_, host, port) = audiobooks::local::parts(&server).unwrap();
+    if let Some(public) = search.network.resolve(&host, port).into_iter().next() {
+        let t = Instant::now();
+        let answered = ping(&server, std::net::SocketAddr::new(public, port), Duration::from_secs(10));
+        println!("/ping the public way: {:?} (answered: {answered})", t.elapsed());
+    }
 }

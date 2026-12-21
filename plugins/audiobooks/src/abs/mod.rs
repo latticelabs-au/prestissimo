@@ -60,10 +60,12 @@ mod client;
 mod credentials;
 mod error;
 mod models;
+mod relay;
+pub(crate) mod route;
 mod util;
 mod wire;
 
-pub use client::{Client, CLIENT_VERSION, SUPPORTED_MIME_TYPES};
+pub use client::{cover_path, Client, CLIENT_VERSION, SUPPORTED_MIME_TYPES};
 pub use credentials::{Auth, CredentialStore, Credentials, FILE_NAME};
 pub use error::AbsError;
 pub use models::*;

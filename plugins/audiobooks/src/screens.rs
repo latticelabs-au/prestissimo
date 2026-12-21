@@ -138,9 +138,11 @@ impl Ctx<'_> {
 
 /// The header of every screen once signed in: whose library, on which server, and "local
 /// network" while requests go to the server found there.
-pub fn header(username: &str, server: &str, local: bool) -> String {
+pub fn header(username: &str, server: &str, local: bool, plain: bool) -> String {
     let host = server.split("://").nth(1).unwrap_or(server);
-    if local {
+    if local && plain {
+        format!("{username} · {host} · local network, http")
+    } else if local {
         format!("{username} · {host} · local network")
     } else {
         format!("{username} · {host}")
@@ -599,8 +601,9 @@ mod tests {
         assert_eq!(megabytes(1_400_000_000), "1.4 GB");
         assert_eq!(clock(1000.5), "16:40");
         assert_eq!(clock(3_725.0), "1:02:05");
-        assert_eq!(header("alice", "https://books.example/abs", false), "alice · books.example/abs");
-        assert_eq!(header("alice", "https://books.example", true), "alice · books.example · local network");
+        assert_eq!(header("alice", "https://books.example/abs", false, false), "alice · books.example/abs");
+        assert_eq!(header("alice", "https://books.example", true, true), "alice · books.example · local network, http");
+        assert_eq!(header("alice", "https://books.example", true, false), "alice · books.example · local network");
     }
 
     #[test]

@@ -149,6 +149,11 @@ impl HttpServer {
         self.requests.lock().unwrap().clone()
     }
 
+    /// Its address, `127.0.0.1:<port>`.
+    pub fn addr(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([127, 0, 0, 1], self.port))
+    }
+
     /// Requests to a path (without the query).
     pub fn requests_to(&self, path: &str) -> Vec<Request> {
         self.requests().into_iter().filter(|r| r.path() == path).collect()
@@ -442,6 +447,13 @@ impl FakeAbs {
         &self.http.base
     }
 
+    /// The same server, answering at another address too: as a home server answers on the local
+    /// network as well as through the internet. Its requests are recorded apart.
+    pub fn also_listen(&self) -> HttpServer {
+        let s = self.state.clone();
+        HttpServer::start(move |req| route(&s, req))
+    }
+
     pub fn with<R>(&self, f: impl FnOnce(&mut AbsState) -> R) -> R {
         f(&mut self.state.lock().unwrap())
     }
@@ -570,6 +582,10 @@ fn route(state: &Mutex<AbsState>, req: &Request) -> Response {
             s.refresh.remove(t);
         }
         return Response::json(200, &json!({ "redirect_url": null }));
+    }
+    // As the real server answers it, with no sign-in.
+    if m == "GET" && path == "/ping" {
+        return Response::json(200, &json!({ "success": true }));
     }
     if path.starts_with("/public/session/") {
         let parts: Vec<&str> = path.split('/').collect();

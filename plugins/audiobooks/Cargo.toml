@@ -21,6 +21,8 @@ serde_json = "1"
 ureq = { version = "3", features = ["json", "platform-verifier"] }
 # Only to tell a certificate refusal from other TLS failures (the version ureq uses).
 rustls = { version = "0.23", default-features = false, features = ["std"] }
+# The local route: this PC's network addresses, and the relay's random key.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security_Cryptography"] }
 
 [dev-dependencies]
 prestissimo-plugin = { path = "../../crates/plugin", features = ["testkit"] }

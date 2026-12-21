@@ -165,6 +165,18 @@ the session the server hands back, readable only by your Windows account). If yo
 with the Audiobooks that came with earlier versions, that sign-in carries over by itself the
 first time, with your speed and volume, and you are not asked again.
 
+At home, Audiobooks finds your server on the local network by itself, as Plex does, with nothing
+to set up and no DNS to change. When the server's address is an https name that points to the
+internet (a server behind Cloudflare, say), it looks for the same server among the other devices
+on your network, and makes sure it is yours by its certificate before it sends it your sign-in.
+From then on everything goes straight there, books playing and downloading included: a request
+takes milliseconds instead of a trip out to the internet and back. When the server has no
+certificate for that, it tries plain http on Audiobookshelf's own port 13378 on the same network,
+but only after a book cover from there matches the one from the public address, byte for byte:
+your sign-in is never sent before that. The line at the top then ends with "local network" (or
+"local network, http"). Away from home, or when the server stops answering there, it goes the usual
+way at once, with no error, and looks again later.
+
 Audiobooks has five tabs, like Apple Music's, on keys `1` to `5`. Home has the server's own
 shelves (Continue Listening with a progress line and the time left, Continue Series, Recently
 Added, Listen Again, Discover): Left and Right move along a shelf, Up and Down between shelves.

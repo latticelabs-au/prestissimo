@@ -18,6 +18,7 @@ use crate::carry_over::{carry_over, CREDENTIALS};
 use crate::downloads::DownloadsView;
 use crate::lane::Lane;
 use crate::library::{Library, Sort};
+use crate::local::Found;
 use crate::playback::Playback;
 use crate::screens::{self, Ctx, PagePlace, SignIn, Tab};
 use crate::settings::{Settings, DEFAULT_SPEED, DEFAULT_VOLUME};
@@ -65,6 +66,10 @@ pub(crate) enum Work {
     DownloadReady { gen: u64, job: DownloadJob, lengths: Vec<(String, f64)> },
     /// A renewed token for a download refused as not signed in.
     DownloadRenewed { gen: u64, job: String, token: String },
+    /// What a check of the kept route, or a look for the local route, came to.
+    Route { gen: u64, found: Found },
+    /// A request over the local route failed and went over the public address.
+    RouteLost { gen: u64 },
 }
 
 /// The screen the mode shows.
@@ -114,9 +119,9 @@ pub(crate) struct Worker {
     /// How the Library tab is sorted.
     sort: Sort,
     /// Home's shelves, once read.
-    home: Option<Vec<PersonalShelf>>,
+    pub(crate) home: Option<Vec<PersonalShelf>>,
     /// Every book, once read, with its orders and groups.
-    library: Option<Library>,
+    pub(crate) library: Option<Library>,
     /// The user's place in each book started, by book id.
     pub(crate) places: HashMap<String, Progress>,
     /// The book of the page open, once read.
@@ -148,6 +153,12 @@ pub(crate) struct Worker {
     pub(crate) lane: Lane,
     /// Raised for each play asked of the server: only the last one's session is played.
     pub(crate) opening: u64,
+    /// A check or a look for the local route is under way.
+    pub(crate) looking: bool,
+    /// When the last one started.
+    pub(crate) last_look: Option<Instant>,
+    /// The https look found nothing: the plain http port is looked for once a cover is known.
+    pub(crate) plain_pending: bool,
 }
 
 /// Runs `work` on a short thread of its own.
@@ -205,6 +216,9 @@ impl Worker {
             handed: HashMap::new(),
             lane: Lane::start(),
             opening: 0,
+            looking: false,
+            last_look: None,
+            plain_pending: false,
         }
     }
 
@@ -232,6 +246,9 @@ impl Worker {
                 Work::DownloadReady { gen, job, lengths } if gen == self.client_gen => self.download_ready(job, lengths),
                 Work::DownloadRenewed { gen, job, token } if gen == self.client_gen => self.download_renewed(&job, &token),
                 Work::DownloadReady { .. } | Work::DownloadRenewed { .. } => {}
+                Work::Route { gen, found } if gen == self.client_gen => self.route_found(found),
+                Work::RouteLost { gen } if gen == self.client_gen => self.route_lost(),
+                Work::Route { .. } | Work::RouteLost { .. } => {}
             }
         }
     }
@@ -311,6 +328,7 @@ impl Worker {
         if !self.restored {
             self.restore();
         } else if self.client.is_some() {
+            self.look_again();
             self.load_library();
         }
         self.show();
@@ -380,8 +398,16 @@ impl Worker {
         }
         let host = self.host.clone();
         client.on_renewed(move |credentials| host.set_secret(CREDENTIALS, Some(&credentials.to_json())));
-        self.client = Some(Arc::new(client));
         self.client_gen += 1;
+        let (me, gen) = (self.me.clone(), self.client_gen);
+        client.on_route_lost(move || {
+            let _ = me.send(Work::RouteLost { gen });
+        });
+        let client = Arc::new(client);
+        // Before anything reads the library: requests wait for the kept route's check.
+        self.looking = false;
+        self.settle_route(&client);
+        self.client = Some(client);
         self.form = SignIn::default();
         if matches!(self.view, View::Starting | View::SignIn) {
             self.view = View::Signed;
@@ -501,6 +527,8 @@ impl Worker {
     fn books_loaded(&mut self, library: Library) {
         self.library = Some(library);
         self.show();
+        // A cover is known now: the plain port can be looked for, when the https route is not.
+        self.look_plain();
     }
 
     /// Opens a page on top of the one shown, from what is known at once; a book's chapters are
@@ -581,7 +609,7 @@ impl Worker {
     // ---- showing ----
 
     fn header(&self) -> Option<String> {
-        self.client.as_ref().map(|c| screens::header(&c.username(), c.server(), false))
+        self.client.as_ref().map(|c| screens::header(&c.username(), c.server(), c.local_route().is_some(), c.local_plain()))
     }
 
     /// Where Back leads from the page on top, named in the hint row.
