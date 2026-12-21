@@ -34,11 +34,14 @@ const SAME_WITHIN: f64 = 1.0;
 #[derive(Clone, Debug, Default)]
 pub struct DownloadsView {
     jobs: HashMap<String, DownloadStatus>,
+    /// The job ids by their book's title, made when first asked and kept until a job is added
+    /// or removed (or the library changes): progress never sorts.
+    order: std::cell::RefCell<Option<Vec<String>>>,
 }
 
 impl DownloadsView {
     pub fn new(list: Vec<DownloadStatus>) -> DownloadsView {
-        DownloadsView { jobs: list.into_iter().map(|s| (s.job.clone(), s)).collect() }
+        DownloadsView { jobs: list.into_iter().map(|s| (s.job.clone(), s)).collect(), order: Default::default() }
     }
 
     /// What of book `id` is on this PC.
@@ -59,12 +62,27 @@ impl DownloadsView {
     /// mark in the library changes).
     pub fn progress(&mut self, job: &str, done: u64, total: u64) -> bool {
         let before = self.jobs.insert(job.to_owned(), DownloadStatus { job: job.to_owned(), state: DownloadState::Active, done, total });
+        if before.is_none() {
+            self.forget_order();
+        }
         before.is_none_or(|s| s.state != DownloadState::Active)
     }
 
-    /// Every job the service has, as it last said, in no order.
-    pub fn statuses(&self) -> Vec<DownloadStatus> {
-        self.jobs.values().cloned().collect()
+    /// Makes the order again the next time it is asked for: the jobs or the titles changed.
+    pub fn forget_order(&self) {
+        *self.order.borrow_mut() = None;
+    }
+
+    /// Every job the service has, as it last said, by `title_key` (made once per change of the
+    /// jobs, not per progress).
+    pub fn statuses(&self, title_key: impl Fn(&str) -> String) -> Vec<DownloadStatus> {
+        let mut order = self.order.borrow_mut();
+        let ids = order.get_or_insert_with(|| {
+            let mut keyed: Vec<(String, &str)> = self.jobs.keys().map(|id| (title_key(id), id.as_str())).collect();
+            keyed.sort();
+            keyed.into_iter().map(|(_, id)| id.to_owned()).collect()
+        });
+        ids.iter().filter_map(|id| self.jobs.get(id).cloned()).collect()
     }
 
     /// The jobs under way or waiting.

@@ -79,7 +79,6 @@ fn playing_sends_the_books_tracks_chapters_skips_speed_and_place() {
     with_books_to_play(&abs);
     let test = signed_in(&abs);
     test.host().set_setting("speed", prestissimo_plugin::serde_json::json!(1.5));
-    test.host().set_setting("volume", prestissimo_plugin::serde_json::json!(60));
     answer_as_player(&test);
     let mut plugin = plugin_with(&test, config(Duration::from_secs(15), Duration::from_secs(60)));
     plugin.event(Event::ModeOpened);
@@ -89,7 +88,7 @@ fn playing_sends_the_books_tracks_chapters_skips_speed_and_place() {
     let sources: Vec<(String, f64, f64)> = request.tracks.iter().map(|t| (t.source.clone(), t.start, t.length)).collect();
     assert_eq!(sources, [(format!("{base}/public/session/ses-1/track/1"), 0.0, 1500.25), (format!("{base}/public/session/ses-1/track/2"), 1500.25, 1500.25)]);
     assert_eq!(request.at, 1800.0, "from the server's place");
-    assert_eq!((request.speed, request.volume), (1.5, 60));
+    assert_eq!(request.speed, 1.5);
     assert_eq!((request.back_secs, request.forward_secs), (15.0, 30.0));
     assert_eq!(request.chapters.iter().map(|c| (c.title.as_str(), c.start, c.end)).collect::<Vec<_>>(), [("One", 0.0, 1500.25), ("Two", 1500.25, 3000.5)]);
     assert_eq!((request.title.as_str(), request.author.as_str()), ("The Lost Way", "Anne Smith"));
@@ -139,6 +138,19 @@ fn a_pause_from_anywhere_reports_the_place_and_keeps_the_session() {
     assert_eq!(abs.with(|s| s.place_of(A)).map(|p| p.0), Some(1830.0));
     std::thread::sleep(Duration::from_millis(100));
     assert!(abs.requests_to("/api/session/ses-1/close").is_empty() && abs.with(|s| s.sessions.contains("ses-1")), "the session stays open");
+}
+
+#[test]
+fn p_on_a_book_paused_within_the_finish_margin_starts_it_again() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    press_play(&test, &mut plugin, A);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    // The book is 3000.5 s long: 5 s before its end, its page says "Finished.".
+    set(&place, 2995.0);
+    player(&mut plugin, PlayerEvent::Paused { at: 2995.0 });
+    let again = press_play(&test, &mut plugin, A);
+    assert_eq!(again.at, 0.0, "from the start, not the last 5 seconds");
 }
 
 #[test]
@@ -517,16 +529,23 @@ fn quit_returns_within_its_limit_with_a_server_that_never_answers() {
 }
 
 #[test]
-fn speed_and_volume_heard_from_the_player_are_kept_for_the_next_book() {
+fn speed_heard_from_the_player_is_kept_for_the_next_book_and_the_volume_is_not() {
     let abs = FakeAbs::start();
     let (test, mut plugin, _place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
     press_play(&test, &mut plugin, A);
     player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
     player(&mut plugin, PlayerEvent::Speed { speed: 1.7 });
-    player(&mut plugin, PlayerEvent::Volume { volume: 45 });
-    wait_call(&test, "the volume kept", |c| matches!(c, HostCall::SetSetting { key, .. } if key == "volume"));
+    let writes = |test: &TestHost| test.calls().iter().filter(|c| matches!(c, HostCall::SetSetting { .. })).count();
+    // The speed is kept with the device id (made at the load, kept again by the save).
+    assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::SetSetting { key, .. } if key == "device_id")).count() >= 2), "the speed was never kept");
+    let before = writes(&test);
+    for volume in [45, 50, 55] {
+        player(&mut plugin, PlayerEvent::Volume { volume });
+    }
     let next = press_play(&test, &mut plugin, B);
-    assert_eq!((next.speed, next.volume), (1.7, 45));
+    assert_eq!(next.speed, 1.7);
+    assert!(!test.calls().iter().any(|c| matches!(c, HostCall::SetSetting { key, .. } if key == "volume")), "a volume change writes nothing");
+    assert_eq!(writes(&test), before, "no settings file write for the player's volume");
     assert_eq!(value_of(&test, "speed"), Some(prestissimo_plugin::serde_json::json!(1.7)));
 }
 

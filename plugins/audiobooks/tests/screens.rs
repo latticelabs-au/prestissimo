@@ -38,7 +38,8 @@ fn nothing_reaches_the_network_before_the_mode_opens() {
     plugin.event(Event::ModeOpened);
     let home = wait_shown(&test, "Home", is_home);
     assert!(!abs.requests().is_empty());
-    assert_eq!(home.header.as_deref(), Some(format!("{USER} · {}", abs.url().trim_start_matches("http://")).as_str()));
+    let account = format!("{USER} · {}", abs.url().trim_start_matches("http://"));
+    assert_eq!(home.header.as_deref(), Some(format!("Home\t{account}").as_str()), "the view, then the account at the right");
 }
 
 #[test]
@@ -197,7 +198,7 @@ fn series_and_authors_have_their_tables_and_pages() {
     assert_eq!(rows_of(&authors).iter().map(|r| r.cells.clone()).collect::<Vec<_>>(), [["Author 0", "1"], ["Author 1", "1"], ["Author 2", "1"]]);
     plugin.event(Event::Row { list: "authors".into(), row: "Author 1".into() });
     let page = wait_shown(&test, "the author's page", |s| matches!(&s.body, Body::Shelves(sh) if sh.id == "author"));
-    assert!(page.header.as_deref().is_some_and(|h| h.starts_with("Author 1 · ")), "{:?}", page.header);
+    assert!(page.header.as_deref().is_some_and(|h| h.starts_with("Authors › Author 1  1 book")), "{:?}", page.header);
     let shelves = shelves_of(&page);
     assert_eq!(shelves.iter().map(|s| (s.title.as_str(), s.cards.iter().map(|c| c.title.as_str()).collect::<Vec<_>>())).collect::<Vec<_>>(), [("Cycle", vec!["2. Book 1"])], "a shelf for the series");
     plugin.event(Event::Card { shelves: "author".into(), shelf: "series/Cycle".into(), card: "li-00001".into() });
@@ -224,21 +225,24 @@ fn a_books_page_shows_what_is_known_at_once_then_its_chapters_place_and_download
     assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
     let p = page_of(&early).unwrap();
     assert_eq!(p.title, "Book 1");
-    assert_eq!(p.info, ["10 h 0 min · 12 chapters · 9 h 30 min left", "Reading the chapters..."]);
+    assert_eq!(p.info, ["10 h 0 min · 12 chapters · 9 h 30 min left"]);
+    assert_eq!(p.status.as_deref(), Some("Reading the chapters..."));
     assert!(p.list.sections[0].rows.is_empty());
     // Then filled in.
     let screen = wait_shown(&test, "the chapters", |s| page_of(s).is_some_and(|p| p.title == "The Lost Way" && !p.list.sections[0].rows.is_empty()));
     let page = page_of(&screen).unwrap();
     assert_eq!(page.byline.as_deref(), Some("Smith, Jr., Anne, Bo Li · read by Reader One · Wanderers #1 · 2014"));
-    assert_eq!(page.info, ["50 min · 3 chapters · 30 min left", "D downloads it (0 MB) to play from this PC."]);
+    assert_eq!(page.info, ["50 min · 3 chapters · 30 min left"]);
+    assert_eq!(page.actions.as_deref(), Some("▶ Resume (P)   ↓ Download (D)"), "the keys are in the action line, not in sentences");
+    assert_eq!(page.list.columns.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["#", "Chapter", "Length"], "a chapter table with headings");
     assert_eq!(page.status.as_deref(), Some("Chapter 2 of 3"));
     assert_eq!(page.list.id, "book/li-00001");
     assert_eq!(page.list.cursor.as_deref(), Some("1"), "the cursor at the place");
     let rows = &page.list.sections[0].rows;
-    assert_eq!(rows.iter().map(|r| (r.text.as_str(), r.detail.as_deref().unwrap_or(""), r.mark.as_deref())).collect::<Vec<_>>(), [
-        ("One", "16:40", None),
-        ("Two", "16:40", Some("▶")),
-        ("Three", "16:40", None)
+    assert_eq!(rows.iter().map(|r| (r.cells.iter().map(String::as_str).collect::<Vec<_>>(), r.mark.as_deref())).collect::<Vec<_>>(), [
+        (vec!["1", "One", "16:40"], None),
+        (vec!["2", "Two", "16:40"], Some("▶")),
+        (vec!["3", "Three", "16:40"], None)
     ]);
     assert_eq!(screen.back.as_deref(), Some("library"));
     assert_eq!(screen.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('P', "resume"), ('D', "download")]);
@@ -341,7 +345,7 @@ fn events_return_at_once_while_the_server_hangs() {
     test.host().set_secret("credentials", Some(&credentials.to_json()));
     let mut plugin = plugin(&test);
     plugin.event(Event::ModeOpened);
-    wait_shown(&test, "loading", |s| text_of(s).contains("Loading your books..."));
+    wait_shown(&test, "loading", |s| is_loading(s));
 
     let _budget = budget_lock();
     let events = [
@@ -407,10 +411,12 @@ fn place(id: &str, at: f64) -> Progress {
     }
 }
 
-/// The largest plausible library: 5,000 books, 300 of them started. Each tab built as a screen
-/// and shown through the boundary (JSON both ways): the typical publish within a frame, the worst
-/// within two. (What a key costs the player on its own thread, with the frame drawn, is measured
-/// in the player's tests: `tabs_shelves_and_tables_hold_a_frame_at_5000_books`.)
+/// The largest plausible library: 5,000 books, 300 of them started. Each tab built as a screen,
+/// written as JSON and read back as the player reads it, whole, in one frame: the worst of 20.
+/// Also the pages that group books (an author who holds every book in 5,000 one-book series, a
+/// series of 5,000 books) and a Downloads tab of 5,000 books. (What a key costs the player on its
+/// own thread, with the frame drawn, is measured in the player's tests:
+/// `tabs_shelves_and_tables_hold_a_frame_at_5000_books`.)
 #[test]
 fn every_tab_of_5000_books_is_published_within_a_frame() {
     let books: Vec<BookSummary> = (0..5_000).map(book).collect();
@@ -419,6 +425,17 @@ fn every_tab_of_5000_books_is_published_within_a_frame() {
     let library = Library::new(books.clone());
     println!("5,000 books sorted five ways, grouped into series and authors, once: {:?}", started.elapsed());
     assert_eq!((library.series.len(), library.authors.len()), (625, 400));
+    // One author with all 5,000 books, each in a series of its own: the worst case for a page.
+    let prolific = Library::new(
+        books
+            .iter()
+            .enumerate()
+            .map(|(i, b)| BookSummary { authors: vec!["Various".into()], series: vec![audiobooks::abs::SeriesPosition { name: format!("Series {i}"), sequence: Some("1".into()) }], ..b.clone() })
+            .collect(),
+    );
+    // And one series of all 5,000 books.
+    let long_series = Library::new(books.iter().map(|b| BookSummary { series: vec![audiobooks::abs::SeriesPosition { name: "Long".into(), sequence: Some(b.id.len().to_string()) }], ..b.clone() }).collect());
+    let jobs: Vec<prestissimo_plugin::DownloadStatus> = books.iter().map(|b| prestissimo_plugin::DownloadStatus { job: b.id.clone(), state: prestissimo_plugin::DownloadState::Whole, done: 3000, total: 3000 }).collect();
     let shelves: Vec<audiobooks::abs::PersonalShelf> = ["continue-listening", "recently-added", "listen-again"].iter().map(|id| audiobooks::abs::PersonalShelf { id: (*id).into(), label: (*id).into(), books: books[..30].to_vec() }).collect();
     let test = TestHost::new();
     let host = test.host();
@@ -431,32 +448,26 @@ fn every_tab_of_5000_books_is_published_within_a_frame() {
         ("Library by length", Box::new(|| screens::library_table(&ctx, &library, audiobooks::library::Sort::Length))),
         ("Series", Box::new(|| screens::series_table(&ctx, &library))),
         ("Authors", Box::new(|| screens::authors_table(&ctx, &library))),
+        ("Downloads", Box::new(|| screens::downloads_table(&ctx, &jobs, Some(&library)))),
+        ("an author of every book", Box::new(|| screens::author_page(&ctx, &prolific, "Various", "authors"))),
+        ("a series of every book", Box::new(|| screens::series_page(&ctx, &long_series, "Long", "series"))),
     ];
     for (name, build) in &screens {
         // Once untimed: the first pass also pays for the allocator's first growth.
         host.show(build());
-        // 20 publishes: the plugin's side (building the screen and writing it as JSON) and the
-        // host's side (reading it back) each within a frame, the typical one (the median) and the
-        // worst of them within two.
-        let (mut plugin_side, mut host_side): (Vec<Duration>, Vec<Duration>) = (0..20)
+        // 20 whole publishes: building the screen, writing it as JSON and reading it back.
+        let mut took: Vec<Duration> = (0..20)
             .map(|_| {
                 let started = Instant::now();
                 let json = prestissimo_plugin::serde_json::to_vec(&build()).unwrap();
-                let wrote = started.elapsed();
-                let started = Instant::now();
                 let read: prestissimo_plugin::Screen = prestissimo_plugin::serde_json::from_slice(&json).unwrap();
-                let read_in = started.elapsed();
                 drop(read);
-                (wrote, read_in)
+                started.elapsed()
             })
-            .unzip();
-        plugin_side.sort();
-        host_side.sort();
-        println!("{name} of 5,000 books: built and written {:?} (median of 20, worst {:?}), read back {:?} (median, worst {:?}); budget 16 ms each, 32 ms worst", plugin_side[10], plugin_side[19], host_side[10], host_side[19]);
-        for (side, took) in [("the plugin's side", &plugin_side), ("the host's side", &host_side)] {
-            assert!(took[10] < Duration::from_millis(16), "{name}, {side}: {:?}", took[10]);
-            assert!(took[19] < Duration::from_millis(32), "{name}, {side}: {:?}", took[19]);
-        }
+            .collect();
+        took.sort();
+        println!("{name} of 5,000 books: built, written and read back in {:?} (median of 20, worst {:?}); budget 16 ms", took[10], took[19]);
+        assert!(took[19] < Duration::from_millis(16), "{name}: {:?}", took[19]);
     }
     let calls = test.calls();
     let screen = kit::shown(&calls).into_iter().find(is_library).unwrap();

@@ -1,5 +1,5 @@
 //! The one-time carry-over from the Audiobooks that was compiled into Prestissimo. It kept its
-//! sign-in in `%APPDATA%\prestissimo\audiobookshelf.json` and its speed, volume and device id in
+//! sign-in in `%APPDATA%\prestissimo\audiobookshelf.json` and its speed and device id in
 //! `%APPDATA%\prestissimo\audiobooks.json`. The plugin keeps the sign-in as its secret
 //! `credentials` and the rest as its settings.
 //!
@@ -63,7 +63,7 @@ fn carry_sign_in(host: &Host, old: &Path) {
     host.log("Carried over the Audiobookshelf sign-in.");
 }
 
-/// The old speed, volume and device id become settings, and the old file goes. A file that does
+/// The old speed and device id become settings, and the old file goes. A file that does
 /// not read stays.
 fn carry_settings(host: &Host, old: &Path) {
     let path = old.join(OLD_SETTINGS);
@@ -75,9 +75,6 @@ fn carry_settings(host: &Host, old: &Path) {
     if let Some(speed) = old_settings.get("speed").and_then(Value::as_f64) {
         host.set_setting("speed", json!(clamp_speed(speed)));
     }
-    if let Some(volume) = old_settings.get("volume").and_then(Value::as_u64) {
-        host.set_setting("volume", json!(volume.min(100)));
-    }
     if let Some(device_id) = old_settings.get("device_id").and_then(Value::as_str).filter(|d| !d.is_empty()) {
         host.set_setting("device_id", json!(device_id));
         if host.setting("device_id").as_ref().and_then(Value::as_str) != Some(device_id) {
@@ -85,5 +82,5 @@ fn carry_settings(host: &Host, old: &Path) {
         }
     }
     let _ = std::fs::remove_file(&path);
-    host.log("Carried over the speed, volume and device id.");
+    host.log("Carried over the speed and device id.");
 }

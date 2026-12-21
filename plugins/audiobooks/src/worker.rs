@@ -21,7 +21,7 @@ use crate::library::{Library, Sort};
 use crate::local::Found;
 use crate::playback::Playback;
 use crate::screens::{self, Ctx, PagePlace, SignIn, Tab};
-use crate::settings::{Settings, DEFAULT_SPEED, DEFAULT_VOLUME};
+use crate::settings::{Settings, DEFAULT_SPEED};
 use crate::{Config, Shared};
 use prestissimo_plugin::{DownloadJob, Event, Host, Screen};
 use std::cell::RefCell;
@@ -191,7 +191,7 @@ impl Worker {
             shared,
             me,
             // Loaded at Started, after the carry-over.
-            settings: Settings { speed: DEFAULT_SPEED, volume: DEFAULT_VOLUME, device_id: String::new() },
+            settings: Settings { speed: DEFAULT_SPEED, device_id: String::new() },
             client: None,
             client_gen: 0,
             view: View::Starting,
@@ -461,6 +461,7 @@ impl Worker {
         self.question = None;
         self.home = None;
         self.library = None;
+        self.downloads.forget_order();
         self.places.clear();
         self.stack.clear();
         self.book = None;
@@ -526,6 +527,7 @@ impl Worker {
 
     fn books_loaded(&mut self, library: Library) {
         self.library = Some(library);
+        self.downloads.forget_order();
         self.show();
         // A cover is known now: the plain port can be looked for, when the https route is not.
         self.look_plain();
@@ -634,14 +636,14 @@ impl Worker {
         let header = self.header().unwrap_or_default();
         let here = |id: &str| self.downloads.here(id);
         let ctx = Ctx { header: &header, playing: self.playing_book(), places: &self.places, here: &here };
-        let loading = |tab: Tab| screens::loading(Some(header.clone()), tab, "Loading your books...");
+        let loading = |tab: Tab| screens::loading(&header, tab);
         match self.stack.last() {
             Some(Page::Book(id)) => {
                 let back = self.back_label();
                 let book = self.book.as_deref().filter(|b| b.summary.id == *id);
                 match self.summary_of(id) {
                     None => screens::text(Some(header.clone()), "Opening the book...", Vec::new(), Some(&back)),
-                    Some(summary) => screens::book_page(Some(header.clone()), &summary, book, self.places.get(id), self.playing_at(id), here(id), &back, self.tab),
+                    Some(summary) => screens::book_page(&header, &summary, book, self.places.get(id), self.playing_at(id), here(id), &back, self.tab),
                 }
             }
             Some(Page::Series(name)) => match &self.library {
@@ -657,7 +659,10 @@ impl Worker {
                 (Tab::Library, Some(lib), _) => screens::library_table(&ctx, lib, self.sort),
                 (Tab::Series, Some(lib), _) => screens::series_table(&ctx, lib),
                 (Tab::Authors, Some(lib), _) => screens::authors_table(&ctx, lib),
-                (Tab::Downloads, lib, _) => screens::downloads_table(&ctx, &self.downloads.statuses(), lib.as_ref()),
+                (Tab::Downloads, lib, _) => {
+                    let title_key = |id: &str| crate::library::natural_key(lib.as_ref().and_then(|l| l.book(id)).map_or(id, |b| b.title.as_str()));
+                    screens::downloads_table(&ctx, &self.downloads.statuses(title_key), lib.as_ref())
+                },
                 (tab, ..) => loading(tab),
             },
         }

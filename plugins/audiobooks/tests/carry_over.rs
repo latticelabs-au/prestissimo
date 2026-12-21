@@ -57,10 +57,10 @@ fn the_old_sign_in_and_settings_carry_over_once_and_the_old_files_go() {
     let kept = host.secret("credentials").expect("the sign-in is a secret now");
     assert_eq!(Credentials::from_json(&kept).unwrap(), credentials());
     assert_eq!(host.setting("speed"), Some(json!(1.7)));
-    assert_eq!(host.setting("volume"), Some(json!(55)));
+    assert_eq!(host.setting("volume"), None, "the volume is the player's now");
     assert_eq!(host.setting("device_id"), Some(json!("prestissimo-0123456789abcdef")));
     assert!(!sign_in.exists() && !settings.exists(), "the old files go once kept");
-    assert_eq!(logs(&test), ["Carried over the Audiobookshelf sign-in.", "Carried over the speed, volume and device id."]);
+    assert_eq!(logs(&test), ["Carried over the Audiobookshelf sign-in.", "Carried over the speed and device id."]);
     assert!(test.calls().iter().all(|c| !format!("{c:?}").contains(SECRET_TOKEN)), "no call shows the token: {:?}", test.calls());
 
     // A second run reads nothing old, even with old files back in place.

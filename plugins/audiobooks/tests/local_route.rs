@@ -96,7 +96,8 @@ fn impostor() -> HttpServer {
 }
 
 fn header(screen: &Screen) -> String {
-    screen.header.clone().unwrap_or_default()
+    // The account and route are what follows the tab, at the right of the title row.
+    screen.header.as_deref().and_then(|h| h.split_once('\t')).map(|(_, account)| account.to_owned()).unwrap_or_default()
 }
 
 fn says_local(screen: &Screen) -> bool {

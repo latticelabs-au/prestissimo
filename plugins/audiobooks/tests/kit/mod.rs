@@ -124,6 +124,11 @@ pub fn is_sign_in(screen: &Screen) -> bool {
 }
 
 /// The text of a text screen, its lines joined.
+/// Whether the screen is a tab's loading screen: its title row says "Loading...".
+pub fn is_loading(screen: &Screen) -> bool {
+    screen.header.as_deref().is_some_and(|h| h.contains("Loading..."))
+}
+
 pub fn text_of(screen: &Screen) -> String {
     match &screen.body {
         Body::Text(lines) => lines.iter().map(|l| l.spans.iter().map(|s| s.text.as_str()).collect::<String>()).collect::<Vec<_>>().join("\n"),

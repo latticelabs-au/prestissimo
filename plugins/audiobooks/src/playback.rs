@@ -142,13 +142,13 @@ pub(crate) fn moved_elsewhere(client: &Client, item: &str, ours: &Ours, here: f6
 }
 
 /// The player service's request for a session: its tracks, chapters, the plugin's speed and
-/// volume, and the skips.
-fn request(session: &PlaybackSession, tracks: Vec<TrackSpec>, at: f64, speed: f64, volume: u8) -> PlayRequest {
+/// the skips. The volume is the player's, so the field only says the default.
+fn request(session: &PlaybackSession, tracks: Vec<TrackSpec>, at: f64, speed: f64) -> PlayRequest {
     PlayRequest {
         tracks,
         at,
         speed,
-        volume,
+        volume: 100,
         chapters: session.chapters.iter().map(|c| ChapterSpec { title: c.title.clone(), start: c.start, end: c.end }).collect(),
         back_secs: BACK,
         forward_secs: FORWARD,
@@ -178,7 +178,16 @@ impl Worker {
     /// where it paused, checking the server's place first; on one playing, it does nothing.
     pub(crate) fn play_intent(&mut self, book: &str, at: Option<f64>, epoch: u64, asked_ms: u64) {
         match self.playback.as_ref().filter(|p| p.session.item_id == book && at.is_none()).map(|p| p.state) {
-            Some(State::Paused) => self.resume(epoch, asked_ms),
+            Some(State::Paused) => {
+                // Paused within the finish margin of the end: the page says "Finished.", so `P`
+                // starts the book again rather than playing out its last seconds.
+                let held = self.playback.as_ref().map(|p| (p.position, p.session.duration));
+                let here = self.host.position().or(held.map(|h| h.0));
+                match (here, held) {
+                    (Some(at), Some((_, total))) if total > 0.0 && total - at <= crate::library::FINISH_MARGIN => self.play(book, Some(0.0), epoch, asked_ms),
+                    _ => self.resume(epoch, asked_ms),
+                }
+            }
             Some(State::Playing | State::Opening) => {}
             None => self.play(book, at, epoch, asked_ms),
         }
@@ -240,7 +249,7 @@ impl Worker {
         // From this PC for a book downloaded whole; otherwise the session's own addresses, which
         // need no token while it is open.
         let (tracks, local) = self.tracks_for(&session, |index| client.session_track_url(&session.id, index));
-        if let Err(message) = self.host.play(request(&session, tracks, start, self.settings.speed, self.settings.volume)) {
+        if let Err(message) = self.host.play(request(&session, tracks, start, self.settings.speed)) {
             let id = session.id;
             self.lane.run(move || {
                 let _ = client.close_without_report(&id);
@@ -371,10 +380,6 @@ impl Worker {
             // Kept for the next book, whoever changed them.
             PlayerEvent::Speed { speed } => {
                 self.settings.speed = clamp_speed(speed);
-                return self.settings.save(&self.host);
-            }
-            PlayerEvent::Volume { volume } => {
-                self.settings.volume = volume.min(100);
                 return self.settings.save(&self.host);
             }
             _ => {}

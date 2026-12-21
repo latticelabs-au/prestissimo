@@ -108,6 +108,11 @@ pub struct SeriesGroup {
 pub struct AuthorGroup {
     pub name: String,
     pub books: Vec<u32>,
+    /// The author's books in each series of theirs: the index into [`Library::series`], and the
+    /// books (indexes into [`Library::books`]) in the series' order. By series name.
+    pub shelves: Vec<(u32, Vec<u32>)>,
+    /// The author's books in no series, by title.
+    pub other: Vec<u32>,
 }
 
 /// The books, in the orders and groups the tabs need.
@@ -120,6 +125,8 @@ pub struct Library {
     orders: [Vec<u32>; 5],
     pub series: Vec<SeriesGroup>,
     pub authors: Vec<AuthorGroup>,
+    series_ix: HashMap<String, u32>,
+    author_ix: HashMap<String, u32>,
 }
 
 impl Library {
@@ -174,9 +181,35 @@ impl Library {
             })
             .collect();
         series.sort_by_cached_key(|s| natural_key(&s.name));
-        let mut authors: Vec<AuthorGroup> = by_author_name.into_iter().map(|(name, books)| AuthorGroup { name: name.to_owned(), books }).collect();
+        let mut authors: Vec<AuthorGroup> = by_author_name
+            .into_iter()
+            .map(|(name, members)| {
+                let other = members.iter().copied().filter(|&i| books[i as usize].series.is_empty()).collect();
+                AuthorGroup { name: name.to_owned(), books: members, shelves: Vec::new(), other }
+            })
+            .collect();
         authors.sort_by_cached_key(|a| natural_key(&a.name));
-        Library { books, facts, by_id, orders: [by_title, by_author, by_series, by_added, by_length], series, authors }
+        let author_ix: HashMap<String, u32> = authors.iter().enumerate().map(|(i, a)| (a.name.clone(), i as u32)).collect();
+        let series_ix: HashMap<String, u32> = series.iter().enumerate().map(|(i, s)| (s.name.clone(), i as u32)).collect();
+        // Each author's books by series, once: walk the series in order, and each member goes to
+        // each of its authors' shelf for this series. Costs the sum of the series' sizes.
+        for (si, group) in series.iter().enumerate() {
+            for &i in &group.books {
+                let book = &books[i as usize];
+                for (n, name) in book.authors.iter().enumerate() {
+                    if book.authors[..n].contains(name) {
+                        continue;
+                    }
+                    let Some(&ai) = author_ix.get(name) else { continue };
+                    let shelves = &mut authors[ai as usize].shelves;
+                    match shelves.last_mut() {
+                        Some((last, members)) if *last == si as u32 => members.push(i),
+                        _ => shelves.push((si as u32, vec![i])),
+                    }
+                }
+            }
+        }
+        Library { books, facts, by_id, orders: [by_title, by_author, by_series, by_added, by_length], series, authors, series_ix, author_ix }
     }
 
     /// A book, by its id.
@@ -191,12 +224,12 @@ impl Library {
 
     /// The series called `name`.
     pub fn series_named(&self, name: &str) -> Option<&SeriesGroup> {
-        self.series.iter().find(|s| s.name == name)
+        self.series_ix.get(name).map(|&i| &self.series[i as usize])
     }
 
     /// The author called `name`.
     pub fn author_named(&self, name: &str) -> Option<&AuthorGroup> {
-        self.authors.iter().find(|a| a.name == name)
+        self.author_ix.get(name).map(|&i| &self.authors[i as usize])
     }
 
     /// A book's number in the series `name`, as the server writes it ("1", "2.5").
@@ -237,11 +270,19 @@ fn series_key(b: &BookSummary) -> String {
     }
 }
 
-/// A title for sorting: lower case, a leading "the" or "a" dropped, and each run of digits
-/// padded so that 2 sorts before 10.
+/// A title for sorting, the way Audiobookshelf's `titleIgnorePrefix` reads it: leading
+/// punctuation ignored, a leading "the" or "a" dropped, accents folded (as the player's library
+/// folds them), lower case, and each run of digits padded so that 2 sorts before 10.
 pub fn natural_key(title: &str) -> String {
-    let lower = title.trim().to_lowercase();
-    let rest = ["the ", "a "].iter().find_map(|article| lower.strip_prefix(article)).unwrap_or(&lower);
+    let mut folded = String::with_capacity(title.len());
+    for c in title.trim().chars() {
+        if folded.is_empty() && !c.is_alphanumeric() {
+            // Leading punctuation does not count.
+            continue;
+        }
+        fold_char(c, &mut folded);
+    }
+    let rest = ["the ", "a "].iter().find_map(|article| folded.strip_prefix(article)).unwrap_or(&folded);
     let mut key = String::with_capacity(rest.len() + 8);
     let mut digits = String::new();
     for c in rest.chars() {
@@ -254,6 +295,33 @@ pub fn natural_key(title: &str) -> String {
     }
     pad(&mut key, &mut digits);
     key
+}
+
+/// Appends `c` lower case, with an accent on a Latin letter removed. The tables are those the
+/// player's library folds with (`prestissimo_library::fold`) for Latin-1 and Latin Extended-A;
+/// this crate is MIT and cannot depend on that one.
+fn fold_char(c: char, out: &mut String) {
+    // U+00C0 to U+00FF. `_` is not a letter; an uppercase code stands for several letters.
+    const LATIN1: &[u8; 64] = b"aaaaaaAceeeeiiiidnooooo_ouuuuyTSaaaaaaAceeeeiiiidnooooo_ouuuuyTy";
+    // U+0100 to U+017F.
+    const EXT_A: &[u8; 128] = b"aaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiiiJJjjkkkllllllllllnnnnnnnnnooooooOOrrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs";
+    let code = match c as u32 {
+        u @ 0xC0..=0xFF => LATIN1[(u - 0xC0) as usize],
+        u @ 0x100..=0x17F => EXT_A[(u - 0x100) as usize],
+        _ => {
+            out.extend(c.to_lowercase());
+            return;
+        }
+    };
+    match code {
+        b'a'..=b'z' => out.push(code as char),
+        b'A' => out.push_str("ae"),
+        b'T' => out.push_str("th"),
+        b'S' => out.push_str("ss"),
+        b'J' => out.push_str("ij"),
+        b'O' => out.push_str("oe"),
+        _ => out.extend(c.to_lowercase()),
+    }
 }
 
 fn pad(key: &mut String, digits: &mut String) {
@@ -306,6 +374,36 @@ mod tests {
         ]);
         assert_eq!(ids(&lib, Sort::Title), ["b", "d", "c", "e", "f", "a"], "A Apple, Book 2, Book 10, Mango, Theodore, (The) Zebra");
         assert_eq!(ids(&lib, Sort::Added), ["f", "e", "d", "c", "b", "a"], "newest first");
+    }
+
+    #[test]
+    fn titles_ignore_leading_punctuation_and_fold_accents() {
+        let lib = Library::new(vec![
+            book("a", "- 01/01", "X", None, 1.0, 1),
+            book("b", "[Dramatized Adaptation] Sandworld", "X", None, 1.0, 2),
+            book("c", "A Broken Choir", "X", None, 1.0, 3),
+            book("d", "\u{c9}clair", "X", None, 1.0, 4),
+            book("e", "Zebra", "X", None, 1.0, 5),
+            book("f", "Caf\u{e9}", "X", None, 1.0, 6),
+            book("g", "Cafe Two", "X", None, 1.0, 7),
+        ]);
+        // Digits first, then the words: the punctuation and the accents do not count.
+        assert_eq!(ids(&lib, Sort::Title), ["a", "c", "f", "g", "b", "d", "e"]);
+    }
+
+    #[test]
+    fn an_authors_series_are_grouped_once_with_the_library() {
+        let lib = Library::new(vec![
+            book("1", "Third", "Zed", Some(("Saga", "3")), 300.0, 1),
+            book("2", "First", "Zed", Some(("Saga", "1")), 100.0, 2),
+            book("3", "Alone", "Zed", None, 200.0, 3),
+            book("4", "Other", "Bob", Some(("Saga", "2")), 50.0, 4),
+            book("5", "Beta One", "Zed", Some(("Beta", "1")), 50.0, 5),
+        ]);
+        let zed = lib.author_named("Zed").unwrap();
+        let shelves: Vec<(&str, Vec<&str>)> = zed.shelves.iter().map(|(si, m)| (lib.series[*si as usize].name.as_str(), m.iter().map(|&i| lib.books[i as usize].id.as_str()).collect())).collect();
+        assert_eq!(shelves, [("Beta", vec!["5"]), ("Saga", vec!["2", "1"])], "only Zed's books, in the series' order");
+        assert_eq!(zed.other.iter().map(|&i| lib.books[i as usize].id.as_str()).collect::<Vec<_>>(), ["3"]);
     }
 
     #[test]

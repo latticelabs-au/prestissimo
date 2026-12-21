@@ -53,8 +53,16 @@ fn open_page(test: &TestHost, plugin: &mut audiobooks::Audiobooks, book: &str) -
     wait_shown(test, "the book's page", |s| page_of(s).is_some_and(|p| p.list.id == format!("book/{book}")))
 }
 
+/// What the page's facts say of the download: their last part, when it is about one.
 fn download_line(screen: &prestissimo_plugin::Screen) -> String {
-    page_of(screen).and_then(|p| p.info.last().cloned()).unwrap_or_default()
+    let facts = page_of(screen).and_then(|p| p.info.first().cloned()).unwrap_or_default();
+    let last = facts.rsplit(" · ").next().unwrap_or_default();
+    if last.contains("download") || last.contains("waiting") { last.to_owned() } else { String::new() }
+}
+
+/// The page's action line ("▶ Play (P)   ↓ Download (D)").
+fn action_line(screen: &prestissimo_plugin::Screen) -> String {
+    page_of(screen).and_then(|p| p.actions.clone()).unwrap_or_default()
 }
 
 fn key(plugin: &mut audiobooks::Audiobooks, key: char) {
@@ -86,7 +94,7 @@ fn d_downloads_a_book_with_its_sign_in_header_and_d_again_stops_it() {
         assert!(!file.url.contains(token), "the address carries none");
     }
     assert_eq!(value_of(&test, "lengths"), Some(json!({ A: { "111": 1500.25, "222": 1500.25 } })), "each file's length kept");
-    let page = wait_shown(&test, "downloading", |s| download_line(s).starts_with("Downloading"));
+    let page = wait_shown(&test, "downloading", |s| download_line(s).starts_with("downloading"));
     assert_eq!(page.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('P', "resume"), ('D', "stop"), ('x', "remove")]);
 
     // D again stops it; the service says so, and what arrived stays.
@@ -94,8 +102,9 @@ fn d_downloads_a_book_with_its_sign_in_header_and_d_again_stops_it() {
     wait_call(&test, "the stop", |c| matches!(c, HostCall::StopDownload { job } if job == A));
     store.lock().unwrap().set(A, DownloadState::Partial, 1000, 3000);
     download(&mut plugin, DownloadEvent::Stopped { job: A.into() });
-    let page = wait_shown(&test, "stopped", |s| download_line(s).starts_with("Download stopped"));
-    assert_eq!(download_line(&page), "Download stopped with 0 MB of 0 MB here. D carries on, x removes it.");
+    let page = wait_shown(&test, "stopped", |s| download_line(s).starts_with("download stopped"));
+    assert_eq!(download_line(&page), "download stopped at 0 MB of 0 MB");
+    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Carry on (D)   ✕ Remove (x)");
     // And D carries on.
     key(&mut plugin, 'D');
     assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Download(_))).count() == 2));
@@ -125,15 +134,17 @@ fn the_library_and_the_page_show_whole_partial_waiting_and_downloading() {
     assert_eq!(kit::shown(&test.calls()).len(), shows, "the library's mark did not change");
     // The page shows the bytes.
     let page = open_page(&test, &mut plugin, A);
-    assert_eq!(download_line(&page), "Downloading 52% (158 MB of 300 MB). D stops.");
+    assert_eq!(download_line(&page), "downloading 52% (158 MB of 300 MB)");
+    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Stop download (D)");
     download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 225_000_000, total: 300_000_000 });
-    wait_shown(&test, "the progress", |s| download_line(s) == "Downloading 75% (225 MB of 300 MB). D stops.");
+    wait_shown(&test, "the progress", |s| download_line(s) == "downloading 75% (225 MB of 300 MB)");
     // Done: whole.
     store.lock().unwrap().set(A, DownloadState::Whole, 3000, 3000);
     store.lock().unwrap().set("li-00002", DownloadState::Active, 0, 3000);
     download(&mut plugin, DownloadEvent::Done { job: A.into() });
-    let page = wait_shown(&test, "whole", |s| download_line(s).starts_with("Downloaded"));
-    assert_eq!(download_line(&page), "Downloaded: plays from this PC. D removes the download.");
+    let page = wait_shown(&test, "whole", |s| download_line(s).starts_with("downloaded"));
+    assert_eq!(download_line(&page), "downloaded");
+    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Remove download (D)");
     assert_eq!(page.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('P', "resume"), ('D', "remove"), ('x', "remove")]);
     // A part left stopped.
     plugin.event(Event::Back);
@@ -359,7 +370,7 @@ fn removing_the_download_of_the_book_playing_from_it_stops_it_first_and_one_that
     assert!(stop < remove, "stopped before its files went");
     eventually("its place written", || reported(&abs, "ses-1") == [1850.0]);
     assert!(store.lock().unwrap().jobs.is_empty());
-    wait_shown(&test, "nothing here", |s| download_line(s).starts_with("D downloads it"));
+    wait_shown(&test, "nothing here", |s| action_line(s).contains("↓ Download (D)"));
 
     // Streaming, with a part downloaded: it plays on.
     let abs = FakeAbs::start();
@@ -374,7 +385,8 @@ fn removing_the_download_of_the_book_playing_from_it_stops_it_first_and_one_that
     wait_call(&test, "the removal", |c| matches!(c, HostCall::RemoveDownload { job } if job == A));
     assert!(!commands(&test).contains(&PlayerCommand::Stop), "{:?}", commands(&test));
     assert!(abs.with(|s| s.sessions.contains("ses-1")) && abs.requests_to("/api/session/ses-1/close").is_empty(), "it plays on");
-    assert!(store.lock().unwrap().jobs.is_empty());
+    // The call is logged before the service's list changes.
+    eventually("the download removed", || store.lock().unwrap().jobs.is_empty());
     // A no removes nothing.
     store.lock().unwrap().set(A, DownloadState::Partial, 1000, 3000);
     download(&mut plugin, DownloadEvent::Stopped { job: A.into() });

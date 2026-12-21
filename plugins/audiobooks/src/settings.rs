@@ -1,4 +1,4 @@
-//! The plugin's own settings, kept by Prestissimo as host settings across runs: speed, volume and
+//! The plugin's own settings, kept by Prestissimo as host settings across runs: speed and
 //! this PC's device id (how the server tells this player's listening sessions apart). Nothing
 //! secret: the sign-in is a host secret.
 
@@ -6,7 +6,6 @@ use prestissimo_plugin::serde_json::json;
 use prestissimo_plugin::Host;
 
 pub(crate) const DEFAULT_SPEED: f64 = 1.0;
-pub(crate) const DEFAULT_VOLUME: u8 = 80;
 /// The player service's range of speeds.
 pub(crate) const MIN_SPEED: f64 = 0.5;
 pub(crate) const MAX_SPEED: f64 = 3.0;
@@ -14,7 +13,6 @@ pub(crate) const MAX_SPEED: f64 = 3.0;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Settings {
     pub speed: f64,
-    pub volume: u8,
     pub device_id: String,
 }
 
@@ -22,19 +20,17 @@ impl Settings {
     /// The kept settings, or the defaults; a device id is made, and kept, on first use.
     pub fn load(host: &Host) -> Settings {
         let speed = host.setting("speed").and_then(|v| v.as_f64()).map_or(DEFAULT_SPEED, clamp_speed);
-        let volume = host.setting("volume").and_then(|v| v.as_u64()).map_or(DEFAULT_VOLUME, |v| v.min(100) as u8);
         let mut device_id = host.setting("device_id").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
         if device_id.is_empty() {
             device_id = new_device_id();
             host.set_setting("device_id", json!(device_id));
         }
-        Settings { speed, volume, device_id }
+        Settings { speed, device_id }
     }
 
-    /// Keeps all three. A setting the host could not keep is used anyway.
+    /// Keeps both. A setting the host could not keep is used anyway.
     pub fn save(&self, host: &Host) {
         host.set_setting("speed", json!(self.speed));
-        host.set_setting("volume", json!(self.volume));
         host.set_setting("device_id", json!(self.device_id));
     }
 }
@@ -68,10 +64,9 @@ mod tests {
         let host = test.host();
         let first = Settings::load(&host);
         assert!(first.device_id.starts_with("prestissimo-"));
-        assert_eq!((first.speed, first.volume), (DEFAULT_SPEED, DEFAULT_VOLUME));
+        assert_eq!(first.speed, DEFAULT_SPEED);
         let mut changed = first.clone();
         changed.speed = 1.7;
-        changed.volume = 55;
         changed.save(&host);
         assert_eq!(Settings::load(&host), changed, "the same device id comes back");
         let made = test.calls().iter().filter(|c| matches!(c, HostCall::SetSetting { key, .. } if key == "device_id")).count();
@@ -88,8 +83,7 @@ mod tests {
         let test = TestHost::new();
         let host = test.host();
         host.set_setting("speed", json!(7.25));
-        host.set_setting("volume", json!(250));
         let loaded = Settings::load(&host);
-        assert_eq!((loaded.speed, loaded.volume), (MAX_SPEED, 100));
+        assert_eq!(loaded.speed, MAX_SPEED);
     }
 }
