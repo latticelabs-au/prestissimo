@@ -16,11 +16,12 @@ struct Seen {
     closed: usize,
     audio: bool,
     playing: bool,
-    volume: u8,
+    speed: f64,
+    chapters: bool,
+    question: Option<String>,
     keys: Vec<KeyCode>,
     handles: Vec<KeyCode>,
     commands: Vec<Command>,
-    notices: Vec<String>,
     refuse: Option<String>,
     mailbox: Option<Mailbox>,
 }
@@ -82,7 +83,7 @@ impl Plugin for Fake {
             state: if s.playing { "playing" } else { "paused" }.into(),
             position: 125.0,
             duration: 2245.0,
-            volume_percent: s.volume,
+            volume_percent: 100,
         })
     }
     fn command(&mut self, command: Command) -> Result<(), String> {
@@ -94,13 +95,27 @@ impl Plugin for Fake {
             Command::Play => s.playing = true,
             _ => {}
         }
-        if let Command::SetVolume(v) = command {
-            s.volume = v;
+        if let Command::Speed(v) = command {
+            s.speed = v;
         }
         s.refuse.clone().map_or(Ok(()), Err)
     }
-    fn notice(&mut self, message: String) {
-        self.0.lock().unwrap().notices.push(message);
+    fn speed(&self) -> f64 {
+        let s = self.0.lock().unwrap().speed;
+        if s == 0.0 { 1.0 } else { s }
+    }
+    fn has_speed(&self) -> bool {
+        self.0.lock().unwrap().chapters
+    }
+    fn question(&self) -> Option<&str> {
+        // Leaked for the test: the stand-in's question is a few bytes, asked once.
+        self.0.lock().unwrap().question.clone().map(|q| &*Box::leak(q.into_boxed_str()))
+    }
+    fn hints(&self) -> String {
+        "Enter open   0 Apple Music".into()
+    }
+    fn has_chapters(&self) -> bool {
+        self.0.lock().unwrap().chapters
     }
     fn wants_tick(&self) -> bool {
         let s = self.0.lock().unwrap();
@@ -117,7 +132,7 @@ fn player_with(songs: usize, plugins: usize) -> (Player, Arc<Mutex<Seen>>) {
     app.engine_mut().take_sent();
     let (notifier, events) = inbox();
     app.set_inbox(events);
-    let seen = Arc::new(Mutex::new(Seen { volume: 40, ..Seen::default() }));
+    let seen = Arc::new(Mutex::new(Seen::default()));
     if plugins > 0 {
         app.add_plugin(Box::new(Fake(seen.clone(), "Fake", "fake")), &notifier);
     }
@@ -237,7 +252,7 @@ fn the_mode_label_gives_way_on_a_narrow_terminal() {
 }
 
 #[test]
-fn in_a_plugins_mode_only_q_and_0_are_the_players() {
+fn in_a_plugins_mode_the_players_own_keys_are_q_0_settings_and_the_keys_list() {
     let (mut app, seen) = player();
     seen.lock().unwrap().handles = vec![KeyCode::Down];
     let view = app.view();
@@ -245,15 +260,44 @@ fn in_a_plugins_mode_only_q_and_0_are_the_players() {
     key(&mut app, KeyCode::Down);
     assert_eq!(seen.lock().unwrap().keys, [KeyCode::Down]);
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
-    for code in [KeyCode::Char('3'), KeyCode::Char('/'), KeyCode::Char(','), KeyCode::Char('?'), KeyCode::Esc, KeyCode::Backspace, KeyCode::Tab] {
+    // Nothing of Apple Music's: no view, no search, no sidebar.
+    for code in [KeyCode::Char('3'), KeyCode::Char('/'), KeyCode::Esc, KeyCode::Backspace, KeyCode::Tab] {
         key(&mut app, code);
         assert!(app.open_plugin_screen().is_some(), "{code:?} leaves the plugin's mode");
     }
     alt(&mut app, '3');
     assert!(app.open_plugin_screen().is_some());
     assert_eq!(app.view(), view);
-    assert!(!app.search_focused() && !app.settings_open());
+    assert!(!app.search_focused() && !app.settings_open() && !app.keys_open());
     assert!(app.engine_mut().take_sent().is_empty());
+    // Settings and the keys list open from here, over the plugin's screen, and Esc goes back to it.
+    key(&mut app, KeyCode::Char(','));
+    assert!(app.settings_open() && app.open_plugin_screen().is_some());
+    let s = screen(&app, 120, 20);
+    assert!(s.contains("Settings") && s.contains("Playback") && !s.contains("Fake screen"), "{s}");
+    key(&mut app, KeyCode::Esc);
+    assert!(!app.settings_open() && app.open_plugin_screen().is_some());
+    assert!(screen(&app, 120, 20).contains("Fake screen"));
+    key(&mut app, KeyCode::Char('?'));
+    assert!(app.keys_open());
+    assert!(screen(&app, 120, 30).contains("Anywhere"), "the keys list is drawn");
+    key(&mut app, KeyCode::Esc);
+    assert!(!app.keys_open() && app.open_plugin_screen().is_some());
+    // Alt+, and Alt+? too, which the plugin would otherwise take as text.
+    alt(&mut app, ',');
+    assert!(app.settings_open());
+    alt(&mut app, ',');
+    assert!(!app.settings_open());
+    // `0` goes on to the next mode from Settings too, and the plugin never sees a key Settings
+    // had.
+    let before = seen.lock().unwrap().keys.len();
+    key(&mut app, KeyCode::Char(','));
+    key(&mut app, KeyCode::Char('0'));
+    assert!(!app.settings_open() && app.open_plugin_screen().is_none(), "0 leaves Settings and the mode");
+    assert_eq!(seen.lock().unwrap().keys.len(), before + 1, "only the `,` that opened Settings, which the plugin left");
+    key(&mut app, KeyCode::Char('0'));
+    // q quits, from a mode and from Settings.
+    key(&mut app, KeyCode::Char(','));
     key(&mut app, KeyCode::Char('q'));
     assert!(app.should_quit());
 }
@@ -402,7 +446,9 @@ fn a_plugins_mode_is_its_own_screen_under_the_players_top_row() {
     let rows: Vec<String> = s.chars().collect::<Vec<_>>().chunks(120).map(|r| r.iter().collect()).collect();
     assert!(rows[0].starts_with(" prestissimo ") && rows[0].trim_end().ends_with("0 Apple Music · Fake"), "{}", rows[0]);
     assert!(rows[1].starts_with("Fake screen"), "{}", rows[1]);
-    assert!(!s.contains("Nothing playing") && !s.contains("1 Home"), "nothing of Apple Music: {s}");
+    assert!(!s.contains("1 Home"), "nothing of Apple Music: {s}");
+    // The play bar and the status line are the player's, for the plugin's own source.
+    assert!(rows[16].starts_with("─") && rows[17].contains("Nothing playing") && rows[19].contains("q quit"), "{:?}", &rows[16..]);
     // A book its thread starts (or stops) with Apple Music's mode on screen counts all the same.
     key(&mut app, KeyCode::Char('0'));
     music(&mut app);
@@ -507,4 +553,186 @@ fn a_plugin_asking_for_the_whole_of_a_huge_queue_gets_the_cap_within_a_frame() {
     }
     eprintln!("worst plugin queue request over a 50,000-song queue: {worst:?}");
     assert!(worst < Duration::from_millis(16), "{worst:?}");
+}
+
+// ---- what every mode shares: one bar, one status line, one key map, one volume ----
+
+/// The screen as rows.
+fn rows(app: &Player, w: u16, h: u16) -> Vec<String> {
+    screen(app, w, h).chars().collect::<Vec<_>>().chunks(w as usize).map(|r| r.iter().collect()).collect()
+}
+
+/// The footer's rows: the rule, the bar, the progress and the status line.
+fn footer(app: &Player, w: u16) -> [String; 4] {
+    let r = rows(app, w, 20);
+    [r[16].clone(), r[17].clone(), r[18].clone(), r[19].clone()]
+}
+
+/// Both modes with something playing draw the same bar and the same status row: the same rule,
+/// the same state symbol, the same places for the volume, the progress bar and the hints.
+#[test]
+fn both_modes_with_something_playing_draw_the_same_bar_and_status_rows() {
+    let (mut app, seen) = player();
+    music(&mut app);
+    let apple = footer(&app, 120);
+    key(&mut app, KeyCode::Char('0'));
+    says(&mut app, &seen, "take");
+    let plugin = footer(&app, 120);
+    assert!(apple[0].chars().all(|c| c == '─') && plugin[0] == apple[0], "the same rule");
+    // The state symbol, the title and the detail, and the volume at the right end, as in Apple
+    // Music's own bar.
+    assert!(apple[1].starts_with(" ▶ ") && plugin[1].starts_with(" ▶ Chapter 11 · A. Writer · The Book"), "{}\n{}", apple[1], plugin[1]);
+    assert!(apple[1].trim_end().ends_with("vol 50%") && plugin[1].trim_end().ends_with("vol 50%"), "{}\n{}", apple[1], plugin[1]);
+    // The progress bar, with its times, across the same width.
+    let bar = |row: &str| (row.starts_with(" 0:") || row.starts_with(" 2:"), row.trim_end().ends_with(':') || row.trim_end().chars().last().is_some_and(|c| c.is_ascii_digit()), row.contains('━'));
+    assert!(bar(&apple[2]).0 && bar(&apple[2]).1 && bar(&apple[2]).2, "{}", apple[2]);
+    assert!(bar(&plugin[2]).0 && bar(&plugin[2]).1 && bar(&plugin[2]).2, "{}", plugin[2]);
+    assert_eq!(apple[2].chars().count(), plugin[2].chars().count());
+    // The status row: the player's hints in both, with the transport keys and quit.
+    for hints in [&apple[3], &plugin[3]] {
+        assert!(hints.contains("space pause") && hints.contains("+/- volume") && hints.contains("q quit"), "{hints}");
+    }
+    assert!(plugin[3].starts_with(" Enter open   0 Apple Music"), "the plugin's own hints come first: {}", plugin[3]);
+    // A message goes on the status line in every mode, and the next key clears it.
+    app.set_status("The engine said something");
+    assert!(footer(&app, 120)[3].contains("The engine said something"));
+    key(&mut app, KeyCode::Char('0'));
+    app.set_status("The update check said something");
+    assert!(footer(&app, 120)[3].contains("The update check said something"));
+    key(&mut app, KeyCode::Char('0'));
+    assert!(!footer(&app, 120)[3].contains("said something"));
+}
+
+/// A plugin's notice and its question go through the player's status line.
+#[test]
+fn a_plugins_notice_and_question_use_the_players_status_line() {
+    let (mut app, seen) = player();
+    key(&mut app, KeyCode::Char('0'));
+    app.note("Downloaded.");
+    assert!(footer(&app, 120)[3].contains("Downloaded."));
+    key(&mut app, KeyCode::Down);
+    assert!(!footer(&app, 120)[3].contains("Downloaded."), "the next key clears it");
+    seen.lock().unwrap().question = Some("Remove this book's download?".into());
+    let status = footer(&app, 120)[3].clone();
+    assert!(status.contains("Remove this book's download?") && status.contains("y yes, any other key no"), "{status}");
+    // A message does not hide a question that waits for its answer.
+    app.set_status("Something else");
+    assert!(footer(&app, 120)[3].contains("Remove this book's download?"));
+}
+
+/// `+`, `-` and `m` are the one volume, from either mode, shown in the bar at once.
+#[test]
+fn plus_minus_and_m_change_the_one_volume_from_either_mode_with_immediate_feedback() {
+    let (mut app, _seen) = player();
+    assert_eq!(app.volume_percent(), 50);
+    key(&mut app, KeyCode::Char('+'));
+    assert_eq!(app.volume_percent(), 55);
+    assert!(footer(&app, 120)[1].trim_end().ends_with("vol 55%"));
+    assert_eq!(app.engine_mut().take_sent(), [Engine::SetVolume { volume: 0.55 }]);
+
+    key(&mut app, KeyCode::Char('0'));
+    assert!(footer(&app, 120)[1].trim_end().ends_with("vol 55%"), "the same volume in the plugin's mode");
+    key(&mut app, KeyCode::Char('-'));
+    key(&mut app, KeyCode::Char('_'));
+    assert_eq!(app.volume_percent(), 45);
+    assert!(footer(&app, 120)[1].trim_end().ends_with("vol 45%"), "{}", footer(&app, 120)[1]);
+    assert_eq!(app.engine_mut().take_sent(), [Engine::SetVolume { volume: 0.5 }, Engine::SetVolume { volume: 0.45 }], "Apple Music's engine hears it from the plugin's mode");
+    key(&mut app, KeyCode::Char('m'));
+    assert!(app.muted());
+    assert!(footer(&app, 120)[1].trim_end().ends_with("muted (m)"), "{}", footer(&app, 120)[1]);
+    assert_eq!(app.engine_mut().take_sent(), [Engine::SetVolume { volume: 0.0 }]);
+    // Muted in the plugin's mode is muted in Apple Music's.
+    key(&mut app, KeyCode::Char('0'));
+    assert!(footer(&app, 120)[1].trim_end().ends_with("muted (m)"));
+    key(&mut app, KeyCode::Char('m'));
+    assert!(!app.muted() && footer(&app, 120)[1].trim_end().ends_with("vol 45%"));
+    assert_eq!(app.engine_mut().take_sent(), [Engine::SetVolume { volume: 0.45 }]);
+    // A volume key while muted unmutes, in a plugin's mode too.
+    key(&mut app, KeyCode::Char('0'));
+    key(&mut app, KeyCode::Char('m'));
+    key(&mut app, KeyCode::Char('+'));
+    assert!(!app.muted() && app.volume_percent() == 50);
+    assert_eq!(app.saved().volume, 0.5);
+}
+
+/// Each playback key shows at once in a plugin's mode: the bar redraws with its state, its speed
+/// and its volume, and a refusal says so on the status line.
+#[test]
+fn each_playback_key_gives_visible_feedback_at_once_in_a_plugins_mode() {
+    let (mut app, seen) = player();
+    seen.lock().unwrap().chapters = true;
+    key(&mut app, KeyCode::Char('0'));
+    says(&mut app, &seen, "take");
+    assert!(footer(&app, 120)[1].starts_with(" ▶ Chapter 11"));
+    // Space: the symbol changes in the frame the key made.
+    app.take_dirty();
+    key(&mut app, KeyCode::Char(' '));
+    assert!(app.take_dirty(), "a redraw is due");
+    assert!(footer(&app, 120)[1].starts_with(" ‖ Chapter 11"), "{}", footer(&app, 120)[1]);
+    key(&mut app, KeyCode::Char(' '));
+    assert!(footer(&app, 120)[1].starts_with(" ▶ Chapter 11"));
+    // n, p, Left and Right reach the book as its own commands, each with a redraw.
+    for (code, command) in [(KeyCode::Char('n'), Command::Next), (KeyCode::Char('p'), Command::Previous), (KeyCode::Left, Command::Back), (KeyCode::Right, Command::Forward)] {
+        seen.lock().unwrap().commands.clear();
+        app.take_dirty();
+        key(&mut app, code);
+        assert_eq!(seen.lock().unwrap().commands, [command], "{code:?}");
+        assert!(app.take_dirty(), "{code:?} redraws");
+    }
+    // ] and [ step the speed by a tenth, and the bar names it.
+    key(&mut app, KeyCode::Char(']'));
+    assert!(footer(&app, 120)[1].trim_end().ends_with("1.1x  vol 50%"), "{}", footer(&app, 120)[1]);
+    key(&mut app, KeyCode::Char('['));
+    key(&mut app, KeyCode::Char('['));
+    assert!(footer(&app, 120)[1].trim_end().ends_with("0.9x  vol 50%"), "{}", footer(&app, 120)[1]);
+    // A book that cannot change speed leaves [ and ] unclaimed, and a refusal is on the status line.
+    seen.lock().unwrap().chapters = false;
+    seen.lock().unwrap().commands.clear();
+    key(&mut app, KeyCode::Char(']'));
+    assert!(seen.lock().unwrap().commands.is_empty());
+    seen.lock().unwrap().refuse = Some("Nothing of Fake is playing.".into());
+    key(&mut app, KeyCode::Char('n'));
+    assert!(footer(&app, 120)[3].contains("Nothing of Fake is playing."), "{}", footer(&app, 120)[3]);
+    // Apple Music's own keys are the same keys: Space and n act on its song, Left seeks 5 s.
+    seen.lock().unwrap().refuse = None;
+    key(&mut app, KeyCode::Char('0'));
+    let id = music(&mut app);
+    key(&mut app, KeyCode::Right);
+    assert_eq!(app.engine_mut().take_sent(), [Engine::Seek { position: 47.0 }], "{id}");
+    key(&mut app, KeyCode::Char('['));
+    assert!(app.engine_mut().take_sent().is_empty(), "Apple Music has no speed");
+}
+
+/// Ctrl+C asks first in a plugin's mode as anywhere, and a key between cancels.
+#[test]
+fn the_ctrl_c_guard_works_in_a_plugins_mode_too() {
+    let (mut app, _seen) = player();
+    key(&mut app, KeyCode::Char('0'));
+    let ctrl_c = |app: &mut Player| {
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        app.prepare();
+    };
+    ctrl_c(&mut app);
+    assert!(!app.should_quit());
+    assert!(footer(&app, 120)[3].contains("Press Ctrl+C again to quit"), "{}", footer(&app, 120)[3]);
+    key(&mut app, KeyCode::Down);
+    ctrl_c(&mut app);
+    assert!(!app.should_quit(), "a key between cancelled the first");
+    ctrl_c(&mut app);
+    assert!(app.should_quit());
+}
+
+/// The bar is the plugin's own source: nothing of Apple Music's song shows in its mode, and
+/// Apple Music's marks stay out of it.
+#[test]
+fn a_plugins_bar_shows_its_own_source_and_none_of_apple_musics_marks() {
+    let (mut app, seen) = player();
+    music(&mut app);
+    key(&mut app, KeyCode::Char('s'));
+    key(&mut app, KeyCode::Char('0'));
+    assert!(footer(&app, 120)[1].contains("Nothing playing") && !footer(&app, 120)[1].contains("shuffle"), "{}", footer(&app, 120)[1]);
+    says(&mut app, &seen, "take");
+    assert!(!footer(&app, 120)[1].contains("shuffle"));
+    key(&mut app, KeyCode::Char('0'));
+    assert!(footer(&app, 120)[1].contains("shuffle"), "Apple Music's own mark in Apple Music's mode");
 }

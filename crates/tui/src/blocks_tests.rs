@@ -3,7 +3,7 @@
 //! frame.
 
 use super::*;
-use crate::app::blocks_ui::{draw, NowLine};
+use crate::app::blocks_ui::{draw, hints as screen_hints};
 use prestissimo_plugin::{Action, Body, Event, Field, Form, Line, List, Page, Row, Screen, Search, Section, Span, Tone};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -58,10 +58,10 @@ fn text(buf: &Buffer) -> String {
     (buf.area.y..buf.area.bottom()).map(|y| line(buf, y)).collect::<Vec<_>>().join("\n")
 }
 
-fn drawn(view: &BlockView, w: u16, h: u16, now: Option<&NowLine>) -> Buffer {
+fn drawn(view: &BlockView, w: u16, h: u16) -> Buffer {
     let area = Rect::new(0, 0, w, h);
     let mut buf = Buffer::empty(area);
-    draw(&mut buf, area, view, now);
+    draw(&mut buf, area, view);
     buf
 }
 
@@ -99,7 +99,7 @@ fn a_list_moves_searches_locally_and_sends_the_row_on_enter() {
     typed(&mut view, "bran");
     assert_eq!(shown(&view), ["brandon"]);
     assert_eq!(view.selected_row(), Some("brandon"));
-    let screen = text(&drawn(&view, 60, 12, None));
+    let screen = text(&drawn(&view, 60, 12));
     assert!(screen.contains("/ bran") && screen.contains("1 found") && screen.contains("Brändon"), "{screen}");
     assert!(!screen.contains("Brahms") && !screen.contains("Abraham"), "{screen}");
     assert_eq!(key(&mut view, KeyCode::Enter), KeyOutcome::Send(Event::Row { list: "books".into(), row: "brandon".into() }));
@@ -112,7 +112,7 @@ fn a_list_moves_searches_locally_and_sends_the_row_on_enter() {
     assert_eq!(shown(&view), ["kites"]);
     typed(&mut view, " x");
     assert!(shown(&view).is_empty());
-    assert!(text(&drawn(&view, 60, 12, None)).contains("Nothing found"));
+    assert!(text(&drawn(&view, 60, 12)).contains("Nothing found"));
     // `q` and `0` are text in the box.
     typed(&mut view, "q0");
 
@@ -262,28 +262,28 @@ fn a_form_types_hides_secrets_and_sends_its_values() {
     // Ctrl or Alt alone are the player's.
     assert_eq!(view.key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::ALT)), KeyOutcome::Ignored);
 
-    let screen = text(&drawn(&view, 70, 12, None));
+    let screen = text(&drawn(&view, 70, 12));
     assert!(screen.contains("Sign in to Audiobookshelf"), "{screen}");
     assert!(screen.contains("https://abs.example.com") && screen.contains("me@home"), "{screen}");
     assert!(screen.contains(&"•".repeat("s3cret-pass".len())), "{screen}");
     assert!(!screen.contains("s3cret") && !screen.contains("pass"), "the secret shows: {screen}");
-    assert!(screen.contains("Enter Sign in"), "{screen}");
+    assert!(screen_hints(&view).contains("Enter Sign in"), "{}", screen_hints(&view));
     // Even in a field too narrow for it, only dots show.
-    let narrow = text(&drawn(&view, 24, 7, None));
+    let narrow = text(&drawn(&view, 24, 7));
     assert!(!narrow.contains("s3cret") && !narrow.contains("pass"), "{narrow}");
 
     let values: BTreeMap<String, String> =
         [("server", "https://abs.example.com"), ("username", "me@home"), ("password", "s3cret-pass")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     assert_eq!(key(&mut view, KeyCode::Enter), KeyOutcome::Send(Event::Form { form: "signin".into(), values }));
     // Once sent, the secret is not kept on screen.
-    assert!(!text(&drawn(&view, 70, 12, None)).contains('•'));
+    assert!(!text(&drawn(&view, 70, 12)).contains('•'));
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Ignored, "Esc is the player's");
 
     // The plugin's answer: busy, then a message. What was typed stays; a busy form sends nothing.
     view.set(sign_in(true, None));
     assert_eq!(key(&mut view, KeyCode::Enter), KeyOutcome::Handled);
     view.set(sign_in(false, Some("Wrong password.")));
-    let screen = text(&drawn(&view, 70, 12, None));
+    let screen = text(&drawn(&view, 70, 12));
     assert!(screen.contains("Wrong password.") && screen.contains("me@home"), "{screen}");
 }
 
@@ -305,11 +305,11 @@ fn a_secret_the_plugin_filled_in_is_sent_again_when_its_form_comes_back() {
     let mut view = BlockView::new();
     view.set(saved_settings(false));
     assert_eq!(key(&mut view, KeyCode::Enter), sent("pre-filled"));
-    assert!(!text(&drawn(&view, 70, 12, None)).contains('•'), "once sent, the secret is not on screen");
+    assert!(!text(&drawn(&view, 70, 12)).contains('•'), "once sent, the secret is not on screen");
 
     // The plugin publishes the same form again: its secret is back, as dots, and sent again.
     view.set(saved_settings(false));
-    let screen = text(&drawn(&view, 70, 12, None));
+    let screen = text(&drawn(&view, 70, 12));
     assert!(screen.contains(&"•".repeat("pre-filled".len())) && !screen.contains("pre-filled"), "{screen}");
     assert_eq!(key(&mut view, KeyCode::Enter), sent("pre-filled"), "the plugin gets its value, not an empty one");
 
@@ -343,8 +343,8 @@ fn actions_send_their_key_and_row_and_appear_in_the_hints() {
     assert_eq!(key(&mut view, KeyCode::Char('z')), KeyOutcome::Ignored);
     assert_eq!(key(&mut view, KeyCode::Enter), KeyOutcome::Send(Event::Row { list: "books".into(), row: "b2".into() }));
 
-    let buf = drawn(&view, 120, 10, None);
-    let hints = line(&buf, 9);
+    let buf = drawn(&view, 120, 10);
+    let hints = screen_hints(&view);
     assert!(hints.contains("D download   r refresh   X sign out   / search   0 Apple Music"), "{hints}");
     assert!(line(&buf, 0).contains("me · audiobooks.example.com"), "{}", line(&buf, 0));
     assert!(line(&buf, 1).starts_with("──"), "{}", line(&buf, 1));
@@ -355,22 +355,17 @@ fn a_question_takes_the_next_key() {
     let mut view = BlockView::new();
     view.set(list_screen(list("books", vec![Section { title: None, rows: rows(&["b1"]) }], Search::Local, None)));
     view.ask("remove".into(), "Remove this book's download?".into());
-    let hints = line(&drawn(&view, 100, 8, None), 7);
-    assert!(hints.contains("Remove this book's download?") && hints.contains("y "), "{hints}");
+    // The question is the status line's, and the screen's own hints give way to it.
+    assert_eq!(view.question(), Some("Remove this book's download?"));
+    assert_eq!(screen_hints(&view), "");
     // Any key but y says no, even the player's q.
     assert_eq!(key(&mut view, KeyCode::Char('q')), KeyOutcome::Send(Event::Answer { id: "remove".into(), yes: false }));
-    assert!(line(&drawn(&view, 100, 8, None), 7).contains("0 Apple Music"), "the question is gone");
+    assert!(screen_hints(&view).contains("0 Apple Music"), "the question is gone");
 
     view.ask("remove".into(), "Remove this book's download?".into());
     // A key held down from before says nothing.
     assert_eq!(view.key(KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat)), KeyOutcome::Handled);
     assert_eq!(key(&mut view, KeyCode::Char('y')), KeyOutcome::Send(Event::Answer { id: "remove".into(), yes: true }));
-
-    // A notice shows in place of the hints until the next key.
-    view.notice("Downloaded.".into());
-    assert!(line(&drawn(&view, 100, 8, None), 7).contains("Downloaded."));
-    assert_eq!(key(&mut view, KeyCode::Down), KeyOutcome::Handled);
-    assert!(!line(&drawn(&view, 100, 8, None), 7).contains("Downloaded."));
 }
 
 #[test]
@@ -383,17 +378,15 @@ fn every_body_draws_in_the_smallest_area() {
     let page = Page { title: "The Way of Kites".into(), byline: Some("Brandon Marlow".into()), info: vec!["45 h 37 min".into(), "Read by Michael Carver".into()], status: Some("Chapter 3 of 80".into()), list: books.clone() };
     let lines = vec![Line { spans: vec![Span { text: "Signed in as ".into(), tone: Tone::Muted }, Span { text: "me".into(), tone: Tone::Bold }] }; 12];
     let bodies = [Body::List(books), Body::Page(page), sign_in(false, Some("Wrong password.")).body, Body::Text(lines)];
-    let now = NowLine { title: "Chapter 3".into(), detail: "The Way of Kites".into(), playing: true, position: 61.0, length: 1800.0, chapters: true };
     let (w, h) = crate::inproc::MIN_AREA;
     for body in bodies {
-        for now in [None, Some(&now)] {
-            for extra in 0..4 {
+        {
+            for extra in 0..3 {
                 let mut view = BlockView::new();
                 view.set(Screen { header: Some("A header much longer than the area".into()), body: body.clone(), actions: vec![Action { key: 'D', label: "download".into(), on_row: true }], back: Some("library".into()) });
                 match extra {
-                    1 => view.notice("A notice longer than the area is wide".into()),
-                    2 => view.ask("q".into(), "A question longer than the area is wide?".into()),
-                    3 => {
+                    1 => view.ask("q".into(), "A question longer than the area is wide?".into()),
+                    2 => {
                         key(&mut view, KeyCode::Char('/'));
                         key(&mut view, KeyCode::Char('m'));
                     }
@@ -401,15 +394,12 @@ fn every_body_draws_in_the_smallest_area() {
                 }
                 // Under the player's top row, as in a plugin's mode.
                 let mut buf = Buffer::empty(Rect::new(0, 0, w, h + 1));
-                draw(&mut buf, Rect::new(0, 1, w, h), &view, now);
-                let what = format!("{body:?} {now:?} {extra}");
+                draw(&mut buf, Rect::new(0, 1, w, h), &view);
+                let what = format!("{body:?} {extra}");
                 assert_eq!(line(&buf, 0).trim(), "", "drawn above its area: {what}");
                 assert!(line(&buf, 1).contains("A header"), "{what}\n{}", text(&buf));
                 assert!(line(&buf, 2).starts_with("─"), "{what}\n{}", text(&buf));
-                assert!(!line(&buf, h).trim().is_empty(), "no hints: {what}\n{}", text(&buf));
-                if now.is_some() {
-                    assert!(text(&buf).contains("Chapter 3"), "no now-playing line: {what}\n{}", text(&buf));
-                }
+                assert!(!text(&buf).lines().skip(3).all(|l| l.trim().is_empty()), "no body: {what}\n{}", text(&buf));
             }
         }
     }
@@ -426,13 +416,12 @@ fn five_thousand_rows_scroll_and_search_within_a_frame() {
     view.set(list_screen(list("books", sections, Search::Local, None)));
     let area = Rect::new(0, 0, 200, 60);
     let mut buf = Buffer::empty(area);
-    let now = NowLine { title: "Book 0001".into(), detail: "Author 1".into(), playing: true, position: 10.0, length: 100.0, chapters: true };
     let _budget = crate::budget_lock();
     let mut frame = |view: &mut BlockView, code: KeyCode| {
         let started = Instant::now();
         let outcome = view.key(press(code));
         buf.reset();
-        draw(&mut buf, area, view, Some(&now));
+        draw(&mut buf, area, view);
         assert_eq!(outcome, KeyOutcome::Handled, "{code:?}");
         started.elapsed()
     };
@@ -481,7 +470,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Handled);
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(view.key(held(KeyCode::Esc)), KeyOutcome::Handled, "a held Esc goes back once");
-    let hints = line(&drawn(&view, 100, 12, None), 11);
+    let hints = screen_hints(&view);
     assert!(hints.contains("Enter Sign in   Esc servers   Alt+0 Apple Music"), "{hints}");
     // A busy form goes back too: the plugin decides what that stops.
     view.set(back(sign_in(true, None), "servers"));
@@ -494,7 +483,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
     assert_eq!(view.key(held(KeyCode::Backspace)), KeyOutcome::Handled);
-    let hints = line(&drawn(&view, 100, 12, None), 11);
+    let hints = screen_hints(&view);
     assert!(hints.contains("Esc library   0 Apple Music"), "{hints}");
 
     // A list that searches: in the box, Esc closes it and Backspace deletes; then both go back.
@@ -508,7 +497,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(view.query(), None);
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
-    let hints = line(&drawn(&view, 100, 12, None), 11);
+    let hints = screen_hints(&view);
     assert!(hints.contains("/ search   Esc servers   0 Apple Music"), "{hints}");
 
     // Text goes back the same way.
@@ -524,14 +513,14 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: None });
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Ignored);
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Ignored);
-    assert!(!line(&drawn(&view, 100, 12, None), 11).contains("Esc"));
+    assert!(!screen_hints(&view).contains("Esc"));
 }
 
 #[test]
 fn the_hints_name_the_mode_that_0_moves_to() {
     let mut view = BlockView::new();
     view.set(list_screen(list("books", vec![Section { title: None, rows: rows(&["b1"]) }], Search::Local, None)));
-    let hints = |view: &BlockView| line(&drawn(view, 120, 10, None), 9);
+    let hints = screen_hints;
     assert!(hints(&view).contains("/ search   0 Apple Music"), "{}", hints(&view));
 
     view.set_next_mode("Stand-in b");
@@ -542,54 +531,4 @@ fn the_hints_name_the_mode_that_0_moves_to() {
     assert!(hints(&view).contains("Esc clear   Alt+0 Stand-in b"), "{}", hints(&view));
     view.set(sign_in(false, None));
     assert!(hints(&view).contains("Enter Sign in   Alt+0 Stand-in b"), "{}", hints(&view));
-}
-
-/// While the player service plays for the plugin (there is a now line), the hints name the
-/// player's keys in its mode: Space, the skips, the chapters when the book has them, the speed
-/// and the volume, but none the screen has an action on. Where keys are typed (a form, the
-/// search box), none is named.
-#[test]
-fn the_hints_name_the_player_keys_while_the_service_plays_for_the_plugin() {
-    let mut view = BlockView::new();
-    let mut screen = list_screen(list("books", vec![Section { title: None, rows: rows(&["b1"]) }], Search::Local, None));
-    screen.actions = vec![Action { key: 'P', label: "play".into(), on_row: true }];
-    view.set(screen);
-    let hints = |view: &BlockView, now: Option<&NowLine>| line(&drawn(view, 160, 12, now), 11);
-    let quiet = hints(&view, None);
-    assert!(quiet.contains("P play   / search   0 Apple Music"), "{quiet}");
-    assert!(!quiet.contains("Space") && !quiet.contains("speed"), "nothing plays: {quiet}");
-
-    let mut now = NowLine { title: "Chapter 3".into(), detail: "Dusk".into(), playing: true, position: 61.0, length: 1800.0, chapters: true };
-    let playing = hints(&view, Some(&now));
-    assert!(playing.contains("P play   Space pause   ←/→ skip   n/p chapter   [ ] speed   +/- volume   / search   0 Apple Music"), "{playing}");
-    now.playing = false;
-    now.chapters = false;
-    let paused = hints(&view, Some(&now));
-    assert!(paused.contains("P play   Space play   ←/→ skip   [ ] speed   +/- volume   / search"), "{paused}");
-    assert!(!paused.contains("chapter"), "no chapters, no chapter keys: {paused}");
-
-    // A player key with an action on it stays the plugin's, so the hints never name it for the
-    // player: `p` plays here, and `n/p chapter` goes; Space, `]` and `-` likewise.
-    now.chapters = true;
-    let with_actions = |keys: &[char]| {
-        let mut screen = view.screen.clone();
-        screen.actions = keys.iter().map(|&key| Action { key, label: format!("act{key}"), on_row: false }).collect();
-        let mut v = BlockView::new();
-        v.set(screen);
-        hints(&v, Some(&now))
-    };
-    let p = with_actions(&['p']);
-    assert!(p.contains("p actp   Space play   ←/→ skip   [ ] speed   +/- volume   / search"), "{p}");
-    assert!(!p.contains("chapter"), "{p}");
-    let n = with_actions(&['n']);
-    assert!(!n.contains("chapter"), "{n}");
-    let all = with_actions(&[' ', ']', '-']);
-    assert!(all.contains("- act-   ←/→ skip   n/p chapter   / search"), "{all}");
-    assert!(!all.contains("Space") && !all.contains("speed") && !all.contains("volume"), "{all}");
-
-    // Typing takes the keys in the search box and in a form.
-    key(&mut view, KeyCode::Char('/'));
-    assert!(!hints(&view, Some(&now)).contains("Space"), "{}", hints(&view, Some(&now)));
-    view.set(sign_in(false, None));
-    assert!(!hints(&view, Some(&now)).contains("Space"), "{}", hints(&view, Some(&now)));
 }

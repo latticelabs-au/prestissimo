@@ -34,7 +34,6 @@ use crate::inbox::{Notifier, Update};
 use crossterm::event::KeyCode;
 use prestissimo_apple::browse::{share_url, Credit, Item, Rating, Show, Station};
 use prestissimo_apple::{Playlist, Song};
-use prestissimo_protocol::Command;
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -443,8 +442,6 @@ pub struct Actions {
     asked: HashSet<String>,
     /// A ratings read failed: the songs on screen wait until then.
     quiet_until: Option<Instant>,
-    /// `m`: the engine plays at volume 0 and the app's volume waits to come back.
-    pub muted: bool,
 }
 
 /// Moves a selection among `len` rows for an arrow, paging, Home or End key (vi keys too); false
@@ -494,7 +491,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Whether `m` muted the sound.
     pub fn muted(&self) -> bool {
-        self.actions.muted
+        self.volume.muted()
     }
 
     /// A song's rating as far as this session knows (None when not known).
@@ -511,25 +508,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// `m`: mutes (the engine plays at volume 0) or unmutes (the volume comes back).
     pub(crate) fn toggle_mute(&mut self) {
-        if self.actions.muted {
-            self.unmute();
-            self.status = Some(format!("Sound on: volume {}%", self.volume));
-        } else if self.send(Command::SetVolume { volume: 0.0 }) {
-            self.actions.muted = true;
-            self.status = Some("Muted: m turns the sound back on".into());
-        }
-        self.dirty = true;
-    }
-
-    /// Brings the volume back if muted (also before any volume change, which unmutes as on the
-    /// web). Nothing happens when not muted.
-    pub(crate) fn unmute(&mut self) {
-        if !self.actions.muted {
-            return;
-        }
-        self.actions.muted = false;
-        self.send(Command::SetVolume { volume: self.volume as f64 / 100.0 });
-        self.dirty = true;
+        self.volume.toggle_mute();
+        self.apply_volume();
+        self.status = Some(if self.volume.muted() { "Muted: m turns the sound back on".to_owned() } else { format!("Sound on: volume {}%", self.volume.percent()) });
     }
 
     // ---- opening the menu ----
@@ -1628,6 +1609,7 @@ mod tests {
     use crate::state::Saved;
     use crossterm::event::{KeyEvent, KeyModifiers};
     use prestissimo_apple::{Album, Artist};
+    use prestissimo_protocol::Command;
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use std::cell::RefCell;
@@ -2258,12 +2240,12 @@ mod tests {
         assert!(!app.muted());
         assert_eq!(app.engine_mut().take_sent(), [Command::SetVolume { volume: 0.5 }]);
         assert!(screen(&app, 90, 30)[30 - 3].contains("vol 50%"));
-        // A volume key while muted unmutes first, as on the web.
+        // A volume key while muted unmutes, as on the web: one command, at the new volume.
         key(&mut app, KeyCode::Char('m'));
         app.engine_mut().take_sent();
         key(&mut app, KeyCode::Char('+'));
         assert!(!app.muted());
-        assert_eq!(app.engine_mut().take_sent(), [Command::SetVolume { volume: 0.5 }, Command::SetVolume { volume: 0.55 }]);
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetVolume { volume: 0.55 }]);
         // Even at full volume, where + changes nothing else.
         let mut loud = App::new(catalog(), RecordingEngine::default(), Saved { volume: 1.0, ..Saved::default() });
         key(&mut loud, KeyCode::Char('m'));

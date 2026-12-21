@@ -3,10 +3,19 @@
 //! tests add stand-ins of their own. Nothing outside this crate implements it.
 //!
 //! The player is the harness, and Apple Music is its own, built-in source. The player has modes:
-//! Apple Music's, the default, and one for each plugin. A plugin's mode is its own whole screen,
-//! under the player's top row (its brand, and the mode label naming the modes); nothing of Apple
-//! Music shows there, and nothing of the plugin shows in Apple Music's mode. `0` moves to the next
-//! mode, and `prestissimo <id>` starts in a plugin's. In its mode a plugin sees every key first.
+//! Apple Music's, the default, and one for each plugin. A plugin's mode is its own content area,
+//! between the player's top row (its brand, and the mode label naming the modes) and the play bar;
+//! nothing of Apple Music shows there, and nothing of the plugin shows in Apple Music's mode. `0`
+//! moves to the next mode, and `prestissimo <id>` starts in a plugin's. In its mode a plugin sees
+//! every key first.
+//!
+//! Everything every mode shares is the player's, built once and showing the mode's own source (see
+//! [`crate::app::source`]): the play bar (state, title, speed, volume, progress), the status line
+//! (the plugin's notices, its question and its key hints go through it), the transport keys
+//! (Space, `n`, `p`, Left, Right, `[` and `]`), the one volume with `+`, `-` and `m`, the audio
+//! output, Settings (`,`), the keys list (`?`) and quitting (`q`, and Ctrl+C asked twice). A plugin
+//! draws only its content area, and its [`Plugin::now_playing`], [`Plugin::speed`] and
+//! [`Plugin::command`] are how the player's bar and keys reach what it plays.
 //!
 //! Switching modes never changes what is heard: a book plays on while the user looks through
 //! Apple Music. One source plays at a time:
@@ -35,7 +44,7 @@ use std::time::Instant;
 
 /// The smallest area [`Plugin::draw`] is given; a smaller window shows the player's own
 /// "enlarge the window" line instead.
-pub const MIN_AREA: (u16, u16) = (24, 7);
+pub const MIN_AREA: (u16, u16) = (24, 3);
 
 /// A plugin, as the player sees it. See the crate documentation for the rules.
 pub trait Plugin: Send {
@@ -66,11 +75,46 @@ pub trait Plugin: Send {
     /// not.
     fn holds_audio(&self) -> bool;
 
-    /// A key, while its mode is on screen. [`Reply::Ignored`] leaves the key to the player: `q`
-    /// quits, `0` (or `Alt+0`) moves to the next mode, and anything else is dropped. AltGr
-    /// arrives as Ctrl and Alt together with the character it typed (`@` on a German layout,
-    /// say): treat it as that plain character, not a shortcut.
+    /// A key, while its mode is on screen. [`Reply::Ignored`] leaves the key to the player: the
+    /// transport keys, `+`, `-`, `m`, `,` and `?` act, `q` quits, `0` (or `Alt+0`) moves to the
+    /// next mode, and anything else is dropped. AltGr arrives as Ctrl and Alt together with the
+    /// character it typed (`@` on a German layout, say): treat it as that plain character, not a
+    /// shortcut.
     fn key(&mut self, key: KeyEvent) -> Reply;
+
+    /// Whether a key of its screen is its own (an action on it), so the player leaves it out of
+    /// the key hints it adds for the transport.
+    fn uses_key(&self, key: char) -> bool {
+        let _ = key;
+        false
+    }
+
+    /// Its own key hints for the status line, left of the player's ("Enter open   0 Apple Music").
+    fn hints(&self) -> String {
+        String::new()
+    }
+
+    /// The yes or no question it asks, which the status line shows in place of everything but
+    /// its answer: `y` answers yes, any other key no.
+    fn question(&self) -> Option<&str> {
+        None
+    }
+
+    /// Whether a key types text now (a form, a search box): the player's own keys, Space
+    /// included, are text then, and it adds no key hints.
+    fn typing(&self) -> bool {
+        false
+    }
+
+    /// Whether what it plays has chapters, so `n` and `p` move between them.
+    fn has_chapters(&self) -> bool {
+        false
+    }
+
+    /// Whether what it plays can change speed ([`Command::Speed`]), so `[` and `]` do.
+    fn has_speed(&self) -> bool {
+        false
+    }
 
     /// Something its threads sent through its [`Mailbox`]. It may arrive after the screen closed.
     fn message(&mut self, message: Box<dyn Any + Send>);
@@ -94,11 +138,6 @@ pub trait Plugin: Send {
     /// Pause from the player because Apple Music is about to play. After a Pause returns,
     /// [`Plugin::now_playing`] says paused. An error is one short sentence for the user.
     fn command(&mut self, command: Command) -> Result<(), String>;
-
-    /// Shows a short message on its screen: a media key it could not act on, say.
-    fn notice(&mut self, message: String) {
-        let _ = message;
-    }
 
     /// Whether its screen changes by itself (a clock running): the player then redraws four
     /// times a second. Idle, it must be false, so the player sleeps.
@@ -139,8 +178,8 @@ pub enum Command {
     Forward,
     /// To this many seconds into what plays.
     Seek(f64),
-    /// 0 to 100.
-    SetVolume(u8),
+    /// To this speed (1.0 is normal), from `[` and `]`; the plugin or its player clamps it.
+    Speed(f64),
 }
 
 /// A plugin's way back to the player from its own threads. Each [`Mailbox::send`] wakes the

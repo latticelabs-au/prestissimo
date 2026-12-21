@@ -244,8 +244,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         true
     }
 
+    /// The screen of the plugin's settings page or the marketplace while one is open, for the
+    /// status line: its keys and its question.
+    pub fn plugin_page_view(&self) -> Option<&BlockView> {
+        let plugins = &self.settings.plugins;
+        if !self.settings.open {
+            return None;
+        }
+        plugins.market.as_ref().map(|m| &m.view).or_else(|| plugins.page.as_ref().map(|p| &p.view))
+    }
+
     /// Whether a plugin's settings page, or the marketplace, is open: a building block screen
-    /// with its keys on its own last line.
+    /// whose keys are on the status line.
     pub fn plugin_page_open(&self) -> bool {
         self.settings.open && (self.settings.plugins.page.is_some() || self.settings.plugins.market.is_some())
     }

@@ -37,12 +37,16 @@ pub mod signin;
 pub mod launch;
 pub mod state;
 pub mod ui;
+/// The player's one volume and mute.
+pub mod volume;
 
 pub use app::{App, View};
 /// The "more" menus, ratings and mute (a child module of `app`).
 pub use app::actions;
 /// Apple Music's pages, stations and the sidebar's keys (a child module of `app`).
 pub use app::pages;
+/// Sources, the play bar's feed and the one transport key map (a child module of `app`).
+pub use app::source;
 /// Settings, the keys overlay and Hide explicit songs (a child module of `app`).
 pub use app::settings;
 pub use catalog::{Catalog, FakeCatalog};

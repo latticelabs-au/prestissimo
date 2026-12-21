@@ -12,17 +12,18 @@
 //! for it ([`prestissimo_pluginhost::PlayerService`]), or what it reported of its own audio. The
 //! player reads both on its own thread (each a lock held for moments). The media keys and AI
 //! clients' transport go to the player service, or as [`Event::Transport`] to a plugin that plays
-//! its own audio; its mode draws the now-playing line from the service.
+//! its own audio. The play bar, the status line and every playback key are the player's, one for
+//! all modes (see [`crate::app::source`]): this plugin only says what it plays.
 
 use crate::app::blocks::{BlockView, KeyOutcome};
-use crate::app::blocks_ui::{self, NowLine};
+use crate::app::blocks_ui;
 use crate::app::App;
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::inbox::{Notifier, Update};
 use crate::plugin_bridge::TuiBridge;
 use crate::signin::Trigger;
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::KeyEvent;
 use crate::inproc::{Command, Mailbox, NowPlaying, Plugin, Reply, SongInfo};
 use prestissimo_plugin::{Body, Event, Line, PlaybackState, PlayerCommand, Screen, Span, Tone, TransportCommand};
 use prestissimo_pluginhost::{discover, load, Found, Manifest, Runner, Services};
@@ -41,18 +42,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// hear Quit at once and share this limit.
 pub const QUIT_LIMIT: Duration = Duration::from_secs(2);
 
-/// The speeds `[` and `]` step through, in tenths: the player service's range.
-const SLOWEST_TENTHS: f64 = 5.0;
-const FASTEST_TENTHS: f64 = 30.0;
-/// What `+` and `-` change the volume by.
-const VOLUME_STEP: u8 = 5;
-
 /// What a DLL plugin sent the player, from the inbox: the player hands it to the plugin as its
 /// message.
 #[derive(Debug)]
 pub enum Payload {
     Screen(Screen),
-    Notice(String),
     Ask { id: String, question: String },
     /// It stopped on its own, and why.
     Stopped(String),
@@ -98,59 +92,6 @@ impl DllPlugin {
         self.services.reported(self.index).filter(|p| p.state != PlaybackState::Stopped)
     }
 
-    /// The now-playing line under its screen: the chapter (or the title), the book (or the
-    /// author), and the place in the chapter (or the whole).
-    fn now_line(&self) -> Option<NowLine> {
-        let now = self.service_now()?;
-        let chapters = now.chapter.is_some();
-        let (title, detail) = match now.chapter {
-            Some(chapter) => (chapter, now.title),
-            None => (now.title, now.author),
-        };
-        let position = (now.position - now.chapter_start).clamp(0.0, now.chapter_length.max(0.0));
-        Some(NowLine { title, detail, playing: now.playing, position, length: now.chapter_length, chapters })
-    }
-
-    /// A key its screen did not use, while the player service holds what it plays: the player's
-    /// keys for books. Space plays or pauses (not on a repeat), Left and Right skip back and
-    /// forward, `n` and `p` go to the next and previous chapter, `[` and `]` change the speed by
-    /// a tenth, and `+` (or `=`) and `-` (or `_`) the volume by 5. Speed and volume go as the
-    /// plugin's own commands would, so it hears them. None for any other key, or when the service
-    /// plays nothing for it.
-    fn player_key(&self, key: KeyEvent) -> Option<Reply> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        // Ctrl or Alt alone are the player's; both together are AltGr typing a plain character.
-        if ctrl != alt || key.kind == KeyEventKind::Release {
-            return None;
-        }
-        let (KeyCode::Char(_) | KeyCode::Left | KeyCode::Right) = key.code else { return None };
-        let now = self.service_now()?;
-        let player = self.services.player();
-        let transport = |command| {
-            let _ = player.transport(command);
-        };
-        match key.code {
-            KeyCode::Char(' ') if key.kind == KeyEventKind::Repeat => {}
-            KeyCode::Char(' ') => transport(TransportCommand::PlayPause),
-            KeyCode::Left => transport(TransportCommand::Back),
-            KeyCode::Right => transport(TransportCommand::Forward),
-            KeyCode::Char('n') => transport(TransportCommand::Next),
-            KeyCode::Char('p') => transport(TransportCommand::Previous),
-            KeyCode::Char(c @ ('[' | ']')) => {
-                let step = if c == ']' { 1.0 } else { -1.0 };
-                let tenths = ((now.speed * 10.0).round() + step).clamp(SLOWEST_TENTHS, FASTEST_TENTHS);
-                let _ = player.command(self.index, PlayerCommand::Speed(tenths / 10.0));
-            }
-            KeyCode::Char(c @ ('+' | '=' | '-' | '_')) => {
-                let volume = if matches!(c, '+' | '=') { now.volume.saturating_add(VOLUME_STEP).min(100) } else { now.volume.saturating_sub(VOLUME_STEP) };
-                let _ = player.command(self.index, PlayerCommand::Volume(volume));
-            }
-            _ => return None,
-        }
-        Some(Reply::Handled)
-    }
-
     /// It runs in a headless player: no mode ever opens there, so each question it asks is
     /// answered no at once.
     pub fn set_headless(&mut self) {
@@ -173,7 +114,6 @@ impl DllPlugin {
             // A stopped plugin calls nothing more; these could only be late.
             Payload::Screen(_) | Payload::Ask { .. } if self.stopped => {}
             Payload::Screen(screen) => self.view.set(screen),
-            Payload::Notice(text) => self.view.notice(text),
             // Without a mode, or in a headless player, nobody would ever see it: no, at once.
             Payload::Ask { id, .. } if !self.manifest.mode || self.headless => self.send(Event::Answer { id, yes: false }),
             Payload::Ask { id, question } => self.view.ask(id, question),
@@ -218,17 +158,42 @@ impl Plugin for DllPlugin {
         self.services.player().holder() == Some(self.index) || self.reported().is_some()
     }
 
-    /// The view's first; a key it did not use may be one of the player's keys for books (see
-    /// [`DllPlugin::player_key`]).
+    /// The view's first; a key it did not use is the player's (the transport, the volume).
     fn key(&mut self, key: KeyEvent) -> Reply {
         match self.view.key(key) {
             KeyOutcome::Handled => Reply::Handled,
-            KeyOutcome::Ignored => self.player_key(key).unwrap_or(Reply::Ignored),
+            KeyOutcome::Ignored => Reply::Ignored,
             KeyOutcome::Send(event) => {
                 self.send(event);
                 Reply::Handled
             }
         }
+    }
+
+    fn uses_key(&self, key: char) -> bool {
+        self.view.screen().actions.iter().any(|a| a.key == key)
+    }
+
+    fn hints(&self) -> String {
+        blocks_ui::hints(&self.view)
+    }
+
+    fn question(&self) -> Option<&str> {
+        self.view.question()
+    }
+
+    fn typing(&self) -> bool {
+        matches!(self.view.screen().body, Body::Form(_)) || self.view.query().is_some()
+    }
+
+    /// The player service plays it with chapters.
+    fn has_chapters(&self) -> bool {
+        self.service_now().is_some_and(|now| now.chapter.is_some())
+    }
+
+    /// Only the player service changes the speed of what it plays.
+    fn has_speed(&self) -> bool {
+        self.service_now().is_some()
     }
 
     fn message(&mut self, message: Box<dyn Any + Send>) {
@@ -238,10 +203,10 @@ impl Plugin for DllPlugin {
     }
 
     fn draw(&self, buf: &mut Buffer, area: Rect, _now: Instant) {
-        blocks_ui::draw(buf, area, &self.view, self.now_line().as_ref());
+        blocks_ui::draw(buf, area, &self.view);
     }
 
-    /// From the player service, as the now-playing line counts it (the chapter, or the whole);
+    /// From the player service, as the play bar counts it (the chapter, or the whole);
     /// or from what it reported of its own audio, moved on by the time since at its speed.
     fn now_playing(&self, _now: Instant) -> Option<NowPlaying> {
         if let Some(now) = self.service_now() {
@@ -293,7 +258,13 @@ impl Plugin for DllPlugin {
             Command::Back => TransportCommand::Back,
             Command::Forward => TransportCommand::Forward,
             Command::Seek(seconds) => TransportCommand::Seek(seconds),
-            Command::SetVolume(volume) => TransportCommand::Volume(volume),
+            // Only the player service has a speed to change.
+            Command::Speed(speed) => {
+                if self.services.player().holder() != Some(self.index) {
+                    return Err(format!("{} cannot change the speed of what it plays.", self.manifest.name));
+                }
+                return self.services.player().command(self.index, PlayerCommand::Speed(speed));
+            }
         };
         if self.services.player().holder() == Some(self.index) {
             return self.services.player().transport(transport);
@@ -315,10 +286,6 @@ impl Plugin for DllPlugin {
     /// Its progress moves while the player service plays for it.
     fn wants_tick(&self) -> bool {
         self.service_now().is_some_and(|now| now.playing)
-    }
-
-    fn notice(&mut self, message: String) {
-        self.view.notice(message);
     }
 
     fn next_mode(&mut self, title: &str) {

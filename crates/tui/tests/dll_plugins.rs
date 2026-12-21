@@ -122,7 +122,7 @@ fn player_with(plugins: &Path, off: &[String], built_in: Option<Box<dyn prestiss
     let sink = Arc::clone(&logs);
     // The player service plays to a silent output, in real time. The plugins' data folders are
     // beside the plugins folder, never in %APPDATA%.
-    let silent = Arc::new(|| Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>);
+    let silent: prestissimo_pluginhost::OutputFactory = Arc::new(|_| Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>);
     let data = plugins.parent().unwrap().join("data");
     let services = Arc::new(Services::with_output(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string())), silent).with_data_root(data));
     let taken: Vec<String> = app.plugin_ids().map(str::to_owned).collect();
@@ -371,8 +371,8 @@ fn a_plugin_playing_pauses_apple_music_and_the_media_keys_reach_it() {
 }
 
 /// In a plugin's mode, the player's keys reach the book the player service plays for it, when
-/// its screen does not use them: Space, the skips, the speed and the volume. A key the screen has
-/// as an action stays the plugin's.
+/// its screen does not use them: Space, the skips, the speed, the volume and mute. A key the
+/// screen has as an action stays the plugin's.
 #[test]
 fn in_a_plugins_mode_the_player_keys_reach_its_book_when_the_screen_does_not_use_them() {
     let folder = Folder::new("player_keys");
@@ -413,15 +413,23 @@ fn in_a_plugins_mode_the_player_keys_reach_its_book_when_the_screen_does_not_use
     p.until_logged(0, r#"event {"kind":"player","value":{"kind":"speed","value":{"speed":1.1}}}"#);
     p.key(KeyCode::Char('['));
     assert_eq!(now(&p).speed, 1.0);
-    // - and _ are 5 quieter, + and = 5 louder.
+    // - and _ are 5 quieter, + and = 5 louder, m mutes: the player's one volume, which the book
+    // plays at, and which the plugin hears.
+    let start = p.app.volume_percent();
     p.key(KeyCode::Char('-'));
     p.key(KeyCode::Char('_'));
-    assert_eq!(now(&p).volume, 90);
-    p.until_logged(0, r#"event {"kind":"player","value":{"kind":"volume","value":{"volume":90}}}"#);
-    p.key(KeyCode::Char('='));
-    p.key(KeyCode::Char('+'));
-    p.key(KeyCode::Char('+'));
+    assert_eq!(now(&p).volume, start - 10, "the book plays at the player's volume");
+    p.until_logged(0, &format!(r#"event {{"kind":"player","value":{{"kind":"volume","value":{{"volume":{}}}}}}}"#, start - 10));
+    p.key(KeyCode::Char('m'));
+    assert_eq!(now(&p).volume, 0, "muted: the book is silent too");
+    p.key(KeyCode::Char('m'));
+    assert_eq!(now(&p).volume, start - 10, "and comes back");
+    for _ in 0..30 {
+        p.key(KeyCode::Char('+'));
+    }
     assert_eq!(now(&p).volume, 100, "never past 100");
+    p.key(KeyCode::Char('='));
+    assert_eq!(now(&p).volume, 100);
 
     // p is the stand-in's own action (play), never the player's Previous: it hears it again.
     let actions = |p: &Player| p.logs.lock().unwrap().iter().filter(|(_, l)| l.starts_with(r#"event {"kind":"action","value":{"key":"p""#)).count();
@@ -1058,7 +1066,8 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
     let nowhere = PluginPlaces { folder: None, ..places };
     start_window_plugins(&mut r.app, &r._notifier.clone(), &nowhere, Runs::Window, Some("moded"), None);
     assert_eq!(r.app.open_plugin_screen().map(|s| s.title()), Some("Moded"));
-    assert_eq!(MODED_NOTICE.lock().unwrap().as_deref(), Some("Plugins are off: %LOCALAPPDATA% is not set to a full path."));
+    // It is the player's status line, which every mode draws.
+    assert_eq!(r.app.status(), Some("Plugins are off: %LOCALAPPDATA% is not set to a full path."));
 }
 
 #[test]
@@ -1086,10 +1095,7 @@ fn the_player_that_runs_the_plugins_tidies_their_folder_first_and_another_leaves
     assert!(row.contains("1.1.0"), "{row}");
 }
 
-/// What [`Moded`] was last told to show.
-static MODED_NOTICE: Mutex<Option<String>> = Mutex::new(None);
-
-/// An in-process plugin with a mode, which keeps the notice it is given.
+/// An in-process plugin with a mode, which plays nothing.
 struct Moded;
 
 impl prestissimo_tui::inproc::Plugin for Moded {
@@ -1115,9 +1121,6 @@ impl prestissimo_tui::inproc::Plugin for Moded {
     }
     fn command(&mut self, _command: prestissimo_tui::inproc::Command) -> Result<(), String> {
         Err("Nothing plays.".into())
-    }
-    fn notice(&mut self, message: String) {
-        *MODED_NOTICE.lock().unwrap() = Some(message);
     }
 }
 

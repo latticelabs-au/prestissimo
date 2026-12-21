@@ -867,7 +867,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.dirty = true;
         // The sidebar's cursor goes back to the view, unless the user is choosing in it, and the
         // view's page is brought up to date (Hide explicit songs may have changed).
-        if !self.sidebar.focused {
+        // In a plugin's mode there is no view under Settings to bring up to date: Apple Music's
+        // pages are asked for when its mode is back.
+        if !self.sidebar.focused && self.plugin.is_none() {
             self.show_root(self.view);
         }
     }
@@ -922,7 +924,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             return true;
         }
-        let typing = self.search_focused();
+        // Apple Music's search box is not on screen in a plugin's mode, whatever its focus.
+        let typing = self.search_focused() && self.plugin.is_none();
         // `,` and `?`: plain (or AltGr) unless typing, Alt anywhere.
         let anywhere = (alt && !ctrl) || (ctrl == alt && !typing);
         match code {

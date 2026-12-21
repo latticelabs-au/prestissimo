@@ -1,41 +1,26 @@
-//! Drawing building blocks in the player's look (crate::look), into the area under
-//! the player's top row:
+//! Drawing building blocks in the player's look (crate::look), into the content area between the
+//! player's top row and its play bar:
 //!
 //! - the screen's header on the first row and a rule on the second,
-//! - the body: a list (with its search box), a page, a form or text,
-//! - what the plugin plays, with its progress, when it plays something,
-//! - on the last row the hints (the actions, the player's keys while it plays something, `/ search`,
-//!   `Esc` and where it goes back to, and `0` with the next mode's title), or in their place the
-//!   notice or the open question.
+//! - the body: a list (with its search box), a page, a form or text.
+//!
+//! The play bar, the status line and the keys the player handles itself belong to the player
+//! (see [`crate::app::source`]): this draws none of them. What a screen adds to the status line is
+//! its own key hints ([`hints`]) and the question it asks ([`BlockView::question`]).
 //!
 //! Only the rows on screen are drawn, and rows are drawn with no heap formatting, so a list of
 //! thousands of rows draws as fast as one of ten.
 
 use super::blocks::{list_of, BlockView, Entry};
-use crate::look::{hline, progress, put, put_right, width, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use crate::look::{hline, put, put_right, width, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
 use prestissimo_plugin::{Body, Form, Line, List, Page, Search, Tone};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use std::fmt::Write as _;
 
-/// What a plugin plays, for the two rows above the hints. Filled in from the player service.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct NowLine {
-    /// The chapter or track, in bold.
-    pub title: String,
-    /// The book or album, after it.
-    pub detail: String,
-    pub playing: bool,
-    /// Seconds into `length`.
-    pub position: f64,
-    pub length: f64,
-    /// What plays has chapters, so `n` and `p` move between them.
-    pub chapters: bool,
-}
-
-/// Draws `view` into `area`, with what plays above the hints when `now_playing` is set.
-pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView, now_playing: Option<&NowLine>) {
+/// Draws `view` into `area`: the header, a rule, then the body.
+pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView) {
     let area = area.intersection(buf.area);
     if area.width < 3 || area.height == 0 {
         return;
@@ -50,37 +35,23 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView, now_playing: Option<
         return;
     }
     hline(buf, area.x, area.y + 1, area.width, "─", Style::new().fg(DIM));
-    let hints_y = area.bottom() - 1;
-    // What plays needs two rows, and the body keeps at least one.
-    let now = now_playing.filter(|_| area.height >= 6);
-    let now_rows = if now.is_some() { 2 } else { 0 };
-    let body = Rect::new(x, area.y + 2, w, area.height - 3 - now_rows);
+    let body = Rect::new(x, area.y + 2, w, area.height - 2);
     match &view.screen.body {
         Body::List(list) => list_rows(buf, body, view, list),
         Body::Page(page) => page_body(buf, body, view, page),
         Body::Form(form) => form_body(buf, body, view, form),
         Body::Text(lines) => text_body(buf, body, view, lines),
     }
-    if let Some(now) = now {
-        now_line(buf, Rect::new(area.x, hints_y - 2, area.width, 2), now);
-    }
-    hints(buf, Rect::new(x, hints_y, w, 1), view, now_playing);
 }
 
-/// The hint row: the question, the notice, or the keys. While the plugin plays something
-/// (`now_playing`), the player's keys for it come after the actions, but for a key the screen
-/// has an action on, which stays the plugin's.
-fn hints(buf: &mut Buffer, r: Rect, view: &BlockView, now_playing: Option<&NowLine>) {
-    if let Some((_, question)) = &view.question {
-        let end = put(buf, r.x, r.y, question, r.width, Style::new().fg(WARN).add_modifier(Modifier::BOLD));
-        put(buf, end, r.y, "  y yes, any other key no", r.right().saturating_sub(end), Style::new().fg(WARN));
-        return;
-    }
-    if let Some(notice) = &view.notice {
-        put(buf, r.x, r.y, notice, r.width, Style::new().fg(WARN));
-        return;
-    }
+/// The screen's own key hints for the status line: its actions, `/ search`, `Esc` and where it
+/// goes back to, and `0` with the next mode's title. In a form or a search box, the keys of that.
+/// Empty while a question is open (the status line shows the question then).
+pub fn hints(view: &BlockView) -> String {
     let mut line = String::new();
+    if view.question.is_some() {
+        return line;
+    }
     let next = &view.next_mode;
     match &view.screen.body {
         Body::Form(form) => {
@@ -102,23 +73,6 @@ fn hints(buf: &mut Buffer, r: Rect, view: &BlockView, now_playing: Option<&NowLi
             for action in &view.screen.actions {
                 let _ = write!(line, "{} {}   ", action.key, action.label);
             }
-            if let Some(now) = now_playing {
-                // A key with an action on it stays the plugin's: its hint names the action only.
-                let free = |keys: &[char]| !view.screen.actions.iter().any(|a| keys.contains(&a.key));
-                if free(&[' ']) {
-                    line.push_str(if now.playing { "Space pause   " } else { "Space play   " });
-                }
-                line.push_str("←/→ skip   ");
-                if now.chapters && free(&['n', 'p']) {
-                    line.push_str("n/p chapter   ");
-                }
-                if free(&['[', ']']) {
-                    line.push_str("[ ] speed   ");
-                }
-                if free(&['+', '-']) {
-                    line.push_str("+/- volume   ");
-                }
-            }
             if list_of(&view.screen).is_some_and(|l| l.search != Search::Off) {
                 line.push_str("/ search   ");
             }
@@ -130,7 +84,8 @@ fn hints(buf: &mut Buffer, r: Rect, view: &BlockView, now_playing: Option<&NowLi
             }
         }
     }
-    put(buf, r.x, r.y, &line, r.width, Style::new().fg(MUTED));
+    line.truncate(line.trim_end().len());
+    line
 }
 
 /// A list in `r`: the search box on its first row while open, then the rows from the first one
@@ -296,17 +251,4 @@ fn text_body(buf: &mut Buffer, r: Rect, view: &BlockView, lines: &[Line]) {
             x = put(buf, x, y, &span.text, r.right().saturating_sub(x), tone(span.tone));
         }
     }
-}
-
-/// What plays on the first row of `r`, its progress on the second.
-fn now_line(buf: &mut Buffer, r: Rect, now: &NowLine) {
-    let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-    let right = r.right();
-    let mut x = put(buf, r.x + 1, r.y, if now.playing { "▶" } else { "❚❚" }, 2, accent) + 1;
-    x = put(buf, x, r.y, &now.title, right.saturating_sub(x + 1), Style::new().add_modifier(Modifier::BOLD));
-    if !now.detail.is_empty() {
-        x = put(buf, x, r.y, " · ", right.saturating_sub(x + 1), Style::new().fg(DIM));
-        put(buf, x, r.y, &now.detail, right.saturating_sub(x + 1), Style::new().fg(MUTED));
-    }
-    progress(buf, Rect::new(r.x, r.y + 1, r.width, 1), now.position, now.length, false);
 }
