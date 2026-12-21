@@ -55,7 +55,8 @@ function Resolve-BuildDiskCase {
     foreach ($segment in @($full.Substring($root.Length) -split '[\\/]+' | Where-Object { $_ -ne '' })) {
         $name = $segment
         try {
-            $hits = @([IO.DirectoryInfo]::new($current).GetFileSystemInfos($segment) | Where-Object { $_.Name -ieq $segment })
+            # A pattern with no wildcard matches one entry, by its long or its short (8.3) name.
+            $hits = @([IO.DirectoryInfo]::new($current).GetFileSystemInfos($segment))
             if ($hits.Count -ge 1) { $name = $hits[0].Name }
         }
         catch { }
@@ -136,6 +137,24 @@ function Split-BuildArguments {
         ProgramArgs = $prog.ToArray()
         NoFailFast = $noFailFast
         NoRun      = $noRun
+    }
+}
+
+# What `test` runs on the build machine. Doc tests are built in a pass of their own (`--doc`,
+# which cargo does not take together with --no-run or with a target flag), so that pass runs
+# unless --no-run is given or the arguments name targets (`--test x` and `--test=x` alike).
+# With --doc alone there is no other pass. PlainArgs are the build arguments without --doc.
+$script:BuildTargetFlags = @('--lib', '--bin', '--bins', '--test', '--tests', '--example', '--examples', '--bench', '--benches', '--all-targets')
+function Get-BuildPasses {
+    param($Parsed)
+    $isTest = ($Parsed.Subcommand -eq 'test')
+    $docOnly = ($isTest -and ($Parsed.BuildArgs -contains '--doc'))
+    $plain = @($Parsed.BuildArgs | Where-Object { $_ -ne '--doc' })
+    $targeted = @($plain | Where-Object { $script:BuildTargetFlags -contains ($_ -split '=', 2)[0] }).Count -gt 0
+    return [pscustomobject]@{
+        DocOnly   = $docOnly
+        DocPass   = ($isTest -and -not $Parsed.NoRun -and ($docOnly -or -not $targeted))
+        PlainArgs = $plain
     }
 }
 
@@ -244,7 +263,8 @@ function Read-BuildArtifacts {
         $m = $line | ConvertFrom-Json
         if ($m.reason -eq 'build-script-executed') {
             $rel = Relative ([string]$m.out_dir)
-            if ($rel) { $bring.Add($rel) }
+            if (-not $rel) { throw "A build script's out folder '$($m.out_dir)' is outside $Mirror, so it cannot be brought back. The build machine must build in place at that path (not through a symbolic link, and with no other target or build folder)." }
+            $bring.Add($rel)
             continue
         }
         if ($m.reason -ne 'compiler-artifact') { continue }
@@ -541,6 +561,7 @@ if [ "$(pwd -P)" != "$m" ]; then echo "The mirror $m is really $(pwd -P): a symb
 # Always the mirror's own target folder, whatever the build machine's cargo settings say.
 export CARGO_TARGET_DIR="$m/target"
 unset CARGO_BUILD_TARGET_DIR
+export CARGO_BUILD_BUILD_DIR="$m/target"
 t=x86_64-pc-windows-msvc
 if ! rustup target list --toolchain "$RUSTUP_TOOLCHAIN" --installed 2>/dev/null | grep -qx "$t"; then
   rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$t" >&2 || exit 3
@@ -556,7 +577,8 @@ d="$m/target/prestissimo-doctests"
 if [ "$k" -gt 0 ]; then
   mkdir -p -- "$d"
   find "$d" -maxdepth 1 -type f -delete
-  r="$m/target/prestissimo-doc-runner.sh"
+  # Cargo splits a runner on spaces, so the runner lives in a path with none.
+  r=$(mktemp /tmp/prs-doc-runner.XXXXXX) || exit 1
   cat > "$r" <<'RUNNER'
 #!/bin/sh
 f=$(mktemp "$PRS_DOC_DIR/XXXXXXXX") || exit 1
@@ -570,10 +592,14 @@ RUNNER
   doc_err=$(mktemp)
   CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="$r" PRS_DOC_DIR="$d" cargo xwin "${doc[@]}" --target "$t" > "$doc_out" 2> "$doc_err"
   rc=$?
-  cat "$doc_err" >&2
-  if [ "$rc" -ne 0 ] && [ "$soft" = 1 ] && grep -q 'no library targets found' "$doc_err"; then rc=0; fi
+  if [ "$rc" -ne 0 ] && [ "$soft" = 1 ] && grep -q 'no library targets found' "$doc_err"; then
+    rc=0
+    grep -v 'no library targets found' "$doc_err" >&2
+  else
+    cat "$doc_err" >&2
+  fi
   if [ "$rc" -ne 0 ]; then cat "$doc_out" >&2; fi
-  rm -f "$doc_out" "$doc_err"
+  rm -f "$doc_out" "$doc_err" "$r"
   if [ "$rc" -ne 0 ]; then exit "$rc"; fi
 fi
 if [ -f Cargo.lock ]; then now=$(sha256sum Cargo.lock | cut -d' ' -f1); else now=-; fi
@@ -705,14 +731,13 @@ function Invoke-BuildRemote {
 
         # 2. Build there.
         $watch = [Diagnostics.Stopwatch]::StartNew()
-        # `test` builds the programs with --no-run and runs them here. Doc tests are built in a pass of
-        # their own (`--doc`, which cargo does not take together with --no-run) unless the arguments
-        # name other targets only. With --doc alone there is no other pass.
+        # `test` builds the programs with --no-run and runs them here, and the doc tests in a pass of
+        # their own (see Get-BuildPasses).
         $isTest = ($parsed.Subcommand -eq 'test')
-        $docOnly = ($isTest -and ($parsed.BuildArgs -contains '--doc'))
-        $plainArgs = @($parsed.BuildArgs | Where-Object { $_ -ne '--doc' })
-        $only = @('--lib', '--bin', '--bins', '--test', '--tests', '--example', '--examples', '--bench', '--benches', '--all-targets')
-        $docPass = $isTest -and ($docOnly -or (@($plainArgs | Where-Object { $only -contains $_ }).Count -eq 0))
+        $passes = Get-BuildPasses $parsed
+        $docOnly = $passes.DocOnly
+        $docPass = $passes.DocPass
+        $plainArgs = $passes.PlainArgs
         $buildCargo = @()
         if (-not $docOnly) {
             $buildCargo = @($parsed.Subcommand)
@@ -765,6 +790,14 @@ function Invoke-BuildRemote {
                 $back = Join-Path $work 'back.tar'
                 $code = Invoke-BuildSsh -HostName $HostName -RemoteCommand (Get-BuildRemoteCommand $script:BuildPackScript @($mirror)) -StdinFile $staleFile -StdoutFile $back
                 if ($code -ne 0) { throw "Copying the build back failed (exit code $code)." }
+                # The doc test programs have new names every run: drop the last run's (this folder's own
+                # files only, never a tree) before the new ones arrive.
+                $docDir = Join-Path $root 'target\prestissimo-doctests'
+                if ($found.Bring | Where-Object { $_.StartsWith('target/prestissimo-doctests/') }) {
+                    if (Test-Path -LiteralPath $docDir -PathType Container) {
+                        Get-ChildItem -LiteralPath $docDir -Filter '*.exe' -File | Remove-Item -Force -ErrorAction SilentlyContinue
+                    }
+                }
                 $code = Invoke-BuildNative -File $tar -Arguments @('-xf', $back, '-C', $root)
                 if ($code -ne 0) { throw "tar.exe could not unpack the build (exit code $code)." }
                 $copied = $stale.Count

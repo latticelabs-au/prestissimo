@@ -56,7 +56,9 @@ function Assert-Throws {
     }
 }
 
-$script:TempRoot = Join-Path ([IO.Path]::GetTempPath()) ('prestissimo-build-tests-' + [guid]::NewGuid().ToString('N'))
+# The temp folder in its long form: %TEMP% is often a short (8.3) name, which the case check below
+# must see as the same folder.
+$script:TempRoot = Join-Path (Resolve-BuildDiskCase ([IO.Path]::GetTempPath())) ('prestissimo-build-tests-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $script:TempRoot | Out-Null
 
 try {
@@ -92,6 +94,27 @@ try {
     Assert-Equal $caseRoot (Resolve-BuildDiskCase $caseRoot) 'a root already right stays'
     Assert-Equal ($caseRoot + '\Nope') (Resolve-BuildDiskCase ($caseRoot.ToLowerInvariant() + '\Nope')).Replace($caseRoot.ToLowerInvariant(), $caseRoot) 'a part that is not there is kept as typed'
     Assert-Equal (ConvertTo-BuildMirrorPath $caseRoot) (ConvertTo-BuildMirrorPath (Resolve-BuildDiskCase $typed)) 'so lower and upper case roots share one mirror'
+
+    # -- which passes `test` makes ---------------------------------------------------------------
+    foreach ($case in @(
+            @{ Args = @('test', '--release', '-p', 'x'); Doc = $true; Only = $false; Name = 'a plain test run has the doc pass' },
+            @{ Args = @('test', '--workspace', '--no-fail-fast', 'name'); Doc = $true; Only = $false; Name = 'a workspace run too' },
+            @{ Args = @('test', '--test', 'ui'); Doc = $false; Only = $false; Name = '--test NAME names a target' },
+            @{ Args = @('test', '--test=ui'); Doc = $false; Only = $false; Name = '--test=NAME names a target' },
+            @{ Args = @('test', '--bin=x'); Doc = $false; Only = $false; Name = '--bin=NAME names a target' },
+            @{ Args = @('test', '--example=x'); Doc = $false; Only = $false; Name = '--example=NAME names a target' },
+            @{ Args = @('test', '--bench=x'); Doc = $false; Only = $false; Name = '--bench=NAME names a target' },
+            @{ Args = @('test', '-p', 'x', '--lib'); Doc = $false; Only = $false; Name = '--lib names a target' },
+            @{ Args = @('test', '--all-targets'); Doc = $false; Only = $false; Name = '--all-targets leaves doc tests out' },
+            @{ Args = @('test', '--no-run', '-p', 'x'); Doc = $false; Only = $false; Name = '--no-run runs nothing, so no doc pass' },
+            @{ Args = @('test', '--doc', '-p', 'x'); Doc = $true; Only = $true; Name = '--doc alone is only the doc pass' },
+            @{ Args = @('build', '--release'); Doc = $false; Only = $false; Name = 'build has no doc pass' }
+        )) {
+        $passes = Get-BuildPasses (Split-BuildArguments $case.Args)
+        Assert-Equal $case.Doc $passes.DocPass ($case.Name + ': doc pass')
+        Assert-Equal $case.Only $passes.DocOnly ($case.Name + ': doc only')
+    }
+    Assert-Equal '-p|x' ((Get-BuildPasses (Split-BuildArguments @('test', '--doc', '-p', 'x'))).PlainArgs -join '|') '--doc is taken out of the build arguments'
 
     # -- quoting ------------------------------------------------------------------------------
     Assert-Equal "'plain'" (ConvertTo-BashQuote 'plain') 'a bash word is single quoted'
@@ -187,8 +210,7 @@ try {
         ('{"reason":"compiler-artifact","package_id":"path+file://{0}/crates/tui#prestissimo-tui@0.2.1","manifest_path":"{0}/crates/tui/Cargo.toml","target":{"kind":["bin"],"name":"prestissimo","src_path":"{0}/crates/tui/src/main.rs"},"profile":{"test":false},"filenames":["{0}/target/x86_64-pc-windows-msvc/release/prestissimo.exe"],"executable":"{0}/target/x86_64-pc-windows-msvc/release/prestissimo.exe"}').Replace('{0}', $m),
         ('{"reason":"compiler-artifact","package_id":"path+file://{0}/crates/fx#prestissimo-plugin-fixture@0.1.0","manifest_path":"{0}/crates/fx/Cargo.toml","target":{"kind":["cdylib"],"name":"prestissimo_plugin_fixture","src_path":"{0}/crates/fx/src/lib.rs"},"profile":{"test":false},"filenames":["{0}/target/x86_64-pc-windows-msvc/release/deps/prestissimo_plugin_fixture.dll","{0}/target/x86_64-pc-windows-msvc/release/deps/prestissimo_plugin_fixture.dll.lib"],"executable":null}').Replace('{0}', $m),
         ('{"reason":"compiler-artifact","package_id":"path+file://{0}/crates/pm#pm@0.1.0","manifest_path":"{0}/crates/pm/Cargo.toml","target":{"kind":["proc-macro"],"name":"pm","src_path":"x"},"profile":{"test":false},"filenames":["{0}/target/release/deps/libpm.so"],"executable":null}').Replace('{0}', $m),
-        ('{"reason":"build-script-executed","package_id":"x","out_dir":"{0}/target/x86_64-pc-windows-msvc/release/build/ring-cc/out"}').Replace('{0}', $m),
-        ('{"reason":"build-script-executed","package_id":"x","out_dir":"/elsewhere/out"}')
+        ('{"reason":"build-script-executed","package_id":"x","out_dir":"{0}/target/x86_64-pc-windows-msvc/release/build/ring-cc/out"}').Replace('{0}', $m)
     )
     $found = Read-BuildArtifacts -Lines $lines -Mirror $m
     Assert-Equal 2 $found.Programs.Count 'two test programs'
@@ -202,10 +224,11 @@ try {
         'target/x86_64-pc-windows-msvc/release/deps/prestissimo_plugin_fixture.dll',
         'target/x86_64-pc-windows-msvc/release/build/ring-cc/out'
     )
-    Assert-Equal ($want -join '|') ($found.Bring -join '|') 'programs, DLLs and out folders come back; no import libraries, proc macros or outside paths'
+    Assert-Equal ($want -join '|') ($found.Bring -join '|') 'programs, DLLs and out folders come back; no import libraries or proc macros'
     Assert-Equal 1 $found.Bins.Count 'one binary is known for CARGO_BIN_EXE_*'
     $elsewhere = '{"reason":"compiler-artifact","package_id":"path+file:///mnt/cache/p/crates/tui#prestissimo-tui@0.2.1","manifest_path":"/mnt/cache/p/crates/tui/Cargo.toml","target":{"kind":["bin"],"name":"prestissimo","src_path":"x"},"profile":{"test":false},"filenames":["/mnt/cache/target/release/prestissimo.exe"],"executable":"/mnt/cache/target/release/prestissimo.exe"}'
     Assert-Throws { Read-BuildArtifacts -Lines @($elsewhere) -Mirror $m } '*outside /Users/me/src/p*' 'a program built outside the mirror is an error, not silently dropped'
+    Assert-Throws { Read-BuildArtifacts -Lines @('{"reason":"build-script-executed","package_id":"x","out_dir":"/elsewhere/out"}') -Mirror $m } '*outside /Users/me/src/p*' 'a build script folder outside the mirror is an error too'
     $docLines = @("PRS-DOC`taaaa1111.exe`tprestissimo-plugin`t$m/crates/plugin", "PRS-DOC`tbbbb2222.exe`tprestissimo-plugin`t$m/crates/plugin")
     $found = Read-BuildArtifacts -Lines $docLines -Mirror $m
     Assert-Equal 2 $found.Programs.Count 'each doc test program is a program to run'
@@ -325,6 +348,10 @@ try {
     }
     Assert-True ($script:BuildRunScript -notmatch 'rm\s+-\w*r') 'the build script removes nothing'
     Assert-True ($script:BuildRunScript.Contains('export CARGO_TARGET_DIR="$m/target"')) 'the build goes to the mirror''s own target folder'
+    Assert-True ($script:BuildRunScript.Contains('export CARGO_BUILD_BUILD_DIR="$m/target"')) 'the intermediate build folder is the mirror''s too'
+    Assert-True ($script:BuildRunScript.Contains('mktemp /tmp/prs-doc-runner')) 'the doc test runner is in a path with no spaces (cargo splits a runner on spaces)'
+    Assert-True ($script:BuildRunScript -notmatch 'doc-runner\.sh') 'and not in the mirror'
+    Assert-True ($script:BuildRunScript -match "(?s)grep -q 'no library targets found'.*?grep -v 'no library targets found'") 'a skipped doc pass does not print cargo''s error line'
     Assert-True ($script:BuildRunScript.Contains('unset CARGO_BUILD_TARGET_DIR')) 'whatever the build machine''s settings say'
     Assert-True ($script:BuildRunScript.Contains('pwd -P')) 'a mirror reached through a symbolic link is refused'
     Assert-True ($script:BuildPrepareScript.Contains('pwd -P')) 'the copy refuses it too'
