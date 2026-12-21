@@ -36,6 +36,15 @@ $ErrorActionPreference = 'Continue'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $template = Join-Path $PSScriptRoot 'prestissimo-plugin'
 $build = Join-Path $repo 'build.ps1'
+# This check builds a copy in %TEMP% with --manifest-path and --target-dir: build.ps1 builds those
+# here, never on a remote build machine. Only these runs go without the variable: the caller's
+# own setting is never changed.
+function Invoke-LocalBuild {
+    $before = $env:PRESTISSIMO_BUILD_HOST
+    $env:PRESTISSIMO_BUILD_HOST = $null
+    try { & $build @args }
+    finally { $env:PRESTISSIMO_BUILD_HOST = $before }
+}
 $work = Join-Path $env:TEMP 'prs-template'
 $copy = Join-Path $work 'plugin'
 $script:failed = 0
@@ -104,14 +113,14 @@ if ($found -eq 2) {
 }
 
 Write-Host '== 2. Its tests, and its DLL'
-& $build test --release --manifest-path $cargoToml
+Invoke-LocalBuild test --release --manifest-path $cargoToml
 if ($LASTEXITCODE -eq 0) { Write-Pass "the template's tests pass" } else { Write-Fail "the template's tests failed (exit code $LASTEXITCODE)." }
-& $build build --release --manifest-path $cargoToml
+Invoke-LocalBuild build --release --manifest-path $cargoToml
 $dll = Join-Path $copy 'target\release\example.dll'
 if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dll)) { Write-Pass 'the template builds example.dll' } else { Write-Fail "the template did not build $dll (exit code $LASTEXITCODE)." }
 
 Write-Host '== 3. The DLL, loaded as Prestissimo loads it'
-& $build build --release -p prestissimo-pluginhost --example probe_plugin
+Invoke-LocalBuild build --release -p prestissimo-pluginhost --example probe_plugin
 $probe = Join-Path $repo 'target\release\examples\probe_plugin.exe'
 $plugins = Join-Path $work 'plugins'
 if (Test-Path -LiteralPath $plugins) { Remove-Item -LiteralPath $plugins -Recurse -Force }
@@ -203,12 +212,12 @@ Write-Lf $bumpedToml ([System.IO.File]::ReadAllText($cargoToml).Replace("`r`n", 
 Write-Lf $bumpedLock $lock
 # Its own target, kept between runs, so the DLL step 3 probed is never touched.
 $bumpedTarget = Join-Path $work 'target-bumped'
-& $build build --release --locked --manifest-path $bumpedToml --target-dir $bumpedTarget
+Invoke-LocalBuild build --release --locked --manifest-path $bumpedToml --target-dir $bumpedTarget
 if ($LASTEXITCODE -ne 0) { Write-Pass "cargo build --release --locked refuses a Cargo.lock from before the version was set (exit code $LASTEXITCODE)" } else { Write-Fail 'cargo build --release --locked took a Cargo.lock from before the version was set.' }
-& $build build --release --manifest-path $bumpedToml --target-dir $bumpedTarget
+Invoke-LocalBuild build --release --manifest-path $bumpedToml --target-dir $bumpedTarget
 $rebuiltLock = [System.IO.File]::ReadAllText($bumpedLock).Replace("`r`n", "`n")
 if ($LASTEXITCODE -eq 0 -and $rebuiltLock.Contains($lockAt + '"1.0.0"')) { Write-Pass 'cargo build writes the new version into Cargo.lock' } else { Write-Fail "cargo build did not write prestissimo-example 1.0.0 into Cargo.lock (exit code $LASTEXITCODE)." }
-& $build build --release --locked --manifest-path $bumpedToml --target-dir $bumpedTarget
+Invoke-LocalBuild build --release --locked --manifest-path $bumpedToml --target-dir $bumpedTarget
 if ($LASTEXITCODE -eq 0) { Write-Pass 'cargo build --release --locked takes that Cargo.lock' } else { Write-Fail "cargo build --release --locked refused the Cargo.lock cargo build wrote (exit code $LASTEXITCODE)." }
 $oneManifest = $goodManifest.Replace('version = "0.1.0"', 'version = "1.0.0"')
 $oneCargo = $templateCargo.Replace($cargoVersion, 'version = "1.0.0"')

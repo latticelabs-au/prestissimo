@@ -28,7 +28,7 @@ impl Bridge for NoUi {
 /// A folder of its own for a test: the plugins in `plugins`, their data in `data`. The DLLs stay
 /// loaded until the test program exits, so the folder is emptied when the next run starts.
 fn folder(name: &str) -> PathBuf {
-    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pluginhost-watch");
+    let base = std::path::absolute(env!("CARGO_TARGET_TMPDIR")).expect("an absolute temp folder").join("pluginhost-watch");
     let mut root = base.join(name);
     let _ = std::fs::remove_dir_all(&root);
     if root.exists() {

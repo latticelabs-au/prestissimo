@@ -35,7 +35,7 @@ fn unique_name() -> String {
 /// mode). The DLL stays loaded until the test program exits, so a folder an earlier run left is
 /// emptied first, or another one taken.
 fn folder(name: &str) -> PathBuf {
-    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tui-hand-over");
+    let base = std::path::absolute(env!("CARGO_TARGET_TMPDIR")).expect("an absolute temp folder").join("tui-hand-over");
     let mut root = base.join(name);
     let _ = std::fs::remove_dir_all(&root);
     if root.exists() {

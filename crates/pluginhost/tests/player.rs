@@ -38,7 +38,7 @@ fn wav(seconds: u32) -> Vec<u8> {
 
 /// A folder of its own for one test, under cargo's target folder.
 fn folder(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pluginhost-player").join(name);
+    let dir = std::path::absolute(env!("CARGO_TARGET_TMPDIR")).expect("an absolute temp folder").join("pluginhost-player").join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
