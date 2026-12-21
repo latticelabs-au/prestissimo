@@ -301,8 +301,8 @@ pub const KEYS: &[(&str, &str)] = &[
     (".", "actions for what is under the cursor, or the playing song"),
     (",", "Settings (Alt+, while typing)"),
     ("?", "these keys (Alt+? while typing)"),
-    ("b", "the sidebar on or off"),
-    ("Tab", "between the sidebar and the list"),
+    ("b", "the sidebar on or off (below 100 columns, opens it over the screen)"),
+    ("Tab", "between the sidebar and the list (opens it over a narrow screen)"),
     ("q", "quit"),
     ("Ctrl+C", "asks to press it again within 2 seconds, then quits"),
     ("", "Lists"),
@@ -976,11 +976,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Choice `i` of the outputs (Enter on its row): everything plays on it from now on.
     fn choose_output(&mut self, i: usize) {
+        let was = self.output.device().map(str::to_owned);
         if !self.output.choose(i) {
             return;
         }
         self.save_output();
-        self.apply_output(true);
+        // Letting go of a missing output changes nothing heard: the song is not started again.
+        self.apply_output(self.output.device().map(str::to_owned) != was);
         self.status = Some(match self.output.device() {
             Some(_) => format!("Playing on {}", self.output.name()),
             None => "Playing on the system default output".to_owned(),
@@ -2845,6 +2847,30 @@ mod tests {
         assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: Some("{b}".into()) }]);
         assert_eq!(app.settings_value(Item::Output(2)), ("In use".to_string(), Tone::Good));
         assert_eq!(app.settings_value(Item::Output(0)).0, "");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Choosing the system default while the chosen output is missing forgets the choice, but a
+    /// song already playing on the default goes on: it is not started again.
+    #[test]
+    fn forgetting_a_missing_output_does_not_start_the_song_again() {
+        let path = state_file("forget");
+        crate::state::save_output(&path, Some(&crate::output::Choice { id: "{b}".into(), name: "Headphones (USB)".into() })).unwrap();
+        let (mut app, _asked) = with_worker(Saved { view: View::Songs, ..Saved::default() });
+        app.set_output_state(path.clone());
+        app.settings_outcome(Outcome::Outputs(Ok(headphones()[..1].to_vec())));
+        key(&mut app, KeyCode::Enter);
+        let id = app.current_id().unwrap().to_owned();
+        app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
+        app.engine_mut().take_sent();
+
+        ch(&mut app, ',');
+        app.settings.cursor.selected = app.settings.rows.iter().position(|r| *r == Row::Item(Item::Output(0))).unwrap();
+        key(&mut app, KeyCode::Enter);
+        let sent = app.engine_mut().take_sent();
+        assert!(sent.iter().all(|c| !matches!(c, Command::Play { .. })), "the song went on: {sent:?}");
+        assert_eq!(crate::state::load_output(&path), None, "the choice is forgotten");
+        assert_eq!(app.status(), Some("Playing on the system default output"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
