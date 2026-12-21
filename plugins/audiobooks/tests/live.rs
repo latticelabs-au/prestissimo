@@ -138,14 +138,16 @@ fn live_play_a_book_and_the_server_follows() {
     let values = [("server", server.as_str()), ("username", user.as_str()), ("password", password.as_str())].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     plugin.event(Event::Form { form: "sign-in".into(), values });
     assert!(
-        test.wait_until(wait, |calls| calls.iter().any(|c| matches!(c, HostCall::Show(s) if is_library(s)))),
+        test.wait_until(wait, |calls| calls.iter().any(|c| matches!(c, HostCall::Show(s) if is_home(s)))),
         "the library did not load: {:?}",
         notices(&test)
     );
+    plugin.event(Event::Action { key: '2', row: None });
+    assert!(test.wait_until(wait, |calls| calls.iter().rev().find_map(|c| if let HostCall::Show(s) = c { Some(s) } else { None }).is_some_and(is_library)), "the library did not show");
     let library = last_shown(&test).filter(is_library).expect("the library");
-    let rows: Vec<_> = list_of(&library).unwrap().sections.last().unwrap().rows.clone();
+    let rows: Vec<_> = rows_of(&library);
     say(&format!("signed in; {} books", rows.len()));
-    let book = rows.iter().find(|r| r.text.to_lowercase().contains(&wanted)).map(|r| r.id.clone()).expect("PRESTISSIMO_ABS_BOOK not found");
+    let book = rows.iter().find(|r| r.cells[0].to_lowercase().contains(&wanted)).map(|r| r.id.clone()).expect("PRESTISSIMO_ABS_BOOK not found");
 
     let check = Client::sign_in(&server, &user, &password).expect("a second sign-in, to check the server");
     let before = check.place(&book).unwrap();

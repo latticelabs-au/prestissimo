@@ -32,7 +32,7 @@ fn ready(abs: &FakeAbs, config: Config) -> (TestHost, audiobooks::Audiobooks, Ar
     let place = answer_as_player(&test);
     let mut plugin = plugin_with(&test, config);
     plugin.event(Event::ModeOpened);
-    wait_shown(&test, "the library", is_library);
+    open_library(&test, &mut plugin);
     (test, plugin, place)
 }
 
@@ -83,7 +83,7 @@ fn playing_sends_the_books_tracks_chapters_skips_speed_and_place() {
     answer_as_player(&test);
     let mut plugin = plugin_with(&test, config(Duration::from_secs(15), Duration::from_secs(60)));
     plugin.event(Event::ModeOpened);
-    wait_shown(&test, "the library", is_library);
+    open_library(&test, &mut plugin);
     let request = press_play(&test, &mut plugin, A);
     let base = abs.url();
     let sources: Vec<(String, f64, f64)> = request.tracks.iter().map(|t| (t.source.clone(), t.start, t.length)).collect();
@@ -114,7 +114,8 @@ fn a_playing_book_reports_each_report_interval_from_position_events() {
         set(&place, at);
         player(&mut plugin, PlayerEvent::Position { at });
     }
-    std::thread::sleep(Duration::from_millis(100));
+    // The reports go out on the plugin's lane: the last ones land a moment after the events.
+    std::thread::sleep(Duration::from_millis(400));
     let syncs = reported(&abs, "ses-1");
     println!("{} reports in 1.1 s of position events every 50 ms, one due each 200 ms", syncs.len());
     assert!((4..=6).contains(&syncs.len()), "{syncs:?}");
@@ -382,9 +383,9 @@ fn the_page_of_the_book_playing_follows_its_chapter_and_time_left() {
     plugin.event(Event::Action { key: 'P', row: None });
     wait_call(&test, "the play", |c| matches!(c, HostCall::Play(_)));
     // Chapters: One to 1000 s, Two to 2000 s, Three to 3000.5 s.
-    let place_shown = |s: &prestissimo_plugin::Screen| page_of(s).map(|p| (p.list.sections[0].rows.iter().position(|r| r.mark.is_some()), p.status.clone().unwrap_or_default()));
+    let place_shown = |s: &prestissimo_plugin::Screen| page_of(s).map(|p| (p.list.sections[0].rows.iter().position(|r| r.mark.is_some()), format!("{}, {}", p.status.clone().unwrap_or_default(), p.info[0].rsplit(" · ").next().unwrap_or(""))));
     player(&mut plugin, PlayerEvent::Playing { at: 1830.0 });
-    wait_shown(&test, "chapter two", |s| place_shown(s) == Some((Some(1), "Chapter 2 of 3, 19 min left of 50 min".into())));
+    wait_shown(&test, "chapter two", |s| place_shown(s) == Some((Some(1), "Chapter 2 of 3, 19 min left".into())));
     // Playing on within the chapter and the minute: the page is not sent again.
     let shows = kit::shown(&test.calls()).len();
     play_on(&mut plugin, &place, 1830.0, 4);
@@ -393,11 +394,11 @@ fn the_page_of_the_book_playing_follows_its_chapter_and_time_left() {
     // Into the next chapter: marked, with its time left.
     set(&place, 2000.25);
     player(&mut plugin, PlayerEvent::Position { at: 2000.25 });
-    wait_shown(&test, "chapter three", |s| place_shown(s) == Some((Some(2), "Chapter 3 of 3, 16 min left of 50 min".into())));
+    wait_shown(&test, "chapter three", |s| place_shown(s) == Some((Some(2), "Chapter 3 of 3, 16 min left".into())));
     // Another minute left.
     set(&place, 2041.0);
     player(&mut plugin, PlayerEvent::Position { at: 2041.0 });
-    wait_shown(&test, "a minute on", |s| place_shown(s) == Some((Some(2), "Chapter 3 of 3, 15 min left of 50 min".into())));
+    wait_shown(&test, "a minute on", |s| place_shown(s) == Some((Some(2), "Chapter 3 of 3, 15 min left".into())));
     let shows = kit::shown(&test.calls()).len();
     play_on(&mut plugin, &place, 2041.0, 4);
     std::thread::sleep(Duration::from_millis(100));
@@ -559,7 +560,7 @@ fn a_book_playing_at_quit_plays_on_after_play_on_from_the_servers_place() {
     let before = plays(&test).len();
     third.event(Event::PlayOn);
     third.event(Event::ModeOpened);
-    wait_shown(&test, "the library", is_library);
+    open_library(&test, &mut third);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(plays(&test).len(), before, "nothing played on");
 }

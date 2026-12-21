@@ -1,17 +1,21 @@
 //! Audiobooks from an Audiobookshelf server, in step with Prologue: a plugin for Prestissimo.
 //!
-//! Its mode lists the books on the server (Continue Listening first), and a book's page its
+//! Its mode has five tabs (Home, Library, Series, Authors and Downloads) and a book's page with its
 //! chapters. Books play through Prestissimo's player service, with the place kept on the server as
 //! Audiobookshelf's own listening sessions, so the Prologue app on a phone (or any other
 //! Audiobookshelf app) carries on where Prestissimo stopped, and the other way round.
 //!
 //! `Plugin::event` hands each event to the plugin's worker thread (`worker.rs`) and returns: the
-//! worker owns all state, and network calls run on short threads of their own. Only `Quit` waits,
-//! for at most [`Config::quit_limit`].
+//! worker owns all state, and network calls run on short threads of their own, or on the net lane
+//! (`lane.rs`) for a book playing. No key waits on the server. What is read is sorted and grouped
+//! once ([`library`]), never for a key or a frame. Only `Quit` waits, for at most
+//! [`Config::quit_limit`].
 
 pub mod abs;
 pub mod carry_over;
 pub mod downloads;
+mod lane;
+pub mod library;
 mod places;
 mod playback;
 pub mod screens;

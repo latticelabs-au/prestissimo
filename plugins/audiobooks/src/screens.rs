@@ -1,25 +1,82 @@
-//! The plugin's screens, as Prestissimo's building blocks: the sign-in form, the library, a book's
-//! page, and a line of text while something loads. Each is a plain function of the worker's state;
-//! the worker shows the result with `Host::show`.
+//! The plugin's screens, as Prestissimo's building blocks, each a plain function of what the
+//! worker holds; the worker shows the result with `Host::show`. Nothing here reads the network,
+//! sorts or groups: [`crate::library::Library`] made all of that once, as the books loaded.
 //!
-//! - The library is one list (`library`) that Prestissimo searches as the user types. "Continue
-//!   Listening" rows are `c/<book id>` and search nothing, so a search finds each book once, in
-//!   "All Books" (by title; its rows are the book ids, and search the title, authors, narrators
-//!   and series).
+//! Tabs, on every screen once signed in: `1 Home`, `2 Library`, `3 Series`, `4 Authors`,
+//! `5 Downloads`.
+//!
+//! - Home: shelves of cards from the server's personalized shelves (`home`, a card is the book's
+//!   id).
+//! - Library: one table of every book (`library`, rows are book ids) that Prestissimo searches
+//!   as the user types, sorted as `s` says.
+//! - Series (`series`, rows are series names) and Authors (`authors`, rows are names): a table
+//!   each. A series' page is a table of its books in order (`series-page`), an author's page a
+//!   shelf per series, then the other books (`author`).
+//! - Downloads (`downloads`, rows are book ids): the books on this PC, or coming.
 //! - A book's page lists its chapters (`book/<book id>`, rows by number), with the place marked.
 
-use crate::abs::{Book, BookSummary, Progress};
-use prestissimo_plugin::{Action, Body, Field, Form, Line, List, Page, Row, Screen, Search, Section, Span, Tone};
+use crate::abs::{Book, BookSummary, PersonalShelf, Progress};
+use crate::library::{left, Left, Library, Sort};
+use prestissimo_plugin::{Action, Align, Body, Card, Column, Field, Form, Line, List, Page, Row, Screen, Search, Section, Shelf, Shelves, Span, Tone, Width};
 use std::collections::HashMap;
 
 /// The sign-in form's id.
 pub const SIGN_IN: &str = "sign-in";
-/// The library list's id.
+/// The Home tab's shelves' id.
+pub const HOME: &str = "home";
+/// The Library tab's list's id.
 pub const LIBRARY: &str = "library";
+/// The Series tab's list's id.
+pub const SERIES: &str = "series";
+/// A series page's list's id.
+pub const SERIES_PAGE: &str = "series-page";
+/// The Authors tab's list's id.
+pub const AUTHORS: &str = "authors";
+/// An author's page's shelves' id.
+pub const AUTHOR: &str = "author";
+/// The Downloads tab's list's id.
+pub const DOWNLOADS: &str = "downloads";
 /// A book page's chapter list's id is this, then the book's id.
 pub const BOOK_LIST: &str = "book/";
-/// A Continue Listening row's id is this, then the book's id.
-pub const CONTINUING: &str = "c/";
+
+/// The five tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    Home,
+    Library,
+    Series,
+    Authors,
+    Downloads,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 5] = [Tab::Home, Tab::Library, Tab::Series, Tab::Authors, Tab::Downloads];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Home => "Home",
+            Tab::Library => "Library",
+            Tab::Series => "Series",
+            Tab::Authors => "Authors",
+            Tab::Downloads => "Downloads",
+        }
+    }
+
+    /// The key that opens it: its number.
+    pub fn key(self) -> char {
+        char::from(b'1' + Tab::ALL.iter().position(|t| *t == self).unwrap_or(0) as u8)
+    }
+
+    pub fn from_key(key: char) -> Option<Tab> {
+        Tab::ALL.into_iter().find(|t| t.key() == key)
+    }
+}
+
+/// The row of tabs, `selected` lit.
+pub fn tab_bar(selected: Tab) -> Vec<prestissimo_plugin::Tab> {
+    Tab::ALL.iter().map(|t| prestissimo_plugin::Tab { key: t.key(), label: t.title().into(), selected: *t == selected }).collect()
+}
 
 /// What the sign-in form holds: never the password.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,61 +105,46 @@ pub enum OnThisPc {
 }
 
 impl OnThisPc {
-    /// The library's mark for it, before the book's status.
+    /// The mark a table row carries for it (short: the mark column is narrow), before the
+    /// book's own `▶`.
     pub fn mark(self) -> Option<&'static str> {
         match self {
             OnThisPc::Nothing => None,
             OnThisPc::Whole => Some("↓"),
-            OnThisPc::Partial(_) => Some("↓ stopped"),
-            OnThisPc::Downloading { .. } => Some("↓ downloading"),
-            OnThisPc::Waiting => Some("↓ waiting"),
+            OnThisPc::Partial(_) => Some("↓ stop"),
+            OnThisPc::Downloading { .. } => Some("↓ now"),
+            OnThisPc::Waiting => Some("↓ wait"),
         }
     }
 }
 
-/// The library as read from the server, ready to show: each row's words are made once, as it
-/// loads, so showing it again (a mark changed) only copies them.
-#[derive(Clone, Debug, Default)]
-pub struct Shelf {
-    /// The Continue Listening shelf, most recent first.
-    pub continuing: Vec<BookSummary>,
-    /// Every book, by title.
-    pub books: Vec<BookSummary>,
-    /// The user's place in each book started, by book id.
-    pub places: HashMap<String, Progress>,
-    /// Each Continue Listening row's text and status.
-    continuing_rows: Vec<(String, String)>,
-    /// Each book's row text and status, and its title, authors, narrators and series for a local
-    /// search.
-    book_rows: Vec<(String, String, String)>,
+/// What the screens read, besides the books: the header, the book playing, the user's places and
+/// what is on this PC.
+pub struct Ctx<'a> {
+    pub header: &'a str,
+    pub playing: Option<&'a str>,
+    pub places: &'a HashMap<String, Progress>,
+    pub here: &'a dyn Fn(&str) -> OnThisPc,
 }
 
-impl Shelf {
-    pub fn new(continuing: Vec<BookSummary>, mut books: Vec<BookSummary>, places: HashMap<String, Progress>) -> Shelf {
-        books.sort_by_cached_key(|b| b.title.to_lowercase());
-        let words = |b: &BookSummary| (row_text(b), status(b, places.get(&b.id)));
-        let continuing_rows = continuing.iter().map(words).collect();
-        let book_rows = books
-            .iter()
-            .map(|b| {
-                let series: Vec<&str> = b.series.iter().map(|s| s.name.as_str()).collect();
-                let (text, status) = words(b);
-                (text, status, format!("{} {} {} {}", b.title, b.authors.join(" "), b.narrators.join(" "), series.join(" ")))
-            })
-            .collect();
-        Shelf { continuing, books, places, continuing_rows, book_rows }
-    }
-
-    /// A book of the library, by id.
-    pub fn book(&self, id: &str) -> Option<&BookSummary> {
-        self.books.iter().chain(&self.continuing).find(|b| b.id == id)
+impl Ctx<'_> {
+    fn mark(&self, id: &str) -> Option<String> {
+        if self.playing == Some(id) {
+            return Some("▶".to_owned());
+        }
+        (self.here)(id).mark().map(str::to_owned)
     }
 }
 
-/// The header of every screen once signed in: whose library, on which server.
-pub fn header(username: &str, server: &str) -> String {
+/// The header of every screen once signed in: whose library, on which server, and "local
+/// network" while requests go to the server found there.
+pub fn header(username: &str, server: &str, local: bool) -> String {
     let host = server.split("://").nth(1).unwrap_or(server);
-    format!("{username} · {host}")
+    if local {
+        format!("{username} · {host} · local network")
+    } else {
+        format!("{username} · {host}")
+    }
 }
 
 fn line(text: &str, tone: Tone) -> Line {
@@ -115,19 +157,33 @@ fn action(key: char, label: &str, on_row: bool) -> Action {
 
 /// One line of text, while something loads.
 pub fn text(header: Option<String>, text: &str, actions: Vec<Action>, back: Option<&str>) -> Screen {
-    Screen { header, body: Body::Text(vec![line(text, Tone::Muted)]), actions, back: back.map(str::to_owned) }
+    Screen { header, body: Body::Text(vec![line(text, Tone::Muted)]), actions, back: back.map(str::to_owned), ..Screen::default() }
 }
 
-/// The library's own actions.
-fn library_actions() -> Vec<Action> {
-    vec![action('P', "play", true), action('r', "refresh", false), action('X', "sign out", false)]
+/// A tab's screen with its tabs, while its books load.
+pub fn loading(header: Option<String>, tab: Tab, what: &str) -> Screen {
+    Screen { tabs: tab_bar(tab), ..text(header, what, vec![action('r', "refresh", false), action('X', "sign out", false)], None) }
 }
 
-/// The library while it loads.
-pub fn library_loading(header: Option<String>) -> Screen {
-    let mut actions = library_actions();
-    actions.remove(0);
-    text(header, "Loading your books...", actions, None)
+fn column(title: &str, width: Width, align: Align) -> Column {
+    Column { title: title.into(), width, align }
+}
+
+fn fill(title: &str) -> Column {
+    column(title, Width::Fill, Align::Left)
+}
+
+fn right(title: &str, cells: u16) -> Column {
+    column(title, Width::Fixed(cells), Align::Right)
+}
+
+/// "finished", "9 h 30 min left", or nothing.
+fn left_text(book: &BookSummary, place: Option<&Progress>) -> String {
+    match left(book, place) {
+        Left::Finished => "finished".to_owned(),
+        Left::Left(seconds) => format!("{} left", hours(seconds)),
+        Left::Unstarted => String::new(),
+    }
 }
 
 /// The sign-in form. The password field is always empty: Prestissimo keeps what is typed there
@@ -136,7 +192,6 @@ pub fn sign_in(form: &SignIn) -> Screen {
     let field = |id: &str, label: &str, value: &str, secret: bool| Field { id: id.into(), label: label.into(), value: value.into(), secret };
     let message = form.message.clone().or_else(|| (!form.busy).then(|| "Prestissimo keeps you signed in; your password is never stored.".to_owned()));
     Screen {
-        header: None,
         body: Body::Form(Form {
             id: SIGN_IN.into(),
             title: "Sign in to Audiobookshelf".into(),
@@ -145,57 +200,236 @@ pub fn sign_in(form: &SignIn) -> Screen {
             message,
             busy: form.busy,
         }),
-        actions: Vec::new(),
-        back: None,
+        ..Screen::default()
     }
 }
 
-/// A book's status in the library: finished, the time left, or its length.
-fn status(book: &BookSummary, place: Option<&Progress>) -> String {
-    match place {
-        Some(p) if p.is_finished => "finished".to_owned(),
-        Some(p) if p.current_time > 0.0 => format!("{} left", hours((p.duration.max(book.duration) - p.current_time).max(0.0))),
-        _ => hours(book.duration),
+// ---- the tabs ----
+
+fn home_actions() -> Vec<Action> {
+    vec![action('P', "play", true), action('r', "refresh", false), action('X', "sign out", false)]
+}
+
+/// The Home tab: a shelf for each of the server's shelves that has books.
+pub fn home(ctx: &Ctx, shelves: &[PersonalShelf]) -> Screen {
+    let shelves = shelves
+        .iter()
+        .map(|s| Shelf {
+            id: s.id.clone(),
+            title: shelf_title(s),
+            cards: s
+                .books
+                .iter()
+                .map(|b| {
+                    let place = ctx.places.get(&b.id);
+                    let words = match left(b, place) {
+                        Left::Unstarted => hours(b.duration),
+                        _ => left_text(b, place),
+                    };
+                    let progress = place.filter(|_| left(b, place) != Left::Unstarted).map(|p| match left(b, place) {
+                        Left::Finished => 1.0,
+                        _ => (p.current_time / p.duration.max(b.duration).max(1.0)).clamp(0.0, 1.0) as f32,
+                    });
+                    Card { id: b.id.clone(), title: b.title.clone(), subtitle: b.authors.join(", "), detail: Some(words), progress, mark: ctx.mark(&b.id) }
+                })
+                .collect(),
+        })
+        .collect();
+    Screen { tabs: tab_bar(Tab::Home), header: Some(ctx.header.to_owned()), body: Body::Shelves(Shelves { id: HOME.into(), shelves }), actions: home_actions(), back: None }
+}
+
+/// The shelf's title: ours for the server's own shelves, else the server's words.
+fn shelf_title(s: &PersonalShelf) -> String {
+    match s.id.as_str() {
+        "continue-listening" => "Continue Listening".into(),
+        "continue-series" => "Continue Series".into(),
+        "recently-added" => "Recently Added".into(),
+        "listen-again" => "Listen Again".into(),
+        "discover" => "Discover".into(),
+        _ => s.label.clone(),
     }
 }
 
-/// A book's row text: its title and authors.
-fn row_text(book: &BookSummary) -> String {
-    if book.authors.is_empty() {
-        book.title.clone()
-    } else {
-        format!("{} · {}", book.title, book.authors.join(", "))
-    }
+/// The shelves Home shows, in order: the server's five, then any other it sent.
+pub fn home_order(mut shelves: Vec<PersonalShelf>) -> Vec<PersonalShelf> {
+    const ORDER: [&str; 5] = ["continue-listening", "continue-series", "recently-added", "listen-again", "discover"];
+    let rank = |s: &PersonalShelf| ORDER.iter().position(|id| *id == s.id).unwrap_or(ORDER.len());
+    shelves.sort_by_key(rank);
+    shelves
 }
 
-/// A book's row: its text, its download mark and status on the right, and `▶` on the book
-/// playing.
-fn row(id: String, book: &BookSummary, (text, status): (&str, &str), playing: Option<&str>, mark: &impl Fn(&str) -> Option<&'static str>, search: String) -> Row {
-    let detail = match mark(&book.id) {
-        Some(mark) => format!("{mark}  {status}"),
-        None => status.to_owned(),
-    };
-    let mark = (playing == Some(book.id.as_str())).then(|| "▶".to_owned());
-    Row { id, text: text.to_owned(), detail: Some(detail), mark, dim: false, search: Some(search) }
+fn library_actions(sort: Sort) -> Vec<Action> {
+    vec![action('P', "play", true), action('s', &format!("sort: {}", sort.label()), false), action('r', "refresh", false), action('X', "sign out", false)]
 }
 
-/// The library: Continue Listening, then every book. `playing` is the book playing; `mark` gives
-/// a book's download mark.
-pub fn library(header: &str, shelf: &Shelf, playing: Option<&str>, mark: impl Fn(&str) -> Option<&'static str>) -> Screen {
-    let mut sections = Vec::with_capacity(2);
-    if !shelf.continuing.is_empty() {
-        let rows = shelf.continuing.iter().zip(&shelf.continuing_rows).map(|(b, (text, status))| row(format!("{CONTINUING}{}", b.id), b, (text, status), playing, &mark, String::new())).collect();
-        sections.push(Section { title: Some("Continue Listening".into()), rows });
-    }
-    let rows = shelf.books.iter().zip(&shelf.book_rows).map(|(b, (text, status, search))| row(b.id.clone(), b, (text, status), playing, &mark, search.clone())).collect();
-    sections.push(Section { title: Some("All Books".into()), rows });
+/// The Library tab: every book, in the order of `sort`. A row is the book's id, searched by its
+/// cells (title, author and series): a row carries no search text of its own, so 5,000 of them
+/// are no larger on the wire than they must be.
+pub fn library_table(ctx: &Ctx, lib: &Library, sort: Sort) -> Screen {
+    let rows = lib
+        .order(sort)
+        .iter()
+        .map(|&i| {
+            let (b, f) = (&lib.books[i as usize], &lib.facts[i as usize]);
+            Row {
+                id: b.id.clone(),
+                mark: ctx.mark(&b.id),
+                cells: vec![b.title.clone(), f.author.clone(), f.series.clone(), f.length.clone(), left_text(b, ctx.places.get(&b.id))],
+                ..Row::default()
+            }
+        })
+        .collect();
+    let columns = vec![fill("Title"), fill("Author"), fill("Series"), right("Length", 11), right("Left", 15)];
     Screen {
-        header: Some(header.to_owned()),
-        body: Body::List(List { id: LIBRARY.into(), sections, search: Search::Local, cursor: None }),
-        actions: library_actions(),
+        tabs: tab_bar(Tab::Library),
+        header: Some(ctx.header.to_owned()),
+        body: Body::List(List { id: LIBRARY.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns }),
+        actions: library_actions(sort),
         back: None,
     }
 }
+
+/// How many of `books` are finished.
+fn finished(lib: &Library, books: &[u32], ctx: &Ctx) -> usize {
+    books.iter().filter(|&&i| left(&lib.books[i as usize], ctx.places.get(&lib.books[i as usize].id)) == Left::Finished).count()
+}
+
+/// The Series tab: every series, with its books and how many are finished.
+pub fn series_table(ctx: &Ctx, lib: &Library) -> Screen {
+    let rows = lib
+        .series
+        .iter()
+        .map(|s| Row { id: s.name.clone(), cells: vec![s.name.clone(), s.books.len().to_string(), finished(lib, &s.books, ctx).to_string()], ..Row::default() })
+        .collect();
+    let columns = vec![fill("Series"), right("Books", 7), right("Finished", 10)];
+    Screen {
+        tabs: tab_bar(Tab::Series),
+        header: Some(ctx.header.to_owned()),
+        body: Body::List(List { id: SERIES.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns }),
+        actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
+        back: None,
+    }
+}
+
+/// A series' page: its books in order, numbered, with the time left in each.
+pub fn series_page(ctx: &Ctx, lib: &Library, name: &str, back: &str) -> Screen {
+    let Some(group) = lib.series_named(name) else {
+        return Screen { tabs: tab_bar(Tab::Series), ..text(Some(ctx.header.to_owned()), "This series is not in the library.", Vec::new(), Some(back)) };
+    };
+    let rows = group
+        .books
+        .iter()
+        .enumerate()
+        .map(|(n, &i)| {
+            let (b, f) = (&lib.books[i as usize], &lib.facts[i as usize]);
+            let number = lib.number_in(i, name).map_or_else(|| (n + 1).to_string(), str::to_owned);
+            Row { id: b.id.clone(), mark: ctx.mark(&b.id), cells: vec![number, b.title.clone(), f.author.clone(), f.length.clone(), left_text(b, ctx.places.get(&b.id))], ..Row::default() }
+        })
+        .collect();
+    let columns = vec![right("#", 6), fill("Title"), fill("Author"), right("Length", 11), right("Left", 15)];
+    let done = finished(lib, &group.books, ctx);
+    let list = List { id: SERIES_PAGE.into(), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: None, columns };
+    Screen {
+        tabs: tab_bar(Tab::Series),
+        header: Some(ctx.header.to_owned()),
+        body: Body::Page(Page { title: name.to_owned(), byline: Some(format!("{} books · {done} finished", group.books.len())), info: Vec::new(), status: None, list }),
+        actions: vec![action('P', "play", true), action('X', "sign out", false)],
+        back: Some(back.to_owned()),
+    }
+}
+
+/// The Authors tab: every author, with the number of books.
+pub fn authors_table(ctx: &Ctx, lib: &Library) -> Screen {
+    let rows = lib.authors.iter().map(|a| Row { id: a.name.clone(), cells: vec![a.name.clone(), a.books.len().to_string()], ..Row::default() }).collect();
+    let columns = vec![fill("Author"), right("Books", 7)];
+    Screen {
+        tabs: tab_bar(Tab::Authors),
+        header: Some(ctx.header.to_owned()),
+        body: Body::List(List { id: AUTHORS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns }),
+        actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
+        back: None,
+    }
+}
+
+/// An author's page: a shelf for each series of theirs, then the other books.
+pub fn author_page(ctx: &Ctx, lib: &Library, name: &str, back: &str) -> Screen {
+    let Some(group) = lib.author_named(name) else {
+        return Screen { tabs: tab_bar(Tab::Authors), ..text(Some(ctx.header.to_owned()), "This author is not in the library.", Vec::new(), Some(back)) };
+    };
+    let card = |i: u32, number: Option<&str>| {
+        let b = &lib.books[i as usize];
+        let place = ctx.places.get(&b.id);
+        let words = match left(b, place) {
+            Left::Unstarted => hours(b.duration),
+            _ => left_text(b, place),
+        };
+        let title = number.map_or_else(|| b.title.clone(), |n| format!("{n}. {}", b.title));
+        Card { id: b.id.clone(), title, subtitle: lib.facts[i as usize].series.clone(), detail: Some(words), progress: None, mark: ctx.mark(&b.id) }
+    };
+    let mut shelves: Vec<Shelf> = Vec::new();
+    // A shelf for each series, in the series' order, in the order the author's books name them.
+    let mut names: Vec<&str> = Vec::new();
+    for &i in &group.books {
+        if let Some(s) = lib.books[i as usize].series.first() {
+            if !names.contains(&s.name.as_str()) {
+                names.push(&s.name);
+            }
+        }
+    }
+    names.sort_by_key(|n| crate::library::natural_key(n));
+    for series in names {
+        let Some(all) = lib.series_named(series) else { continue };
+        let cards = all.books.iter().filter(|i| group.books.contains(i)).map(|&i| card(i, lib.number_in(i, series))).collect();
+        shelves.push(Shelf { id: format!("series/{series}"), title: series.to_owned(), cards });
+    }
+    let other: Vec<Card> = group.books.iter().filter(|&&i| lib.books[i as usize].series.is_empty()).map(|&i| card(i, None)).collect();
+    if !other.is_empty() {
+        shelves.push(Shelf { id: "other".into(), title: if shelves.is_empty() { "Books".into() } else { "Other books".into() }, cards: other });
+    }
+    Screen {
+        tabs: tab_bar(Tab::Authors),
+        header: Some(format!("{name} · {}", ctx.header)),
+        body: Body::Shelves(Shelves { id: AUTHOR.into(), shelves }),
+        actions: vec![action('P', "play", true), action('X', "sign out", false)],
+        back: Some(back.to_owned()),
+    }
+}
+
+/// The Downloads tab: the books on this PC, downloading or stopped, with sizes and progress.
+/// The library, once loaded, gives a book's title and authors.
+pub fn downloads_table(ctx: &Ctx, jobs: &[prestissimo_plugin::DownloadStatus], lib: Option<&Library>) -> Screen {
+    use prestissimo_plugin::DownloadState;
+    let mut rows: Vec<(String, Row)> = jobs
+        .iter()
+        .map(|j| {
+            let (title, author) = match lib.and_then(|l| l.book(&j.job)) {
+                Some(b) => (b.title.clone(), b.authors.join(", ")),
+                None => (j.job.clone(), String::new()),
+            };
+            let state = match j.state {
+                DownloadState::Whole => "downloaded".to_owned(),
+                DownloadState::Active => format!("{}%", percent(j.done, j.total)),
+                DownloadState::Waiting => "waiting".to_owned(),
+                DownloadState::Partial => format!("stopped {}%", percent(j.done, j.total)),
+            };
+            let key = crate::library::natural_key(&title);
+            (key, Row { id: j.job.clone(), mark: ctx.mark(&j.job), cells: vec![title, author, megabytes(j.total.max(j.done)), state], ..Row::default() })
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let columns = vec![fill("Book"), fill("Author"), right("Size", 9), right("State", 13)];
+    let empty = rows.is_empty();
+    let list = List { id: DOWNLOADS.into(), sections: vec![Section { title: None, rows: rows.into_iter().map(|(_, r)| r).collect() }], search: Search::Local, cursor: None, columns };
+    Screen {
+        tabs: tab_bar(Tab::Downloads),
+        header: Some(if empty { format!("{} · nothing downloaded: D on a book's page downloads it", ctx.header) } else { ctx.header.to_owned() }),
+        body: Body::List(list),
+        actions: vec![action('D', "download or stop", true), action('x', "remove", true), action('X', "sign out", false)],
+        back: None,
+    }
+}
+
+// ---- a book's page ----
 
 /// The number of the chapter that holds `position`: the one it falls within, or the last one
 /// after its end.
@@ -204,60 +438,93 @@ pub(crate) fn chapter_index(book: &Book, position: f64) -> Option<usize> {
     chapters.iter().position(|c| c.start <= position && position < c.end).or_else(|| chapters.len().checked_sub(1).filter(|&last| position >= chapters[last].end))
 }
 
-/// What a book's page says of the place: the chapter it marks, its status line, and whether `P`
+/// What a book's page says of the place: the chapter it marks, its status lines, and whether `P`
 /// resumes. The page of the book playing is shown again when this changes (another chapter,
 /// another minute left), never for each place heard.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PagePlace {
     pub chapter: Option<usize>,
-    pub status: String,
+    /// "Chapter 2 of 3", "Finished." or nothing.
+    pub status: Option<String>,
+    /// "30 min left", "finished" or nothing.
+    pub left: String,
     pub resume: bool,
 }
 
-/// What the page of `book` says of the place. `playing_at` is the place while it plays here.
-pub fn page_place(book: &Book, playing_at: Option<f64>) -> PagePlace {
-    let s = &book.summary;
-    let place = playing_at.or(book.progress.as_ref().map(|p| p.current_time)).unwrap_or(0.0);
-    let finished = book.progress.as_ref().is_some_and(|p| p.is_finished) && playing_at.is_none();
-    let chapter = chapter_index(book, place);
-    let status = if finished {
-        "Finished.".to_owned()
-    } else if place > 0.0 {
-        let at = chapter.map(|i| format!("Chapter {} of {}, ", i + 1, book.chapters.len())).unwrap_or_default();
-        format!("{at}{} left of {}", hours((s.duration - place).max(0.0)), hours(s.duration))
-    } else {
-        format!("{} · {} chapters", hours(s.duration), book.chapters.len())
+/// What the page of `summary` says of the place. `playing_at` is the place while it plays here;
+/// `book` is the book in full, once read.
+pub fn page_place(summary: &BookSummary, book: Option<&Book>, place: Option<&Progress>, playing_at: Option<f64>) -> PagePlace {
+    // Playing here: the place is where the player is, never finished.
+    let shown = match playing_at {
+        Some(at) => Some(Progress { current_time: at, is_finished: false, ..place.cloned().unwrap_or_else(|| blank(&summary.id)) }),
+        None => place.cloned(),
     };
-    PagePlace { chapter, status, resume: place > 0.0 && !finished }
+    let state = left(summary, shown.as_ref());
+    let at = shown.as_ref().map_or(0.0, |p| p.current_time);
+    let chapter = book.and_then(|b| chapter_index(b, at)).filter(|_| state != Left::Unstarted || playing_at.is_some());
+    let status = match (state, chapter, book) {
+        (Left::Finished, _, _) => Some("Finished.".to_owned()),
+        (_, Some(i), Some(b)) => Some(format!("Chapter {} of {}", i + 1, b.chapters.len())),
+        _ => None,
+    };
+    let left = match state {
+        Left::Finished => "finished".to_owned(),
+        Left::Left(seconds) => format!("{} left", hours(seconds)),
+        Left::Unstarted => String::new(),
+    };
+    PagePlace { chapter, status, left, resume: matches!(state, Left::Left(_)) }
 }
 
-/// A book's page: its byline, where the user is, what of it is on this PC, and its chapters with
-/// the place marked. `playing_at` is the place while it plays here.
-pub fn book_page(header: Option<String>, book: &Book, playing_at: Option<f64>, here: OnThisPc) -> Screen {
-    let s = &book.summary;
+fn blank(id: &str) -> Progress {
+    Progress { item_id: id.into(), current_time: 0.0, duration: 0.0, progress: 0.0, is_finished: false, finished_at_ms: None, started_at_ms: None, last_update_ms: 0, hidden_from_continue_listening: false }
+}
+
+/// A book's page: its byline, its facts, what of it is on this PC, and its chapters with the
+/// place marked. Shown at once from what the library knows of the book (`book` is `None`), and
+/// again with its chapters when they are read. `playing_at` is the place while it plays here.
+pub fn book_page(header: Option<String>, summary: &BookSummary, book: Option<&Book>, place: Option<&Progress>, playing_at: Option<f64>, here: OnThisPc, back: &str, tab: Tab) -> Screen {
+    let s = summary;
     let mut byline = s.authors.join(", ");
     if !s.narrators.is_empty() {
         byline.push_str(&format!(" · read by {}", s.narrators.join(", ")));
     }
     if let Some(series) = s.series.first() {
-        byline.push_str(&format!(" · {}{}", series.name, series.sequence.as_deref().map(|q| format!(" #{q}")).unwrap_or_default()));
+        byline.push_str(&format!(" · {}", crate::library::series_text(series)));
     }
-    let PagePlace { chapter: current, status: state, resume } = page_place(book, playing_at);
-    let size: u64 = book.audio_files.iter().map(|f| f.size).sum();
+    if let Some(year) = book.and_then(|b| b.published_year.as_deref()) {
+        byline.push_str(&format!(" · {year}"));
+    }
+    let PagePlace { chapter: current, status, left: left_words, resume } = page_place(s, book, place, playing_at);
+    let mut facts = vec![hours(s.duration)];
+    let chapters = book.map_or(s.num_chapters as usize, |b| b.chapters.len());
+    if chapters > 0 {
+        facts.push(format!("{chapters} chapters"));
+    }
+    if !left_words.is_empty() {
+        facts.push(left_words);
+    }
+    if here == OnThisPc::Whole {
+        facts.push("downloaded".to_owned());
+    }
+    let size: u64 = book.map_or(0, |b| b.audio_files.iter().map(|f| f.size).sum());
     let download = match here {
         OnThisPc::Whole => "Downloaded: plays from this PC. D removes the download.".to_owned(),
         OnThisPc::Downloading { done, total } => format!("Downloading {}% ({} of {}). D stops.", percent(done, total), megabytes(done), megabytes(total.max(size))),
         OnThisPc::Waiting => "Waiting to download. D cancels.".to_owned(),
         OnThisPc::Partial(bytes) => format!("Download stopped with {} of {} here. D carries on, x removes it.", megabytes(bytes), megabytes(size.max(bytes))),
+        OnThisPc::Nothing if book.is_none() => "Reading the chapters...".to_owned(),
         OnThisPc::Nothing => format!("D downloads it ({}) to play from this PC.", megabytes(size)),
     };
     let rows = book
-        .chapters
-        .iter()
-        .enumerate()
-        .map(|(i, c)| Row { id: i.to_string(), text: c.title.clone(), detail: Some(clock(c.end - c.start)), mark: (Some(i) == current).then(|| "▶".to_owned()), dim: false, search: None })
-        .collect();
-    let list = List { id: format!("{BOOK_LIST}{}", s.id), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: current.map(|i| i.to_string()) };
+        .map(|b| {
+            b.chapters
+                .iter()
+                .enumerate()
+                .map(|(i, c)| Row { id: i.to_string(), text: c.title.clone(), detail: Some(clock(c.end - c.start)), mark: (Some(i) == current).then(|| "▶".to_owned()), ..Row::default() })
+                .collect()
+        })
+        .unwrap_or_default();
+    let list = List { id: format!("{BOOK_LIST}{}", s.id), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: current.map(|i| i.to_string()), columns: Vec::new() };
     let mut actions = vec![action('P', if resume { "resume" } else { "play" }, false)];
     actions.push(action(
         'D',
@@ -272,10 +539,11 @@ pub fn book_page(header: Option<String>, book: &Book, playing_at: Option<f64>, h
         actions.push(action('x', "remove", false));
     }
     Screen {
+        tabs: tab_bar(tab),
         header,
-        body: Body::Page(Page { title: s.title.clone(), byline: Some(byline), info: vec![download], status: Some(state), list }),
+        body: Body::Page(Page { title: s.title.clone(), byline: Some(byline), info: vec![facts.join(" · "), download], status, list }),
         actions,
-        back: Some("library".into()),
+        back: Some(back.to_owned()),
     }
 }
 
@@ -331,6 +599,17 @@ mod tests {
         assert_eq!(megabytes(1_400_000_000), "1.4 GB");
         assert_eq!(clock(1000.5), "16:40");
         assert_eq!(clock(3_725.0), "1:02:05");
-        assert_eq!(header("alice", "https://books.example/abs"), "alice · books.example/abs");
+        assert_eq!(header("alice", "https://books.example/abs", false), "alice · books.example/abs");
+        assert_eq!(header("alice", "https://books.example", true), "alice · books.example · local network");
+    }
+
+    #[test]
+    fn tabs_have_their_numbers() {
+        assert_eq!(Tab::ALL.map(Tab::key), ['1', '2', '3', '4', '5']);
+        assert_eq!(Tab::from_key('3'), Some(Tab::Series));
+        assert_eq!(Tab::from_key('9'), None);
+        let bar = tab_bar(Tab::Authors);
+        assert_eq!(bar.iter().filter(|t| t.selected).map(|t| t.label.as_str()).collect::<Vec<_>>(), ["Authors"]);
+        assert_eq!(bar.iter().map(|t| t.key).collect::<String>(), "12345");
     }
 }

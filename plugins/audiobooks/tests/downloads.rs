@@ -39,7 +39,7 @@ fn ready_with(abs: &FakeAbs, before: impl FnOnce(&mut Store)) -> Ready {
     before(&mut store.lock().unwrap());
     let mut plugin = plugin_with(&test, config());
     plugin.event(Event::ModeOpened);
-    wait_shown(&test, "the library", is_library);
+    open_library(&test, &mut plugin);
     (test, plugin, place, store)
 }
 
@@ -54,7 +54,7 @@ fn open_page(test: &TestHost, plugin: &mut audiobooks::Audiobooks, book: &str) -
 }
 
 fn download_line(screen: &prestissimo_plugin::Screen) -> String {
-    page_of(screen).map(|p| p.info.join(" ")).unwrap_or_default()
+    page_of(screen).and_then(|p| p.info.last().cloned()).unwrap_or_default()
 }
 
 fn key(plugin: &mut audiobooks::Audiobooks, key: char) {
@@ -110,11 +110,11 @@ fn the_library_and_the_page_show_whole_partial_waiting_and_downloading() {
         store.set("li-00002", DownloadState::Waiting, 0, 3000);
     });
     let library = wait_shown(&test, "the marks", is_library);
-    let details: Vec<(String, String)> = list_of(&library).unwrap().sections[1].rows.iter().map(|r| (r.id.clone(), r.detail.clone().unwrap_or_default())).collect();
-    assert_eq!(details, [
-        ("li-00000".to_owned(), "↓  10 h 0 min".to_owned()),
-        (A.to_owned(), "↓ downloading  9 h 30 min left".to_owned()),
-        ("li-00002".to_owned(), "↓ waiting  finished".to_owned())
+    let marks: Vec<(String, String, String)> = rows_of(&library).iter().map(|r| (r.id.clone(), r.mark.clone().unwrap_or_default(), r.cells[4].clone())).collect();
+    assert_eq!(marks, [
+        ("li-00000".to_owned(), "↓".to_owned(), "".to_owned()),
+        (A.to_owned(), "↓ now".to_owned(), "9 h 30 min left".to_owned()),
+        ("li-00002".to_owned(), "↓ wait".to_owned(), "finished".to_owned())
     ]);
     // Progress four times a second never sends the library again.
     let shows = kit::shown(&test.calls()).len();
@@ -139,8 +139,28 @@ fn the_library_and_the_page_show_whole_partial_waiting_and_downloading() {
     plugin.event(Event::Back);
     store.lock().unwrap().set("li-00002", DownloadState::Partial, 1000, 3000);
     download(&mut plugin, DownloadEvent::Stopped { job: "li-00002".into() });
-    let library = wait_shown(&test, "stopped", |s| is_library(s) && list_of(s).unwrap().sections[1].rows[2].detail.as_deref() == Some("↓ stopped  finished"));
-    assert_eq!(list_of(&library).unwrap().sections[1].rows[1].detail.as_deref(), Some("↓  9 h 30 min left"));
+    let library = wait_shown(&test, "stopped", |s| is_library(s) && rows_of(s)[2].mark.as_deref() == Some("↓ stop"));
+    assert_eq!(rows_of(&library)[1].mark.as_deref(), Some("↓"));
+    assert_eq!(rows_of(&library)[1].cells[4], "9 h 30 min left");
+
+    // The Downloads tab lists them, with sizes and progress, and moves with the service.
+    plugin.event(Event::Action { key: '5', row: None });
+    let downloads = wait_shown(&test, "the downloads", |s| matches!(&s.body, Body::List(l) if l.id == "downloads"));
+    assert_eq!(list_of(&downloads).unwrap().columns.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Book", "Author", "Size", "State"]);
+    assert_eq!(rows_of(&downloads).iter().map(|r| (r.id.as_str(), r.cells[0].as_str(), r.cells[2].as_str(), r.cells[3].as_str())).collect::<Vec<_>>(), [
+        ("li-00000", "Book 0", "0 MB", "downloaded"),
+        (A, "Book 1", "0 MB", "downloaded"),
+        ("li-00002", "Book 2", "0 MB", "stopped 33%")
+    ]);
+    let before = kit::shown(&test.calls()).len();
+    store.lock().unwrap().set("li-00002", DownloadState::Active, 2000, 3000);
+    download(&mut plugin, DownloadEvent::Progress { job: "li-00002".into(), done: 2000, total: 3000 });
+    let downloads = wait_shown(&test, "the progress", |s| matches!(&s.body, Body::List(l) if l.id == "downloads") && rows_of(s)[2].cells[3] == "66%");
+    assert!(kit::shown(&test.calls()).len() > before);
+    assert_eq!(downloads.actions.iter().map(|a| (a.key, a.on_row)).collect::<Vec<_>>(), [('D', true), ('x', true), ('X', false)]);
+    // D on a row stops it, with no book page open.
+    plugin.event(Event::Action { key: 'D', row: Some("li-00002".into()) });
+    wait_call(&test, "the stop", |c| matches!(c, HostCall::StopDownload { job } if job == "li-00002"));
 }
 
 #[test]
@@ -236,7 +256,7 @@ fn a_renewed_download_that_waited_in_the_queue_until_its_token_ran_out_is_renewe
     let waited = Duration::from_millis(1_000);
     let mut plugin = plugin_with(&test, Config { renew_again_after: waited, ..config() });
     plugin.event(Event::ModeOpened);
-    wait_shown(&test, "the library", is_library);
+    open_library(&test, &mut plugin);
     open_page(&test, &mut plugin, A);
     key(&mut plugin, 'D');
     wait_call(&test, "the download", |c| matches!(c, HostCall::Download(_)));
@@ -285,7 +305,7 @@ fn ready_downloaded(abs: &FakeAbs, lengths: (f64, f64)) -> (Ready, (PathBuf, Pat
     let paths = downloaded(&store, &test, lengths);
     let mut plugin = plugin_with(&test, config());
     plugin.event(Event::ModeOpened);
-    wait_shown(&test, "the library", is_library);
+    open_library(&test, &mut plugin);
     ((test, plugin, place, store), paths)
 }
 
@@ -375,7 +395,7 @@ fn no_token_reaches_a_log_a_screen_or_a_debug_form() {
     wait_shown(&test, "the sign-in form", is_sign_in);
     let values = [("server", abs.url()), ("username", USER), ("password", PASSWORD)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     plugin.event(Event::Form { form: "sign-in".into(), values });
-    wait_shown(&test, "the library", is_library);
+    open_library(&test, &mut plugin);
     plugin.event(Event::Action { key: 'P', row: Some(A.into()) });
     wait_call(&test, "the play", |c| matches!(c, HostCall::Play(_)));
     plugin.event(Event::Player(PlayerEvent::Playing { at: 1800.0 }));

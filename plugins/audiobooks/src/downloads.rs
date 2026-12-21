@@ -7,8 +7,8 @@
 //!   header. Each file's length in seconds is kept in the setting `lengths`, so a file replaced on
 //!   the server since (another length) streams rather than playing the old one.
 //! - What is on this PC comes from the service: its list at start, then its events. Progress
-//!   changes the page's line only: the library shows `↓ downloading` without a percentage, so a
-//!   library of 5,000 books is never sent four times a second.
+//!   changes the page's line and the small Downloads table only: the library's marks say
+//!   `↓ now` without a percentage, so a library of 5,000 books is never sent four times a second.
 //! - A download refused as not signed in (the token ran out partway) is renewed and started
 //!   again. Refused again before any bytes came with the renewed token, the plugin asks to sign
 //!   in. Once bytes came, that token may run out in turn (a long download outlasts it), and it is
@@ -60,6 +60,11 @@ impl DownloadsView {
     pub fn progress(&mut self, job: &str, done: u64, total: u64) -> bool {
         let before = self.jobs.insert(job.to_owned(), DownloadStatus { job: job.to_owned(), state: DownloadState::Active, done, total });
         before.is_none_or(|s| s.state != DownloadState::Active)
+    }
+
+    /// Every job the service has, as it last said, in no order.
+    pub fn statuses(&self) -> Vec<DownloadStatus> {
+        self.jobs.values().cloned().collect()
     }
 
     /// The jobs under way or waiting.
@@ -311,10 +316,10 @@ impl Worker {
         }
     }
 
-    /// Shows what changed: the page of `job` when it is on screen, and the library when the
-    /// book's mark changed (`marked`).
+    /// Shows what changed: the page of `job` when it is on screen, a screen of books when the
+    /// book's mark changed (`marked`), and the Downloads tab for every step.
     fn show_downloads(&self, job: &str, marked: bool) {
-        if self.page_of(job) || (marked && self.on_library()) {
+        if self.page_of(job) || (marked && self.on_books()) || self.on_downloads() {
             self.show();
         }
     }

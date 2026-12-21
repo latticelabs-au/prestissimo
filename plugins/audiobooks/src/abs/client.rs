@@ -546,6 +546,14 @@ impl Client {
         Ok(wire::continue_listening(&self.call_ok(Method::Get, &path, None)?.body)?)
     }
 
+    /// The server's personalized shelves of books for a library, each with at most `limit` books
+    /// (blocking): Continue Listening, Continue Series, Recently Added, Listen Again and Discover,
+    /// as the server has them. One request, where `continue_listening` reads one shelf of it.
+    pub fn personalized(&self, library_id: &str, limit: u32) -> anyhow::Result<Vec<PersonalShelf>> {
+        let path = format!("/api/libraries/{}/personalized?limit={}", encode(library_id), limit.max(1));
+        Ok(wire::personalized(&self.call_ok(Method::Get, &path, None)?.body)?)
+    }
+
     /// One book in full: chapters, audio files, description and the user's place (blocking).
     pub fn book(&self, item_id: &str) -> anyhow::Result<Book> {
         let path = format!("/api/items/{}?expanded=1&include=progress", encode(item_id));

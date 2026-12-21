@@ -96,6 +96,23 @@ pub fn page_of(screen: &Screen) -> Option<&Page> {
     }
 }
 
+/// Whether the screen is Home's shelves.
+pub fn is_home(screen: &Screen) -> bool {
+    matches!(&screen.body, Body::Shelves(s) if s.id == "home")
+}
+
+/// The mode opens on Home; waits for its shelves, then for the Library tab (key 2) and its table.
+pub fn open_library(test: &TestHost, plugin: &mut Audiobooks) -> Screen {
+    wait_shown(test, "Home", is_home);
+    plugin.event(prestissimo_plugin::Event::Action { key: '2', row: None });
+    wait_shown(test, "the library", is_library)
+}
+
+/// The rows of the library table (or any single-section list), in order.
+pub fn rows_of(screen: &Screen) -> Vec<prestissimo_plugin::Row> {
+    list_of(screen).map(|l| l.sections.iter().flat_map(|s| s.rows.clone()).collect()).unwrap_or_default()
+}
+
 /// Whether the screen is the library's list.
 pub fn is_library(screen: &Screen) -> bool {
     matches!(&screen.body, Body::List(list) if list.id == "library")
@@ -129,7 +146,11 @@ pub fn with_library(abs: &FakeAbs) {
     abs.with(|s| {
         s.libraries = json!({ "libraries": [{ "id": "lib-books", "name": "Audiobooks", "mediaType": "book", "displayOrder": 1 }] });
         s.items = (0..3).map(list_item).collect();
-        s.shelves = json!([{ "id": "continue-listening", "label": "Continue Listening", "type": "book", "entities": [list_item(1)], "total": 1 }]);
+        s.shelves = json!([
+            { "id": "recently-added", "label": "Recently Added", "type": "book", "entities": [list_item(2), list_item(1), list_item(0)], "total": 3 },
+            { "id": "continue-listening", "label": "Continue Listening", "type": "book", "entities": [list_item(1)], "total": 1 },
+            { "id": "newest-authors", "label": "Newest Authors", "type": "authors", "entities": [{ "id": "au-1", "name": "Anne" }], "total": 1 }
+        ]);
         s.progress = vec![progress_entry("li-00001", 1800.0, false, None), progress_entry("li-00002", 3600.0, true, None)];
         s.books.insert("li-00001".into(), expanded_book("li-00001"));
     });

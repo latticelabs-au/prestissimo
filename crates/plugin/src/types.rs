@@ -239,16 +239,16 @@ pub struct Card {
     /// Sent back in [`Event::Card`].
     pub id: String,
     pub title: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub subtitle: String,
     /// A line of words under the subtitle ("2 h 10 min left"), drawn after the progress bar.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// From 0 to 1: a progress line on the card.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<f32>,
     /// A short mark before the title (▶, ↓).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<String>,
 }
 
@@ -280,21 +280,24 @@ pub struct Section {
 pub struct Row {
     /// Sent back in [`Event::Row`] and [`Event::Action`].
     pub id: String,
+    /// The row's text. A table's row may leave it empty and fill [`Row::cells`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
     /// Shown on the right.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// A short mark before the text (▶, ↓).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dim: bool,
-    /// What a local search matches, when it differs from `text`.
-    #[serde(default)]
+    /// What a local search matches, when it differs from `text` (for a table row with none, its
+    /// cells).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<String>,
     /// The cells of a row in a table ([`List::columns`]), one per column. A table's row with
     /// none shows its `text` in the first column and its `detail` in the last.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cells: Vec<String>,
 }
 

@@ -613,7 +613,7 @@ fn refilter(list: &List, state: &mut ListState) {
         }
         return;
     }
-    let folded = state.folded.get_or_insert_with(|| list.sections.iter().map(|s| s.rows.iter().map(|r| fold(r.search.as_deref().unwrap_or(&r.text))).collect()).collect());
+    let folded = state.folded.get_or_insert_with(|| list.sections.iter().map(|s| s.rows.iter().map(|r| fold(&searched(r))).collect()).collect());
     for (s, section) in list.sections.iter().enumerate() {
         let start = state.shown.len();
         if section.title.is_some() {
@@ -625,6 +625,16 @@ fn refilter(list: &List, state: &mut ListState) {
             // No match in this section: no heading either.
             state.shown.truncate(start);
         }
+    }
+}
+
+/// What a local search matches in a row: its `search` text, else the cells of a table row (so a
+/// table row needs no search text), else its text.
+fn searched(row: &prestissimo_plugin::Row) -> std::borrow::Cow<'_, str> {
+    match (&row.search, row.cells.is_empty()) {
+        (Some(search), _) => search.as_str().into(),
+        (None, false) => row.cells.join(" ").into(),
+        (None, true) => row.text.as_str().into(),
     }
 }
 

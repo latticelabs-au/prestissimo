@@ -373,6 +373,10 @@ struct WireUser {
 struct WireShelf {
     #[serde(default, deserialize_with = "text")]
     id: Option<String>,
+    #[serde(default, deserialize_with = "text")]
+    label: Option<String>,
+    #[serde(default, rename = "type", deserialize_with = "text")]
+    kind: Option<String>,
     #[serde(default)]
     entities: serde_json::Value,
 }
@@ -562,6 +566,25 @@ pub(crate) fn continue_listening(body: &str) -> Result<Vec<BookSummary>, AbsErro
     let items: Vec<WireItem> =
         serde_json::from_value(shelf.entities).map_err(|e| AbsError::BadAnswer(format!("the Continue Listening shelf: {e}")))?;
     Ok(items.iter().filter_map(summary).collect())
+}
+
+/// `GET /api/libraries/{id}/personalized`: the shelves of books, in the server's order. A shelf
+/// of anything but books (series, authors) is left out, and so is one with no books.
+pub(crate) fn personalized(body: &str) -> Result<Vec<PersonalShelf>, AbsError> {
+    let shelves: Vec<WireShelf> = parse(body, "the shelves")?;
+    let mut out = Vec::new();
+    for shelf in shelves {
+        let (Some(id), true) = (shelf.id, shelf.kind.as_deref().is_none_or(|k| k == "book")) else { continue };
+        if shelf.entities.is_null() {
+            continue;
+        }
+        let items: Vec<WireItem> = serde_json::from_value(shelf.entities).map_err(|e| AbsError::BadAnswer(format!("the {id} shelf: {e}")))?;
+        let books: Vec<BookSummary> = items.iter().filter_map(summary).collect();
+        if !books.is_empty() {
+            out.push(PersonalShelf { label: shelf.label.unwrap_or_else(|| id.clone()), id, books });
+        }
+    }
+    Ok(out)
 }
 
 /// `GET /api/items/{id}?expanded=1&include=progress`: one book in full.
