@@ -149,6 +149,7 @@ function Get-BuildPasses {
     param($Parsed)
     $isTest = ($Parsed.Subcommand -eq 'test')
     $docOnly = ($isTest -and ($Parsed.BuildArgs -contains '--doc'))
+    if ($docOnly -and $Parsed.NoRun) { throw 'cargo cannot skip running doc tests with --no-run (remote build refuses it too, as cargo does).' }
     $plain = @($Parsed.BuildArgs | Where-Object { $_ -ne '--doc' })
     $targeted = @($plain | Where-Object { $script:BuildTargetFlags -contains ($_ -split '=', 2)[0] }).Count -gt 0
     return [pscustomobject]@{
@@ -577,8 +578,10 @@ d="$m/target/prestissimo-doctests"
 if [ "$k" -gt 0 ]; then
   mkdir -p -- "$d"
   find "$d" -maxdepth 1 -type f -delete
-  # Cargo splits a runner on spaces, so the runner lives in a path with none.
-  r=$(mktemp /tmp/prs-doc-runner.XXXXXX) || exit 1
+  # Cargo splits a runner on spaces, so the runner lives in a path with none. It runs through
+  # /bin/sh, so a temp folder mounted noexec does not matter.
+  r=$(mktemp -t prs-doc-runner.XXXXXX) || exit 1
+  case "$r" in *[[:space:]]*) echo "error: the build machine's temp folder has a space in its path" >&2; rm -f -- "$r"; exit 1;; esac
   cat > "$r" <<'RUNNER'
 #!/bin/sh
 f=$(mktemp "$PRS_DOC_DIR/XXXXXXXX") || exit 1
@@ -590,7 +593,7 @@ RUNNER
   chmod +x "$r"
   doc_out=$(mktemp)
   doc_err=$(mktemp)
-  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="$r" PRS_DOC_DIR="$d" cargo xwin "${doc[@]}" --target "$t" > "$doc_out" 2> "$doc_err"
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="/bin/sh $r" PRS_DOC_DIR="$d" cargo xwin "${doc[@]}" --target "$t" > "$doc_out" 2> "$doc_err"
   rc=$?
   if [ "$rc" -ne 0 ] && [ "$soft" = 1 ] && grep -q 'no library targets found' "$doc_err"; then
     rc=0
@@ -709,6 +712,7 @@ function Invoke-BuildRemote {
     if ($refused) {
         throw "Remote build does not take $refused (it names a place on this PC, or changes where the build goes). Unset PRESTISSIMO_BUILD_HOST to run it here."
     }
+    $null = Get-BuildPasses $parsed
     $mirror = ConvertTo-BuildMirrorPath $root
     $toolchain = Get-BuildToolchain
     $tar = Join-Path $env:SystemRoot 'System32\tar.exe'

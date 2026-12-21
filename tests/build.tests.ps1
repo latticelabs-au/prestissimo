@@ -114,6 +114,7 @@ try {
         Assert-Equal $case.Doc $passes.DocPass ($case.Name + ': doc pass')
         Assert-Equal $case.Only $passes.DocOnly ($case.Name + ': doc only')
     }
+    Assert-Throws { Get-BuildPasses (Split-BuildArguments @('test', '--doc', '--no-run', '-p', 'x')) } '*cannot skip running doc tests*' '--doc with --no-run is refused, as cargo does'
     Assert-Equal '-p|x' ((Get-BuildPasses (Split-BuildArguments @('test', '--doc', '-p', 'x'))).PlainArgs -join '|') '--doc is taken out of the build arguments'
 
     # -- quoting ------------------------------------------------------------------------------
@@ -349,7 +350,8 @@ try {
     Assert-True ($script:BuildRunScript -notmatch 'rm\s+-\w*r') 'the build script removes nothing'
     Assert-True ($script:BuildRunScript.Contains('export CARGO_TARGET_DIR="$m/target"')) 'the build goes to the mirror''s own target folder'
     Assert-True ($script:BuildRunScript.Contains('export CARGO_BUILD_BUILD_DIR="$m/target"')) 'the intermediate build folder is the mirror''s too'
-    Assert-True ($script:BuildRunScript.Contains('mktemp /tmp/prs-doc-runner')) 'the doc test runner is in a path with no spaces (cargo splits a runner on spaces)'
+    Assert-True ($script:BuildRunScript.Contains('mktemp -t prs-doc-runner')) 'the doc test runner is in a temp path (TMPDIR honoured), refused when it has spaces (cargo splits a runner on spaces)'
+    Assert-True ($script:BuildRunScript.Contains('RUNNER="/bin/sh $r"')) 'the runner goes through /bin/sh, so a noexec temp folder works'
     Assert-True ($script:BuildRunScript -notmatch 'doc-runner\.sh') 'and not in the mirror'
     Assert-True ($script:BuildRunScript -match "(?s)grep -q 'no library targets found'.*?grep -v 'no library targets found'") 'a skipped doc pass does not print cargo''s error line'
     Assert-True ($script:BuildRunScript.Contains('unset CARGO_BUILD_TARGET_DIR')) 'whatever the build machine''s settings say'
