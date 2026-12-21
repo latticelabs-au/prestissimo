@@ -209,7 +209,8 @@ function Get-PrestissimoRelease {
 }
 
 # In a checkout: target\release (a build on this PC) or target\x86_64-pc-windows-msvc\release (a
-# remote build, see build.ps1), whichever holds all the programs and was built last.
+# remote build, see build.ps1), whichever holds all the programs and was built last: the one with
+# the newest program of the four (cargo relinks only the programs a change reaches).
 function Get-PrestissimoSourceDir {
     param([string]$Root)
     if (-not (Test-PrestissimoSourceCheckout $Root)) { return $Root }
@@ -218,7 +219,11 @@ function Get-PrestissimoSourceDir {
     foreach ($candidate in @((Join-Path $Root 'target\release'), (Join-Path $Root 'target\x86_64-pc-windows-msvc\release'))) {
         $files = @($script:PrestissimoPrograms | ForEach-Object { Join-Path $candidate $_ })
         if (@($files | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }).Count -gt 0) { continue }
-        $time = (Get-Item -LiteralPath $files[0]).LastWriteTimeUtc
+        $time = [datetime]::MinValue
+        foreach ($f in $files) {
+            $t = (Get-Item -LiteralPath $f).LastWriteTimeUtc
+            if ($t -gt $time) { $time = $t }
+        }
         if ($time -gt $bestTime) { $best = $candidate; $bestTime = $time }
     }
     return $best

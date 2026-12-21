@@ -84,6 +84,15 @@ try {
     Assert-Throws { ConvertFrom-BuildMirrorPath '/Users/me/src/p2/x' '/Users/me/src/p' 'C:\Users\me\src\p' } '*is not under*' 'a sibling folder with the same start is not below it'
     Assert-Throws { ConvertFrom-BuildMirrorPath '/Users/me/src/p/../q' '/Users/me/src/p' 'C:\Users\me\src\p' } '*..*' 'a path that climbs out is refused'
 
+    # The root as the disk spells it, whatever case it was typed in.
+    $caseRoot = Join-Path $script:TempRoot 'CaseTest\Mixed Dir\Sub'
+    New-Item -ItemType Directory -Path $caseRoot | Out-Null
+    $typed = $caseRoot.ToLowerInvariant() + '\'
+    Assert-Equal $caseRoot (Resolve-BuildDiskCase $typed) 'a root typed in lower case gets the disk''s own letter case'
+    Assert-Equal $caseRoot (Resolve-BuildDiskCase $caseRoot) 'a root already right stays'
+    Assert-Equal ($caseRoot + '\Nope') (Resolve-BuildDiskCase ($caseRoot.ToLowerInvariant() + '\Nope')).Replace($caseRoot.ToLowerInvariant(), $caseRoot) 'a part that is not there is kept as typed'
+    Assert-Equal (ConvertTo-BuildMirrorPath $caseRoot) (ConvertTo-BuildMirrorPath (Resolve-BuildDiskCase $typed)) 'so lower and upper case roots share one mirror'
+
     # -- quoting ------------------------------------------------------------------------------
     Assert-Equal "'plain'" (ConvertTo-BashQuote 'plain') 'a bash word is single quoted'
     Assert-Equal "'it'\''s'" (ConvertTo-BashQuote "it's") 'a single quote is closed, escaped and reopened'
@@ -195,6 +204,17 @@ try {
     )
     Assert-Equal ($want -join '|') ($found.Bring -join '|') 'programs, DLLs and out folders come back; no import libraries, proc macros or outside paths'
     Assert-Equal 1 $found.Bins.Count 'one binary is known for CARGO_BIN_EXE_*'
+    $elsewhere = '{"reason":"compiler-artifact","package_id":"path+file:///mnt/cache/p/crates/tui#prestissimo-tui@0.2.1","manifest_path":"/mnt/cache/p/crates/tui/Cargo.toml","target":{"kind":["bin"],"name":"prestissimo","src_path":"x"},"profile":{"test":false},"filenames":["/mnt/cache/target/release/prestissimo.exe"],"executable":"/mnt/cache/target/release/prestissimo.exe"}'
+    Assert-Throws { Read-BuildArtifacts -Lines @($elsewhere) -Mirror $m } '*outside /Users/me/src/p*' 'a program built outside the mirror is an error, not silently dropped'
+    $docLines = @("PRS-DOC`taaaa1111.exe`tprestissimo-plugin`t$m/crates/plugin", "PRS-DOC`tbbbb2222.exe`tprestissimo-plugin`t$m/crates/plugin")
+    $found = Read-BuildArtifacts -Lines $docLines -Mirror $m
+    Assert-Equal 2 $found.Programs.Count 'each doc test program is a program to run'
+    Assert-Equal 'doctest' $found.Programs[0].Kinds[0] 'marked as a doc test'
+    Assert-Equal "$m/crates/plugin/Cargo.toml" $found.Programs[0].ManifestPath 'with its package''s manifest'
+    Assert-Equal "$m/target/prestissimo-doctests/aaaa1111.exe|$m/target/prestissimo-doctests/bbbb2222.exe" (($found.Programs | ForEach-Object { $_.Executable }) -join '|') 'kept in the doc test folder'
+    Assert-Equal 'target/prestissimo-doctests/aaaa1111.exe|target/prestissimo-doctests/bbbb2222.exe' ($found.Bring -join '|') 'and brought back'
+    Assert-Throws { Read-BuildArtifacts -Lines @("PRS-DOC`t..%2f.exe`tp`t$m/x") -Mirror $m } '*Cannot read the doc test line*' 'a doc test file name is plain'
+    Assert-Throws { Read-BuildArtifacts -Lines @("PRS-DOC`ta.exe`tp`t/etc") -Mirror $m } '*is not under*' 'a doc test package folder is under the mirror'
 
     $pkg = '{"name":"prestissimo-tui","version":"0.2.1-beta.1+b","authors":["A <a@x>","B"],"description":"d","license":"AGPL-3.0-only","rust_version":"1.80","readme":null}' | ConvertFrom-Json
     $env1 = Get-BuildPackageEnvironment -Package $pkg -ManifestDir 'C:\p\crates\tui'
@@ -229,13 +249,32 @@ try {
 
     # Of the tree to copy, only what the build machine does not already have, as it is.
     [IO.File]::WriteAllText((Join-Path $root 'target\x\new.exe'), 'n')
+    $ticks = [IO.File]::GetLastWriteTimeUtc($same).Ticks
     $changed = Get-BuildChangedFiles -Files @('target/x/same.exe', 'target/x/size.exe', 'target/x/time.exe', 'target/x/new.exe') -RemoteStatLines @(
-        "3 $unix target/x/same.exe",
-        "3 $unix target/x/size.exe",
-        "3 $($unix + 1) target/x/time.exe",
+        "3 $ticks target/x/same.exe",
+        "3 $ticks target/x/size.exe",
+        "3 $($ticks + 1) target/x/time.exe",
         'bad line'
     ) -Root $root
-    Assert-Equal 'target/x/size.exe|target/x/time.exe|target/x/new.exe' ($changed -join '|') 'a file the build machine has unchanged is not sent again'
+    Assert-Equal 'target/x/size.exe|target/x/time.exe|target/x/new.exe' ($changed -join '|') 'a file the build machine has unchanged is not sent again, and a time off by one tick counts as changed'
+
+    # A case-only rename is a new file for the build machine, which tells case apart.
+    $caseTree = Join-Path $script:TempRoot 'casetree'
+    New-Item -ItemType Directory -Path $caseTree | Out-Null
+    [IO.File]::WriteAllText((Join-Path $caseTree 'foo.rs'), 'abc')
+    $listed = @(Get-BuildListLines -Files @('foo.rs') -Root $caseTree)
+    $oldName = @($listed | ForEach-Object { $_.Replace(' foo.rs', ' Foo.rs') })
+    Assert-Equal 'foo.rs' (@(Get-BuildChangedFiles -Files @('foo.rs') -RemoteStatLines $oldName -Root $caseTree) -join '|') 'foo.rs is sent when the list has only Foo.rs'
+    Assert-Equal 0 @(Get-BuildChangedFiles -Files @('foo.rs') -RemoteStatLines $listed -Root $caseTree).Count 'and not when the list has foo.rs'
+
+    # A same-size edit within the same second as the listed time still counts.
+    $quick = Join-Path $caseTree 'quick.rs'
+    [IO.File]::WriteAllText($quick, 'one')
+    [IO.File]::SetLastWriteTimeUtc($quick, [datetime]::new(2026, 1, 2, 3, 4, 5, [DateTimeKind]::Utc))
+    $quickList = @(Get-BuildListLines -Files @('quick.rs') -Root $caseTree)
+    [IO.File]::WriteAllText($quick, 'two')
+    [IO.File]::SetLastWriteTimeUtc($quick, [datetime]::new(2026, 1, 2, 3, 4, 5, 600, [DateTimeKind]::Utc))
+    Assert-Equal 'quick.rs' (@(Get-BuildChangedFiles -Files @('quick.rs') -RemoteStatLines $quickList -Root $caseTree) -join '|') 'an edit of the same size, 0.6 s later in the same second, is sent'
 
     # -- the tree to copy ---------------------------------------------------------------------
     $repo = Join-Path $script:TempRoot 'repo'
@@ -258,18 +297,10 @@ try {
     $files = Get-BuildSyncFiles $repo
     Assert-Equal '.gitignore|sub/kept file.txt|tracked.txt|untracked.txt' ($files -join '|') 'a file force-added under target is still never sent'
 
-    $docRoot = Join-Path $script:TempRoot 'docs'
-    New-Item -ItemType Directory -Path (Join-Path $docRoot 'with\src'), (Join-Path $docRoot 'without\src'), (Join-Path $docRoot 'texty\src') | Out-Null
-    $f3 = '```'
-    [IO.File]::WriteAllText((Join-Path $docRoot 'with\src\lib.rs'), ((@('//! Example:', '//!', "//! ${f3}no_run", '//! let x = 1;', "//! $f3")) -join "`n"))
-    [IO.File]::WriteAllText((Join-Path $docRoot 'without\src\lib.rs'), ((@("// $f3", 'fn main() {}')) -join "`n"))
-    [IO.File]::WriteAllText((Join-Path $docRoot 'texty\src\lib.rs'), ((@("/// ${f3}text", '/// not code')) -join "`n"))
-    Assert-Equal 'with' ((Get-BuildDocTestPackages @{ with = (Join-Path $docRoot 'with'); without = (Join-Path $docRoot 'without'); texty = (Join-Path $docRoot 'texty') }) -join '|') 'only packages with a runnable or compile-only doc example are named'
-
     # -- the list kept on the build machine, the clock, flags that cannot go remote ---------------
     $stampLines = Get-BuildListLines -Files @('tracked.txt', 'sub/kept file.txt') -Root $repo
-    $stampUnix = ([DateTimeOffset][IO.File]::GetLastWriteTimeUtc((Join-Path $repo 'tracked.txt'))).ToUnixTimeSeconds()
-    Assert-Equal "1 $stampUnix tracked.txt" $stampLines[0] 'a list line is size, time and path'
+    $stampTicks = [IO.File]::GetLastWriteTimeUtc((Join-Path $repo 'tracked.txt')).Ticks
+    Assert-Equal "1 $stampTicks tracked.txt" $stampLines[0] 'a list line is size, time (in ticks) and path'
     Assert-True ($stampLines[1].EndsWith(' sub/kept file.txt')) 'a path with a space stays whole'
     Assert-Equal 0 @(Get-BuildChangedFiles -Files @('tracked.txt', 'sub/kept file.txt') -RemoteStatLines $stampLines -Root $repo).Count 'a file matching its list line is not sent again'
     Assert-Equal 2700 (Get-BuildClockOffsetMs -RemoteMs 1002700 -BeforeMs 999900 -AfterMs 1000100) 'the clock offset is the remote time minus the midpoint'
@@ -293,6 +324,12 @@ try {
         Assert-True ((Get-Variable -Scope Script -Name $name).Value -notmatch 'rm\s+-\w*r') "$name removes no folder tree"
     }
     Assert-True ($script:BuildRunScript -notmatch 'rm\s+-\w*r') 'the build script removes nothing'
+    Assert-True ($script:BuildRunScript.Contains('export CARGO_TARGET_DIR="$m/target"')) 'the build goes to the mirror''s own target folder'
+    Assert-True ($script:BuildRunScript.Contains('unset CARGO_BUILD_TARGET_DIR')) 'whatever the build machine''s settings say'
+    Assert-True ($script:BuildRunScript.Contains('pwd -P')) 'a mirror reached through a symbolic link is refused'
+    Assert-True ($script:BuildPrepareScript.Contains('pwd -P')) 'the copy refuses it too'
+    Assert-True ($script:BuildRunScript.Contains('CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER')) 'doc tests go to a runner that keeps their programs'
+    Assert-True ($script:BuildRunScript.Contains('doc test') -or $script:BuildRunScript.Contains('prestissimo-doctests')) 'the runner keeps them in the doc test folder'
     Assert-True ($script:BuildRunScript.Contains('XWIN_ACCEPT_LICENSE=1')) 'the licence is accepted'
     Assert-True ($script:BuildRunScript.Contains('RUSTUP_TOOLCHAIN=$2')) 'the toolchain is pinned'
 

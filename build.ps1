@@ -8,7 +8,8 @@
 # files that git does not ignore) to the same path minus the drive letter, built in place with
 # cargo-xwin for x86_64-pc-windows-msvc, and the programs and DLLs come back to
 # target\x86_64-pc-windows-msvc\<profile>. `test` then runs the test programs here, at
-# below-normal priority. Needs only what Windows ships: ssh.exe and tar.exe. docs: CLAUDE.md.
+# below-normal priority. Doc tests are compiled there too (each runnable example is brought back
+# and run here like the rest). Needs only what Windows ships: ssh.exe and tar.exe. docs: CLAUDE.md.
 #
 # Works in Windows PowerShell 5.1. The functions are pure where they can be: tests\build.tests.ps1
 # dot-sources this file (its main part does not run then) and checks them with no network.
@@ -42,6 +43,25 @@ function ConvertFrom-BuildMirrorPath {
     $rest = $Remote.Substring($Mirror.Length + 1)
     if ($rest -match '(^|/)\.\.(/|$)') { throw "'$Remote' has a '..' part." }
     return (Join-Path $Root $rest.Replace('/', '\'))
+}
+
+# The path as the disk spells it. The build machine tells letter case apart and Windows does not,
+# so a root typed in lower case must not become a second mirror of the same tree.
+function Resolve-BuildDiskCase {
+    param([string]$Path)
+    $full = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetPathRoot($full)
+    $current = $root.ToUpperInvariant()
+    foreach ($segment in @($full.Substring($root.Length) -split '[\\/]+' | Where-Object { $_ -ne '' })) {
+        $name = $segment
+        try {
+            $hits = @([IO.DirectoryInfo]::new($current).GetFileSystemInfos($segment) | Where-Object { $_.Name -ieq $segment })
+            if ($hits.Count -ge 1) { $name = $hits[0].Name }
+        }
+        catch { }
+        $current = Join-Path $current $name
+    }
+    return $current
 }
 
 # One word for a POSIX shell.
@@ -132,23 +152,6 @@ function Get-BuildRefusedFlag {
     return $null
 }
 
-# Of the folders (one per package: its manifest folder), the names of those with a code example in
-# a doc comment under src. Remote mode cannot run doc tests (cargo cannot compile them without
-# running them), so these are the packages whose examples a remote `test` leaves unchecked.
-function Get-BuildDocTestPackages {
-    param([hashtable]$PackageDirs)
-    $fence = '^\s*//[/!]\s*```\s*(,?\s*(rust|no_run|should_panic|compile_fail|edition\d+))*\s*$'
-    $names = New-Object System.Collections.Generic.List[string]
-    foreach ($name in ($PackageDirs.Keys | Sort-Object)) {
-        $src = Join-Path $PackageDirs[$name] 'src'
-        if (-not (Test-Path -LiteralPath $src -PathType Container)) { continue }
-        foreach ($file in Get-ChildItem -LiteralPath $src -Recurse -Filter '*.rs' -File) {
-            if (Select-String -LiteralPath $file.FullName -Pattern $fence -Quiet) { $names.Add($name); break }
-        }
-    }
-    return $names.ToArray()
-}
-
 # The package name and version in a cargo package id (both the current and the old format).
 function ConvertFrom-CargoPackageId {
     param([string]$Id)
@@ -215,7 +218,28 @@ function Read-BuildArtifacts {
         if (-not $p.StartsWith($prefix) -or $p -match '(^|/)\.\.(/|$)') { return $null }
         return $p.Substring($prefix.Length)
     }
+    $docCount = 0
     foreach ($line in $Lines) {
+        if ($line.StartsWith("PRS-DOC`t")) {
+            # A doc test program the build machine kept: file, package, package folder.
+            $f = $line.Split("`t")
+            if ($f.Count -ne 4 -or $f[1] -notmatch '^[A-Za-z0-9]+\.exe$') { throw "Cannot read the doc test line '$line'." }
+            $dir = $f[3]
+            if (-not ($dir -eq $Mirror -or $dir.StartsWith($prefix)) -or $dir -match '(^|/)\.\.(/|$)') { throw "The doc test package folder '$dir' is not under $Mirror." }
+            $docCount++
+            $exeRel = 'target/prestissimo-doctests/' + $f[1]
+            $bring.Add($exeRel)
+            $programs.Add([pscustomobject]@{
+                Package      = $f[2]
+                ManifestPath = $dir + '/Cargo.toml'
+                TargetName   = ('doctest-{0:D4}' -f $docCount)
+                Kinds        = @('doctest')
+                Class        = 4
+                SrcPath      = ''
+                Executable   = $Mirror + '/' + $exeRel
+            })
+            continue
+        }
         if ($line -notmatch '^\s*\{') { continue }
         $m = $line | ConvertFrom-Json
         if ($m.reason -eq 'build-script-executed') {
@@ -232,7 +256,10 @@ function Read-BuildArtifacts {
         foreach ($f in $files) {
             if ($f -match '(?i)\.(exe|dll)$') {
                 $rel = Relative $f
-                if ($rel) { $bring.Add($rel) }
+                # The build machine builds in the mirror (its target folder is set to it). A program
+                # anywhere else would be dropped, and a build with nothing brought back would look done.
+                if (-not $rel) { throw "The build put '$f' outside $Mirror, so it cannot be brought back. The build machine must build in place at that path (not through a symbolic link, and with no other target folder)." }
+                $bring.Add($rel)
             }
         }
         if ($m.executable -and $m.profile.test) {
@@ -282,12 +309,21 @@ function Get-BuildStaleFiles {
     return $stale.ToArray()
 }
 
-# Of the files under Root, those the `size mtime path` lines (this PC's values, as last sent) do
-# not match: not there, another size, or another modification time (to the second). Only those
-# are sent, so cargo sees only what really changed.
+# The `size time path` value of a local file: its size and its modification time in ticks (not
+# rounded: a same-size edit a moment after the listed one must still count as a change).
+function Get-BuildFileKey {
+    param([string]$Path)
+    $info = [System.IO.FileInfo]::new($Path)
+    return [string]$info.Length + ' ' + [string]$info.LastWriteTimeUtc.Ticks
+}
+
+# Of the files under Root, those the `size time path` lines (this PC's values, as last sent) do
+# not match: not there, another size, or another modification time. Only those are sent, so
+# cargo sees only what really changed. Paths are compared letter for letter, as the build
+# machine does: a rename that only changes the case is a new file there.
 function Get-BuildChangedFiles {
     param([string[]]$Files, [string[]]$RemoteStatLines, [string]$Root)
-    $have = @{}
+    $have = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::Ordinal)
     foreach ($line in $RemoteStatLines) {
         $parts = $line.Split(' ', 3)
         if ($parts.Count -eq 3) { $have[$parts[2]] = $parts[0] + ' ' + $parts[1] }
@@ -295,23 +331,22 @@ function Get-BuildChangedFiles {
     $prefix = $Root.TrimEnd('\') + '\'
     $changed = New-Object System.Collections.Generic.List[string]
     foreach ($rel in $Files) {
-        $info = [System.IO.FileInfo]::new($prefix + $rel.Replace('/', '\'))
-        $key = [string]$info.Length + ' ' + [string]([DateTimeOffset]$info.LastWriteTimeUtc).ToUnixTimeSeconds()
-        if (-not $have.ContainsKey($rel) -or $have[$rel] -ne $key) { $changed.Add($rel) }
+        $key = Get-BuildFileKey ($prefix + $rel.Replace('/', '\'))
+        $kept = $null
+        if (-not $have.TryGetValue($rel, [ref]$kept) -or $kept -ne $key) { $changed.Add($rel) }
     }
     return $changed.ToArray()
 }
 
-# The `size mtime path` lines (this PC's size and modification time, to the second) kept on the
-# build machine as the list of what it was sent. What changed is decided against this list, not
-# against the build machine's own file times, which are set when a file arrives.
+# The `size time path` lines (this PC's size and modification time) kept on the build machine as
+# the list of what it was sent. What changed is decided against this list, not against the build
+# machine's own file times, which are set when a file arrives.
 function Get-BuildListLines {
     param([string[]]$Files, [string]$Root)
     $prefix = $Root.TrimEnd('\') + '\'
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($rel in $Files) {
-        $info = [System.IO.FileInfo]::new($prefix + $rel.Replace('/', '\'))
-        $lines.Add([string]$info.Length + ' ' + [string]([DateTimeOffset]$info.LastWriteTimeUtc).ToUnixTimeSeconds() + ' ' + $rel)
+        $lines.Add((Get-BuildFileKey ($prefix + $rel.Replace('/', '\'))) + ' ' + $rel)
     }
     return $lines.ToArray()
 }
@@ -420,6 +455,10 @@ n=$(printf '%s' "$m" | awk -F/ '{c=0; for (i = 1; i <= NF; i++) if ($i != "") c+
 if [ "$n" -lt 3 ]; then echo "refusing a mirror path with fewer than 3 components: $m" >&2; exit 2; fi
 mkdir -p -- "$m"
 cd -- "$m"
+if [ "$(pwd -P)" != "$m" ]; then
+  echo "The mirror $m is really $(pwd -P) (a symbolic link is in the way). Cargo and the test programs would see another path, so nothing is built. Make $m a real folder there." >&2
+  exit 2
+fi
 avail=$(df -Pk . | awk 'NR==2 {print $4}')
 if [ "$avail" -lt $((need * 1048576)) ]; then
   echo "The build machine has only $((avail / 1048576)) GB free; a build needs at least $need GB. Free some space there, then run again." >&2
@@ -476,9 +515,13 @@ done < .prestissimo-sync-list
 '@
 
 # Builds in place. Arguments: mirror path, toolchain, 1 to also print `cargo metadata`, the
-# SHA-256 of this PC's Cargo.lock (or -), then the cargo arguments. Prints PRS-LOCK-CHANGED when
-# the build left another Cargo.lock than the one it was sent, then the artifact lines (the rest
-# of cargo's output goes to stderr).
+# SHA-256 of this PC's Cargo.lock (or -), the number of cargo arguments of the build pass (0: no
+# build pass), the number of the doc test pass (0: none), 1 when a package with no library may
+# be skipped by the doc test pass, then those cargo arguments, the build pass's first. Prints
+# PRS-LOCK-CHANGED when the build left another Cargo.lock than the one it was sent, then the
+# artifact lines and the doc test lines (the rest of cargo's output goes to stderr).
+# The doc test pass compiles every doc test (rustdoc cross-compiles them) and hands each runnable
+# one to a runner that keeps its program in target/prestissimo-doctests, so it can run on the PC.
 $script:BuildRunScript = @'
 set -u
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -487,19 +530,56 @@ export XWIN_ACCEPT_LICENSE=1
 m=$1
 meta=$3
 lock=$4
-shift 4
+n=$5
+k=$6
+soft=$7
+shift 7
+build=("${@:1:$n}")
+doc=("${@:$((n + 1)):$k}")
 cd -- "$m" || exit 2
+if [ "$(pwd -P)" != "$m" ]; then echo "The mirror $m is really $(pwd -P): a symbolic link is in the way." >&2; exit 2; fi
+# Always the mirror's own target folder, whatever the build machine's cargo settings say.
+export CARGO_TARGET_DIR="$m/target"
+unset CARGO_BUILD_TARGET_DIR
 t=x86_64-pc-windows-msvc
 if ! rustup target list --toolchain "$RUSTUP_TOOLCHAIN" --installed 2>/dev/null | grep -qx "$t"; then
   rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$t" >&2 || exit 3
 fi
 mkdir -p target
-cargo xwin "$@" --target "$t" --message-format json-render-diagnostics > target/prestissimo-build.json
-rc=$?
-if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+: > target/prestissimo-build.json
+if [ "$n" -gt 0 ]; then
+  cargo xwin "${build[@]}" --target "$t" --message-format json-render-diagnostics > target/prestissimo-build.json
+  rc=$?
+  if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+fi
+d="$m/target/prestissimo-doctests"
+if [ "$k" -gt 0 ]; then
+  mkdir -p -- "$d"
+  find "$d" -maxdepth 1 -type f -delete
+  r="$m/target/prestissimo-doc-runner.sh"
+  cat > "$r" <<'RUNNER'
+#!/bin/sh
+f=$(mktemp "$PRS_DOC_DIR/XXXXXXXX") || exit 1
+cp -- "$1" "$f.exe" || exit 1
+rm -f -- "$f"
+printf 'PRS-DOC\t%s\t%s\t%s\n' "${f##*/}.exe" "$CARGO_PKG_NAME" "$CARGO_MANIFEST_DIR" >> "$PRS_DOC_DIR/list.txt"
+exit 0
+RUNNER
+  chmod +x "$r"
+  doc_out=$(mktemp)
+  doc_err=$(mktemp)
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER="$r" PRS_DOC_DIR="$d" cargo xwin "${doc[@]}" --target "$t" > "$doc_out" 2> "$doc_err"
+  rc=$?
+  cat "$doc_err" >&2
+  if [ "$rc" -ne 0 ] && [ "$soft" = 1 ] && grep -q 'no library targets found' "$doc_err"; then rc=0; fi
+  if [ "$rc" -ne 0 ]; then cat "$doc_out" >&2; fi
+  rm -f "$doc_out" "$doc_err"
+  if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+fi
 if [ -f Cargo.lock ]; then now=$(sha256sum Cargo.lock | cut -d' ' -f1); else now=-; fi
 if [ "$now" != "$lock" ]; then echo PRS-LOCK-CHANGED; fi
 grep -E '"executable":"|\.dll"|"reason":"build-script-executed"' target/prestissimo-build.json || true
+if [ "$k" -gt 0 ] && [ -f "$d/list.txt" ]; then cat "$d/list.txt"; fi
 if [ "$meta" = 1 ]; then
   echo PRS-METADATA
   cargo metadata --format-version 1 --no-deps --offline
@@ -593,7 +673,7 @@ function Sync-BuildTree {
 
 function Invoke-BuildRemote {
     param([string]$HostName, [string[]]$CargoArgs)
-    $root = $PSScriptRoot
+    $root = Resolve-BuildDiskCase $PSScriptRoot
     if (-not (Test-BuildHostName $HostName)) { throw 'PRESTISSIMO_BUILD_HOST must be an ssh host name or user@host.' }
     $parsed = Split-BuildArguments $CargoArgs
     if ($parsed.Subcommand -ne 'build' -and $parsed.Subcommand -ne 'test') {
@@ -625,15 +705,31 @@ function Invoke-BuildRemote {
 
         # 2. Build there.
         $watch = [Diagnostics.Stopwatch]::StartNew()
-        $cargo = @($parsed.Subcommand)
-        if ($parsed.Subcommand -eq 'test') { $cargo += '--no-run' }
-        $cargo += $parsed.BuildArgs
+        # `test` builds the programs with --no-run and runs them here. Doc tests are built in a pass of
+        # their own (`--doc`, which cargo does not take together with --no-run) unless the arguments
+        # name other targets only. With --doc alone there is no other pass.
+        $isTest = ($parsed.Subcommand -eq 'test')
+        $docOnly = ($isTest -and ($parsed.BuildArgs -contains '--doc'))
+        $plainArgs = @($parsed.BuildArgs | Where-Object { $_ -ne '--doc' })
+        $only = @('--lib', '--bin', '--bins', '--test', '--tests', '--example', '--examples', '--bench', '--benches', '--all-targets')
+        $docPass = $isTest -and ($docOnly -or (@($plainArgs | Where-Object { $only -contains $_ }).Count -eq 0))
+        $buildCargo = @()
+        if (-not $docOnly) {
+            $buildCargo = @($parsed.Subcommand)
+            if ($isTest) { $buildCargo += '--no-run' }
+            $buildCargo += $plainArgs
+        }
+        $docCargo = @()
+        if ($docPass) { $docCargo = @('test', '--doc') + $plainArgs + @($parsed.Filters) }
+        $soft = '0'
+        if (-not $docOnly) { $soft = '1' }
+        $cargo = $buildCargo + $docCargo
         $wantMeta = '0'
         if ($parsed.Subcommand -eq 'test' -and -not $parsed.NoRun) { $wantMeta = '1' }
         $lockFile = Join-Path $root 'Cargo.lock'
         $lockSha = '-'
         if (Test-Path -LiteralPath $lockFile -PathType Leaf) { $lockSha = (Get-FileHash -LiteralPath $lockFile -Algorithm SHA256).Hash.ToLowerInvariant() }
-        $remote = Get-BuildRemoteCommand $script:BuildRunScript (@($mirror, $toolchain, $wantMeta, $lockSha) + $cargo)
+        $remote = Get-BuildRemoteCommand $script:BuildRunScript (@($mirror, $toolchain, $wantMeta, $lockSha, [string]$buildCargo.Count, [string]$docCargo.Count, $soft) + $cargo)
         $out = Join-Path $work 'build.out'
         $code = Invoke-BuildSsh -HostName $HostName -RemoteCommand $remote -StdoutFile $out
         if ($code -ne 0) { Write-Host "The build failed (exit code $code)."; return $code }
@@ -688,10 +784,8 @@ function Invoke-BuildRemote {
         }
 
         # 4. Run the test programs here.
-        $only = @('--lib', '--bin', '--bins', '--test', '--tests', '--example', '--examples', '--bench', '--benches', '--all-targets')
-        $docApplies = (@($parsed.BuildArgs | Where-Object { $only -contains $_ }).Count -eq 0)
         $watch = [Diagnostics.Stopwatch]::StartNew()
-        $result = Invoke-BuildPrograms -Found $found -Metadata $metadata -Mirror $mirror -Root $root -Filters $parsed.Filters -ProgramArgs $parsed.ProgramArgs -NoFailFast $parsed.NoFailFast -DocTestsApply $docApplies
+        $result = Invoke-BuildPrograms -Found $found -Metadata $metadata -Mirror $mirror -Root $root -Filters $parsed.Filters -ProgramArgs $parsed.ProgramArgs -NoFailFast $parsed.NoFailFast
         $times['run'] = $watch.Elapsed.TotalSeconds
         Write-BuildStep ("times: sync {0:N1} s, build {1:N1} s, copy back {2:N1} s, run {3:N1} s" -f $times['sync'], $times['build'], $times['back'], $times['run'])
         return $result
@@ -703,25 +797,27 @@ function Invoke-BuildRemote {
 # package's CARGO_* variables, at below-normal priority, with the filter and the arguments after
 # '--'. Gives every program's result line at the end. Returns 0 only when every program passed.
 function Invoke-BuildPrograms {
-    param($Found, $Metadata, [string]$Mirror, [string]$Root, [string[]]$Filters, [string[]]$ProgramArgs, [bool]$NoFailFast, [bool]$DocTestsApply = $true)
+    param($Found, $Metadata, [string]$Mirror, [string]$Root, [string[]]$Filters, [string[]]$ProgramArgs, [bool]$NoFailFast)
     $byManifest = @{}
     if ($Metadata) { foreach ($p in $Metadata.packages) { $byManifest[[string]$p.manifest_path] = $p } }
     $argText = (@($Filters) + @($ProgramArgs) | ForEach-Object { ConvertTo-WinArg $_ }) -join ' '
+    $docs = 0
     $summary = New-Object System.Collections.Generic.List[string]
     $passed = 0; $failed = 0; $ignored = 0
-    $dirs = @{}
     $allOk = $true
     foreach ($prog in $Found.Programs) {
         $exe = ConvertFrom-BuildMirrorPath -Remote $prog.Executable -Mirror $Mirror -Root $Root
         $manifestDir = ConvertFrom-BuildMirrorPath -Remote ($prog.ManifestPath.Substring(0, $prog.ManifestPath.LastIndexOf('/'))) -Mirror $Mirror -Root $Root
-        $what = if ($prog.Kinds -contains 'test') { "tests\$($prog.TargetName)" } else { "unittests $($prog.TargetName)" }
+        $isDoc = ($prog.Kinds -contains 'doctest')
+        if ($isDoc) { $what = "doc test $($prog.TargetName)"; $docs++ }
+        elseif ($prog.Kinds -contains 'test') { $what = "tests\$($prog.TargetName)" }
+        else { $what = "unittests $($prog.TargetName)" }
         $label = "$($prog.Package) $what"
-        $dirs[$prog.Package] = $manifestDir
         Write-Host ''
         Write-Host "     Running $what ($($prog.Package))"
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $exe
-        $psi.Arguments = $argText
+        $psi.Arguments = if ($isDoc) { '' } else { $argText }
         $psi.WorkingDirectory = $manifestDir
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
@@ -751,6 +847,10 @@ function Invoke-BuildPrograms {
         }
         $proc.WaitForExit()
         $exit = $proc.ExitCode
+        if ($isDoc) {
+            # A doc test is a program that passes by exiting 0.
+            if ($exit -eq 0) { $resultLine = 'test result: ok. 1 passed; 0 failed; 0 ignored'; } else { $resultLine = 'test result: FAILED. 0 passed; 1 failed; 0 ignored' }
+        }
         if ($resultLine -match '(\d+) passed; (\d+) failed; (\d+) ignored') {
             $passed += [int]$Matches[1]; $failed += [int]$Matches[2]; $ignored += [int]$Matches[3]
         }
@@ -765,14 +865,7 @@ function Invoke-BuildPrograms {
     Write-Host ''
     Write-Host 'Results by program:'
     foreach ($s in $summary) { Write-Host "  $s" }
-    Write-Host ("Totals: {0} passed; {1} failed; {2} ignored; {3} programs" -f $passed, $failed, $ignored, $summary.Count)
-    if ($DocTestsApply) {
-        $docs = @(Get-BuildDocTestPackages $dirs)
-        if ($docs.Count -gt 0) {
-            Write-Host ('Doc tests were NOT run in remote mode. Packages with examples in doc comments: ' + ($docs -join ', ') + '. Run `.\build.ps1 test --release --doc` here, with PRESTISSIMO_BUILD_HOST unset, before a release.')
-        }
-        else { Write-Host 'Doc tests are not run in remote mode (none of the packages tested has an example).' }
-    }
+    Write-Host ("Totals: {0} passed; {1} failed; {2} ignored; {3} programs ({4} of them doc tests)" -f $passed, $failed, $ignored, $summary.Count, $docs)
     if ($allOk) { return 0 }
     return 1
 }

@@ -33,7 +33,7 @@ the binary in `target\release` (or `target\release\examples`) directly for such 
 Remote build (optional). Set `PRESTISSIMO_BUILD_HOST` to an ssh destination (`user@build-box`) and
 `.\build.ps1 build ...` and `.\build.ps1 test ...` run on that Linux machine instead. Without the
 variable nothing changes. It takes seconds when little changed: an unchanged one-crate test run is
-about 3 seconds.
+about 2 seconds with `--lib`, and about 9 seconds with its doc tests (they are compiled again each run).
 - On the PC it needs only what Windows ships: `ssh.exe` (key login, no prompts), `C:\Windows\System32\tar.exe`
   and git. Not Git Bash, rsync or WSL.
 - On the build machine: Linux with bash, rsync not needed, rustup with the PC's exact stable version
@@ -43,9 +43,12 @@ about 3 seconds.
 - The tree goes to the PC's own path minus the drive letter (`C:\Users\me\src\prestissimo` becomes
   `/Users/me/src/prestissimo`, so create `/Users/me` there or make it writable). Tests bake paths in
   at compile time, and Windows reads such a path as the same folder on the current drive. Every
-  worktree gets its own folder. A path with fewer than 3 folders is refused. Tracked and untracked
+  worktree gets its own folder (the path is spelled as the disk spells it, so a lower case root
+  does not make a second one). The folder must be a real one there, not reached through a symbolic
+  link: the build refuses otherwise, and always uses `<folder>/target`, whatever the build machine's
+  cargo settings say. A path with fewer than 3 folders is refused. Tracked and untracked
   files that git does not ignore are copied, only those that changed since the last copy (the PC's
-  size and time are kept in a list there), so uncommitted work builds and cargo rebuilds only what
+  size and exact time are kept in a list there), so uncommitted work builds and cargo rebuilds only what
   changed. Each file sent gets the build machine's own time, so an edit is never taken for older
   than a compile that was already running; a clock more than a second off is reported. A file
   deleted here is deleted there (before the new files unpack, so a file may become a folder);
@@ -53,13 +56,16 @@ about 3 seconds.
   `Cargo.lock`, the run stops and asks you to update it here (`cargo update -w`).
 - Programs, DLLs and build script `out` folders come back to `target\x86_64-pc-windows-msvc\<profile>`
   (not `target\<profile>`, which only a build on this PC fills). `install.ps1 -NoBuild` installs
-  whichever of the two was built last. `test` runs the test programs this build made, here, in each
+  the folder with the newest of the four programs. `test` runs the test programs this build made, here, in each
   package's folder with its `CARGO_*` variables and at below-normal priority. `-p`, `--workspace`,
   `--test`, `--lib`, `--release`, `--no-fail-fast`, a name filter and `'--'` arguments work as above.
   Every program's result line is listed at the end; the exit code is non-zero on any failure. Doc
-  tests are not run (cargo cannot compile them without running them): the output names the
-  packages with doc examples, and `.\build.ps1 test --release --doc` must still run here, with the
-  variable unset, before a release. Only `build` and `test` run remotely, and `--manifest-path`,
+  tests run too: cargo cross-compiles them on the build machine (a failing doc test compile fails
+  the build there), a runner there keeps each runnable example's program, and those come back and
+  run here in the package's folder, listed as "doc test doctest-0001" and so on (no_run and
+  compile_fail examples are only compiled, and a should_panic example would fail there, since
+  the build machine cannot run it). `--doc` alone runs just them; `--lib`, `--test` and the like
+  leave them out, as in cargo. Only `build` and `test` run remotely, and `--manifest-path`,
   `--target-dir`, `--target` and the like are refused (unset the variable for those).
   `plugins\audiobooks\install-dev.ps1` takes its DLL from the right folder by itself.
 - Never write the host name, an address or your user name into the repo: the host comes from the
