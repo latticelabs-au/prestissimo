@@ -471,6 +471,14 @@ pub fn serve() -> Result<()> {
                             }
                         }
                     }
+                    Command::SetOutput { device } => {
+                        crate::player::set_output(device);
+                        // What was built ahead plays on the output it was built for: build it
+                        // again on the new one (the song playing is started again by the player).
+                        if let Some(n) = next.take() {
+                            retire(n);
+                        }
+                    }
                     Command::SetVolume { volume: v } => {
                         volume = v.clamp(0.0, 1.0);
                         for t in track.iter().chain(next.iter()) {

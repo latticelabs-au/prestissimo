@@ -92,7 +92,7 @@ fn headless_with_host(root: &Path, notifier: &Notifier, inbox: Inbox) -> (TestAp
     app.set_headless();
     let log = Arc::new(PluginLog::new(root.join("plugins.log")));
     let lines = Arc::clone(&log);
-    let silent = Arc::new(|| Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>);
+    let silent: prestissimo_pluginhost::OutputFactory = Arc::new(|_| Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>);
     let services = Services::with_output(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| lines.write(plugin, line), silent).with_data_root(root.join("data"));
     let services = Arc::new(services);
     let (loaded, _) = load_plugins(&root.join("plugins"), &[], &[], 0, &services, |index, manifest| log.name(index, &manifest.id));

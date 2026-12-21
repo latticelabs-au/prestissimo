@@ -3,8 +3,9 @@
 //! where prestissimo keeps its files.
 //!
 //! The plugins turned off in Settings are in the same file, under `plugins_off`, read and written
-//! on their own ([`load_plugins_off`], [`save_plugins_off`]). Every write keeps the fields it does
-//! not write, so neither write loses the other's.
+//! on their own ([`load_plugins_off`], [`save_plugins_off`]), and so is the audio output chosen,
+//! under `output` ([`load_output`], [`save_output`]). Every write keeps the fields it does not
+//! write, so none loses another's.
 
 use crate::app::View;
 use anyhow::{Context, Result};
@@ -231,6 +232,23 @@ pub fn load_plugins_off(path: &Path) -> Vec<String> {
     json.get("plugins_off").and_then(|v| v.as_array()).map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
 
+/// The audio output chosen in Settings, or None for the system default (and when the file is
+/// missing or unreadable).
+pub fn load_output(path: &Path) -> Option<crate::output::Choice> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let json = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let o = json.get("output")?;
+    let id = o.get("id")?.as_str().filter(|id| !id.is_empty())?.to_owned();
+    let name = o.get("name").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).unwrap_or("The chosen output").to_owned();
+    Some(crate::output::Choice { id, name })
+}
+
+/// Writes the output chosen (None: the system default), keeping the rest of the file.
+pub fn save_output(path: &Path, choice: Option<&crate::output::Choice>) -> Result<()> {
+    let value = choice.map_or(serde_json::Value::Null, |c| serde_json::json!({ "id": c.id, "name": c.name }));
+    write_fields(path, serde_json::json!({ "output": value }))
+}
+
 /// Writes the plugins turned off, keeping the rest of the file.
 pub fn save_plugins_off(path: &Path, off: &[String]) -> Result<()> {
     write_fields(path, serde_json::json!({ "plugins_off": off }))
@@ -389,6 +407,32 @@ mod tests {
         assert!(load_plugins_off(&path).is_empty());
         save_plugins_off(&path, &["x".into()]).unwrap();
         assert_eq!((load_plugins_off(&path), load(&path)), (vec!["x".to_string()], Saved::default()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_output_chosen_round_trips_and_survives_the_rest_of_the_state() {
+        use crate::output::Choice;
+        let dir = std::env::temp_dir().join(format!("prestissimo-state-output-test-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load_output(&path), None, "a missing file is the system default");
+        let s = Saved { volume: 0.3, ..Saved::default() };
+        save(&path, &s).unwrap();
+        save_plugins_off(&path, &["x".into()]).unwrap();
+        let choice = Choice { id: "{0.0.0.00000000}.{abc}".into(), name: "Headphones (USB)".into() };
+        save_output(&path, Some(&choice)).unwrap();
+        assert_eq!(load_output(&path), Some(choice.clone()));
+        assert_eq!((load(&path), load_plugins_off(&path)), (s, vec!["x".to_string()]), "the rest stays");
+        save(&path, &Saved { volume: 0.9, ..s }).unwrap();
+        assert_eq!(load_output(&path), Some(choice), "saving the state keeps the choice");
+        save_output(&path, None).unwrap();
+        assert_eq!(load_output(&path), None, "back to the system default");
+        // Garbage and the wrong kinds are the system default.
+        for text in [r#"{"output": "x"}"#, r#"{"output": {"id": 3}}"#, r#"{"output": {"id": ""}}"#, "not json"] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(load_output(&path), None, "{text}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

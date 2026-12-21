@@ -1,7 +1,7 @@
 # Writing a plugin for Prestissimo
 
 A plugin adds to Prestissimo without changing it. It is a Rust DLL that Prestissimo loads as it
-starts. It can have a mode of its own (a whole screen, next to Apple Music's, on `0`), play audio
+starts. It can have a mode of its own (a content area, next to Apple Music's, on `0`), play audio
 through Prestissimo's player, download files, watch what plays from every source, act on the
 player as AI clients do, and keep settings and secrets. It is native code, so it can also use any
 crate, the network, files and Windows' own APIs. There are no permissions and no prompts: every
@@ -168,15 +168,16 @@ method returns a `Result`, and otherwise as nothing or an empty value.
 Screens:
 
 - `show(screen)`: publishes its screen. Prestissimo draws the latest one it has.
-- `notice(text)`: a one-line notice in its mode, until the next key. While another mode is on
-  screen, it shows there after the plugin's name (on Apple Music's status line, say).
+- `notice(text)`: a one-line notice on the player's status line, until the next key. While
+  another mode is on screen, it shows there after the plugin's name.
 - `ask(id, question)`: a yes or no question in its mode, answered as `Event::Answer`.
 - `settings_form(form)`: its page under Settings › Plugins, answered as `Event::Settings`.
 
 The player service:
 
 - `play(request) -> Result<(), String>`: plays these tracks; whatever else plays stops first.
-- `player(command) -> Result<(), String>`: pause, resume, seek, speed, volume or stop what it plays.
+- `player(command) -> Result<(), String>`: pause, resume, seek, speed or stop what it plays.
+  `Volume` is accepted and ignored: the volume is the player's (see below).
 - `position() -> Option<f64>`: where the service is in what it plays, in seconds.
 - `report_playing(playing)`: for a plugin that plays its own audio, what plays now (`None` when
   it stopped).
@@ -212,15 +213,15 @@ stamped with the time and the plugin's id. The log moves aside to `plugins.log.o
 
 ## Building blocks
 
-A plugin with a mode publishes whole screens, and Prestissimo draws them in its own look, under
-its top row (the brand and the mode label). It handles the cursor, scrolling, typing into fields,
+A plugin with a mode publishes whole screens, and Prestissimo draws them in its own look, in the
+content area between its top row (the brand and the mode label) and its play bar. It handles the cursor, scrolling, typing into fields,
 searching a loaded list as the user types, and the question. The plugin hears only what matters.
 
 ```rust
 pub struct Screen {
     pub header: Option<String>,  // a line above the body, for example the account
     pub body: Body,              // List, Page, Form or Text
-    pub actions: Vec<Action>,    // single keys in the hint row
+    pub actions: Vec<Action>,    // single keys in the status line's hints
     pub back: Option<String>,    // where going back leads, shown as `Esc <back>`
 }
 ```
@@ -245,7 +246,7 @@ pub struct Screen {
   the form as working, with submit off.
 - **`Body::Text(Vec<Line>)`**: styled lines, for anything else. `Line { spans }`, with
   `Span { text, tone }` and `Tone` one of `Normal`, `Muted`, `Dim`, `Accent`, `Warn` and `Bold`.
-- **`Action { key, label, on_row }`**: a key with a label in the hint row (`D download`). With
+- **`Action { key, label, on_row }`**: a key with a label in the status line's hints (`D download`). With
   `on_row`, the event carries the id of the row under the cursor. On a form screen, and while a
   search box is open, actions are neither shown nor sent: their keys are typed as text. Give a
   form `back` for a way out, and put other choices on a list screen.
@@ -265,24 +266,32 @@ Keys, as Prestissimo handles them:
   value is dropped from the screen once sent; the next screen with the form brings back the
   plugin's value for it, unless something new was typed there meanwhile.
 - With a question open, `y` answers yes and any other key no.
-- While the player service plays for the plugin (playing or paused), a key the screen does not
-  use is the player's for books: Space plays or pauses, Left and Right skip back and forward
-  (`back_secs`, `forward_secs`), `n` and `p` go to the next and previous chapter, `[` and `]`
-  change the speed by a tenth (0.5 to 3.0), and `+` (or `=`) and `-` (or `_`) the volume by 5. An
-  action on one of these keys keeps it for the plugin.
-- A key the screen does not use goes to Prestissimo: `q` quits and `0` moves to the next mode, so
-  keep actions off them. Typed into a form or a search box, they are text. Ctrl and Alt keys are
-  Prestissimo's (`Alt+0` moves to the next mode even while typing); Ctrl and Alt together are
-  AltGr, typing a plain character.
+- A key the screen does not use is the player's, the same in every mode: Space plays or pauses
+  what the plugin plays, Left and Right skip back and forward (`back_secs`, `forward_secs`), `n`
+  and `p` go to the next and previous chapter, and, while the player service plays for the
+  plugin, `[` and `]` change the speed by a tenth (0.5 to 3.0). `+` (or `=`), `-` (or `_`) and `m`
+  are the player's one volume and mute, which the plugin does not play at. `,` opens Settings and
+  `?` the list of keys, `q` quits and `0` moves to the next mode, so keep actions off them. A key
+  the screen has an action on stays the plugin's. Typed into a form or a search box, these keys
+  are text. Ctrl and Alt keys are Prestissimo's (`Alt+0` moves to the next mode, and `Alt+,` and
+  `Alt+?` open Settings and the keys, even while typing); Ctrl and Alt together are AltGr,
+  typing a plain character. Ctrl+C asks "Press Ctrl+C again to quit" first, as in every mode.
 
-The hint row at the bottom shows the actions, `/ search` on a list that searches, `Esc` with
-where it goes back to, and `0` with the next mode. On a form it shows `Tab`, `Enter` with the
-submit label, `Esc` and `Alt+0` instead, and with a search box open, the search's own keys. A notice or a question takes its place. While
-the player service plays for the plugin, its now-playing line and progress show above the hints:
-the chapter (or the title), the book (or the author), and the place. The hints then name the
-player's keys after the actions: `Space pause` (or `play`), `←/→ skip`, `n/p chapter` (with
-chapters), `[ ] speed` and `+/- volume`. A hint whose key the screen has an action on is left
-out, as that key stays the plugin's.
+A plugin draws only its content area, between Prestissimo's top row and its play bar. The play
+bar, the status line, the volume and mute, the audio output and the keys above are Prestissimo's:
+one shared implementation for every mode, showing the mode's own source. The play bar shows what
+the plugin plays: the state, the title (the chapter), the detail (the author and the book), the
+speed when it is not 1.0x, the volume or "muted (m)", and the progress with its times. It follows
+what the player service plays for the plugin, or what the plugin reports of its own audio (see
+below).
+
+The status line, in every mode, shows the plugin's question, then a warning or a message (its
+notices too), then the key hints: the screen's own (its actions, `/ search` on a list that
+searches, `Esc` with where it goes back to, and `0` with the next mode; on a form `Tab`, `Enter`
+with the submit label, `Esc` and `Alt+0`, and with a search box open, the search's own keys),
+then the player's, which fit by importance: `space pause`, `n/p chapter` (or `next/prev`),
+`←/→ skip`, `[/] speed`, `+/- volume`, `m mute` and `q quit`. A hint whose key the screen has an
+action on is left out, and with a form or a search box open there are none of the player's.
 
 A question waits in the mode until the user answers it; while another mode is on screen, a notice
 there says the plugin asks. A newer question replaces one still waiting, which then gets no
@@ -298,11 +307,11 @@ pub struct PlayRequest {
     pub tracks: Vec<TrackSpec>,     // one timeline: TrackSpec { source, start, length }
     pub at: f64,                    // where to start, seconds into the whole timeline
     pub speed: f64,                 // 0.5 to 3.0, the voice keeps its pitch (default 1.0)
-    pub volume: u8,                 // 0 to 100 (default 100)
+    pub volume: u8,                 // ignored: the volume is the player's, one for every source
     pub chapters: Vec<ChapterSpec>, // ChapterSpec { title, start, end }
     pub back_secs: f64,             // what Back skips (default 10)
     pub forward_secs: f64,          // what Forward skips (default 30)
-    pub title: String,              // for the now-playing line, the media overlay and watchers
+    pub title: String,              // for the play bar, the media overlay and watchers
     pub author: String,
 }
 ```
@@ -314,14 +323,22 @@ pub struct PlayRequest {
   without lengths is refused.
 - A request is checked at once: no tracks, tracks out of order, a path that is not full or a file
   that is not there is refused, in one sentence that names the track by number, never its source.
-- `Host::player` takes `Pause`, `Resume`, `Seek(seconds into the timeline)`, `Speed`, `Volume`
-  and `Stop`.
+- `Host::player` takes `Pause`, `Resume`, `Seek(seconds into the timeline)`, `Speed` and `Stop`.
+  `Volume` is accepted and does nothing. The player service plays at Prestissimo's one volume
+  (`+`, `-` and `m` in any mode, and AI clients' volume), 0 while muted, whatever the request or
+  the plugin asks for; it is the same for every plugin and Apple Music.
 
 Events come back as `Event::Player`: `Playing { at }`, `Paused { at }`, `Position { at }` (at most
 four a second while it plays), `Track { index }` (when it moves to another track), `Ended`,
 `Error { message, fatal }`, `Stopped { at }`, and `Speed { speed }` and `Volume { volume }` once
-for each change of speed or volume, whoever made it (the plugin's own command, a key in its mode,
-a media key or an AI client), clamped to the range. Asking for what it is already is no change.
+for each change of speed or of the player's volume, whoever made it (the plugin's own speed
+command, a key in any mode, a media key or an AI client), clamped to the range. Asking for what
+the speed is already is no change. `Volume` is 0 while muted.
+
+The audio output is the player's too: Settings › Playback lists the active outputs, "System
+default" first, and the one chosen applies to every plugin's playback and to Apple Music at once,
+at the place they were. It is remembered, and when the output goes away the system default plays
+and the status line says so. A plugin has nothing to do for it.
 After 10
 minutes paused, the service lets go of the audio device and opens it again on resume; the plugin
 hears nothing of it.
@@ -343,8 +360,8 @@ an `at_ms` of 0 is stamped as now. Report as often as you like: only news reache
 the watchers.
 
 Media keys and AI clients' transport then reach the plugin as `Event::Transport(command)`: `Play`,
-`Pause`, `PlayPause`, `Next`, `Previous`, `Back`, `Forward`, `Seek(seconds)` and `Volume(0 to
-100)`. Prestissimo takes a Pause (or a Play) as done at once. Until the plugin has handled the
+`Pause`, `PlayPause`, `Next`, `Previous`, `Back`, `Forward` and `Seek(seconds)` (a `Volume`
+command is never sent: the volume is the player's). Prestissimo takes a Pause (or a Play) as done at once. Until the plugin has handled the
 command, a report that says otherwise is out of date and is dropped, so a report already on its
 way never undoes the pause.
 
@@ -405,7 +422,7 @@ pub struct Playing {
 A change is another source, title, artist, album, length, state or speed, or a place more than 2
 seconds from where the last one would be by now at its speed. The place is never sent as it
 moves: measure listening time from the states, their times and speeds. A book is heard as the
-now-playing line shows it: the chapter as the title, the book as the album, the author as the
+play bar shows it: the chapter as the title, the book as the album, the author as the
 artist, and the place in the chapter. When a plugin stops or quits, watchers hear what it played
 stopped. Nothing carries the Apple user token or lyrics.
 
@@ -419,7 +436,7 @@ stopped. Nothing carries the Apple user token or lyrics.
 | `Play { songs, start }` | `Ok`: the queue becomes `songs`, and `songs[start]` plays |
 | `Enqueue { songs, next }` | `Ok`: after the current song (`next`), or at the end |
 | `Pause`, `Resume`, `TogglePause`, `Next`, `Previous` | `Ok` |
-| `Seek(seconds)`, `Volume(0 to 100)` | `Ok` |
+| `Seek(seconds)`, `Volume(0 to 100)` | `Ok`; the volume is the player's one for every source |
 | `Queue { limit }` | `Songs { current, songs }`: the queue from the current song on, at most 500 |
 | `SearchLibrary { query, limit }` | `Songs`: the local library, at most 1,000 |
 | `SearchCatalog { query, limit }` | `Songs`: the Apple Music catalogue, 1 to 25 |

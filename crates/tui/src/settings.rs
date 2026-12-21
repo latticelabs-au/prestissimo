@@ -5,7 +5,9 @@
 //!
 //! Its sections, top to bottom: Account (signed in or not, the storefront, Sign in again, Sign out
 //! after a question), Playback (Autoplay, the warm-up at start, lyrics open at start, Hide
-//! explicit songs, the sound output: Windows' own per-app output setting and its sound settings),
+//! explicit songs, the audio output: the outputs Windows has, "System default" first, and the
+//! choice, which applies to Apple Music and to every plugin's playback at once; and Windows' sound
+//! settings),
 //! Library (when it last synced, how many songs, Sync now, Auto sync every), AI assistants (each
 //! client `prestissimo connect` knows, connected or not, and Enter connects or disconnects it),
 //! Interface (the sidebar, the screen Prestissimo opens on), Plugins (each plugin found in the
@@ -29,6 +31,7 @@ use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::inbox::{Notifier, Update};
 use crate::setup::ai_clients::{Assistant, Status, WEB_COMMAND};
+use crate::output::{Listed, OutputDevice};
 use crate::state::{AutoSync, OpenOn, Saved};
 use crossterm::event::KeyCode;
 use prestissimo_apple::browse::{Item as PageItem, Page};
@@ -59,10 +62,11 @@ pub const RELEASES_URL: &str = "https://api.github.com/repos/latticelabs-au/pres
 pub const UPDATE_COMMAND: &str = "irm https://github.com/latticelabs-au/prestissimo/releases/latest/download/install.ps1 | iex";
 /// Help: the README on GitHub.
 pub const HELP_URL: &str = "https://github.com/latticelabs-au/prestissimo#readme";
-/// Windows' per-app sound output and volume.
-pub const APP_VOLUME_SETTINGS: &str = "ms-settings:apps-volume";
 /// Windows' sound settings.
 pub const SOUND_SETTINGS: &str = "ms-settings:sound";
+/// The audio outputs are asked for again at most this often when playback may have met one that
+/// went away.
+pub const OUTPUTS_FRESH: Duration = Duration::from_secs(30);
 /// The AI assistants are asked about again when Settings opens, at most this often.
 pub const ASSISTANTS_FRESH: Duration = Duration::from_secs(30);
 /// A sync asked for here counts as under way for at most this long: one that failed (offline)
@@ -113,7 +117,8 @@ pub enum Item {
     Lyrics,
     HideExplicit,
     SoundOutput,
-    ChooseOutput,
+    /// A choice of audio output: 0 is the system default, then each output found.
+    Output(usize),
     SoundSettings,
     LastSynced,
     SongCount,
@@ -146,7 +151,8 @@ impl Item {
             Item::Lyrics => "Lyrics open at start",
             Item::HideExplicit => "Hide explicit songs",
             Item::SoundOutput => "Sound output",
-            Item::ChooseOutput => "Choose the output for Prestissimo",
+            // Its name is the output's (see App::settings_label).
+            Item::Output(_) => "Output",
             Item::SoundSettings => "Sound settings",
             Item::LastSynced => "Last synced",
             Item::SongCount => "Songs",
@@ -184,8 +190,8 @@ impl Item {
             Item::WarmUp => "Prepares Windows' protected playback as Prestissimo starts, so the first song starts at once",
             Item::Lyrics => "Opens the lyrics pane when Prestissimo starts (l shows or hides it any time)",
             Item::HideExplicit => "Leaves explicit songs out of search results, pages, Autoplay and stations",
-            Item::SoundOutput => "Prestissimo plays through Windows' default output unless Windows is told otherwise",
-            Item::ChooseOutput => "Opens Windows' app volume settings: pick an output for prestissimo-engine while a song plays",
+            Item::SoundOutput => "Where everything plays: Apple Music and every plugin, on the output chosen below",
+            Item::Output(_) => "Enter plays Apple Music and every plugin on this output at once; it is remembered, and when it goes away the system default plays",
             Item::SoundSettings => "Opens Windows' sound settings",
             Item::LastSynced | Item::SongCount => "Your library is a copy kept on this PC, so lists and search never wait",
             Item::SyncNow => "Brings the copy of your library up to date with Apple Music now",
@@ -229,7 +235,8 @@ pub const ROWS: &[Row] = &[
     Row::Item(Item::Lyrics),
     Row::Item(Item::HideExplicit),
     Row::Item(Item::SoundOutput),
-    Row::Item(Item::ChooseOutput),
+    // The outputs found follow it (see [`App::rebuild_settings_rows`]).
+    Row::Item(Item::Output(0)),
     Row::Item(Item::SoundSettings),
     Row::Gap,
     Row::Header(Section::Library),
@@ -280,10 +287,11 @@ pub const KEYS: &[(&str, &str)] = &[
     ("Alt+1 to Alt+9", "the same, also while typing a search"),
     ("0  Alt+0", "the next mode: Apple Music, then each plugin's (Alt+0 while typing)"),
     ("/", "search your library and Apple Music"),
-    ("Space", "pause or play"),
-    ("n  p", "next and previous song"),
-    ("Left  Right", "seek 5 seconds (along a shelf on a page)"),
-    ("+  -", "volume"),
+    ("Space", "pause or play, in every mode"),
+    ("n  p", "next and previous song (chapter, in a book)"),
+    ("Left  Right", "seek 5 seconds (a book skips by its own lengths; along a shelf on a page)"),
+    ("[  ]", "slower and faster, in a book"),
+    ("+  -", "volume, one for every mode"),
     ("m", "mute and unmute"),
     ("s", "shuffle the queue"),
     ("r", "repeat: off, all, one"),
@@ -294,7 +302,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ("?", "these keys (Alt+? while typing)"),
     ("b", "the sidebar on or off"),
     ("Tab", "between the sidebar and the list"),
-    ("q  Ctrl+C", "quit"),
+    ("q", "quit"),
+    ("Ctrl+C", "asks to press it again within 2 seconds, then quits"),
     ("", "Lists"),
     ("Up  Down  j  k", "move"),
     ("PageUp  PageDown", "a screen at a time"),
@@ -681,6 +690,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// they are not available here.
     pub fn set_settings_worker(&mut self, ask: impl FnMut(Request) + 'static) {
         self.settings.worker = Some(Box::new(ask));
+        // The output chosen may have gone since the last run: look, once there is a worker.
+        if self.output_state.is_some() {
+            self.ask_outputs();
+        }
     }
 
     /// Sync now's resync (`sync`, the path an action that changed the library uses; false when
@@ -713,6 +726,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub fn settings_label(&self, item: Item) -> &str {
         match item {
             Item::Plugin(i) => self.plugin_label(i),
+            Item::Output(i) => self.output.label(i),
             _ => item.label(),
         }
     }
@@ -757,7 +771,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Item::Lyrics => flag(s.lyrics),
             Item::HideExplicit => flag(s.hide_explicit),
             Item::SoundOutput if self.player.no_output => text("No output is active: connect speakers or headphones", Tone::Warn),
-            Item::SoundOutput => text("Windows default output", Tone::Plain),
+            Item::SoundOutput => text(self.output.name(), Tone::Plain),
+            Item::Output(i) if self.output.is_chosen(i) => text("In use", Tone::Good),
             Item::LastSynced if self.sync_under_way() => text("Syncing now...", Tone::Muted),
             Item::LastSynced => (synced_text(s.library.last_synced.as_deref(), now_unix()), Tone::Plain),
             Item::SongCount => s.library.songs.map_or_else(|| text("Not known", Tone::Muted), |n| (grouped(n), Tone::Plain)),
@@ -853,6 +868,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             self.ask_account();
         }
         self.ask_assistants(false);
+        self.ask_outputs();
         self.maybe_check_about();
         self.ask_kept_plugin_list();
         self.dirty = true;
@@ -867,8 +883,104 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.dirty = true;
         // The sidebar's cursor goes back to the view, unless the user is choosing in it, and the
         // view's page is brought up to date (Hide explicit songs may have changed).
-        if !self.sidebar.focused {
+        // In a plugin's mode there is no view under Settings to bring up to date: Apple Music's
+        // pages are asked for when its mode is back.
+        if !self.sidebar.focused && self.plugin.is_none() {
             self.show_root(self.view);
+        }
+    }
+
+    // ---- the audio output ----
+
+    /// The state file the audio output chosen is kept in: it is read now, and applied to the
+    /// engine and the player service, and each choice after is written there. The outputs are
+    /// asked for (on the worker, once there is one), so that one gone since the last run falls
+    /// back to the system default with a word.
+    pub fn set_output_state(&mut self, path: std::path::PathBuf) {
+        self.output = crate::output::Output::new(crate::state::load_output(&path));
+        self.output_state = Some(path);
+        // The system default is what every player starts on: nothing to tell any of them.
+        if self.output.device().is_some() {
+            self.apply_output(false);
+        }
+        self.ask_outputs();
+    }
+
+    /// Plays every source on the output as chosen: the engine, and the player service (which moves
+    /// what plays at once, at the same place). With `restart`, the song Apple Music plays starts
+    /// again there too, from its place, so the change is heard now.
+    pub(crate) fn apply_output(&mut self, restart: bool) {
+        let device = self.output.device().map(str::to_owned);
+        self.send(Command::SetOutput { device: device.clone() });
+        if let Some(host) = &self.plugin_host {
+            if let Err(why) = host.services.player().set_output(device) {
+                self.background_status(why);
+            }
+        }
+        if restart {
+            match self.player.state {
+                PlayState::Playing | PlayState::Loading => {
+                    let at = self.player.shown;
+                    self.start_current((at > 0.0).then_some(at), true);
+                }
+                // Paused on the old output: let go of it, so that playing it again starts on
+                // the new one where it was.
+                PlayState::Paused if self.player.hold == Hold::Held => self.release_track(),
+                _ => {}
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Asks the worker for the active outputs. Nothing waits.
+    pub(crate) fn ask_outputs(&mut self) {
+        self.outputs_asked = Some(Instant::now());
+        // Not a thing to complain of where there is no worker (a headless player): the choice
+        // stands, and an output that cannot be opened plays on the default one.
+        if let Some(ask) = self.settings.worker.as_mut() {
+            ask(Request::Outputs);
+        }
+    }
+
+    /// [`App::ask_outputs`], unless it was asked a moment ago: for the times playback may have met
+    /// a device that went away (no output, a new song).
+    pub(crate) fn ask_outputs_soon(&mut self) {
+        if self.outputs_asked.is_none_or(|at| at.elapsed() >= OUTPUTS_FRESH) {
+            self.ask_outputs();
+        }
+    }
+
+    /// What Windows lists now ([`Outcome::Outputs`]). The chosen output being gone, everything
+    /// plays on the system default, which is remembered, and the status line says so.
+    fn outputs_listed(&mut self, list: Result<Vec<OutputDevice>, String>) {
+        // Not listed: nothing is known of the choice, which stands.
+        let Ok(devices) = list else { return };
+        if let Listed::Gone(name) = self.output.listed(devices) {
+            self.save_output();
+            self.apply_output(true);
+            self.background_status(format!("{name} is not available: Prestissimo plays on the system default output."));
+        }
+        self.rebuild_settings_rows();
+    }
+
+    /// Choice `i` of the outputs (Enter on its row): everything plays on it from now on.
+    fn choose_output(&mut self, i: usize) {
+        if !self.output.choose(i) {
+            return;
+        }
+        self.save_output();
+        self.apply_output(true);
+        self.status = Some(match self.output.device() {
+            Some(_) => format!("Playing on {}", self.output.name()),
+            None => "Playing on the system default output".to_owned(),
+        });
+    }
+
+    /// Keeps the choice in the state file.
+    fn save_output(&mut self) {
+        let Some(path) = &self.output_state else { return };
+        if let Err(e) = crate::state::save_output(path, self.output.choice()) {
+            self.background_status(format!("The output could not be saved: {e:#}"));
         }
     }
 
@@ -922,7 +1034,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             return true;
         }
-        let typing = self.search_focused();
+        // Apple Music's search box is not on screen in a plugin's mode, whatever its focus.
+        let typing = self.search_focused() && self.plugin.is_none();
         // `,` and `?`: plain (or AltGr) unless typing, Alt anywhere.
         let anywhere = (alt && !ctrl) || (ctrl == alt && !typing);
         match code {
@@ -1153,10 +1266,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     self.status = Some("Signing out is not available here: run `prestissimo setup --sign-out`".into());
                 }
             }
-            Item::ChooseOutput => self.open_target(
-                APP_VOLUME_SETTINGS,
-                "Windows' app volume settings are open: while a song plays, pick an output for prestissimo-engine",
-            ),
+            Item::Output(i) => self.choose_output(i),
             Item::SoundSettings => self.open_target(SOUND_SETTINGS, "Windows' sound settings are open"),
             Item::SyncNow => self.sync_now(),
             Item::Assistant(a) => self.assistant_enter(a),
@@ -1460,6 +1570,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Outcome::Done(Err(why)) => self.background_status(why),
             Outcome::PluginIndex(list) => self.plugin_list_came(list),
             Outcome::PluginChanged { id, said, found } => self.plugin_changed(id, said, found),
+            Outcome::Outputs(list) => self.outputs_listed(list),
         }
     }
 
@@ -1586,6 +1697,8 @@ pub enum Request {
     InstallPlugin(String),
     UpdatePlugin(String),
     RemovePlugin(String),
+    /// The active audio outputs.
+    Outputs,
 }
 
 /// The worker's answers (through the inbox as [`Update::Settings`]).
@@ -1604,6 +1717,8 @@ pub enum Outcome {
     /// A plugin installed, updated or removed (or not): what happened, in a sentence, and the
     /// plugins folder as found after (None when that is not known).
     PluginChanged { id: String, said: Result<String, String>, found: Option<Vec<Found>> },
+    /// The active audio outputs, or why they could not be listed.
+    Outputs(Result<Vec<OutputDevice>, String>),
 }
 
 /// What the worker does, behind a trait so tests never touch the network, the clipboard, the
@@ -1628,6 +1743,10 @@ pub trait Jobs {
     fn remove_plugin(&mut self, id: &str) -> Result<String, String>;
     /// The plugins folder's folders, read now.
     fn plugins_found(&mut self) -> Vec<Found>;
+    /// The active audio outputs, in Windows' order. Asks Windows: only ever on the worker.
+    fn outputs(&mut self) -> Result<Vec<OutputDevice>, String> {
+        Err("The outputs are not listed here.".into())
+    }
 }
 
 /// Runs one request.
@@ -1674,6 +1793,7 @@ pub fn answer<J: Jobs + ?Sized>(jobs: &mut J, request: Request) -> Outcome {
             let said = jobs.remove_plugin(&id);
             Outcome::PluginChanged { id, said, found: Some(jobs.plugins_found()) }
         }
+        Request::Outputs => Outcome::Outputs(jobs.outputs()),
     }
 }
 
@@ -1691,6 +1811,7 @@ fn failed(request: &Request) -> Outcome {
         Request::InstallPlugin(id) | Request::UpdatePlugin(id) | Request::RemovePlugin(id) => {
             Outcome::PluginChanged { id: id.clone(), said: Err(format!("The plugin {id} could not be changed: it failed unexpectedly.")), found: None }
         }
+        Request::Outputs => Outcome::Outputs(Err("it failed unexpectedly".into())),
     }
 }
 
@@ -1801,6 +1922,9 @@ impl Jobs for SystemJobs {
 
     fn plugins_found(&mut self) -> Vec<Found> {
         Market::standard().map(|m| prestissimo_pluginhost::discover(m.root())).unwrap_or_default()
+    }
+    fn outputs(&mut self) -> Result<Vec<OutputDevice>, String> {
+        prestissimo_pluginhost::output_devices().map_err(|e| e.message().to_owned())
     }
 }
 
@@ -2561,12 +2685,181 @@ mod tests {
         select(&mut app, Item::Help);
         key(&mut app, KeyCode::Enter);
         assert!(matches!(asked.borrow().last(), Some(Request::Open { target, .. }) if target == HELP_URL));
-        select(&mut app, Item::ChooseOutput);
-        key(&mut app, KeyCode::Enter);
-        assert!(matches!(asked.borrow().last(), Some(Request::Open { target, .. }) if target == APP_VOLUME_SETTINGS));
         select(&mut app, Item::SoundSettings);
         key(&mut app, KeyCode::Enter);
         assert!(matches!(asked.borrow().last(), Some(Request::Open { target, .. }) if target == SOUND_SETTINGS));
+    }
+
+    // ---- the audio output ----
+
+    fn headphones() -> Vec<OutputDevice> {
+        vec![
+            OutputDevice { id: "{a}".into(), name: "Speakers (Realtek)".into(), default: true },
+            OutputDevice { id: "{b}".into(), name: "Headphones (USB)".into(), default: false },
+        ]
+    }
+
+    fn state_file(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("prestissimo-output-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("state.json")
+    }
+
+    /// Settings > Playback lists the outputs Windows has, "System default" first, and says which
+    /// is in use. They are asked of the worker when Settings opens, never of Windows here.
+    #[test]
+    fn playback_lists_the_outputs_with_system_default_first() {
+        let (mut app, asked) = with_worker(Saved::default());
+        ch(&mut app, ',');
+        assert!(asked.borrow().contains(&Request::Outputs), "asked of the worker, off this thread");
+        let before = screen(&app, 120, 50).join("\n");
+        assert!(before.contains("System default") && !before.contains("Headphones"), "{before}");
+        app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+        let rows: Vec<Item> = app.settings.rows.iter().filter_map(|r| if let Row::Item(i @ Item::Output(_)) = r { Some(*i) } else { None }).collect();
+        assert_eq!(rows, [Item::Output(0), Item::Output(1), Item::Output(2)]);
+        let text = screen(&app, 120, 50).join("\n");
+        let order = ["System default", "Speakers (Realtek)", "Headphones (USB)"].map(|n| text.find(n).unwrap_or_else(|| panic!("{n}\n{text}")));
+        assert!(order[0] < order[1] && order[1] < order[2], "{text}");
+        assert_eq!(app.settings_value(Item::Output(0)), ("In use".to_string(), Tone::Good));
+        assert_eq!(app.settings_value(Item::Output(2)).0, "");
+        assert_eq!(app.settings_label(Item::Output(2)), "Headphones (USB)");
+        // A list that could not be read leaves what was known.
+        app.settings_outcome(Outcome::Outputs(Err("no".into())));
+        assert_eq!(app.settings.rows.iter().filter(|r| matches!(r, Row::Item(Item::Output(_)))).count(), 3);
+    }
+
+    /// The choice goes to the engine at once, is remembered, and the song playing starts again on
+    /// the new output from where it was.
+    #[test]
+    fn choosing_an_output_applies_to_apple_music_at_once_and_is_remembered() {
+        let path = state_file("choose");
+        let (mut app, _asked) = with_worker(Saved { view: View::Songs, ..Saved::default() });
+        app.set_output_state(path.clone());
+        assert!(app.engine_mut().take_sent().iter().all(|c| !matches!(c, Command::SetOutput { .. })), "the system default is what everything starts on");
+        app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+        // Something playing at 42 s.
+        key(&mut app, KeyCode::Enter);
+        let id = app.current_id().unwrap().to_owned();
+        app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 42.0, duration: 200.0, first_audio_ms: None });
+        app.engine_mut().take_sent();
+
+        ch(&mut app, ',');
+        let at = app.settings.rows.iter().position(|r| *r == Row::Item(Item::Output(2))).unwrap();
+        app.settings.cursor.selected = at;
+        key(&mut app, KeyCode::Enter);
+        let sent = app.engine_mut().take_sent();
+        assert_eq!(sent[0], Command::SetOutput { device: Some("{b}".into()) });
+        assert_eq!(sent[1], Command::Play { catalog_id: id, position: Some(42.0) }, "again on the new output, from its place: {sent:?}");
+        assert_eq!(app.status(), Some("Playing on Headphones (USB)"));
+        assert_eq!(app.settings_value(Item::Output(2)), ("In use".to_string(), Tone::Good));
+        assert_eq!(app.settings_value(Item::Output(0)).0, "");
+        assert_eq!(crate::state::load_output(&path).map(|c| c.id), Some("{b}".to_string()), "remembered");
+
+        // Back to the system default.
+        app.settings.cursor.selected = app.settings.rows.iter().position(|r| *r == Row::Item(Item::Output(0))).unwrap();
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.engine_mut().take_sent()[0], Command::SetOutput { device: None });
+        assert_eq!(crate::state::load_output(&path), None);
+        assert_eq!(app.status(), Some("Playing on the system default output"));
+        // Choosing what is in use again does nothing.
+        key(&mut app, KeyCode::Enter);
+        assert!(app.engine_mut().take_sent().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The choice outlives the run, and an output that is gone by the next one falls back to the
+    /// system default with a word, remembered as such.
+    #[test]
+    fn an_output_that_goes_away_falls_back_to_the_default_with_a_note() {
+        let path = state_file("gone");
+        crate::state::save_output(&path, Some(&crate::output::Choice { id: "{b}".into(), name: "Headphones (USB)".into() })).unwrap();
+        let (mut app, asked) = with_worker(Saved::default());
+        app.engine_mut().take_sent();
+        app.set_output_state(path.clone());
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: Some("{b}".into()) }], "applied as the player starts");
+        assert!(asked.borrow().contains(&Request::Outputs));
+        app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+        assert!(app.status().is_none(), "still there: nothing to say");
+        // Unplugged since: the next look finds it gone.
+        app.settings_outcome(Outcome::Outputs(Ok(headphones()[..1].to_vec())));
+        assert_eq!(app.status(), Some("Headphones (USB) is not available: Prestissimo plays on the system default output."));
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: None }]);
+        assert_eq!(crate::state::load_output(&path), None, "remembered as the default");
+        assert_eq!(app.settings_value(Item::Output(0)).0, "In use");
+        // Said once.
+        app.set_status("later");
+        app.settings_outcome(Outcome::Outputs(Ok(headphones()[..1].to_vec())));
+        assert_eq!(app.status(), Some("later"));
+        assert!(app.engine_mut().take_sent().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// No output at all, or a failed look, never asks Windows from the UI thread: it asks the
+    /// worker, at most once in a while.
+    #[test]
+    fn the_player_looks_at_the_outputs_when_playback_meets_none_but_not_often() {
+        let (mut app, asked) = with_worker(Saved::default());
+        app.set_output_state(state_file("look"));
+        assert_eq!(*asked.borrow(), [Request::Outputs], "at the start");
+        asked.borrow_mut().clear();
+        app.outputs_asked = Some(Instant::now() - OUTPUTS_FRESH);
+        app.on_engine_event(prestissimo_protocol::Event::NoOutputDevice);
+        assert_eq!(*asked.borrow(), [Request::Outputs]);
+        app.on_engine_event(prestissimo_protocol::Event::NoOutputDevice);
+        assert_eq!(asked.borrow().len(), 1, "not again within {OUTPUTS_FRESH:?}");
+    }
+
+    #[test]
+    fn the_worker_lists_the_outputs_through_the_jobs() {
+        struct Two;
+        impl Jobs for Two {
+            fn account(&mut self) -> (bool, Option<Result<(String, String), String>>) {
+                (false, None)
+            }
+            fn assistants(&mut self) -> Vec<(Assistant, Status)> {
+                Vec::new()
+            }
+            fn connect(&mut self, _: Assistant) -> Result<String, String> {
+                Err(String::new())
+            }
+            fn disconnect(&mut self, _: Assistant) -> Result<String, String> {
+                Err(String::new())
+            }
+            fn sign_out(&mut self) -> Result<String, String> {
+                Err(String::new())
+            }
+            fn latest_release(&mut self) -> Result<(u16, String), String> {
+                Err(String::new())
+            }
+            fn copy(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn open(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn plugin_index(&mut self, _: bool) -> Result<Fetched, String> {
+                Err(String::new())
+            }
+            fn install_plugin(&mut self, _: &str) -> Result<String, String> {
+                Err(String::new())
+            }
+            fn update_plugin(&mut self, _: &str) -> Result<String, String> {
+                Err(String::new())
+            }
+            fn remove_plugin(&mut self, _: &str) -> Result<String, String> {
+                Err(String::new())
+            }
+            fn plugins_found(&mut self) -> Vec<Found> {
+                Vec::new()
+            }
+            fn outputs(&mut self) -> Result<Vec<OutputDevice>, String> {
+                Ok(headphones())
+            }
+        }
+        assert_eq!(answer(&mut Two, Request::Outputs), Outcome::Outputs(Ok(headphones())));
+        // The default job says they are not listed, and nothing is dropped from the choice.
+        let mut fake = FakeJobs { log: Arc::default() };
+        assert!(matches!(answer(&mut fake, Request::Outputs), Outcome::Outputs(Err(_))));
     }
 
     #[test]
@@ -2651,7 +2944,7 @@ mod tests {
             app.settings.library.last_synced = Some("2026-12-12T00:00:00Z".into());
             let lines = screen(&app, w, 50);
             let text = lines.join("\n");
-            for want in ["Settings", "Account", "Signed in", "AU · Australia", "Playback", "Hide explicit songs", "Windows default output", "Library", "2026-12-12 00:00 UTC", "AI assistants", "Claude Code", "claude.ai", "Interface", "Open on", "About and help", VERSION] {
+            for want in ["Settings", "Account", "Signed in", "AU · Australia", "Playback", "Hide explicit songs", "System default", "Library", "2026-12-12 00:00 UTC", "AI assistants", "Claude Code", "claude.ai", "Interface", "Open on", "About and help", VERSION] {
                 assert!(text.contains(want), "{want} at {w} columns:\n{text}");
             }
             // The sidebar shows only at 100 columns, with Settings at its bottom.

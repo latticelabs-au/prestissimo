@@ -53,7 +53,7 @@ fn song_ref(song: SongInfo) -> SongRef {
 /// The DLL plugins' host, as the player keeps it: the services, and what the plugins that watch
 /// last heard of Apple Music and of each in-process plugin.
 pub struct PluginHost {
-    services: Arc<Services>,
+    pub(super) services: Arc<Services>,
     told: Option<Playing>,
     /// What watchers last heard of each in-process plugin, by its index.
     told_built_in: HashMap<usize, Playing>,
@@ -104,6 +104,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// The host of the DLL plugins running here (see crate::plugins_dll): what Apple Music plays
     /// reaches the plugins that watch through it, from now on.
     pub fn set_plugin_host(&mut self, services: Arc<Services>) {
+        // Books play at the player's one volume, from the first.
+        services.player().set_volume(self.volume.effective());
+        // And on the output chosen.
+        if let Some(device) = self.output.device() {
+            if let Err(why) = services.player().set_output(Some(device.to_owned())) {
+                self.background_status(why);
+            }
+        }
         self.plugin_host = Some(PluginHost { services, told: None, told_built_in: HashMap::new(), service_holder: None });
     }
 
@@ -349,7 +357,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// After every call into a plugin (`by`, when it was one plugin's): the screen redraws, and a
     /// plugin that has just started playing pauses Apple Music and the other plugins, and takes
     /// the transport ([`App::settle_audio`]).
-    fn after_plugin(&mut self, by: Option<usize>) {
+    pub(super) fn after_plugin(&mut self, by: Option<usize>) {
         self.settle_audio(by);
         self.dirty = true;
     }
@@ -398,12 +406,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub(super) fn dll_plugin_update(&mut self, update: Update) {
         match update {
             Update::PluginScreen { plugin, screen } => self.dll_payload(plugin, Payload::Screen(screen)),
+            // The status line is the player's, in every mode: a notice from a plugin whose mode is
+            // not on screen names it.
             Update::PluginNotice { plugin, text } if self.plugin != Some(plugin) => {
                 if let Some(title) = self.plugins.get(plugin).map(|p| p.title().to_owned()) {
                     self.note_from_plugin(format!("{title}: {}", text.trim()));
                 }
             }
-            Update::PluginNotice { plugin, text } => self.dll_payload(plugin, Payload::Notice(text)),
+            Update::PluginNotice { text, .. } => self.note_from_plugin(text.trim().to_owned()),
             Update::PluginAsk { plugin, id, question } => {
                 // A plugin without a mode hears no at once (see DllPlugin), with nothing to say.
                 if self.plugin != Some(plugin) {
@@ -496,25 +506,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
     }
 
-    /// A line for the mode on screen: Apple Music's status line, or a plugin mode's notice line
-    /// (until the next key there). The player's word about plugins as it starts goes here, so a
-    /// start in a plugin's mode shows it.
+    /// A line for the status line, which is the player's in every mode (until the next key). The
+    /// player's word about plugins as it starts goes here, so a start in a plugin's mode shows it.
     pub fn note(&mut self, note: impl Into<String>) {
         self.note_from_plugin(note.into());
     }
 
-    /// A line from a plugin whose mode is not on screen, naming the plugin, for the mode that is:
-    /// Apple Music's status line, or the notice line of another plugin's mode (until the next key
-    /// there). Apple Music's status line is not drawn in a plugin's mode, and a key there clears
-    /// it, so a line left on it then would never be seen.
+    /// A line from a plugin, or about one, for the status line (a fatal engine error holds it).
     fn note_from_plugin(&mut self, note: String) {
-        match self.plugin {
-            Some(open) => {
-                self.plugins[open].notice(note);
-                self.dirty = true;
-            }
-            None => self.background_status(note),
-        }
+        self.background_status(note);
     }
 
     /// Hands a DLL plugin what it sent: through [`App::plugin_message`] for the mode on screen,
@@ -527,17 +527,53 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
     }
 
-    /// A key in a plugin's mode: the plugin's first. Of the player's own keys only `q` (quit) and
-    /// `0` (the next mode) act here; nothing of Apple Music's does.
+    /// A key in a plugin's mode. While Settings or the keys list is open (they open from every
+    /// mode, over the plugin's screen) they take it first. Otherwise the plugin's first; a key it
+    /// leaves is the player's, the same as in Apple Music's mode ([`App::harness_key`]).
     pub(super) fn plugin_key(&mut self, key: KeyEvent) {
         let Some(i) = self.plugin else { return };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if self.settings_shown() {
+            // A plugin's own settings page takes its keys; Settings the rest. A key that is
+            // neither's (n, p, +, -, m, q) is the player's, as in Apple Music's mode.
+            if self.plugin_page_key(key) {
+                return;
+            }
+            let was_open = self.settings_open();
+            if self.settings_key(key.code, ctrl, alt) {
+                return;
+            }
+            // A place key (a digit, `/`) closed Settings: only `0` goes on, to the next mode. The
+            // plugin never sees a key meant for Settings.
+            if was_open && !self.settings_open() {
+                if key.code == KeyCode::Char('0') && !ctrl && key.kind != KeyEventKind::Repeat {
+                    self.next_mode();
+                }
+                return;
+            }
+            self.harness_key(key, ctrl, alt);
+            return;
+        }
         let reply = self.plugins[i].key(key);
         self.after_plugin(Some(i));
         if reply == Reply::Handled {
             return;
         }
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        self.harness_key(key, ctrl, alt);
+    }
+
+    /// The player's own keys, in a plugin's mode as in Apple Music's: the transport and the
+    /// volume ([`App::playback_key`]), Settings (`,`) and the keys list (`?`), `q` and `0`.
+    fn harness_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
+        // Plain keys and AltGr ones (reported as Ctrl and Alt together) are bindings.
+        if ctrl == alt && self.playback_key(key) {
+            return;
+        }
+        // `,` and `?`: plain, or with Alt (the plugin may be typing).
+        if matches!(key.code, KeyCode::Char(',' | '?')) && self.settings_key(key.code, ctrl, alt) {
+            return;
+        }
         // Ctrl or Alt combinations are not bindings in a plugin's mode, but Alt+0 is (`0` may be
         // text there). Both together is AltGr on Windows: a plain key.
         if ctrl != alt && (ctrl || key.code != KeyCode::Char('0')) {
@@ -548,6 +584,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             KeyCode::Char('0') if key.kind != KeyEventKind::Repeat => self.next_mode(),
             _ => {}
         }
+    }
+
+    /// Whether Settings or the keys list is on screen, over the mode's own screen.
+    pub(crate) fn settings_shown(&self) -> bool {
+        self.settings_open() || self.keys_open()
     }
 
     /// A media key (or the media overlay) while a plugin has the transport.
@@ -561,11 +602,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             MediaKey::Previous => Command::Previous,
         };
         if let Err(message) = self.plugins[i].command(command) {
-            if self.plugin == Some(i) {
-                self.plugins[i].notice(message);
-            } else {
-                self.status = Some(message);
-            }
+            self.status = Some(message);
         }
         self.after_plugin(Some(i));
     }
@@ -576,7 +613,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub(super) fn plugin_takes(&self, request: &ControlRequest) -> bool {
         use ControlRequest as Req;
         self.plugin_has_transport()
-            && matches!(request, Req::Resume | Req::Pause | Req::TogglePause | Req::Next | Req::Previous | Req::Seek { .. } | Req::SetVolume { .. })
+            && matches!(request, Req::Resume | Req::Pause | Req::TogglePause | Req::Next | Req::Previous | Req::Seek { .. })
     }
 
     /// Remote control (AI clients) for the plugin with the transport (see [`App::plugin_takes`]).
@@ -592,7 +629,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Req::Next => Command::Next,
             Req::Previous => Command::Previous,
             Req::Seek { seconds } => Command::Seek(seconds),
-            Req::SetVolume { percent } => Command::SetVolume(percent),
             _ => return ControlResponse::Error { message: "That goes to Apple Music.".into() },
         };
         let answer = match self.plugins[i].command(command) {

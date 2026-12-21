@@ -23,6 +23,8 @@ pub mod login;
 pub mod look;
 pub mod media_keys;
 pub mod online;
+/// The audio output: the device Prestissimo plays on, for every source.
+pub mod output;
 /// The player's side of the plugin host: what DLL plugins ask of the player, through the inbox.
 pub mod plugin_bridge;
 /// `prestissimo plugin install, update, remove and list`.
@@ -37,12 +39,16 @@ pub mod signin;
 pub mod launch;
 pub mod state;
 pub mod ui;
+/// The player's one volume and mute.
+pub mod volume;
 
 pub use app::{App, View};
 /// The "more" menus, ratings and mute (a child module of `app`).
 pub use app::actions;
 /// Apple Music's pages, stations and the sidebar's keys (a child module of `app`).
 pub use app::pages;
+/// Sources, the play bar's feed and the one transport key map (a child module of `app`).
+pub use app::source;
 /// Settings, the keys overlay and Hide explicit songs (a child module of `app`).
 pub use app::settings;
 pub use catalog::{Catalog, FakeCatalog};

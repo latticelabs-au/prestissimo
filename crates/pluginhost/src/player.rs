@@ -18,9 +18,12 @@
 //! - After [`RELEASE_AFTER`] paused, the device stream closes (no device, no threads, no CPU), and
 //!   it opens again on resume, at the same place. The plugin hears nothing of it. Paused, the
 //!   service waits on nothing but that deadline: no polling.
-//! - A change of speed or volume, by the plugin's command or the transport, is told to the plugin
-//!   once ([`PlayerEvent::Speed`], [`PlayerEvent::Volume`]), clamped. Asking for what it is
-//!   already is no change.
+//! - A change of speed, by the plugin's command or the transport, is told to the plugin once
+//!   ([`PlayerEvent::Speed`]), clamped. Asking for what it is already is no change.
+//! - The volume is the player's, one for every source ([`PlayerService::set_volume`]): what it
+//!   plays at, mute included, whichever plugin plays. A plugin's own volume (the request's, a
+//!   command's, the transport's) sets nothing. The plugin is told each change once
+//!   ([`PlayerEvent::Volume`]).
 //! - Watchers ([`PlayerService::watched_by`]) are told what plays after each event but the place
 //!   as it moves, and after each call that may change it (a play, a command, the transport, a
 //!   stop), so a pause or a seek reaches them at once. Whoever is told decides what is news. The
@@ -34,8 +37,9 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Makes the audio output for each player: Windows' default output, or a silent one in tests.
-pub type OutputFactory = Arc<dyn Fn() -> Box<dyn AudioOutput> + Send + Sync>;
+/// Makes the audio output for each player, on the endpoint with the given id, or Windows'
+/// default output for None; a silent one in tests.
+pub type OutputFactory = Arc<dyn Fn(Option<&str>) -> Box<dyn AudioOutput> + Send + Sync>;
 
 /// Told what plays for a plugin, and in which state (see [`PlayerService::watched_by`]).
 type WatchFn = Box<dyn Fn(usize, NowState, PlaybackState) + Send + Sync>;
@@ -76,7 +80,7 @@ pub struct NowState {
     /// The chapter's start and length; without chapters, the whole timeline.
     pub chapter_start: f64,
     pub chapter_length: f64,
-    /// 0 to 100.
+    /// 0 to 100: the player's volume, 0 while muted.
     pub volume: u8,
     pub speed: f64,
 }
@@ -99,12 +103,21 @@ struct Shared {
     state: Mutex<State>,
 }
 
-#[derive(Default)]
 struct State {
     session: Option<Session>,
+    /// The player's volume, 0 to 100 (0 while muted): what every player plays at.
+    volume: u8,
+    /// The audio output chosen in Settings: an endpoint id, or None for the system default.
+    device: Option<String>,
     /// The number given to the latest player: each new one (a play, or a resume after the device
     /// was let go) gets the next, and only the session's own player's events count.
     generation: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State { session: None, volume: 100, device: None, generation: 0 }
+    }
 }
 
 /// What one plugin plays.
@@ -141,7 +154,6 @@ struct Resolved {
     length: f64,
     at: f64,
     speed: f64,
-    volume: u8,
     back: f64,
     forward: f64,
 }
@@ -203,7 +215,6 @@ fn resolve(request: &PlayRequest) -> Result<Resolved, String> {
         length,
         at: if request.at.is_finite() { request.at.clamp(0.0, length) } else { 0.0 },
         speed: if request.speed.is_finite() { request.speed.clamp(MIN_SPEED, MAX_SPEED) } else { 1.0 },
-        volume: request.volume.min(100),
         back: skip(request.back_secs, BACK_SECS),
         forward: skip(request.forward_secs, FORWARD_SECS),
     })
@@ -317,7 +328,7 @@ impl Session {
         Some(PlayerEvent::Speed { speed })
     }
 
-    /// Sets the volume, clamped. The event to tell the plugin when it changed.
+    /// Plays at the player's volume, clamped. The event to tell the plugin when it changed.
     fn set_volume(&mut self, volume: u8) -> Option<PlayerEvent> {
         let volume = volume.min(100);
         if volume == self.volume {
@@ -503,9 +514,10 @@ impl PlayerService {
 
     /// Starts a player for `s`'s tracks at `at`, numbered `generation`, with a thread that serves
     /// its events. Called with the state locked.
-    fn start(&self, tracks: Vec<Track>, at: f64, speed: f64, volume: u8, generation: u64) -> Result<Player, String> {
+    fn start(&self, st: &State, tracks: Vec<Track>, at: f64, speed: f64, generation: u64) -> Result<Player, String> {
         let (events, heard) = channel();
-        let player = Player::start_with_output(tracks, at, speed, volume, events, (self.shared.output)()).map_err(|e| e.message().to_owned())?;
+        let output = (self.shared.output)(st.device.as_deref());
+        let player = Player::start_with_output(tracks, at, speed, st.volume, events, output).map_err(|e| e.message().to_owned())?;
         let shared = Arc::clone(&self.shared);
         let spawned = std::thread::Builder::new().name("plugin-player".into()).spawn(move || shared.forward(generation, heard));
         match spawned {
@@ -524,8 +536,9 @@ impl PlayerService {
         let resolved = resolve(&request)?;
         let mut st = self.shared.lock();
         let generation = st.generation + 1;
-        let player = self.start(resolved.tracks.clone(), resolved.at, resolved.speed, resolved.volume, generation)?;
+        let player = self.start(&st, resolved.tracks.clone(), resolved.at, resolved.speed, generation)?;
         st.generation = generation;
+        let volume = st.volume;
         let old = st.session.replace(Session {
             plugin,
             tracks: resolved.tracks,
@@ -536,7 +549,7 @@ impl PlayerService {
             forward: resolved.forward,
             length: resolved.length,
             speed: resolved.speed,
-            volume: resolved.volume,
+            volume,
             player: Some(player),
             generation,
             position: resolved.at,
@@ -573,7 +586,9 @@ impl PlayerService {
             s.paused_at = None;
             return Ok(());
         }
-        let player = self.start(s.tracks.clone(), s.position, s.speed, s.volume, next)?;
+        let (tracks, position, speed) = (s.tracks.clone(), s.position, s.speed);
+        let player = self.start(st, tracks, position, speed, next)?;
+        let Some(s) = st.session.as_mut() else { return Ok(()) };
         s.player = Some(player);
         s.generation = next;
         s.paused_at = None;
@@ -626,11 +641,8 @@ impl PlayerService {
                 self.say_change(plugin, changed);
                 Ok(())
             }
-            PlayerCommand::Volume(volume) => {
-                let changed = s.set_volume(volume);
-                self.say_change(plugin, changed);
-                Ok(())
-            }
+            // The volume is the player's, not a plugin's (see [`PlayerService::set_volume`]).
+            PlayerCommand::Volume(_) => Ok(()),
             PlayerCommand::Stop => Ok(()),
         };
         self.tell_now(&mut st);
@@ -692,9 +704,60 @@ impl PlayerService {
                 let base = chapter_at(&s.chapters, position).map_or(0.0, |c| c.start);
                 s.seek(base + secs);
             }
-            TransportCommand::Volume(volume) => {
-                let changed = s.set_volume(volume);
-                self.say_change(s.plugin, changed);
+            // The volume is the player's, not a plugin's (see [`PlayerService::set_volume`]).
+            TransportCommand::Volume(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Sets the player's volume, 0 to 100 (0 while muted): what the session plays at now and what
+    /// every later one starts at. The plugin that holds the service is told when it changed.
+    pub fn set_volume(&self, volume: u8) {
+        let mut st = self.shared.lock();
+        let volume = volume.min(100);
+        st.volume = volume;
+        if let Some(s) = st.session.as_mut() {
+            let changed = s.set_volume(volume);
+            let plugin = s.plugin;
+            self.say_change(plugin, changed);
+            self.tell_now(&mut st);
+        }
+    }
+
+    /// Plays on the endpoint with this id from now on, or on Windows' default output for None.
+    /// What plays moves at once, at the same place: a playing session starts again on the new
+    /// endpoint, and a paused one opens it when it resumes. The same endpoint is no change.
+    pub fn set_output(&self, device: Option<String>) -> Result<(), String> {
+        let mut st = self.shared.lock();
+        if st.device == device {
+            return Ok(());
+        }
+        st.device = device;
+        let next = st.generation + 1;
+        let Some(s) = st.session.as_mut() else { return Ok(()) };
+        let Some(player) = s.player.take() else { return Ok(()) };
+        let was_playing = !player.is_paused();
+        s.position = player.position();
+        // Whatever the closing player still says counts no more.
+        s.generation = next;
+        let (tracks, position, speed) = (s.tracks.clone(), s.position, s.speed);
+        st.generation = next;
+        // Quiet at once; closed off this thread.
+        player.pause();
+        close_later(player);
+        if was_playing {
+            let started = self.start(&st, tracks, position, speed, next);
+            let Some(s) = st.session.as_mut() else { return Ok(()) };
+            match started {
+                Ok(player) => {
+                    s.player = Some(player);
+                    s.paused_at = None;
+                }
+                // Left paused at its place: playing it again tries once more.
+                Err(why) => {
+                    s.paused_at.get_or_insert_with(Instant::now);
+                    return Err(why);
+                }
             }
         }
         Ok(())

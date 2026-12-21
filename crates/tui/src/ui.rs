@@ -5,10 +5,9 @@
 //! Layout, top to bottom: tabs, title or search box, column headings, the list (with the lyrics
 //! pane on its right when shown), a rule, now playing, progress, status.
 
-use crate::app::{playable, App, Cursor, PlayState, View};
+use crate::app::{blocks_ui, playable, source, App, Cursor, PlayState, View};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
-use crate::queue::Repeat;
 use prestissimo_apple::Song;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -16,7 +15,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 use std::fmt::Write as _;
 // The player's look, shared with plugins (and so with the child modules here).
-use crate::look::{clock, hline, progress, put, put_right, width, StackStr, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use crate::look::{clock, hline, put, put_right, width, StackStr, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
 
 /// The actions menu's boxes and the Favourite hearts (PARITY ACTIONS track): a child module, so
 /// it draws with the helpers here.
@@ -37,6 +36,10 @@ mod search_ui;
 /// here.
 #[path = "settings_ui.rs"]
 mod settings_ui;
+
+/// The play bar, one for every mode: a child module, so it draws with the helpers here.
+#[path = "playbar.rs"]
+mod playbar;
 
 /// Tabs, title or search box, column headings.
 pub const HEADER_ROWS: u16 = 3;
@@ -65,11 +68,21 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
         put(buf, area.x, area.y, "prestissimo: enlarge the window", area.width, Style::new().fg(ACCENT));
         return None;
     }
-    // A plugin's mode: its own whole screen, under the player's top row (see crate::app's plugins).
+    // A plugin's mode: its own content area, between the player's top row and the play bar, which
+    // are the player's as in every mode (see crate::app's plugins). Settings and the keys list
+    // open over it from every mode.
     if let Some(plugin) = app.open_plugin_screen() {
         mode_row(buf, Rect::new(area.x, area.y, area.width, 1), app);
-        plugin.draw(buf, Rect::new(area.x, area.y + 1, area.width, area.height - 1), std::time::Instant::now());
-        return None;
+        let content = Rect::new(area.x, area.y + 1, area.width, area.height - 1 - FOOTER_ROWS);
+        if app.settings_open() {
+            settings_ui::title(buf, Rect { height: 1, ..content }, app);
+            settings_ui::body(buf, Rect { y: content.y + 1, height: content.height - 1, ..content }, app);
+        } else {
+            plugin.draw(buf, content, std::time::Instant::now());
+        }
+        footer(buf, Rect::new(area.x, area.y + area.height - FOOTER_ROWS, area.width, FOOTER_ROWS), app);
+        // The keys list, and Settings' questions, over everything.
+        return settings_ui::overlay(buf, area, app).flatten();
     }
     let rows = list_rows(area.height) as u16;
     // Song rows and the now-playing bar read the Favourite hearts from this, for this frame.
@@ -636,10 +649,10 @@ const HINTS: [(&str, u8, bool); 20] = [
     ("enter play", 0, false),
     ("P play all", 2, true),
     ("S shuffle all", 2, true),
-    ("space pause", 1, false),
-    ("n/p next/prev", 3, false),
-    ("←/→ seek", 6, false),
-    ("+/- volume", 5, false),
+    (source::SPACE_HINT, 1, false),
+    (source::NEXT_PREVIOUS_HINT, 3, false),
+    (source::SEEK_HINT, 6, false),
+    (source::VOLUME_HINT, 5, false),
     ("a add", 4, false),
     ("A next", 6, false),
     ("s shuffle queue", 4, false),
@@ -647,16 +660,16 @@ const HINTS: [(&str, u8, bool); 20] = [
     ("o autoplay", 8, false),
     ("l lyrics", 7, false),
     (". more", 4, false),
-    ("m mute", 8, false),
+    (source::MUTE_HINT, 8, false),
     ("1-9 views", 9, false),
     ("tab sidebar", 9, false),
     ("b sidebar", 9, false),
-    ("q quit", 3, false),
+    (source::QUIT_HINT, 3, false),
 ];
 
 /// The seek hint's place in [`HINTS`]; on a shelf the arrows move along it instead, and the hint
 /// says so (as wide, so the same hints fit).
-const SEEK_HINT: usize = 6;
+const SEEK_HINT_AT: usize = 6;
 const MOVE_HINT: &str = "←/→ move";
 
 /// The help bar's text for a line `max` cells wide: the hints that fit, lowest-value ones dropped
@@ -681,7 +694,7 @@ pub fn hint_line_with(list_open: bool, on_shelf: bool, max: usize) -> String {
         if n > 0 {
             line.push_str("  ");
         }
-        line.push_str(if on_shelf && i == SEEK_HINT { MOVE_HINT } else { HINTS[i].0 });
+        line.push_str(if on_shelf && i == SEEK_HINT_AT { MOVE_HINT } else { HINTS[i].0 });
     }
     line
 }
@@ -723,79 +736,66 @@ fn lyrics<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, 
 
 // ---- footer ----
 
+/// The footer, the same in every mode: a rule, the play bar for the mode's source, and the status
+/// line.
 fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
+    hline(buf, r.x, r.y, r.width, "─", Style::new().fg(DIM));
+    let view = app.mode_view();
+    playbar::draw(buf, Rect::new(r.x, r.y + 1, r.width, 2), view.as_ref(), &app.mode_marks(), app.volume);
+    status_line(buf, Rect::new(r.x, r.y + 3, r.width, 1), app, view.as_ref().is_some_and(|v| v.state == PlayState::Loading));
+}
+
+/// Fits `own` (the screen's key hints) and then the player's `hints` (each with its rank) into
+/// `max` cells: the highest rank goes first when they do not fit, the later of equal ranks first.
+/// The screen's own hints are never dropped.
+fn fit_hints(own: &str, mut hints: Vec<(&'static str, u8)>, max: usize) -> String {
+    const GAP: usize = 2;
+    let total = |hints: &[(&str, u8)]| {
+        let items = hints.len() + usize::from(!own.is_empty());
+        width(own) + hints.iter().map(|h| width(h.0)).sum::<usize>() + GAP * items.saturating_sub(1)
+    };
+    while !hints.is_empty() && total(&hints) > max {
+        if let Some(k) = (0..hints.len()).max_by_key(|&k| (hints[k].1, k)) {
+            hints.remove(k);
+        }
+    }
+    let mut line = String::from(own);
+    for h in &hints {
+        if !line.is_empty() {
+            line.push_str("  ");
+        }
+        line.push_str(h.0);
+    }
+    line
+}
+
+/// The status line: a question a plugin asks, a warning, the last message, or the key hints.
+/// Apple Music's and every plugin's go through it, so a message shows in every mode.
+fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>, loading: bool) {
     let muted = Style::new().fg(MUTED);
     let dim = Style::new().fg(DIM);
-    hline(buf, r.x, r.y, r.width, "─", dim);
     let p = &app.player;
-    let (y1, y2, y3) = (r.y + 1, r.y + 2, r.y + 3);
-    // Now playing, with volume, shuffle, Autoplay and repeat on the right.
-    let mut right = StackStr::new();
-    if app.queue.shuffle() {
-        let _ = write!(right, "shuffle  ");
-    }
-    if app.autoplay_on() {
-        let _ = write!(right, "autoplay  ");
-    }
-    match app.queue.repeat() {
-        Repeat::Off => {}
-        r => {
-            let _ = write!(right, "repeat {}  ", r.label());
-        }
-    }
-    if app.muted() {
-        let _ = write!(right, "muted (m) ");
-    } else {
-        let _ = write!(right, "vol {}% ", app.volume);
-    }
-    let mut right_x = put_right(buf, r.right(), y1, right.as_str(), r.x, muted);
-    // A station playing: its name, before the rest (see [`pages_ui`]).
-    if let Some(name) = app.station_name() {
-        right_x = pages_ui::station_label(buf, right_x, y1, r.x, name);
-    }
-    let room = |x: u16| right_x.saturating_sub(x + 2);
-    match app.queue.current() {
-        None => {
-            put(buf, r.x + 1, y1, "Nothing playing", room(r.x + 1), muted);
-        }
-        Some(song) => {
-            let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
-            let mut x = put(buf, r.x + 1, y1, state_symbol(p.state), 1, accent) + 1;
-            x = put(buf, x, y1, &song.name, room(x), Style::new().add_modifier(Modifier::BOLD));
-            if actions_ui::loved(song) {
-                x = put(buf, x, y1, " ", room(x), dim);
-                x = put(buf, x, y1, actions_ui::HEART, room(x), Style::new().fg(ACCENT));
-            }
-            if !song.artist.is_empty() {
-                x = put(buf, x, y1, " · ", room(x), dim);
-                x = put(buf, x, y1, &song.artist, room(x), muted);
-            }
-            if !song.album.is_empty() {
-                x = put(buf, x, y1, " · ", room(x), dim);
-                put(buf, x, y1, &song.album, room(x), dim);
-            }
-        }
-    }
-
-    // Progress: elapsed, bar, duration.
-    let active = p.state != PlayState::Stopped && app.queue.current().is_some();
-    let (shown, total) = if active { (p.shown, p.duration) } else { (0.0, 0.0) };
-    progress(buf, Rect::new(r.x, y2, r.width, 1), shown, total, app.playing_live());
-
-    // Status: a warning, the last message, or the key hints.
-    if p.no_output {
-        put(buf, r.x + 1, y3, "No audio output: connect speakers or headphones (playback waits for one)", r.width - 1, Style::new().fg(WARN));
+    let room = r.width.saturating_sub(1);
+    let question = app.open_plugin_screen().and_then(|plugin| plugin.question()).or_else(|| app.plugin_page_view().and_then(|v| v.question()));
+    if let Some(question) = question {
+        let end = put(buf, r.x + 1, r.y, question, room, Style::new().fg(WARN).add_modifier(Modifier::BOLD));
+        put(buf, end, r.y, "  y yes, any other key no", r.right().saturating_sub(end), Style::new().fg(WARN));
+    } else if p.no_output {
+        put(buf, r.x + 1, r.y, "No audio output: connect speakers or headphones (playback waits for one)", room, Style::new().fg(WARN));
     } else if let Some(msg) = &app.status {
-        put(buf, r.x + 1, y3, msg, r.width - 1, Style::new());
-    } else if p.state == PlayState::Loading {
-        put(buf, r.x + 1, y3, "Loading…", r.width - 1, muted);
-    } else if app.plugin_page_open() {
-        // A plugin's settings page has its keys on its own last line.
+        put(buf, r.x + 1, r.y, msg, room, Style::new());
+    } else if loading {
+        put(buf, r.x + 1, r.y, "Loading…", room, muted);
+    } else if let Some(view) = app.plugin_page_view() {
+        // A plugin's settings page, or the marketplace: its own keys.
+        put(buf, r.x + 1, r.y, &blocks_ui::hints(view), room, muted);
     } else if app.settings_open() {
-        put(buf, r.x + 1, y3, crate::app::settings::HINT, r.width - 1, dim);
+        put(buf, r.x + 1, r.y, crate::app::settings::HINT, room, dim);
+    } else if let Some(plugin) = app.open_plugin_screen() {
+        let transport = if plugin.typing() { Vec::new() } else { source::mode_hints(app.mode_caps(), app.mode_view().is_some(), |c| plugin.uses_key(c)) };
+        put(buf, r.x + 1, r.y, &fit_hints(&plugin.hints(), transport, room as usize), room, muted);
     } else {
-        let room = r.width - 1;
-        put(buf, r.x + 1, y3, &hint_line_with(app.list_open(), app.page_on_shelf(), room as usize), room, dim);
+        put(buf, r.x + 1, r.y, &hint_line_with(app.list_open(), app.page_on_shelf(), room as usize), room, dim);
     }
 }
 

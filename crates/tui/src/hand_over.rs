@@ -97,7 +97,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         };
         // A plugin playing rather than Apple Music: named, so the window tells it to play on.
         let plugin = self.plugin_playing();
-        let answer = ControlResponse::HandedOver { songs, current, position, playing, volume: self.volume, plugin };
+        let answer = ControlResponse::HandedOver { songs, current, position, playing, volume: self.volume.percent(), plugin };
         // Quiet at once: the engine shuts down, and every plugin hears Quit now.
         self.quit();
         for plugin in &mut self.plugins {
@@ -139,8 +139,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if let Some(id) = plugin {
             self.play_on(&id);
         }
-        if volume <= 100 && volume != self.volume {
-            self.change_volume(volume as i16 - self.volume as i16);
+        if volume <= 100 && volume != self.volume.percent() {
+            self.change_volume(volume as i16 - self.volume.percent() as i16);
         }
         let playable = |s: &SongInfo| s.catalog_id.as_deref().is_some_and(|id| !id.trim().is_empty());
         // The current song's place among the playable songs, which are all the queue keeps.

@@ -106,8 +106,6 @@ pub struct BlockView {
     pub(super) form: FormState,
     /// The open question: its id and its text.
     pub(super) question: Option<(String, String)>,
-    /// A one-line notice, shown until the next key.
-    pub(super) notice: Option<String>,
     /// The title of the mode `0` moves to, for the hints.
     pub(super) next_mode: String,
 }
@@ -130,7 +128,7 @@ pub(super) fn list_of(screen: &Screen) -> Option<&List> {
 impl BlockView {
     /// An empty screen, until the plugin publishes one.
     pub fn new() -> BlockView {
-        BlockView { screen: Screen::default(), list: ListState::default(), form: FormState::default(), question: None, notice: None, next_mode: "Apple Music".into() }
+        BlockView { screen: Screen::default(), list: ListState::default(), form: FormState::default(), question: None, next_mode: "Apple Music".into() }
     }
 
     /// The title of the mode `0` moves to, named in the hints. Apple Music until told otherwise;
@@ -226,20 +224,14 @@ impl BlockView {
         }
     }
 
-    /// A one-line notice in place of the hints, until the next key.
-    pub fn notice(&mut self, text: String) {
-        self.notice = Some(text);
-    }
-
     /// A yes or no question in place of the hints; the next key answers it.
     pub fn ask(&mut self, id: String, question: String) {
         self.question = Some((id, question));
     }
 
-    /// Drops the open question and the notice, unanswered.
+    /// Drops the open question, unanswered.
     pub fn clear(&mut self) {
         self.question = None;
-        self.notice = None;
     }
 
     /// A key, on the player's thread. See the module's documentation for the keys.
@@ -261,7 +253,6 @@ impl BlockView {
             let (id, _) = self.question.take().unwrap_or_default();
             return KeyOutcome::Send(Event::Answer { id, yes: matches!(key.code, KeyCode::Char('y' | 'Y')) });
         }
-        self.notice = None;
         match self.screen.body {
             Body::Form(_) => self.form_key(key.code, repeat),
             Body::Text(_) => self.text_key(key.code, repeat),

@@ -85,9 +85,12 @@ engine binary the first time it plays protected audio.
 Prestissimo starts on Home (Settings can change that). `1` Home, `2` New, `3` Radio, `4` Search, `5` Songs, `6` Albums, `7`
 Artists, `8` Playlists, `9` Queue, `0` the next mode, such as a plugin's (`Alt` plus a digit also works while typing a search), `/` search,
 `Enter` play (from the search box it also leaves the box), `Esc` back, `Space` pause, `n` / `p`
-next and previous, `Left` / `Right` seek 5 s, `+` / `-` volume, `a` add to queue, `A` play next,
-`s` shuffle the queue, `r` repeat, `o` Autoplay, `l` lyrics, `,` Settings, `?` every key, `q`
-quit (`Alt+,` and `Alt+?` also while typing a search). In an opened album or playlist, `P` plays
+next and previous, `Left` / `Right` seek 5 s, `+` / `-` volume, `m` mute, `a` add to queue, `A` play
+next, `s` shuffle the queue, `r` repeat, `o` Autoplay, `l` lyrics, `,` Settings, `?` every key, `q`
+quit (`Alt+,` and `Alt+?` also while typing a search). `Ctrl+C` asks first: it shows "Press Ctrl+C
+again to quit", and a second one within 2 seconds quits (any other key cancels). The play bar, the
+status line, the volume and mute, the playback keys, `,`, `?`, `q` and `Ctrl+C` are the same in
+every mode, and show the mode's own source: in a plugin's mode, the plugin's. In an opened album or playlist, `P` plays
 all of it in order and `S` shuffles all of it.
 
 On a terminal at least 100 columns wide the sidebar shows on the left, as on the web: Home, New,
@@ -136,8 +139,10 @@ Settings (`,`, or the sidebar's last row) is one page of sections: `Up` / `Down`
 `Enter` or `Space` runs or toggles it, `Left` / `Right` change an option, `Esc` goes back.
 Account: signed in or not, your storefront, Sign in again, Sign out (asked first: `y` signs
 out). Playback: Autoplay, the warm-up at start, lyrics open at start, Hide explicit songs (left
-out of search, pages, Autoplay and stations), and the sound output (Windows' own per-app output
-setting, and its sound settings). Library: when it last synced, how many songs, Sync now, and
+out of search, pages, Autoplay and stations), the audio output (the outputs Windows has, "System
+default" first: the one you pick plays Apple Music and every plugin's audio at once, is remembered,
+and when it goes away the system default plays and the status line says so), and Windows' sound
+settings. Library: when it last synced, how many songs, Sync now, and
 Auto sync every 1, 6 or 24 hours. AI assistants: Claude Code, Codex, Claude Desktop and claude.ai,
 connected or not; `Enter` connects or disconnects one (claude.ai is set up in a terminal: `Enter`
 copies the command). Interface: the sidebar, and the screen Prestissimo opens on (Home, Search,
@@ -170,12 +175,13 @@ series as you type). `Enter` opens a book's page with its chapters, `P` plays a 
 place, and `Enter` on a chapter plays from there. `r` loads the library again and `X` signs out
 (asked first). `Esc` goes back from a book's page. While a book plays: `Space` pauses, `Left` /
 `Right` go back 15 s and forward 30 s, `n` / `p` move by chapter, `[` / `]` change the speed
-(0.5x to 3.0x, the voice keeps its pitch) and `+` / `-` the volume.
+(0.5x to 3.0x, the voice keeps its pitch), and `+` / `-` / `m` are Prestissimo's one volume and
+mute, the same as for Apple Music.
 
 Switching modes never changes what you hear: a book plays on while you look through Apple Music.
 One plays at a time: playing a book pauses Apple Music, and playing anything from Apple Music
-pauses the book, which keeps its place and plays on from Audiobooks. Each mode's keys and bar are
-its own; the media keys, headphone buttons and AI clients' pause and skip reach whatever you
+pauses the book, which keeps its place and plays on from Audiobooks. Each mode's bar shows its
+own source, with the same keys; the media keys, headphone buttons and AI clients' pause and skip reach whatever you
 hear.
 
 Your place is kept on the server, as Audiobookshelf's own listening sessions, every 15 seconds and
@@ -202,9 +208,11 @@ Plugins add to Prestissimo without changing it: a mode of its own on `0`, someth
 everything you play, or anything else. Prestissimo has none built in; Audiobooks is one. Each
 one is a folder in
 `%LOCALAPPDATA%\prestissimo\plugins\` holding its `manifest.toml` and its DLL, and Prestissimo
-loads the ones that are on as it starts. In a plugin's mode, while Prestissimo's player plays a
-book for it, the keys its screen leaves free are the player's: `Space` pauses, `Left` / `Right`
-skip, `n` / `p` move by chapter, `[` / `]` change the speed and `+` / `-` the volume.
+loads the ones that are on as it starts. In a plugin's mode, the keys its screen leaves free are
+the player's, as in every mode: `Space` pauses, `Left` / `Right` skip, `n` / `p` move by chapter,
+`[` / `]` change the speed (while Prestissimo's player plays a book for it), `+` / `-` / `m` are
+the one volume and mute, `,` is Settings and `?` the keys. The play bar and the status line are
+Prestissimo's.
 
 Settings › Plugins lists each plugin with its version and author, and why one did not load.
 `Space` turns a plugin on or off, from the next start. `Enter` opens a plugin's own settings page

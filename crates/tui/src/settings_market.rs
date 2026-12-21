@@ -282,12 +282,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         from.index.get(id).cloned()
     }
 
-    /// Says `text` in the marketplace when it is open, on the status line otherwise.
+    /// Says `text` on the status line.
     fn market_says(&mut self, text: String) {
-        match self.settings.plugins.market.as_mut().filter(|_| self.settings.open) {
-            Some(page) => page.view.notice(text),
-            None => self.background_status(text),
-        }
+        self.background_status(text);
         self.dirty = true;
     }
 

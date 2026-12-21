@@ -234,7 +234,7 @@ impl Services {
     /// `log` takes the plugin's lines, and the host's own lines about a plugin (each starting
     /// "Prestissimo"). The player service plays to Windows' default output.
     pub fn new(bridge: Arc<dyn Bridge>, log: impl Fn(usize, &str) + Send + Sync + 'static) -> Services {
-        Services::with_output(bridge, log, Arc::new(|| Box::new(WasapiOutput::new()) as Box<dyn AudioOutput>))
+        Services::with_output(bridge, log, Arc::new(|device| Box::new(WasapiOutput::with_device(device.map(str::to_owned))) as Box<dyn AudioOutput>))
     }
 
     /// [`Services::new`], with the player service playing to outputs made by `output` (a silent

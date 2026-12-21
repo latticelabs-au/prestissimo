@@ -341,6 +341,19 @@ pub fn plain_error(message: &str) -> Option<&'static str> {
     }
 }
 
+/// The audio endpoint tracks started from now on play on: its Windows id, or None for the default
+/// output. Set by [`set_output`], for the engine's life.
+static OUTPUT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Tracks started from now on play on this audio endpoint (see [`OUTPUT`]).
+pub fn set_output(device: Option<String>) {
+    *OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = device;
+}
+
+fn output() -> Option<String> {
+    OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Called (from a Media Foundation thread) whenever a track has engine events to poll.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -440,7 +453,16 @@ impl Track {
             }
         })?;
         let extension = protected_source::extension(source);
-        let engine = playready::protected_engine(&drm.cdm, etx, Some(&extension), None).context("protected media engine")?;
+        let device = output();
+        let engine = match playready::protected_engine(&drm.cdm, etx.clone(), Some(&extension), None, device.as_deref()) {
+            Ok(engine) => engine,
+            // An output that cannot be opened (unplugged since the choice): the default one plays.
+            Err(e) if device.is_some() => {
+                trace!("the chosen output failed ({e}); the default output plays");
+                playready::protected_engine(&drm.cdm, etx, Some(&extension), None, None).context("protected media engine")?
+            }
+            Err(e) => return Err(e).context("protected media engine"),
+        };
         // SAFETY: plain calls on the engine we just created.
         unsafe {
             engine.SetVolume(volume.clamp(0.0, 1.0))?;

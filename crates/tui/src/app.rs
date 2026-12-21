@@ -10,6 +10,7 @@ use crate::state::Saved;
 use prestissimo_apple::{Album, LyricLine, Playlist, Song};
 use prestissimo_protocol::{Command, Event};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::volume::Volume;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,10 @@ pub mod blocks;
 #[path = "blocks_ui.rs"]
 pub mod blocks_ui;
 
+/// Sources, the play bar's feed and the one transport key map (see [`source`]).
+#[path = "source.rs"]
+pub mod source;
+
 /// The window taking over from a headless player, both sides: the headless player's answer and
 /// the window's playing on.
 #[path = "hand_over.rs"]
@@ -58,7 +63,8 @@ pub const SEARCH_LIMIT: usize = 500;
 /// Most library albums the search view's "Albums" section shows for one query.
 pub const ALBUM_RESULTS: usize = 25;
 pub const SEEK_STEP: f64 = 5.0;
-pub const VOLUME_STEP: i16 = 5;
+/// A second Ctrl+C within this long of the first quits; any other key cancels the first.
+pub const QUIT_CONFIRM: Duration = Duration::from_secs(2);
 /// Previous restarts the song instead once it has played this long (seconds).
 pub const RESTART_AFTER: f64 = 3.0;
 /// How many upcoming songs the engine warms.
@@ -404,8 +410,14 @@ pub struct App<C, E> {
     pub(crate) queue: Queue,
     pub(crate) queue_cursor: Cursor,
     pub(crate) player: Player,
-    /// Percent, 0..=100.
-    pub(crate) volume: u8,
+    /// The one volume and mute of every source (see [`crate::volume`]).
+    pub(crate) volume: Volume,
+    /// The audio output every source plays on, and the outputs last found (see [`crate::output`]).
+    pub(crate) output: crate::output::Output,
+    /// The state file the output is kept in, once known ([`App::set_output_state`]).
+    output_state: Option<std::path::PathBuf>,
+    /// When the outputs were last asked for, so that playback does not ask often.
+    outputs_asked: Option<Instant>,
     pub(crate) show_lyrics: bool,
     pub(crate) lyrics: Option<Lyrics>,
     pub(crate) status: Option<String>,
@@ -416,6 +428,8 @@ pub struct App<C, E> {
     rows: usize,
     dirty: bool,
     quit: bool,
+    /// The first Ctrl+C was pressed: a second one before this instant quits ([`QUIT_CONFIRM`]).
+    quit_armed: Option<Instant>,
     /// This player runs headless: a window that starts may take over from it ([`hand_over`]).
     headless: bool,
     /// It handed over to a window: until when it waits for the answer to reach the window.
@@ -495,7 +509,7 @@ impl<C, E> Drop for App<C, E> {
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
     pub fn new(catalog: C, engine: E, saved: Saved) -> Self {
-        let volume = (saved.volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+        let volume = Volume::new((saved.volume.clamp(0.0, 1.0) * 100.0).round() as u8);
         let engine_generation = engine.generation();
         let mut app = App {
             catalog,
@@ -514,6 +528,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             queue_cursor: Cursor::default(),
             player: Player::default(),
             volume,
+            output: crate::output::Output::default(),
+            output_state: None,
+            outputs_asked: None,
             show_lyrics: saved.lyrics,
             lyrics: None,
             status: None,
@@ -521,6 +538,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             rows: 20,
             dirty: true,
             quit: false,
+            quit_armed: None,
             headless: false,
             handing_over: None,
             hand_over_sent: false,
@@ -554,7 +572,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             settings: settings::Settings::new(&saved),
         };
         // A stopped engine remembers this and applies it when it next starts.
-        app.send(Command::SetVolume { volume: volume as f64 / 100.0 });
+        app.send(Command::SetVolume { volume: volume.effective() as f64 / 100.0 });
         app.reload_sidebar_playlists();
         app.switch_view(saved.view);
         // Starts on the lists, as the tab bar and the hint say: 1 to 5 switch views at once, and
@@ -971,7 +989,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             state: state.into(),
             position: self.player.shown,
             duration: self.player.duration,
-            volume_percent: self.volume,
+            volume_percent: self.volume.effective(),
         })
     }
 
@@ -1103,7 +1121,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 if percent > 100 {
                     Err("volume must be 0 to 100 percent".to_string())
                 } else {
-                    self.change_volume(percent as i16 - self.volume as i16);
+                    self.change_volume(percent as i16 - self.volume.percent() as i16);
                     Ok(())
                 }
             }
@@ -1252,7 +1270,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         &self.player
     }
     pub fn volume_percent(&self) -> u8 {
-        self.volume
+        self.volume.percent()
     }
     pub fn status(&self) -> Option<&str> {
         self.status.as_deref()
@@ -1288,7 +1306,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
     pub fn saved(&self) -> Saved {
         // With Settings' choices (see [`settings`]).
-        self.settings_saved(Saved { volume: self.volume as f64 / 100.0, view: self.view, autoplay: self.autoplay, sidebar: self.sidebar.on, ..Saved::default() })
+        self.settings_saved(Saved { volume: self.volume.percent() as f64 / 100.0, view: self.view, autoplay: self.autoplay, sidebar: self.sidebar.on, ..Saved::default() })
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -1461,9 +1479,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if ctrl && !alt && matches!(key.code, KeyCode::Char('c' | 'C')) {
-            self.quit();
+            self.ctrl_c(key.kind);
             return;
         }
+        self.quit_armed = None;
         // A plugin's mode takes every key (see [`plugins`]).
         if self.plugin_open() {
             self.plugin_key(key);
@@ -1530,13 +1549,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     self.search.focused = false;
                 }
             }
-            KeyCode::Char(' ') => self.toggle_pause(),
-            KeyCode::Char('n') => self.next(),
-            KeyCode::Char('p') => self.previous(),
-            KeyCode::Left => self.seek_to(self.player.shown - SEEK_STEP),
-            KeyCode::Right => self.seek_to(self.player.shown + SEEK_STEP),
-            KeyCode::Char('+' | '=') => self.change_volume(VOLUME_STEP),
-            KeyCode::Char('-' | '_') => self.change_volume(-VOLUME_STEP),
+            // Space, n, p, Left, Right, +, - and m: the one key map every mode shares (see
+            // [`source`]).
+            _ if self.playback_key(key) => {}
             KeyCode::Char('a') => self.enqueue(false),
             KeyCode::Char('A') => self.enqueue(true),
             KeyCode::Char('s') => self.toggle_shuffle(),
@@ -1547,7 +1562,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             KeyCode::Char('r') if self.retry_landing() => {}
             KeyCode::Char('r') => self.cycle_repeat(),
             KeyCode::Char('.') => self.open_actions(),
-            KeyCode::Char('m') => self.toggle_mute(),
             KeyCode::Char(c @ '1'..='9') => self.go_to(View::ALL[(c as u8 - b'1') as usize]),
             KeyCode::Char('j') | KeyCode::Down => self.nav(Nav::Down),
             KeyCode::Char('k') | KeyCode::Up => self.nav(Nav::Up),
@@ -2201,15 +2215,23 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.dirty = true;
     }
 
-    fn change_volume(&mut self, delta: i16) {
-        // A volume change unmutes, as on the web.
-        self.unmute();
-        let v = (self.volume as i16 + delta).clamp(0, 100) as u8;
-        if v == self.volume {
-            return;
+    /// `+` and `-`, and AI clients: moves the one volume (which unmutes, as on the web) and
+    /// applies it to every output.
+    pub(crate) fn change_volume(&mut self, delta: i16) {
+        if self.volume.step(delta) {
+            self.apply_volume();
         }
-        self.volume = v;
-        self.send(Command::SetVolume { volume: v as f64 / 100.0 });
+    }
+
+    /// Plays every output at the volume as it stands (0 while muted): the engine, and the player
+    /// service for the plugins' books. Nothing waits: a command is queued and a lock held for
+    /// moments.
+    pub(crate) fn apply_volume(&mut self) {
+        let percent = self.volume.effective();
+        self.send(Command::SetVolume { volume: percent as f64 / 100.0 });
+        if let Some(host) = &self.plugin_host {
+            host.services.player().set_volume(percent);
+        }
         self.dirty = true;
     }
 
@@ -2298,6 +2320,22 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     fn cycle_repeat(&mut self) {
         self.queue.cycle_repeat();
         self.update_prefetch();
+        self.dirty = true;
+    }
+
+    /// Ctrl+C, in every mode: the first asks on the status line, a second within
+    /// [`QUIT_CONFIRM`] quits, and any other key in between cancels (see [`App::handle_key`]).
+    /// A held key's repeats are neither: the first one is the user's.
+    fn ctrl_c(&mut self, kind: KeyEventKind) {
+        let now = Instant::now();
+        if self.quit_armed.is_some_and(|until| now < until) {
+            if kind != KeyEventKind::Repeat {
+                self.quit();
+            }
+            return;
+        }
+        self.quit_armed = Some(now + QUIT_CONFIRM);
+        self.status = Some("Press Ctrl+C again to quit".into());
         self.dirty = true;
     }
 
@@ -2426,7 +2464,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     self.station_ran_out();
                 }
             }
-            Event::NoOutputDevice => self.player.no_output = true,
+            Event::NoOutputDevice => {
+                self.player.no_output = true;
+                // An output that went away may be the one chosen: look at what there is now.
+                self.ask_outputs_soon();
+            }
             Event::Error { message, fatal: true, .. } => {
                 // No song can play (Apple refused the sign-in token, or PlayReady is missing),
                 // whichever song the engine found it out on. Playback stops where it is, the
@@ -2649,6 +2691,51 @@ mod tests {
             ch(app, 'j');
         }
         key(app, KeyCode::Enter);
+    }
+
+    fn ctrl_c(app: &mut TestApp) {
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        app.prepare();
+    }
+
+    #[test]
+    fn the_first_ctrl_c_asks_and_a_second_within_two_seconds_quits() {
+        let mut a = app(3);
+        ctrl_c(&mut a);
+        assert!(!a.should_quit());
+        assert_eq!(a.status(), Some("Press Ctrl+C again to quit"));
+        ctrl_c(&mut a);
+        assert!(a.should_quit());
+    }
+
+    #[test]
+    fn any_other_key_cancels_the_first_ctrl_c() {
+        let mut a = app(3);
+        ctrl_c(&mut a);
+        ch(&mut a, 'x');
+        ctrl_c(&mut a);
+        assert!(!a.should_quit(), "the second one is a first again");
+        assert_eq!(a.status(), Some("Press Ctrl+C again to quit"));
+    }
+
+    #[test]
+    fn a_second_ctrl_c_after_two_seconds_only_asks_again() {
+        let mut a = app(3);
+        ctrl_c(&mut a);
+        a.quit_armed = Some(Instant::now() - Duration::from_millis(1));
+        ctrl_c(&mut a);
+        assert!(!a.should_quit());
+        assert_eq!(a.status(), Some("Press Ctrl+C again to quit"));
+        ctrl_c(&mut a);
+        assert!(a.should_quit());
+    }
+
+    #[test]
+    fn q_still_quits_at_once() {
+        let mut a = app(3);
+        unfocus(&mut a);
+        ch(&mut a, 'q');
+        assert!(a.should_quit());
     }
 
     #[test]

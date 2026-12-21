@@ -106,10 +106,10 @@ pub struct Screen {
     #[serde(default)]
     pub header: Option<String>,
     pub body: Body,
-    /// Single keys shown in the hint row.
+    /// Single keys shown in the status line's hints.
     #[serde(default)]
     pub actions: Vec<Action>,
-    /// Where going back leads, named in the hint row as `Esc <back>` ("library"). With it set,
+    /// Where going back leads, named in the status line's hints as `Esc <back>` ("library"). With it set,
     /// Esc sends [`Event::Back`] when no search box is open, and so does Backspace on a list, a
     /// page or text. Without it, neither goes back.
     #[serde(default)]
@@ -132,7 +132,7 @@ impl Default for Body {
     }
 }
 
-/// A single key with a label in the hint row (`D download`).
+/// A single key with a label in the status line's hints (`D download`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Action {
     pub key: char,
@@ -291,7 +291,8 @@ pub struct PlayRequest {
     pub at: f64,
     #[serde(default = "one")]
     pub speed: f64,
-    /// 0 to 100.
+    /// Ignored: the volume is the player's, one for every source (the field stays so that a
+    /// request that sets it still reads). 0 to 100.
     #[serde(default = "full_volume")]
     pub volume: u8,
     #[serde(default)]
@@ -302,7 +303,7 @@ pub struct PlayRequest {
     /// What Forward skips, in seconds.
     #[serde(default = "thirty")]
     pub forward_secs: f64,
-    /// For the now-playing line, the media overlay and watchers.
+    /// For the play bar, the media overlay and watchers.
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -389,7 +390,7 @@ pub enum PlayerCommand {
     /// To this many seconds into the timeline.
     Seek(f64),
     Speed(f64),
-    /// 0 to 100.
+    /// Accepted and ignored: the volume is the player's, one for every source.
     Volume(u8),
     Stop,
 }
@@ -414,8 +415,9 @@ pub enum PlayerEvent {
     /// The speed changed, to this (0.5 to 3.0): by the plugin's own command, or by the user (a key
     /// in its mode). Told once per change.
     Speed { speed: f64 },
-    /// The volume changed, to this (0 to 100): by the plugin's own command, or by the user (a key
-    /// in its mode, a media key, an AI client). Told once per change.
+    /// The player's volume changed, to this (0 to 100, 0 while muted): by the user (a key in any
+    /// mode, a media key) or an AI client. Told once per change. A plugin sets nothing with its
+    /// own volume.
     Volume { volume: u8 },
 }
 
@@ -433,7 +435,7 @@ pub enum TransportCommand {
     /// Forward by the skip interval.
     Forward,
     Seek(f64),
-    /// 0 to 100.
+    /// Never sent now: the volume is the player's, not a plugin's.
     Volume(u8),
 }
 
@@ -582,7 +584,7 @@ pub enum ControlOp {
     Previous,
     /// Seconds into the song.
     Seek(f64),
-    /// 0 to 100.
+    /// 0 to 100: the player's one volume, for every source.
     Volume(u8),
     /// The queue from the current song on.
     Queue { limit: usize },

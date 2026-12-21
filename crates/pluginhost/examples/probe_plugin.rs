@@ -66,7 +66,7 @@ fn main() -> ExitCode {
     let data = std::env::temp_dir().join(format!("prs-probe-{}", std::process::id()));
     let (screens_tx, screens) = channel();
     let bridge = Arc::new(Probe { screens: Mutex::new(screens_tx) });
-    let silent = Arc::new(|| Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>);
+    let silent: prestissimo_pluginhost::OutputFactory = Arc::new(|_| Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>);
     let services = Arc::new(Services::with_output(bridge, |plugin, line: &str| eprintln!("log {plugin}: {line}"), silent).with_data_root(data.clone()));
 
     let found = discover(&folder);

@@ -174,6 +174,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             section.extend([Row::Item(Item::BrowsePlugins), Row::Item(Item::PluginsFolder), Row::Item(Item::PluginsNote), Row::Gap]);
             rows.splice(at..at, section);
         }
+        // The outputs found, after "System default".
+        if let Some(at) = rows.iter().position(|r| *r == Row::Item(Item::Output(0))) {
+            let found = self.output.len() - 1;
+            rows.splice(at + 1..at + 1, (1..=found).map(|i| Row::Item(Item::Output(i))));
+        }
+        let s = &mut self.settings;
         s.rows = rows;
         let kept = old.and_then(|r| s.rows.iter().position(|x| *x == r)).filter(|&i| s.selectable_at(i));
         s.cursor.selected = kept.unwrap_or_else(|| s.first_selectable());
@@ -244,8 +250,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         true
     }
 
+    /// The screen of the plugin's settings page or the marketplace while one is open, for the
+    /// status line: its keys and its question.
+    pub fn plugin_page_view(&self) -> Option<&BlockView> {
+        let plugins = &self.settings.plugins;
+        if !self.settings.open {
+            return None;
+        }
+        plugins.market.as_ref().map(|m| &m.view).or_else(|| plugins.page.as_ref().map(|p| &p.view))
+    }
+
     /// Whether a plugin's settings page, or the marketplace, is open: a building block screen
-    /// with its keys on its own last line.
+    /// whose keys are on the status line.
     pub fn plugin_page_open(&self) -> bool {
         self.settings.open && (self.settings.plugins.page.is_some() || self.settings.plugins.market.is_some())
     }

@@ -538,6 +538,8 @@ pub struct ProcessEngine {
     generation: u64,
     waker: Arc<Mutex<Option<Waker>>>,
     volume: Option<f64>,
+    /// The output chosen, told to each process that starts (Some(None) is the default output).
+    output: Option<Option<String>>,
     /// What each process's watchdog allows (shortened by the tests).
     limits: Limits,
 }
@@ -567,6 +569,7 @@ impl ProcessEngine {
             generation: 0,
             waker: Arc::new(Mutex::new(None)),
             volume: None,
+            output: None,
             limits: Limits::default(),
         }
     }
@@ -607,6 +610,9 @@ impl ProcessEngine {
         if let Some(volume) = self.volume {
             let _ = input.send(line(&Command::SetVolume { volume }));
         }
+        if let Some(device) = self.output.clone() {
+            let _ = input.send(line(&Command::SetOutput { device }));
+        }
         // The answer is due from now: starting the process is part of answering.
         let watch = Arc::new(Watch::new(self.limits));
         watch.sent(play, Instant::now());
@@ -640,6 +646,9 @@ impl EngineLink for ProcessEngine {
     fn send(&mut self, cmd: Command) -> Result<()> {
         if let Command::SetVolume { volume } = cmd {
             self.volume = Some(volume);
+        }
+        if let Command::SetOutput { device } = &cmd {
+            self.output = Some(device.clone());
         }
         if self.is_running() {
             // Before the line goes out, so the engine's answer cannot come first.
@@ -920,12 +929,14 @@ mod tests {
         let wakes = channel_waker(&mut e);
         // None of these may try to start the (missing) engine.
         e.send(Command::SetVolume { volume: 0.4 }).unwrap();
+        e.send(Command::SetOutput { device: Some("{endpoint}".into()) }).unwrap();
         e.send(Command::Pause).unwrap();
         e.send(Command::Prefetch { catalog_ids: vec!["1".into()] }).unwrap();
         e.send(Command::Shutdown).unwrap();
         assert!(!e.is_running());
         assert_eq!(e.generation(), 0);
         assert_eq!(e.volume, Some(0.4));
+        assert_eq!(e.output, Some(Some("{endpoint}".to_string())), "kept for the process that starts");
         // Play returns at once; the failure to start arrives as events.
         let t = Instant::now();
         e.send(Command::Play { catalog_id: "1".into(), position: None }).unwrap();

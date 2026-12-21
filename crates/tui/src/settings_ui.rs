@@ -43,18 +43,18 @@ fn tone_style(tone: Tone) -> Style {
 }
 
 /// The page in `area` (the view's body): its rows from the first one shown, then, on the last
-/// line, what the selected item does. Or a plugin's settings page, drawn as a form block, with
-/// its keys on the last line.
+/// line, what the selected item does. Or a plugin's settings page, drawn as a block screen (its
+/// keys and questions are on the status line).
 pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>) {
     if area.height == 0 || area.width < 12 {
         return;
     }
     if let Some(page) = app.settings().plugins.page.as_ref() {
-        crate::app::blocks_ui::draw(buf, area, &page.view, None);
+        crate::app::blocks_ui::draw(buf, area, &page.view);
         return;
     }
     if let Some(market) = app.settings().plugins.market.as_ref() {
-        crate::app::blocks_ui::draw(buf, area, &market.view, None);
+        crate::app::blocks_ui::draw(buf, area, &market.view);
         return;
     }
     let list = Rect { height: area.height.saturating_sub(1), ..area };

@@ -31,8 +31,8 @@
 //! - [`Decoder`]: one track through a Media Foundation source reader, as 32-bit float PCM at the
 //!   track's own rate and channel count, with exact seeking.
 //! - [`Sonic`]: a Rust port of Bill Cox's Sonic speech speed change (Apache-2.0, see NOTICE.md).
-//! - [`AudioOutput`]: where the audio goes. [`WasapiOutput`] is the default device in shared,
-//!   event-driven mode; [`NullOutput`] has no device, for tests.
+//! - [`AudioOutput`]: where the audio goes. [`WasapiOutput`] is the chosen device (or the default
+//!   one) in shared, event-driven mode, and [`devices`] lists them; [`NullOutput`] has no device, for tests.
 //!
 //! Threads: every [`Player`] method returns at once except [`Player::close`] (and drop), which
 //! waits for the player's threads, at most about two seconds. [`Decoder`] methods block on the
@@ -57,7 +57,7 @@ pub use error::{Error, ErrorKind};
 pub use output::{AudioOutput, NullOutput, NullStats};
 pub use player::{Player, MAX_SPEED, MIN_SPEED};
 pub use sonic::Sonic;
-pub use wasapi::WasapiOutput;
+pub use wasapi::{devices, Device, WasapiOutput};
 pub use win::Wake;
 
 /// An audio format: interleaved 32-bit float frames at this rate and channel count.
