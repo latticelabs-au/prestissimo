@@ -13,7 +13,8 @@ pub struct Library {
     /// The order the server shows libraries in, lowest first.
     pub display_order: i64,
     /// When the server last changed anything in the library (`lastUpdate`, milliseconds since
-    /// 1970), when it says: a read book list is as new as this.
+    /// 1970), when it says. The server moves it for a full scan only, never for a book its
+    /// watcher adds or an edit, so the plugin does not rely on it.
     #[serde(default)]
     pub updated_ms: Option<i64>,
 }
@@ -79,15 +80,6 @@ pub struct BooksPage {
     pub books: Vec<BookSummary>,
     /// How many books the library holds in all.
     pub total: usize,
-}
-
-/// What one cheap request says of a library's books: see `Client::books_probe`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct BooksProbe {
-    /// How many books the library holds in all.
-    pub total: usize,
-    /// The book changed most lately: its id and the time it changed.
-    pub newest: Option<(String, i64)>,
 }
 
 /// A chapter, in book time.

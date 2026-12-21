@@ -622,12 +622,9 @@ fn route(state: &Mutex<AbsState>, req: &Request) -> Response {
             let limit: usize = req.query("limit").and_then(|v| v.parse().ok()).unwrap_or(0);
             let page: usize = req.query("page").and_then(|v| v.parse().ok()).unwrap_or(0);
             let total = s.items.len();
-            let mut ordered: Vec<Value> = s.items.clone();
-            if req.query("sort").as_deref() == Some("updatedAt") && req.query("desc").as_deref() == Some("1") {
-                // Changed most lately first; of equal times, the one added last (a stable sort).
-                ordered.reverse();
-                ordered.sort_by_key(|i| std::cmp::Reverse(i["updatedAt"].as_i64().unwrap_or(0)));
-            }
+            // The real server ignores a sort it has no order for (`updatedAt` is one): the books
+            // come in the order it stores them, whatever `sort` says.
+            let ordered: Vec<Value> = s.items.clone();
             let results: Vec<Value> =
                 if limit == 0 { ordered } else { ordered.iter().skip(page * limit).take(limit).cloned().collect() };
             Response::json(

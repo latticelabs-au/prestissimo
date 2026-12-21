@@ -210,6 +210,11 @@ Prestissimo's one volume and mute, the same as for Apple Music.
 No key waits for the server: a page opens at once with what is known and fills in, and a book's
 session opens in the background. Nothing is sent again for each second of a book playing.
 
+Opening Audiobooks again shows what it knows at once and reads only your places and the shelves
+again. The book list is read again in the background when you press `r`, when you sign in, and
+when you open the mode more than 10 minutes after the last read. A book you edit in the
+server's web page shows within 10 minutes of opening the mode, or at once with `r`.
+
 Switching modes never changes what you hear: a book plays on while you look through Apple Music.
 One plays at a time: playing a book pauses Apple Music, and playing anything from Apple Music
 pauses the book, which keeps its place and plays on from Audiobooks. Each mode's bar shows its

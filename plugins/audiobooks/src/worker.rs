@@ -6,6 +6,16 @@
 //! server never holds up the worker; what they bring back comes here as [`Work`], tagged with the
 //! sign-in it was read with, and is dropped when that sign-in has gone since.
 //!
+//! Opening the mode never waits. It shows what is known at once and reads only the places and the
+//! shelves again, which are small. The book list is read again in the background only on `r`, on
+//! a sign-in, or on a mode opening when the last complete read finished more than ten minutes ago
+//! ([`crate::Config::books_stale_after`]) and none is in flight. So an edit made elsewhere (in
+//! the server's web page, say) shows within ten minutes of a mode opening, or at once with `r`.
+//! The server has no cheap sign that a book was edited, so nothing asks for one. A re-read that
+//! finds the same list (by [`books_signature`]) builds nothing and sends no screen. Only the
+//! thread that reads the books owns the in-flight marker (a token set when it starts and cleared
+//! by its own `ReadDone`).
+//!
 //! Playing a book, opening its listening session, reporting its place and closing it happen here
 //! (see [`crate::playback`]): the worker may wait on the server, but `Plugin::event` never does.
 //!
@@ -13,7 +23,7 @@
 //! no timer, so an idle plugin costs no CPU. While a book plays, the player service's position
 //! events drive the reports.
 
-use crate::abs::{AbsError, Book, BookSummary, BooksProbe, Client, Credentials, PersonalShelf, Progress};
+use crate::abs::{AbsError, Book, BookSummary, Client, Credentials, PersonalShelf, Progress};
 use crate::carry_over::{carry_over, CREDENTIALS};
 use crate::downloads::DownloadsView;
 use crate::lane::Lane;
@@ -28,6 +38,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 /// What reaches the worker.
@@ -44,12 +55,14 @@ pub(crate) enum Work {
     SignInFailed { gen: u64, server: String, username: String, message: String },
     /// Home's shelves and the user's places, read with the sign-in `gen`.
     Home { gen: u64, shelves: Vec<PersonalShelf>, places: HashMap<String, Progress> },
-    /// Every book, read with the sign-in `gen`, with its orders and groups already made, and what
-    /// the server said of the library when it was read.
-    Books { gen: u64, library: Box<Library>, stamp: Stamp },
-    /// The thread that reads the library for the sign-in `gen` is done (whatever it brought, or
-    /// failed to): another read of the books may start.
-    ReadDone { gen: u64 },
+    /// Every book, read with the sign-in `gen`, with its orders and groups already made, and the
+    /// signature of the list (see [`books_signature`]). Sent only when the list is not the one
+    /// held.
+    Books { gen: u64, library: Box<Library>, sig: u64 },
+    /// The thread that reads the books for the sign-in `gen` is done: `token` is the one it was
+    /// started with, and the only thing that clears the in-flight marker. `complete` when it read
+    /// every book without a failure.
+    ReadDone { gen: u64, token: u64, complete: bool },
     /// A book, read for its page.
     BookLoaded { gen: u64, book: Box<Book> },
     /// A short thread's failure, to decide whether to sign in again.
@@ -76,18 +89,19 @@ pub(crate) enum Work {
     RouteLost { gen: u64 },
 }
 
-/// What the server said of the library when its books were last read: the book list is read again
-/// only when this is no longer so.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Stamp {
-    library: String,
-    /// The library's `lastUpdate`, when the server sends one. The server moves it for a full scan
-    /// only, never for a book its watcher adds or an edit, so it is an extra trigger and never
-    /// the proof that nothing changed.
-    updated_ms: Option<i64>,
-    /// What the one-row look at the books said: the server's count and the book changed most
-    /// lately.
-    probe: BooksProbe,
+/// A signature of a book list: each book's id, when the server last changed it, its title and
+/// its length, in order. Two reads of an unchanged library have the same one, so the orders and
+/// the groups are made again (and a screen sent) only when it differs.
+pub(crate) fn books_signature(books: &[BookSummary]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    books.len().hash(&mut hasher);
+    for book in books {
+        book.id.hash(&mut hasher);
+        book.updated_at_ms.hash(&mut hasher);
+        book.title.hash(&mut hasher);
+        book.duration.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// The screen the mode shows.
@@ -140,11 +154,15 @@ pub(crate) struct Worker {
     pub(crate) home: Option<Vec<PersonalShelf>>,
     /// Every book, once read, with its orders and groups.
     pub(crate) library: Option<Library>,
-    /// What the server said of it when it was read.
-    stamp: Option<Stamp>,
-    /// The sign-in whose book read is in flight, if one is: a mode opening in the meantime reads
-    /// only the places and the shelves.
-    books_reading: Option<u64>,
+    /// The signature of the list the library was built from.
+    books_sig: Option<u64>,
+    /// The read of the books in flight, if one is: the sign-in it reads with and its token. Only
+    /// that read's own `ReadDone` clears it; the short refresh threads never touch it.
+    books_reading: Option<(u64, u64)>,
+    /// Raised for each read of the books started.
+    read_token: u64,
+    /// When the last complete read of the books finished.
+    books_read_at: Option<Instant>,
     /// What changed since the last screen was shown, while the mode was closed: the mode opening
     /// shows a screen then. Otherwise the player's last screen stands (nothing is sent again).
     stale: std::cell::Cell<bool>,
@@ -227,8 +245,10 @@ impl Worker {
             sort: Sort::Title,
             home: None,
             library: None,
-            stamp: None,
+            books_sig: None,
             books_reading: None,
+            read_token: 0,
+            books_read_at: None,
             stale: std::cell::Cell::new(true),
             places: HashMap::new(),
             book: None,
@@ -263,10 +283,10 @@ impl Worker {
                 Work::Adopt { gen, client, fresh } if gen == self.client_gen => self.adopt(client, fresh),
                 Work::SignInFailed { gen, server, username, message } if gen == self.client_gen => self.sign_in_failed(server, username, message),
                 Work::Home { gen, shelves, places } if gen == self.client_gen => self.home_loaded(shelves, places),
-                Work::Books { gen, library, stamp } if gen == self.client_gen => self.books_loaded(*library, stamp),
+                Work::Books { gen, library, sig } if gen == self.client_gen => self.books_loaded(*library, sig),
                 Work::BookLoaded { gen, book } if gen == self.client_gen => self.book_loaded(book),
                 Work::Failed { gen, error } if gen == self.client_gen => self.failed(&error),
-                Work::ReadDone { gen } if gen == self.client_gen => self.books_reading = None,
+                Work::ReadDone { gen, token, complete } if gen == self.client_gen => self.read_done(token, complete),
                 Work::Adopt { .. } | Work::SignInFailed { .. } | Work::Home { .. } | Work::Books { .. } | Work::BookLoaded { .. } | Work::Failed { .. } | Work::ReadDone { .. } => {}
                 Work::SessionOpened { token, result, at, epoch, asked_ms, client } => self.session_opened(token, result, at, epoch, asked_ms, client),
                 Work::Synced { generation, place, listened, result, server_ms } => self.synced(generation, place, listened, result, server_ms),
@@ -351,17 +371,20 @@ impl Worker {
         self.refresh_downloads();
     }
 
-    /// The first time, the kept sign-in, then the library; later, only the places and the shelves
-    /// again (they may have moved on in another app meanwhile), and the books only when the server
-    /// says they changed. A screen is shown only when something changed since the last one: the
-    /// player draws the last screen it has.
+    /// The first time, the kept sign-in, then the library; later, what is known is shown at once
+    /// and only the places and the shelves are read again (they may have moved on in another app
+    /// meanwhile). The books are read again in the background only when the last complete read
+    /// finished more than [`Config::books_stale_after`] ago and none is under way. A screen is
+    /// shown only when something changed since the last one: the player draws the last screen it
+    /// has.
     fn mode_opened(&mut self) {
         self.mode_open = true;
         if !self.restored {
             self.restore();
         } else if self.client.is_some() {
             self.look_again();
-            self.load_library(false);
+            let books = self.books_due();
+            self.load_library(books);
         }
         if self.stale.get() {
             self.show();
@@ -495,8 +518,9 @@ impl Worker {
         self.question = None;
         self.home = None;
         self.library = None;
-        self.stamp = None;
+        self.books_sig = None;
         self.books_reading = None;
+        self.books_read_at = None;
         self.downloads.forget_order();
         self.places.clear();
         self.stack.clear();
@@ -523,62 +547,99 @@ impl Worker {
 
     // ---- the books and a book's page (read on short threads) ----
 
+    /// `r`: the places, the shelves and every book, read again (unless a read of the books is
+    /// already under way, which is as fresh as this one would be).
     fn reload(&mut self) {
-        self.load_library(true);
+        let books = !self.books_in_flight();
+        self.load_library(books);
     }
 
-    /// Reads Home's shelves and the user's places, and the books, on a thread of their own: Home
-    /// shows as soon as its half is in, the Library when the books are. The orders and the groups
-    /// are made on that thread, never on the worker. With `full` (a sign-in, `r`) every book is
-    /// read; otherwise only when the server says the library changed since they were read (one
-    /// row asked for each time: the count and the book changed most lately, and the library's
-    /// `lastUpdate` as an extra sign), and nothing of them is sent when it did not. While a read
-    /// of the books is in flight, an opening reads no books at all.
-    fn load_library(&mut self, full: bool) {
+    /// Whether a read of the books with the current sign-in is under way.
+    fn books_in_flight(&self) -> bool {
+        self.books_reading.is_some_and(|(gen, _)| gen == self.client_gen)
+    }
+
+    /// Whether a mode opening should read the books again: none is under way, and either none
+    /// has been read or the last complete read finished more than the configured time ago.
+    fn books_due(&self) -> bool {
+        if self.books_in_flight() {
+            return false;
+        }
+        match self.books_read_at {
+            Some(at) => self.config.clock.now().saturating_duration_since(at) > self.config.books_stale_after,
+            None => true,
+        }
+    }
+
+    /// Reads Home's shelves and the user's places on a thread of their own, and, with `books`,
+    /// every book on that same thread's side: Home shows as soon as its half is in, the Library
+    /// when the books are. The orders and the groups are made on that thread, never on the
+    /// worker, and only when the list differs from the one held.
+    ///
+    /// Only a thread that reads the books owns the in-flight marker: it is set here with a token
+    /// and cleared only by that thread's own `ReadDone`.
+    fn load_library(&mut self, books: bool) {
         let Some(client) = self.client.clone() else { return };
         let (me, gen) = (self.me.clone(), self.client_gen);
-        let reading = !full && self.books_reading == Some(gen);
-        if !reading {
-            self.books_reading = Some(gen);
-        }
-        let known = if full || self.library.is_none() { None } else { self.stamp.clone() };
+        let token = if books {
+            self.read_token += 1;
+            self.books_reading = Some((gen, self.read_token));
+            self.read_token
+        } else {
+            0
+        };
+        let known = if self.library.is_some() { self.books_sig } else { None };
         spawn("audiobooks-library", move || {
             let read = || -> anyhow::Result<()> {
                 let libraries = client.libraries()?;
                 let library = libraries.first().ok_or_else(|| anyhow::anyhow!("The server has no book library."))?;
                 std::thread::scope(|scope| -> anyhow::Result<()> {
-                    let books = scope.spawn(|| -> anyhow::Result<Option<(Vec<BookSummary>, BooksProbe)>> {
-                        if reading {
-                            return Ok(None);
-                        }
-                        // Asked before the books, so a change while they are read is seen next time.
-                        let probe = client.books_probe(&library.id)?;
-                        if let Some(known) = known.as_ref().filter(|k| k.library == library.id) {
-                            let dated_apart = matches!((known.updated_ms, library.updated_ms), (Some(then), Some(now)) if then != now);
-                            if !dated_apart && known.probe == probe {
-                                return Ok(None);
-                            }
-                        }
-                        let books = client.books(&library.id)?;
-                        Ok(Some((books, probe)))
-                    });
+                    // The book pages start at once, beside the shelves and the places.
+                    let all = books.then(|| scope.spawn(|| client.books(&library.id)));
                     let shelves = scope.spawn(|| client.personalized(&library.id, 30));
                     let places = client.places();
-                    let shelves = shelves.join().map_err(|_| anyhow::anyhow!("Reading the shelves failed."))??;
-                    let places = places?.into_iter().map(|p| (p.item_id.clone(), p)).collect();
-                    let _ = me.send(Work::Home { gen, shelves: screens::home_order(shelves), places });
-                    if let Some((books, probe)) = books.join().map_err(|_| anyhow::anyhow!("Reading the books failed."))?? {
-                        let stamp = Stamp { library: library.id.clone(), updated_ms: library.updated_ms, probe };
-                        let _ = me.send(Work::Books { gen, library: Box::new(Library::new(books)), stamp });
+                    let shelves = shelves.join().map_err(|_| anyhow::anyhow!("Reading the shelves failed."))?;
+                    let home = shelves.and_then(|shelves| Ok((shelves, places?)));
+                    let home_failed = match home {
+                        Ok((shelves, places)) => {
+                            let places = places.into_iter().map(|p| (p.item_id.clone(), p)).collect();
+                            let _ = me.send(Work::Home { gen, shelves: screens::home_order(shelves), places });
+                            None
+                        }
+                        Err(e) => Some(e),
+                    };
+                    if let Some(all) = all {
+                        let list = all.join().map_err(|_| anyhow::anyhow!("Reading the books failed."))??;
+                        let sig = books_signature(&list);
+                        if known != Some(sig) {
+                            let _ = me.send(Work::Books { gen, library: Box::new(Library::new(list)), sig });
+                        }
                     }
-                    Ok(())
+                    home_failed.map_or(Ok(()), Err)
                 })
             };
-            if let Err(error) = read() {
-                let _ = me.send(Work::Failed { gen, error });
+            let complete = match read() {
+                Ok(()) => true,
+                Err(error) => {
+                    let _ = me.send(Work::Failed { gen, error });
+                    false
+                }
+            };
+            if books {
+                let _ = me.send(Work::ReadDone { gen, token, complete });
             }
-            let _ = me.send(Work::ReadDone { gen });
         });
+    }
+
+    /// The thread that read the books is done: its marker is cleared (only if it is the one
+    /// held), and a complete read is dated.
+    fn read_done(&mut self, token: u64, complete: bool) {
+        if self.books_reading.is_some_and(|(_, held)| held == token) {
+            self.books_reading = None;
+            if complete {
+                self.books_read_at = Some(self.config.clock.now());
+            }
+        }
     }
 
     /// Home's shelves and the places as read: shown only when they are not what is known (a mode
@@ -592,9 +653,9 @@ impl Worker {
         self.show();
     }
 
-    fn books_loaded(&mut self, library: Library, stamp: Stamp) {
+    fn books_loaded(&mut self, library: Library, sig: u64) {
         self.library = Some(library);
-        self.stamp = Some(stamp);
+        self.books_sig = Some(sig);
         self.downloads.forget_order();
         self.show();
         // A cover is known now: the plain port can be looked for, when the https route is not.

@@ -9,7 +9,10 @@
 //! `Plugin::event` hands each event to the plugin's worker thread (`worker.rs`) and returns: the
 //! worker owns all state, and network calls run on short threads of their own, or on the net lane
 //! (`lane.rs`) for a book playing. No key waits on the server. What is read is sorted and grouped
-//! once ([`library`]), never for a key or a frame. Only `Quit` waits, for at most
+//! once ([`library`]), never for a key or a frame. Opening the mode again shows what is known and
+//! reads only the places and the shelves; the books are read again in the background on `r`, on a
+//! sign-in, or ten minutes after the last complete read ([`Config::books_stale_after`]), so an
+//! edit made elsewhere shows within ten minutes of a mode opening, or at once with `r`. Only `Quit` waits, for at most
 //! [`Config::quit_limit`].
 
 pub mod abs;
@@ -29,7 +32,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use worker::{Work, Worker};
 
 /// The plugin's id, as its manifest gives it.
@@ -51,10 +54,48 @@ pub struct Config {
     pub renew_again_after: Duration,
     /// How the server is looked for on the local network (see [`local`]).
     pub local: local::LocalSearch,
+    /// A mode opening reads the book list again in the background when the last complete read
+    /// finished more than this long ago (and none is under way).
+    pub books_stale_after: Duration,
+    /// What tells the time for [`Config::books_stale_after`]: a test moves it by hand.
+    pub clock: Clock,
+}
+
+/// A clock for the plugin's own waits that a test can move. The standard one is the system's.
+#[derive(Clone)]
+pub struct Clock(Arc<dyn Fn() -> Instant + Send + Sync>);
+
+impl Clock {
+    /// The system's clock.
+    pub fn system() -> Clock {
+        Clock(Arc::new(Instant::now))
+    }
+
+    /// A clock that answers with `now`.
+    pub fn from_fn(now: impl Fn() -> Instant + Send + Sync + 'static) -> Clock {
+        Clock(Arc::new(now))
+    }
+
+    pub(crate) fn now(&self) -> Instant {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clock")
+    }
+}
+
+impl PartialEq for Clock {
+    fn eq(&self, other: &Clock) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl Config {
-    /// 15 s, 60 s, 1.8 s and 60 s, and the local route's standard look.
+    /// 15 s, 60 s, 1.8 s and 60 s, the local route's standard look, ten minutes before the books
+    /// are read again, and the system's clock.
     pub fn standard() -> Config {
         Config {
             report_every: Duration::from_secs(15),
@@ -62,6 +103,8 @@ impl Config {
             quit_limit: Duration::from_millis(1_800),
             renew_again_after: Duration::from_secs(60),
             local: local::LocalSearch::standard(),
+            books_stale_after: Duration::from_secs(600),
+            clock: Clock::system(),
         }
     }
 }
