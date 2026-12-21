@@ -221,7 +221,7 @@ searching a loaded list as the user types, and the question. The plugin hears on
 pub struct Screen {
     pub header: Option<String>,  // a line above the body, for example the account
     pub body: Body,              // List, Page, Form or Text
-    pub actions: Vec<Action>,    // single keys in the hint row
+    pub actions: Vec<Action>,    // single keys in the status line's hints
     pub back: Option<String>,    // where going back leads, shown as `Esc <back>`
 }
 ```
@@ -246,7 +246,7 @@ pub struct Screen {
   the form as working, with submit off.
 - **`Body::Text(Vec<Line>)`**: styled lines, for anything else. `Line { spans }`, with
   `Span { text, tone }` and `Tone` one of `Normal`, `Muted`, `Dim`, `Accent`, `Warn` and `Bold`.
-- **`Action { key, label, on_row }`**: a key with a label in the hint row (`D download`). With
+- **`Action { key, label, on_row }`**: a key with a label in the status line's hints (`D download`). With
   `on_row`, the event carries the id of the row under the cursor. On a form screen, and while a
   search box is open, actions are neither shown nor sent: their keys are typed as text. Give a
   form `back` for a way out, and put other choices on a list screen.
@@ -311,7 +311,7 @@ pub struct PlayRequest {
     pub chapters: Vec<ChapterSpec>, // ChapterSpec { title, start, end }
     pub back_secs: f64,             // what Back skips (default 10)
     pub forward_secs: f64,          // what Forward skips (default 30)
-    pub title: String,              // for the now-playing line, the media overlay and watchers
+    pub title: String,              // for the play bar, the media overlay and watchers
     pub author: String,
 }
 ```

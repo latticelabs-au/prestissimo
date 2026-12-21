@@ -106,10 +106,10 @@ pub struct Screen {
     #[serde(default)]
     pub header: Option<String>,
     pub body: Body,
-    /// Single keys shown in the hint row.
+    /// Single keys shown in the status line's hints.
     #[serde(default)]
     pub actions: Vec<Action>,
-    /// Where going back leads, named in the hint row as `Esc <back>` ("library"). With it set,
+    /// Where going back leads, named in the status line's hints as `Esc <back>` ("library"). With it set,
     /// Esc sends [`Event::Back`] when no search box is open, and so does Backspace on a list, a
     /// page or text. Without it, neither goes back.
     #[serde(default)]
@@ -132,7 +132,7 @@ impl Default for Body {
     }
 }
 
-/// A single key with a label in the hint row (`D download`).
+/// A single key with a label in the status line's hints (`D download`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Action {
     pub key: char,
@@ -303,7 +303,7 @@ pub struct PlayRequest {
     /// What Forward skips, in seconds.
     #[serde(default = "thirty")]
     pub forward_secs: f64,
-    /// For the now-playing line, the media overlay and watchers.
+    /// For the play bar, the media overlay and watchers.
     #[serde(default)]
     pub title: String,
     #[serde(default)]
