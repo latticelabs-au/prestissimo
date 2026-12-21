@@ -137,7 +137,7 @@ struct Plugins(PathBuf);
 
 impl Plugins {
     fn new(name: &str) -> Plugins {
-        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pluginhost-install");
+        let base = std::path::absolute(env!("CARGO_TARGET_TMPDIR")).expect("an absolute temp folder").join("pluginhost-install");
         let mut dir = base.join(name);
         let _ = std::fs::remove_dir_all(&dir);
         if dir.exists() {

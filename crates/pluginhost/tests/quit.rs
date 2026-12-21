@@ -29,7 +29,7 @@ impl Bridge for NoUi {
 
 /// A plugins folder under cargo's target folder, so `cargo clean` removes what a test leaves.
 fn plugins_dir(name: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pluginhost-quit");
+    let root = std::path::absolute(env!("CARGO_TARGET_TMPDIR")).expect("an absolute temp folder").join("pluginhost-quit");
     let dir = root.join(name);
     let _ = std::fs::remove_dir_all(&dir);
     if dir.exists() {
