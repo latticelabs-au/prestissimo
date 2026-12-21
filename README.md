@@ -94,14 +94,19 @@ every mode, and show the mode's own source: in a plugin's mode, the plugin's. In
 all of it in order and `S` shuffles all of it.
 
 On a terminal at least 100 columns wide the sidebar shows on the left, as on the web: Home, New,
-Radio, Search, your Library (Recently Added, Artists, Albums, Songs, Made for You), your
-playlists and the Queue. `Tab` moves between it and the list (in the search box `Tab` leaves the
-box for the results, as `Esc` does; a Tab inside pasted text stays a space), `Up` / `Down` and
-`Enter` work in it, and `b` hides or shows it (remembered).
+Radio, Search, your Library (Recently Added, then Songs, Albums and Artists in the order of the
+tabs `5` to `7`, then Made for You), the Queue and Settings, then your playlists. `Tab` moves
+between it and the list (in the search box `Tab` leaves the box for the results, as `Esc` does; a
+Tab inside pasted text stays a space), `Up` / `Down` and `Enter` work in it, and `b` hides or shows
+it (remembered). Only the place with the focus shows a bright selection. On a narrower terminal
+`Tab` or `b` opens the sidebar over the left of the screen, so every view can be reached;
+`Enter` on a row or `Esc` closes it. A scroll mark on its edge shows when rows are out of view.
 
 Search lists, under a header each: Top Results (Apple Music's best matches of any kind), then
-your library's Songs, Albums, Artists and Playlists (as you type, case and accents aside), then
-Apple Music's Artists, Albums, Songs, Playlists, Stations and Radio Shows. `Enter` plays a song
+your library's Artists, Albums, Playlists and Songs (as you type, case and accents aside), then
+Apple Music's Artists, Albums, Songs, Playlists, Stations and Radio Shows. Each section stops at
+5 rows with a "Show N more" row: `Enter` on it lists the rest. The cursor starts on the first
+library row, so Top Results arriving above never move it. `Enter` plays a song
 (the rest of its section follows), opens an album in place (`Esc` back), opens an artist (a
 library artist shows what your library holds of them), a playlist or a radio show, and plays a
 station; `.` works on every row. With the box empty it lists Apple Music's browse categories
@@ -121,7 +126,9 @@ plays on), then keeps playing its songs until you play something else (Autoplay 
 A live station (Apple Music 1 and the others) plays live: the now-playing bar says LIVE, `Left` /
 `Right` do not seek, and `Space` stops it; `Space` again joins it live. A radio show opens its page
 of episodes; an episode plays like a song (it seeks, the episodes after it follow). Broadcasters'
-own stations (TuneIn) cannot be played. Recently Added starts with your library's pins.
+own stations (TuneIn) cannot be played. Recently Added starts with your library's pins; it, Made
+for You and Artists list everything in one column with the count on the title row, and an empty
+library view says to open Settings › Library › Sync now.
 
 `.` opens the actions menu, as the web app's "more" button does, for whatever is under the cursor
 (a song, album, playlist, artist or station) or, with nothing selected, for the playing song: Play
@@ -135,7 +142,7 @@ Autoplay (on unless you turn it off with `o`): when the queue is about to run ou
 last one (that artist's top songs and similar artists') follow it, listed under "Autoplay" in the
 queue.
 
-Settings (`,`, or the sidebar's last row) is one page of sections: `Up` / `Down` pick an item,
+Settings (`,`, or the sidebar's Settings row) is one page of sections: `Up` / `Down` pick an item,
 `Enter` or `Space` runs or toggles it, `Left` / `Right` change an option, `Esc` goes back.
 Account: signed in or not, your storefront, Sign in again, Sign out (asked first: `y` signs
 out). Playback: Autoplay, the warm-up at start, lyrics open at start, Hide explicit songs (left

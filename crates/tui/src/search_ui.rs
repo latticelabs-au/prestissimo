@@ -4,7 +4,7 @@
 //! categories. Only the visible rows are touched.
 
 use super::{
-    centered, hline, opened_rows, put, put_right, scrollbar, song_cols, song_headings, song_row, thousands, width, Current, SongCols,
+    centered, hline, opened_rows, Kind, put, put_right, scrollbar, song_cols, song_row, thousands, width, Current, SongCols,
     ACCENT, DIM, MUTED, SELECTED_BG, WARN,
 };
 use crate::app::search::{CatalogState, LandingState, SearchRow, SearchState, Section};
@@ -46,7 +46,9 @@ pub(super) fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &
     let prompt = if focused { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { muted };
     let x = put(buf, r.x, r.y, " / ", r.width, prompt);
     let found = if s.browsing() { String::new() } else { found_line(s) };
-    let count_x = put_right(buf, r.right(), r.y, &found, x, muted);
+    // The query has its room first: what was found is cut, never the query.
+    let query_end = if s.query.is_empty() { x } else { (x + width(&s.query) as u16 + 1).min(r.right()) };
+    let count_x = put_right(buf, r.right(), r.y, &found, query_end.max(x), muted);
     let room = count_x.saturating_sub(x + 1);
     if s.query.is_empty() {
         let hint = match (focused, app.catalog_search_on()) {
@@ -78,9 +80,18 @@ fn found_line(s: &SearchState) -> String {
     if parts.is_empty() {
         parts.push(if s.catalog_shown() { "none in your library" } else { "no matches" }.to_string());
     }
-    let more = s.catalog.listed();
-    if s.catalog_shown() && more > 0 {
-        parts.push(format!("{more} on Apple Music"));
+    // Where the Apple Music search stands shows up here too, at the top, not only under the
+    // library's rows.
+    match &s.catalog.state {
+        CatalogState::Pending => parts.push("searching Apple Music...".into()),
+        // The reason is on the Apple Music header below.
+        CatalogState::Failed(_) => parts.push("Apple Music failed".into()),
+        CatalogState::Ready | CatalogState::Off => {
+            let more = s.catalog.listed();
+            if s.catalog_shown() && more > 0 {
+                parts.push(format!("{more} on Apple Music"));
+            }
+        }
     }
     let mut line = parts.join(" · ");
     line.push(' ');
@@ -89,7 +100,6 @@ fn found_line(s: &SearchState) -> String {
 
 /// The list: an album opened in place of the rows, or the rows (under the song column headings).
 pub(super) fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>, current: Current<'_>, state: PlayState) {
-    let head = Rect { height: 1, ..area };
     let rows = Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area };
     let s = &app.search;
     if let Some(a) = &s.album {
@@ -97,10 +107,10 @@ pub(super) fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
         // they are.
         let o = &a.open;
         if !o.songs.is_empty() {
-            opened_rows(buf, area, o.songs.len(), o.cursor, |i| o.song(i), current, state);
+            opened_rows(buf, area, o.songs.len(), o.cursor, |i| o.song(i), current, state, Kind::Album(&o.item.artist));
             return;
         }
-        song_headings(buf, head);
+        // No headings over an empty view, loading or failed.
         let msg = match (&a.loading, a.from_catalog) {
             (Some(_), _) => "Loading...",
             (None, true) => "This album could not be loaded from Apple Music",
@@ -109,9 +119,8 @@ pub(super) fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
         centered(buf, rows, msg, Style::new().fg(DIM));
         return;
     }
-    if !s.browsing() {
-        song_headings(buf, head);
-    }
+    // No column headings: a row holds songs, albums, artists and more under one another, so each
+    // row says what it is (see [`columns`]).
     if s.row_count() == 0 {
         let msg = match (s.browsing(), app.catalog_search_on()) {
             (true, true) => "Search your library and Apple Music: press / and type",
@@ -120,7 +129,8 @@ pub(super) fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
         };
         centered(buf, rows, msg, Style::new().fg(DIM));
     } else {
-        search_rows(buf, rows, s, current, state);
+        // The rows take the heading row's place too.
+        search_rows(buf, area, s, current, state);
     }
 }
 
@@ -136,6 +146,13 @@ fn search_rows(buf: &mut Buffer, r: Rect, s: &SearchState, current: Current<'_>,
         let Some(item) = s.row(i) else { continue };
         if let SearchRow::Header(section) = item {
             header(buf, line, &c, s, section);
+            continue;
+        }
+        if let SearchRow::More(section, n) = item {
+            if i == cursor.selected {
+                buf.set_style(line, Style::new().bg(SELECTED_BG));
+            }
+            more_row(buf, &c, y, section, n);
             continue;
         }
         if i == cursor.selected {
@@ -157,17 +174,31 @@ fn search_rows(buf: &mut Buffer, r: Rect, s: &SearchState, current: Current<'_>,
     scrollbar(buf, r, len, cursor.top);
 }
 
-/// One album row, under the song columns: its name under Title, its artist under Artist, its
-/// year under Album and how many songs it has under Time (wider than a time: the other columns
-/// stop short of it).
+/// The "Show all" row ending a section cut short.
+fn more_row(buf: &mut Buffer, c: &SongCols, y: u16, section: Section, n: usize) {
+    let noun = match section {
+        Section::Songs | Section::CatalogSongs => ("song", "songs"),
+        Section::Albums | Section::CatalogAlbums => ("album", "albums"),
+        Section::Artists | Section::CatalogArtists => ("artist", "artists"),
+        Section::Playlists | Section::CatalogPlaylists => ("playlist", "playlists"),
+        Section::CatalogStations => ("station", "stations"),
+        Section::CatalogShows => ("radio show", "radio shows"),
+        Section::Browse(_) | Section::BrowseStatus | Section::Top | Section::AppleMusic => ("row", "rows"),
+    };
+    let text = format!("Show {n} more {} (Enter)", if n == 1 { noun.0 } else { noun.1 });
+    put(buf, c.title.0, y, &text, c.time_right.saturating_sub(c.title.0), Style::new().fg(ACCENT));
+}
+
+/// One album row, in the song columns: its name, its artist, "Album" and its year, and how many
+/// songs it has at the right (wider than a time: the other columns stop short of it).
 fn album_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, album: &Album) {
-    let year = album.year.map(|y| y.to_string()).unwrap_or_default();
+    let year = album.year.map_or_else(|| "Album".to_string(), |y| format!("Album · {y}"));
     let songs = album.track_count.filter(|&n| n > 0).map(|n| count(n as usize, "song", "songs", false));
     columns(buf, c, x, y, (&album.name, &album.artist, &year, songs.as_deref()));
 }
 
-/// Any other row (an artist, playlist, station, radio show or category): its name under Title,
-/// a line about it under Artist, what it is under Album, and a count under Time when it has one.
+/// Any other row (an artist, playlist, station, radio show or category): its name, a line about
+/// it, what it is, and a count at the right when it has one.
 fn item_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, item: &Item) {
     let (name, detail, kind, n): (&str, &str, &str, Option<u32>) = match item {
         Item::Artist(a) => (&a.name, "", "Artist", None),
@@ -192,7 +223,28 @@ fn columns(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, (main, side, third, r
     }
     // A column's width, cut where the count starts.
     let room = |col: (u16, u16)| col.1.saturating_sub(1).min(end.saturating_sub(col.0));
+    if c.artist.1 == 0 {
+        // Only the title column is left: the kind follows the name ("An Album · Album"), and the
+        // name is cut first so the kind stays whole.
+        let tail = format!(" · {third}");
+        let tail_w = width(&tail) as u16;
+        let room_t = room(c.title);
+        if room_t > tail_w + 3 {
+            let x_end = put(buf, c.title.0, y, main, room_t - tail_w, Style::new());
+            put(buf, x_end, y, &tail, room_t.saturating_sub(x_end - c.title.0), muted);
+        } else {
+            put(buf, c.title.0, y, main, room_t, Style::new());
+        }
+        return;
+    }
     put(buf, c.title.0, y, main, room(c.title), Style::new());
+    if c.album.1 == 0 {
+        // No album column at this width: the kind goes ahead of the detail in the second one,
+        // as Apple Music says it ("Album · An Artist").
+        let both = if side.is_empty() { third.to_string() } else { format!("{third} · {side}") };
+        put(buf, c.artist.0, y, &both, room(c.artist), muted);
+        return;
+    }
     put(buf, c.artist.0, y, side, room(c.artist), muted);
     put(buf, c.album.0, y, third, room(c.album), muted);
 }

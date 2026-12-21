@@ -292,7 +292,8 @@ pub struct PageView {
     /// with the queue when played.
     pub tracks: Vec<Arc<Song>>,
     pub tracks_cursor: Cursor,
-    /// The cursor of the page's vertical list (the library's artists).
+    /// The cursor of the page's vertical list (the library's artists, Made for You, Recently
+    /// Added's albums and playlists).
     pub list_cursor: Cursor,
     pub blocks: Vec<Block>,
     /// The selected block.
@@ -422,9 +423,17 @@ impl PageView {
         if !self.tracks.is_empty() {
             blocks.push(Block::Tracks);
         }
-        let list = self.key == ARTISTS;
+        // The library's long lists fill the view as one vertical list (Up and Down, PageUp and
+        // PageDown) instead of a single row of cards; of Recently Added's shelves, the last (its
+        // albums and playlists, after the pins).
+        let last = self.page.shelves.iter().rposition(|s| !s.items.is_empty());
         for (i, s) in self.page.shelves.iter().enumerate() {
             if !s.items.is_empty() {
+                let list = match self.key.as_str() {
+                    ARTISTS | MADE_FOR_YOU => true,
+                    RECENTLY_ADDED => Some(i) == last,
+                    _ => false,
+                };
                 blocks.push(if list { Block::List(i) } else { Block::Shelf(i) });
             }
         }
@@ -941,6 +950,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.sidebar.shown_at(self.width)
     }
 
+    /// Whether the sidebar is open over the left of the screen: it has the focus on a terminal
+    /// too narrow to show it beside the list.
+    pub fn sidebar_overlay(&self) -> bool {
+        self.sidebar.focused && !self.sidebar_shown()
+    }
+
     /// Rows of the sidebar: from the title row to the last list row.
     pub(crate) fn sidebar_rows(&self) -> usize {
         self.rows + 2
@@ -972,9 +987,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// After a resize (or the sidebar coming or going): every page and the sidebar fit again.
     pub(crate) fn fit_pages(&mut self) {
-        if !self.sidebar_shown() {
-            self.sidebar.focused = false;
-        }
         let (h, w) = (self.page_rows(), self.page_width());
         for p in self.pages.roots.iter_mut().chain(self.pages.stack.iter_mut()) {
             p.fit(h, w);
@@ -1191,11 +1203,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             _ => {}
         }
         if self.sidebar.focused {
-            if self.sidebar_shown() {
-                // Its keys; the rest are the global ones (Space, n, p...), never the page's.
-                return self.sidebar_key(code);
-            }
-            self.sidebar.focused = false;
+            // Its keys; the rest are the global ones (Space, n, p...), never the page's.
+            return self.sidebar_key(code);
         }
         if self.shown_page().is_none() {
             return false;
@@ -1204,6 +1213,27 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     fn toggle_sidebar(&mut self) {
+        if self.width < crate::sidebar::MIN_WIDTH {
+            // Nothing to turn on or off at this width: the sidebar opens over the screen (as Tab
+            // does) and the status says why it is not beside the list.
+            self.toggle_sidebar_focus();
+            let min = crate::sidebar::MIN_WIDTH;
+            let on = self.sidebar.on;
+            self.status = self.sidebar.focused.then(|| {
+                if on {
+                    format!("Sidebar: needs {min} columns to sit beside the list")
+                } else {
+                    format!("Sidebar is off: turn it on in Settings, then it shows at {min} columns")
+                }
+            });
+            return;
+        }
+        self.flip_sidebar();
+    }
+
+    /// Turn the sidebar on or off (the saved choice), whatever the width. Settings' Sidebar item
+    /// calls this too, so it works on a narrow terminal.
+    pub(crate) fn flip_sidebar(&mut self) {
         self.sidebar.on = !self.sidebar.on;
         if !self.sidebar.on {
             self.sidebar.focused = false;
@@ -1218,10 +1248,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     fn toggle_sidebar_focus(&mut self) {
-        if !self.sidebar_shown() {
-            self.sidebar.focused = false;
-            return;
-        }
         self.sidebar.focused = !self.sidebar.focused;
         if self.sidebar.focused {
             self.search.focused = false;
@@ -1401,7 +1427,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             (songs, _) => {
                 let page = Page { title: album.name.clone(), subtitle: album_line(&album), ..Page::default() };
                 let key = format!("library:album:{}", album.library_id.as_deref().unwrap_or(&album.name));
-                self.push_page(PageView::local(key, page, songs.unwrap_or_default(), None));
+                self.push_page(PageView::local(key, page, crate::browse_worker::with_album_artist(&album, songs.unwrap_or_default()), None));
             }
         }
     }
@@ -1897,8 +1923,18 @@ mod tests {
         assert!(t.a.sidebar_shown());
         t.a.resize(99, 30);
         assert!(!t.a.sidebar_shown(), "below 100 columns there is no room");
+        // Below 100 columns Tab opens it over the screen, and Tab or Esc closes it again.
         t.key(KeyCode::Tab);
-        assert!(!t.a.sidebar.focused, "Tab does nothing without a sidebar");
+        assert!(t.a.sidebar.focused && t.a.sidebar_overlay());
+        t.key(KeyCode::Esc);
+        assert!(!t.a.sidebar.focused && !t.a.sidebar_overlay());
+        // b says why it is not beside the list, and opens it too.
+        t.ch('b');
+        assert!(t.a.sidebar_overlay());
+        assert!(t.a.status().is_some_and(|s| s.contains("100 columns")), "{:?}", t.a.status());
+        t.ch('b');
+        assert!(!t.a.sidebar_overlay());
+        assert!(t.a.saved().sidebar, "a narrow window leaves the choice alone");
         t.a.resize(100, 30);
         assert!(t.a.sidebar_shown());
         t.key(KeyCode::Tab);
@@ -1952,10 +1988,14 @@ mod tests {
         assert_eq!(t.a.view(), View::Playlists);
         assert_eq!(t.a.playlists.open.as_ref().map(|o| o.item.name.as_str()), Some("Chill"));
         assert_eq!(t.a.sidebar_current(), row, "the sidebar marks the open playlist");
-        // To the end: Settings at the bottom, then Queue above it, below the playlists.
+        // The end of the sidebar is the last playlist; Queue and Settings sit above the playlists.
         t.key(KeyCode::Tab);
         t.ch('G');
-        assert_eq!(t.a.sidebar.entry(t.a.sidebar.cursor.selected), Some(Entry::Settings));
+        assert_eq!(t.a.sidebar.entry(t.a.sidebar.cursor.selected), Some(Entry::Playlist(t.a.sidebar.playlists.len() - 1)));
+        t.ch('g');
+        while t.a.sidebar.entry(t.a.sidebar.cursor.selected) != Some(Entry::Settings) {
+            t.key(KeyCode::Down);
+        }
         t.key(KeyCode::Up);
         assert_eq!(t.a.sidebar.entry(t.a.sidebar.cursor.selected), Some(Entry::View(View::Queue)));
         t.key(KeyCode::Enter);
@@ -2987,7 +3027,7 @@ mod tests {
         // A catalogue album (not in the library) cannot be pinned.
         t.key(KeyCode::Esc);
         t.to_block(1);
-        t.key(KeyCode::Right);
+        t.key(KeyCode::Down);
         t.ch('.');
         if let Mode::Menu(m) = &t.a.actions.mode {
             assert!(!m.choices.contains(&Choice::Pin) && !m.choices.contains(&Choice::Unpin));

@@ -8,7 +8,9 @@
 //!
 //! A child module of crate::ui (declared there), so it draws with that module's helpers.
 
-use super::{centered, put, put_right, scrollbar, showing, song_headings, song_rows, width, Current, ACCENT, ACTIONS, DIM, MUTED, SELECTED_BG, WARN};
+use super::{
+    centered, hline, put, put_right, scrollbar, showing, thousands, width, Current, Kind, StackStr, ACCENT, ACTIONS, DIM, MUTED, SELECTED_BG, WARN,
+};
 use crate::app::pages::{cards_fit, shelf_left, Block, Load, PageView, CARD_W, NOT_CONNECTED};
 use crate::app::{App, Cursor, PlayState};
 use crate::catalog::Catalog;
@@ -19,6 +21,7 @@ use prestissimo_apple::browse::Item;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
+use std::fmt::Write as _;
 
 /// What a card says: its name, and under it the artist, the curator or what it is.
 pub fn item_lines(item: &Item) -> (&str, &str) {
@@ -39,13 +42,8 @@ pub fn item_lines(item: &Item) -> (&str, &str) {
 pub(crate) fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>, page: &PageView) {
     let heading = Style::new().add_modifier(Modifier::BOLD);
     let muted = Style::new().fg(MUTED);
-    let note = if page.refreshing {
-        "Updating..."
-    } else if page.load == Load::Loading {
-        "Loading..."
-    } else {
-        ""
-    };
+    // While the page loads, the body says so (once); the title row only says an update is on.
+    let note = if page.refreshing { "Updating..." } else { "" };
     let right = r.right().saturating_sub(1);
     let note_w = width(note) as u16;
     let end = right.saturating_sub(note_w + 2).max(r.x + 1);
@@ -53,7 +51,7 @@ pub(crate) fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &
     let stack = &app.pages.stack;
     let mut x = r.x + 1;
     if stack.is_empty() {
-        put(buf, x, r.y, app.view.title(), room(x), heading);
+        x = put(buf, x, r.y, app.view.title(), room(x), heading);
     } else {
         x = put(buf, x, r.y, app.view.title(), room(x), muted);
         // The last two pages, the ones before them as an ellipsis.
@@ -68,6 +66,28 @@ pub(crate) fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &
         }
     }
     put_right(buf, right, r.y, note, r.x + 1, muted);
+    // A long library list says how many it has, as the other library views do.
+    if stack.is_empty() && page.load == Load::Ready {
+        if let Some((noun, n)) = list_count(page) {
+            let mut s = StackStr::new();
+            let _ = write!(s, "  {} {noun}", thousands(n).as_str());
+            put(buf, x, r.y, s.as_str(), room(x), muted);
+        }
+    }
+}
+
+/// What a library list page counts, and how many: its only list block's rows.
+fn list_count(page: &PageView) -> Option<(&'static str, usize)> {
+    let noun = match page.key.as_str() {
+        crate::app::pages::ARTISTS => "artists",
+        crate::app::pages::MADE_FOR_YOU => "playlists",
+        crate::app::pages::RECENTLY_ADDED => "items",
+        _ => return None,
+    };
+    page.blocks.iter().find_map(|b| match b {
+        Block::List(s) => page.page.shelves.get(*s).map(|sh| (noun, sh.items.len())),
+        _ => None,
+    })
 }
 
 /// The page's body in `area`.
@@ -110,7 +130,13 @@ pub(crate) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
     }
     if page.blocks.is_empty() {
         let rest = Rect { y: (y + 1).min(area.bottom()), height: area.bottom().saturating_sub(y + 1), ..area };
-        centered(buf, rest, "Nothing here yet", Style::new().fg(DIM));
+        if matches!(page.key.as_str(), crate::pages::ARTISTS | crate::pages::MADE_FOR_YOU | crate::pages::RECENTLY_ADDED) {
+            super::empty_list(buf, rest);
+        } else if page.key.starts_with("library:") {
+            centered(buf, rest, "No songs here yet", Style::new().fg(DIM));
+        } else {
+            centered(buf, rest, "Nothing here yet", Style::new().fg(DIM));
+        }
         return;
     }
     for p in page.place(page.top, h, w) {
@@ -172,13 +198,19 @@ fn tracks<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, page: &PageView,
     if r.height < 2 {
         return;
     }
-    song_headings(buf, Rect { y: r.y + 1, height: 1, ..r });
+    // An album's tracks are numbered, with the artist only where it differs; any other track
+    // list (a playlist's, an artist's songs) keeps the artist and album columns.
+    let first_artist = page.tracks.first().map(|s| s.album_artist.as_deref().unwrap_or(&s.artist)).unwrap_or("");
+    let kind = if page.key.starts_with("album:") || page.key.starts_with("library:album:") { Kind::Album(first_artist) } else { Kind::Songs };
     let rows = Rect { y: r.y + 2, height: r.height - 2, ..r };
     let c = page.tracks_cursor;
     // Only the selected block shows its selection.
     let cursor = if selected { showing(c, rows.height as usize) } else { Cursor { selected: usize::MAX, top: c.top } };
+    let get = |i: usize| page.tracks.get(i).map(|s| &**s);
+    let artists = super::artists_shown(kind, cursor, rows.height as usize, page.tracks.len(), &get);
+    super::headings_for(buf, Rect { y: r.y + 1, height: 1, ..r }, kind, artists);
     let current = Current::Id(app.queue.current().and_then(|s| s.catalog_id.as_deref()));
-    song_rows(buf, rows, page.tracks.len(), cursor, |i| page.tracks.get(i).map(|s| &**s), current, app.player.state);
+    super::song_rows_as(buf, rows, page.tracks.len(), cursor, get, current, app.player.state, kind);
 }
 
 fn list(buf: &mut Buffer, r: Rect, page: &PageView, s: usize, selected: bool) {
@@ -186,7 +218,12 @@ fn list(buf: &mut Buffer, r: Rect, page: &PageView, s: usize, selected: bool) {
     if r.height == 0 {
         return;
     }
-    put(buf, r.x + 3, r.y, &sh.title, r.width.saturating_sub(4), Style::new().fg(DIM).add_modifier(Modifier::BOLD));
+    // A list that only repeats the page's title (the count is on the title row) gets a rule.
+    if sh.title.trim().eq_ignore_ascii_case(page.title().trim()) {
+        hline(buf, r.x + 2, r.y, r.width.saturating_sub(4), "─", Style::new().fg(DIM));
+    } else {
+        put(buf, r.x + 3, r.y, &sh.title, r.width.saturating_sub(4), Style::new().fg(DIM).add_modifier(Modifier::BOLD));
+    }
     let rows = Rect { y: r.y + 1, height: r.height - 1, ..r };
     let n = sh.items.len();
     let c = if selected { showing(page.list_cursor, rows.height as usize) } else { Cursor { selected: usize::MAX, top: page.list_cursor.top } };
@@ -196,8 +233,15 @@ fn list(buf: &mut Buffer, r: Rect, page: &PageView, s: usize, selected: bool) {
         if i == c.selected {
             buf.set_style(Rect::new(rows.x, y, rows.width, 1), Style::new().bg(SELECTED_BG));
         }
-        let (name, _) = item_lines(&sh.items[i]);
-        put(buf, rows.x + 3, y, name, rows.width.saturating_sub(5), Style::new());
+        let (name, second) = item_lines(&sh.items[i]);
+        // Under the name's column, what it is (the artist of an album, the curator of a playlist);
+        // artists need no word for it.
+        let room = rows.width.saturating_sub(5);
+        let name_w = if rows.width >= 50 && !matches!(sh.items[i], Item::Artist(_)) { room * 3 / 5 } else { room };
+        put(buf, rows.x + 3, y, name, name_w.saturating_sub(1), Style::new());
+        if name_w < room {
+            put(buf, rows.x + 3 + name_w, y, second, (room - name_w).saturating_sub(1), Style::new().fg(MUTED));
+        }
     }
     scrollbar(buf, rows, n, c.top);
 }
@@ -259,4 +303,6 @@ pub(super) fn sidebar<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, a
             }
         }
     }
+    // A scroll mark on the border when rows are out of view.
+    scrollbar(buf, Rect { height: area.height, ..area }, len, top);
 }

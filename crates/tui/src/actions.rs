@@ -519,7 +519,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// in an empty list.
     fn selected_item(&self) -> Option<Item> {
         // The sidebar has the focus: a library playlist there, else nothing.
-        if self.sidebar.focused && self.sidebar_shown() {
+        if self.sidebar.focused {
             let i = self.sidebar.cursor.selected.checked_sub(self.sidebar.playlist_row(0))?;
             return self.sidebar.playlists.get(i).cloned().map(Item::Playlist);
         }

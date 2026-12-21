@@ -1290,6 +1290,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub fn rows(&self) -> usize {
         self.rows
     }
+    /// Lines the search list shows: its rows take the column heading row's place too.
+    pub(crate) fn search_rows(&self) -> usize {
+        self.rows + 1
+    }
     pub fn should_quit(&self) -> bool {
         self.quit
     }
@@ -1374,8 +1378,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     pub fn set_rows(&mut self, rows: usize) {
         self.rows = rows.max(1);
-        let rows = self.rows;
-        self.search.cursor.fit(self.search.row_count(), rows);
+        let search_rows = self.search_rows();
+        self.search.cursor.fit(self.search.row_count(), search_rows);
         // An opened album shows its action line too.
         let album_rows = self.open_rows();
         if let Some(a) = &mut self.search.album {
@@ -1761,7 +1765,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             // Back to the results, the cursor where it was (off a header, should the rows have
             // changed meanwhile).
             View::Search => {
-                let rows = self.rows;
+                let rows = self.search_rows();
                 let s = &mut self.search;
                 let closed = s.album.take().is_some();
                 if closed {
@@ -1779,6 +1783,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     fn nav(&mut self, nav: Nav) {
         let rows = self.rows;
+        let search_rows = self.search_rows();
         let open_rows = self.open_rows();
         match self.view {
             View::Search => {
@@ -1789,8 +1794,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 } else {
                     // One list across every section; section headers are stepped over in the
                     // direction of travel.
-                    s.cursor.step(nav, s.row_count(), rows);
-                    s.step_off_header(matches!(nav, Nav::Down | Nav::PageDown | Nav::Top), rows);
+                    s.cursor.step(nav, s.row_count(), search_rows);
+                    s.step_off_header(matches!(nav, Nav::Down | Nav::PageDown | Nav::Top), search_rows);
                 }
             }
             View::Songs => {

@@ -64,6 +64,13 @@ fn ch(app: &mut TestApp, c: char) {
 }
 
 fn typed(app: &mut TestApp, s: &str) {
+    typed_short(app, s);
+    // Most tests here are about every row of a list: all sections show in full.
+    app.search.expanded = u16::MAX;
+}
+
+/// [`typed`], the sections cut short as a user sees them.
+fn typed_short(app: &mut TestApp, s: &str) {
     for c in s.chars() {
         ch(app, c);
     }
@@ -113,6 +120,7 @@ fn what(a: &TestApp, i: usize) -> String {
         Some(SearchRow::Top(item)) => format!("top {}", crate::actions::item_name(item)),
         Some(SearchRow::Category(item)) => format!("category {}", crate::actions::item_name(item)),
         Some(SearchRow::Header(s)) => format!("[{}]", header_name(s)),
+        Some(SearchRow::More(s, n)) => format!("[show {n} more {}]", header_name(s)),
         None => "none".into(),
     }
 }
@@ -328,6 +336,9 @@ mod catalogue_search {
     #[test]
     fn the_cursor_moves_through_every_section_as_one_list_and_steps_over_headers() {
         let (mut a, _asked, n) = hooked(30);
+        // The search list draws one line more than the other lists (the heading row's place), so
+        // a page here is 10 rows.
+        a.set_rows(9);
         typed(&mut a, "song 01");
         deliver(&mut a, &n, "song 01", songs_only(apples(3)));
         // 11 library rows (0 to 10), the Apple Music header (11), its songs' header (12), 3
@@ -532,6 +543,65 @@ mod catalogue_search {
     }
 }
 
+// ---- sections cut short (#15) ----
+
+mod cut_short {
+    use super::*;
+
+    #[test]
+    fn a_long_section_shows_a_few_rows_and_a_show_all_row_that_lists_the_rest() {
+        let mut a = app(30);
+        typed_short(&mut a, "song 0");
+        // 30 songs match "song 0" fewer than that: use every match.
+        let all = a.search_results().len();
+        assert!(all > crate::app::search::SECTION_ROWS + 1);
+        let r = rows(&a);
+        assert_eq!(r.len(), crate::app::search::SECTION_ROWS + 1, "five songs and the row");
+        assert_eq!(r.last().unwrap(), &format!("[show {} more Songs]", all - crate::app::search::SECTION_ROWS));
+        // Down to the row and Enter: the rest of the section lists, the cursor on its first new row.
+        for _ in 0..crate::app::search::SECTION_ROWS {
+            key(&mut a, KeyCode::Down);
+        }
+        assert!(matches!(a.search.row(a.search.cursor.selected), Some(SearchRow::More(..))));
+        key(&mut a, KeyCode::Enter);
+        assert_eq!(a.search.row_count(), all);
+        assert_eq!(selected(&a), what(&a, crate::app::search::SECTION_ROWS));
+        // A new query cuts it short again.
+        ch(&mut a, '/');
+        typed_short(&mut a, "1");
+        assert!(a.search.row_count() <= crate::app::search::SECTION_ROWS + 1);
+    }
+
+    #[test]
+    fn the_cursor_stays_on_a_show_all_row_when_the_catalogue_answers() {
+        let mut a = app(30);
+        let (_asked, n) = hook(&mut a);
+        typed_short(&mut a, "song 0");
+        for _ in 0..crate::app::search::SECTION_ROWS {
+            key(&mut a, KeyCode::Down);
+        }
+        assert!(matches!(a.search.row(a.search.cursor.selected), Some(SearchRow::More(Section::Songs, _))));
+        deliver(&mut a, &n, "song 0", songs_only(apples(3)));
+        assert!(
+            matches!(a.search.row(a.search.cursor.selected), Some(SearchRow::More(Section::Songs, _))),
+            "on {}",
+            selected(&a)
+        );
+        assert!(a.search.target(a.search.cursor.selected).is_none());
+    }
+
+    #[test]
+    fn a_section_one_row_over_the_cap_shows_whole() {
+        let mut a = app(30);
+        typed_short(&mut a, "song 02");
+        assert_eq!(a.search_results().len(), 11);
+        typed_short(&mut a, "");
+        let mut b = app(6);
+        typed_short(&mut b, "song");
+        assert_eq!(b.search.row_count(), 6, "no \"1 more\" row for a single song");
+    }
+}
+
 // ---- every section, in order, and Enter on every kind ----
 
 mod sections {
@@ -606,16 +676,16 @@ mod sections {
         "top Top Song",
         "top Lemonade",
         "top Beyonce Radio",
-        "[Songs]",
-        "song h2",
-        "song h1",
+        "[Artists]",
+        "artist Beyonc\u{e9}",
         "[Albums]",
         "album Dangerously",
         "album Sasha Fierce",
-        "[Artists]",
-        "artist Beyonc\u{e9}",
         "[Playlists]",
         "playlist Beyonce Forever",
+        "[Songs]",
+        "song h2",
+        "song h1",
         "[Apple Music]",
         "[Artists on Apple Music]",
         "artist Beyonc\u{e9}",
@@ -642,19 +712,20 @@ mod sections {
         assert_eq!(
             rows(&a),
             [
-                "song h2",
-                "song h1",
+                "[Artists]",
+                "artist Beyonc\u{e9}",
                 "[Albums]",
                 "album Dangerously",
                 "album Sasha Fierce",
-                "[Artists]",
-                "artist Beyonc\u{e9}",
                 "[Playlists]",
                 "playlist Beyonce Forever",
+                "[Songs]",
+                "song h2",
+                "song h1",
                 "[Apple Music]"
             ]
         );
-        assert_eq!(selected(&a), "song h2", "the library's best match, under the cursor");
+        assert_eq!(selected(&a), "artist Beyonc\u{e9}", "the library's first row, under the cursor");
         assert_eq!(a.search_artist_results().len(), 1);
         assert_eq!(a.search_playlist_results().len(), 1, "\"Beyonce Forever\", typed without its accent");
         deliver(&mut a, &n, "beyonc\u{e9}", answer());
@@ -663,10 +734,10 @@ mod sections {
             a.search.sections(),
             [
                 Section::Top,
-                Section::Songs,
-                Section::Albums,
                 Section::Artists,
+                Section::Albums,
                 Section::Playlists,
+                Section::Songs,
                 Section::AppleMusic,
                 Section::CatalogArtists,
                 Section::CatalogAlbums,
@@ -676,13 +747,14 @@ mod sections {
                 Section::CatalogShows
             ]
         );
-        // The answer came above the cursor: it stays on the library's song.
-        assert_eq!(selected(&a), "song h2");
+        // The answer came above the cursor: it stays on the library's first row, and Top Results
+        // show above it.
+        assert_eq!(selected(&a), "artist Beyonc\u{e9}");
         assert_eq!(a.search.cursor.top, 0, "the Top Results show above it");
         // A query that is the library playlist's name finds it, and nothing else of the library.
         a.handle_key(ctrl('u'));
         typed(&mut a, "LATE nig");
-        assert_eq!(rows(&a)[..3], ["song h4", "[Playlists]", "playlist Late Nights"]);
+        assert_eq!(rows(&a)[..3], ["[Playlists]", "playlist Late Nights", "[Songs]"]);
     }
 
     #[test]
@@ -774,6 +846,9 @@ mod sections {
     fn enter_from_the_box_on_any_row_leaves_the_box() {
         let (mut a, _n, browsed, _albums) = answered();
         let down_to = |a: &mut TestApp, target: &str| {
+            for _ in 0..ROWS.len() {
+                key(a, KeyCode::Up);
+            }
             for _ in 0..ROWS.len() {
                 if selected(a) == target {
                     break;
@@ -1102,17 +1177,17 @@ mod search_albums {
         }
     }
 
-    /// Two Pink Floyd albums, a song on a compilation (its album artist is Various Artists) and a
+    /// Two Pine Lowry albums, a song on a compilation (its album artist is Various Artists) and a
     /// song elsewhere.
     fn library() -> Vec<Song> {
-        let mut compilation = track("v1", "Wish You Were Here", "Pink Floyd", "Now Hear This", 1);
+        let mut compilation = track("v1", "Wanderer", "Pine Lowry", "Now Hear This", 1);
         compilation.album_artist = Some("Various Artists".into());
         vec![
-            track("r1", "Speak to Me", "Pink Floyd", "The Dark Side of the Moon", 1),
-            track("r2", "Breathe", "Pink Floyd", "The Dark Side of the Moon", 2),
-            track("r3", "Time", "Pink Floyd", "The Dark Side of the Moon", 3),
-            track("w1", "In the Flesh?", "Pink Floyd", "The Wall", 1),
-            track("w2", "Another Brick in the Wall", "Pink Floyd", "The Wall", 2),
+            track("r1", "Speak to Nobody", "Pine Lowry", "The Dim Side of the Hill", 1),
+            track("r2", "Breeze", "Pine Lowry", "The Dim Side of the Hill", 2),
+            track("r3", "Tide", "Pine Lowry", "The Dim Side of the Hill", 3),
+            track("w1", "In the Meadow?", "Pine Lowry", "The Willow", 1),
+            track("w2", "Another Post in the Willow", "Pine Lowry", "The Willow", 2),
             track("m1", "Moonlight", "Someone", "Nights", 1),
             compilation,
         ]
@@ -1128,17 +1203,17 @@ mod search_albums {
     }
 
     fn apple_song(i: usize) -> Song {
-        Song { catalog_id: Some(format!("a{i}")), name: format!("Apple Song {i}"), artist: "Pink Floyd".into(), album: "Animals".into(), duration_ms: 180_000, ..Song::default() }
+        Song { catalog_id: Some(format!("a{i}")), name: format!("Apple Song {i}"), artist: "Pine Lowry".into(), album: "Amber Row".into(), duration_ms: 180_000, ..Song::default() }
     }
 
     fn apple_album(id: &str, name: &str, artist: &str) -> Album {
         Album { catalog_id: Some(id.into()), name: name.into(), artist: artist.into(), year: Some(1977), track_count: Some(5), ..Album::default() }
     }
 
-    /// Apple Music's albums for "pink": "THE WALL" is the library's "The Wall" (same name and
+    /// Apple Music's albums for "pine": "THE WILLOW" is the library's "The Willow" (same name and
     /// artist, folded), the other two are not in the library.
     fn apple_albums() -> Vec<Album> {
-        vec![apple_album("am1", "Animals", "Pink Floyd"), apple_album("am2", "THE WALL", "pink floyd"), apple_album("am3", "Meddle", "Pink Floyd")]
+        vec![apple_album("am1", "Amber Row", "Pine Lowry"), apple_album("am2", "THE WILLOW", "pine lowry"), apple_album("am3", "Marble Lane", "Pine Lowry")]
     }
 
     fn answer(a: &mut TestApp, n: &Notifier, query: &str, songs: Vec<Song>, albums: Vec<Album>) {
@@ -1158,64 +1233,62 @@ mod search_albums {
         a.search_album().map_or(Vec::new(), |al| al.open.songs.iter().map(|s| s.catalog_id.clone().unwrap_or_default()).collect())
     }
 
-    /// The search list for "pink" once Apple Music answered (`hooked`, then `answer`).
-    const PINK: [&str; 18] = [
+    /// The search list for "pine" once Apple Music answered (`hooked`, then `answer`).
+    const PINE: [&str; 19] = [
+        "[Artists]",
+        "artist Pine Lowry",
+        "[Albums]",
+        "album The Willow",
+        "album The Dim Side of the Hill",
+        "[Songs]",
         "song w2",
         "song r2",
         "song w1",
         "song r1",
         "song r3",
         "song v1",
-        "[Albums]",
-        "album The Wall",
-        "album The Dark Side of the Moon",
-        "[Artists]",
-        "artist Pink Floyd",
         "[Apple Music]",
         "[Albums on Apple Music]",
-        "album Animals",
-        "album Meddle",
+        "album Amber Row",
+        "album Marble Lane",
         "[Songs on Apple Music]",
         "song a0",
         "song a1",
     ];
 
-    fn pink(a: &mut TestApp, n: &Notifier) {
-        typed(a, "pink");
+    fn pine(a: &mut TestApp, n: &Notifier) {
+        typed(a, "pine");
         // Its last song is among the library results already: not listed twice.
-        answer(a, n, "pink", vec![apple_song(0), apple_song(1), track("w1", "In the Flesh?", "Pink Floyd", "The Wall", 1)], apple_albums());
-        assert_eq!(rows(a), PINK);
+        answer(a, n, "pine", vec![apple_song(0), apple_song(1), track("w1", "In the Meadow?", "Pine Lowry", "The Willow", 1)], apple_albums());
+        assert_eq!(rows(a), PINE);
     }
 
     #[test]
     fn library_and_apple_music_albums_get_sections_and_the_cursor_moves_through_them_all() {
         let (mut a, _searches, _albums, n) = hooked();
-        typed(&mut a, "pink");
+        // A page of the search list is 10 rows (one more line than the other lists draw).
+        a.set_rows(9);
+        typed(&mut a, "pine");
         // Library songs, the library albums (name matches above artist-only ones, then shorter
         // names: here both by artist), the library's artist, then Apple Music, waiting.
-        assert_eq!(rows(&a), PINK[..12]);
-        assert_eq!(names(a.search_album_results()), ["The Wall", "The Dark Side of the Moon"]);
+        assert_eq!(rows(&a), PINE[..13]);
+        assert_eq!(names(a.search_album_results()), ["The Willow", "The Dim Side of the Hill"]);
         let wall = &a.search_album_results()[0];
-        assert_eq!((wall.artist.as_str(), wall.year, wall.track_count), ("Pink Floyd", Some(1979), Some(2)));
-        answer(&mut a, &n, "pink", vec![apple_song(0), apple_song(1), track("w1", "In the Flesh?", "Pink Floyd", "The Wall", 1)], apple_albums());
-        assert_eq!(rows(&a), PINK);
-        assert_eq!(names(a.catalog_albums()), ["Animals", "Meddle"], "THE WALL by pink floyd is the library's");
+        assert_eq!((wall.artist.as_str(), wall.year, wall.track_count), ("Pine Lowry", Some(1979), Some(2)));
+        answer(&mut a, &n, "pine", vec![apple_song(0), apple_song(1), track("w1", "In the Meadow?", "Pine Lowry", "The Willow", 1)], apple_albums());
+        assert_eq!(rows(&a), PINE);
+        assert_eq!(names(a.catalog_albums()), ["Amber Row", "Marble Lane"], "THE WILLOW by pine lowry is the library's");
         assert_eq!((a.search.catalog.found(), a.search.catalog.albums_found()), (3, 3));
-        assert_eq!(a.search.header_row(), Some(11));
+        assert_eq!(a.search.header_row(), Some(12));
 
         // One list: every header is stepped over, down and up.
         key(&mut a, KeyCode::Esc);
-        for _ in 0..5 {
+        for _ in 0..8 {
             ch(&mut a, 'j');
         }
         assert_eq!(selected(&a), "song v1");
         ch(&mut a, 'j');
-        assert_eq!(selected(&a), "album The Wall", "over the Albums header");
-        ch(&mut a, 'j');
-        ch(&mut a, 'j');
-        assert_eq!(selected(&a), "artist Pink Floyd", "over the Artists header");
-        ch(&mut a, 'j');
-        assert_eq!(selected(&a), "album Animals", "over the two Apple Music headers");
+        assert_eq!(selected(&a), "album Amber Row", "over the two Apple Music headers");
         ch(&mut a, 'j');
         ch(&mut a, 'j');
         assert_eq!(selected(&a), "song a0");
@@ -1223,51 +1296,46 @@ mod search_albums {
         assert_eq!(selected(&a), "song a1");
         ch(&mut a, 'k');
         ch(&mut a, 'k');
-        assert_eq!(selected(&a), "album Meddle", "and back over it");
+        assert_eq!(selected(&a), "album Marble Lane", "and back over it");
         ch(&mut a, 'k');
         ch(&mut a, 'k');
-        assert_eq!(selected(&a), "artist Pink Floyd");
-        ch(&mut a, 'k');
-        assert_eq!(selected(&a), "album The Dark Side of the Moon");
-        ch(&mut a, 'k');
-        ch(&mut a, 'k');
-        assert_eq!(selected(&a), "song v1");
+        assert_eq!(selected(&a), "song v1", "over the two Apple Music headers");
         ch(&mut a, 'g');
-        assert_eq!(a.search.cursor.selected, 0);
+        assert_eq!(selected(&a), "artist Pine Lowry", "Home stays below the first header");
         key(&mut a, KeyCode::PageDown);
-        assert_eq!(selected(&a), "artist Pink Floyd", "a page of 10 rows");
+        assert_eq!(selected(&a), "song v1", "a page of 10 rows");
         key(&mut a, KeyCode::PageDown);
         assert_eq!(selected(&a), "song a1");
 
         // The same answer again (the worker's cache), or one for a query typed past, change
         // nothing.
         a.take_dirty();
-        answer(&mut a, &n, "pink", vec![], vec![apple_album("am9", "Wish", "Pink Floyd")]);
-        assert_eq!(names(a.catalog_albums()), ["Animals", "Meddle"]);
+        answer(&mut a, &n, "pine", vec![], vec![apple_album("am9", "Wisp", "Pine Lowry")]);
+        assert_eq!(names(a.catalog_albums()), ["Amber Row", "Marble Lane"]);
         assert!(!a.take_dirty());
         ch(&mut a, '/');
         typed(&mut a, " f");
-        answer(&mut a, &n, "pink", vec![], apple_albums());
-        assert!(a.catalog_albums().is_empty(), "\"pink\" is not the query any more");
+        answer(&mut a, &n, "pine", vec![], apple_albums());
+        assert!(a.catalog_albums().is_empty(), "\"pine\" is not the query any more");
         assert_eq!(a.catalog_state(), &CatalogState::Pending);
     }
 
     #[test]
     fn apple_music_albums_already_in_the_library_are_dropped_by_catalogue_id_or_name_and_artist() {
         let (mut a, _searches, _albums, n) = hooked();
-        typed(&mut a, "pink");
+        typed(&mut a, "pine");
         // A library album that knows its catalogue id (the real library does).
         a.search.albums[1].catalog_id = Some("am-dsotm".into());
-        let mut remaster = apple_album("am-dsotm", "The Dark Side of the Moon (50th Anniversary)", "Pink Floyd");
+        let mut remaster = apple_album("am-dsotm", "The Dim Side of the Hill (50th Anniversary)", "Pine Lowry");
         remaster.year = Some(2023);
-        answer(&mut a, &n, "pink", vec![apple_song(0)], vec![remaster, apple_album("am2", "The  Wall!", "PINK FLOYD"), apple_album("am1", "Animals", "Pink Floyd")]);
-        assert_eq!(names(a.catalog_albums()), ["Animals"]);
+        answer(&mut a, &n, "pine", vec![apple_song(0)], vec![remaster, apple_album("am2", "The  Willow!", "PINE LOWRY"), apple_album("am1", "Amber Row", "Pine Lowry")]);
+        assert_eq!(names(a.catalog_albums()), ["Amber Row"]);
         // Every album Apple Music found is in the library: no albums header in its section.
         let (mut b, _searches, _albums, n) = hooked();
-        typed(&mut b, "pink");
-        answer(&mut b, &n, "pink", vec![apple_song(0)], vec![apple_album("am2", "The Wall", "Pink Floyd")]);
+        typed(&mut b, "pine");
+        answer(&mut b, &n, "pine", vec![apple_song(0)], vec![apple_album("am2", "The Willow", "Pine Lowry")]);
         assert_eq!(b.search.catalog.albums_found(), 1);
-        assert_eq!(rows(&b)[11..], ["[Apple Music]", "[Songs on Apple Music]", "song a0"]);
+        assert_eq!(rows(&b)[12..], ["[Apple Music]", "[Songs on Apple Music]", "song a0"]);
     }
 
     #[test]
@@ -1277,12 +1345,14 @@ mod search_albums {
         let mut a = app_with(FakeCatalog::new(library()));
         typed(&mut a, "various");
         assert!(a.search_results().is_empty());
-        assert_eq!(rows(&a), ["[Albums]", "album Now Hear This", "[Artists]", "artist Various Artists"]);
-        assert_eq!(selected(&a), "album Now Hear This");
+        assert_eq!(rows(&a), ["[Artists]", "artist Various Artists", "[Albums]", "album Now Hear This"]);
+        assert_eq!(selected(&a), "artist Various Artists", "the first library row in display order");
         key(&mut a, KeyCode::Esc);
+        ch(&mut a, 'j');
+        assert_eq!(selected(&a), "album Now Hear This");
         ch(&mut a, 'k');
         ch(&mut a, 'g');
-        assert_eq!(selected(&a), "album Now Hear This", "Up and Home stay below the header");
+        assert_eq!(selected(&a), "artist Various Artists", "Up and Home stay below the header");
 
         // With Apple Music hooked up, its answer comes below; the cursor stays on the album.
         let (mut b, _searches, _albums, n) = hooked();
@@ -1290,39 +1360,34 @@ mod search_albums {
         answer(&mut b, &n, "various", vec![], vec![apple_album("am5", "Various Hits", "Various Artists")]);
         assert_eq!(
             rows(&b),
-            ["[Albums]", "album Now Hear This", "[Artists]", "artist Various Artists", "[Apple Music]", "[Albums on Apple Music]", "album Various Hits"]
+            ["[Artists]", "artist Various Artists", "[Albums]", "album Now Hear This", "[Apple Music]", "[Albums on Apple Music]", "album Various Hits"]
         );
-        assert_eq!(selected(&b), "album Now Hear This");
+        assert_eq!(selected(&b), "artist Various Artists");
         key(&mut b, KeyCode::Esc);
         ch(&mut b, 'j');
         ch(&mut b, 'j');
         assert_eq!(selected(&b), "album Various Hits", "over two headers in a row");
         ch(&mut b, 'k');
-        assert_eq!(selected(&b), "artist Various Artists");
+        assert_eq!(selected(&b), "album Now Hear This");
 
         // Nothing in the library: the cursor waits on the Apple Music header until its albums
         // come, then moves onto the first.
         let (mut c, _searches, _albums, n) = hooked();
-        typed(&mut c, "meddle");
+        typed(&mut c, "marble");
         assert_eq!(rows(&c), ["[Apple Music]"]);
-        answer(&mut c, &n, "meddle", vec![], vec![apple_album("am3", "Meddle", "Pink Floyd")]);
-        assert_eq!(selected(&c), "album Meddle");
+        answer(&mut c, &n, "marble", vec![], vec![apple_album("am3", "Marble Lane", "Pine Lowry")]);
+        assert_eq!(selected(&c), "album Marble Lane");
     }
 
     #[test]
     fn enter_on_a_library_album_opens_it_in_place_and_esc_goes_back_to_where_the_cursor_was() {
         let (mut a, _searches, asked, n) = hooked();
-        pink(&mut a, &n);
+        pine(&mut a, &n);
         sent(&mut a);
-        // From the search box: Down over five songs, over the header, then one more.
-        for _ in 0..7 {
-            key(&mut a, KeyCode::Down);
-        }
-        assert!(a.search_focused());
-        assert_eq!(selected(&a), "album The Dark Side of the Moon");
+        to_row(&mut a, "album The Dim Side of the Hill");
         key(&mut a, KeyCode::Enter);
         let open = a.search_album().expect("opened");
-        assert_eq!(open.open.item.name, "The Dark Side of the Moon");
+        assert_eq!(open.open.item.name, "The Dim Side of the Hill");
         assert!(!open.from_catalog && open.loading.is_none());
         assert_eq!(opened_ids(&a), ["r1", "r2", "r3"], "in track order");
         assert!(!a.search_focused(), "the keys act on the album now");
@@ -1340,21 +1405,21 @@ mod search_albums {
         // Esc: the results again, the cursor where it was.
         key(&mut a, KeyCode::Esc);
         assert!(a.search_album().is_none());
-        assert_eq!(selected(&a), "album The Dark Side of the Moon");
-        assert_eq!(rows(&a), PINK);
+        assert_eq!(selected(&a), "album The Dim Side of the Hill");
+        assert_eq!(rows(&a), PINE);
         // `/` goes back to the query, closing an opened album on the way.
         key(&mut a, KeyCode::Enter);
         assert!(a.search_album().is_some());
         ch(&mut a, '/');
         assert!(a.search_focused() && a.search_album().is_none());
-        assert_eq!(selected(&a), "album The Dark Side of the Moon");
+        assert_eq!(selected(&a), "album The Dim Side of the Hill");
     }
 
     #[test]
     fn enter_on_an_apple_music_album_shows_loading_until_its_tracks_come_and_stale_ones_are_ignored() {
         let (mut a, _searches, asked, n) = hooked();
-        pink(&mut a, &n);
-        to_row(&mut a, "album Animals");
+        pine(&mut a, &n);
+        to_row(&mut a, "album Amber Row");
         sent(&mut a);
         key(&mut a, KeyCode::Enter);
         assert_eq!(*asked.borrow(), ["am1"], "the worker is asked for its tracks");
@@ -1389,7 +1454,7 @@ mod search_albums {
         assert_eq!(queue_ids(&a), ["a11", "a12", "a13"]);
         assert_eq!(sent(&mut a), vec![play("a11"), prefetch(&["a12", "a13"])]);
         key(&mut a, KeyCode::Esc);
-        assert_eq!(selected(&a), "album Animals");
+        assert_eq!(selected(&a), "album Amber Row");
 
         // Opened, left before its tracks came, another opened: the first answer is stale.
         ch(&mut a, 'j');
@@ -1399,7 +1464,7 @@ mod search_albums {
         key(&mut a, KeyCode::Enter);
         assert_eq!(*asked.borrow(), ["am1", "am3", "am1"]);
         album_tracks(&mut a, &n, "am3", vec![apple_song(30)]);
-        assert!(a.search_album().unwrap().open.songs.is_empty(), "Meddle's tracks are not Animals'");
+        assert!(a.search_album().unwrap().open.songs.is_empty(), "Marble Lane's tracks are not Amber Row'");
         album_tracks(&mut a, &n, "am1", vec![apple_song(10)]);
         assert_eq!(opened_ids(&a), ["a10"]);
 
@@ -1414,19 +1479,19 @@ mod search_albums {
         key(&mut a, KeyCode::Enter);
         assert!(sent(&mut a).is_empty());
         key(&mut a, KeyCode::Esc);
-        assert_eq!(selected(&a), "album Meddle");
+        assert_eq!(selected(&a), "album Marble Lane");
     }
 
     #[test]
     fn p_and_s_play_an_album_opened_from_search_once_it_has_tracks() {
         let (mut a, _searches, _asked, n) = hooked();
-        pink(&mut a, &n);
+        pine(&mut a, &n);
         key(&mut a, KeyCode::Esc);
         let offered = |a: &TestApp| crate::ui::hint_line(a.list_open(), 500).contains("P play all  S shuffle all");
         assert!(!a.list_open() && !offered(&a), "not on the results");
 
         // A library album: P plays it all in order from its first track, shuffle off.
-        to_row(&mut a, "album The Dark Side of the Moon");
+        to_row(&mut a, "album The Dim Side of the Hill");
         key(&mut a, KeyCode::Enter);
         assert!(a.list_open() && offered(&a));
         ch(&mut a, 's');
@@ -1453,7 +1518,7 @@ mod search_albums {
 
         // An Apple Music album: nothing to play while its tracks load.
         key(&mut a, KeyCode::Esc);
-        to_row(&mut a, "album Animals");
+        to_row(&mut a, "album Amber Row");
         key(&mut a, KeyCode::Enter);
         assert!(a.search_album().is_some_and(|al| al.loading.is_some()));
         assert!(!a.list_open() && !offered(&a));
@@ -1474,24 +1539,24 @@ mod search_albums {
 
     #[test]
     fn apple_music_albums_the_library_holds_are_dropped_even_when_the_search_does_not_show_them() {
-        // Thirty Pink Floyd albums: the Albums section shows 25 of them.
-        let songs: Vec<Song> = (0..30).map(|i| track(&format!("p{i}"), &format!("Track {i}"), "Pink Floyd", &format!("Record {i:02}"), 1)).collect();
+        // Thirty Pine Lowry albums: the Albums section shows 25 of them.
+        let songs: Vec<Song> = (0..30).map(|i| track(&format!("p{i}"), &format!("Track {i}"), "Pine Lowry", &format!("Record {i:02}"), 1)).collect();
         let mut a = app_with(FakeCatalog::new(songs));
         let (_asked, n) = hook(&mut a);
-        typed(&mut a, "pink");
+        typed(&mut a, "pine");
         assert_eq!(a.search_album_results().len(), ALBUM_RESULTS);
         assert!(!names(a.search_album_results()).contains(&"Record 29"));
-        answer(&mut a, &n, "pink", vec![], vec![apple_album("am29", "Record 29", "Pink Floyd"), apple_album("am1", "Animals", "Pink Floyd")]);
-        assert_eq!(names(a.catalog_albums()), ["Animals"], "Record 29 is in the library, shown or not");
+        answer(&mut a, &n, "pine", vec![], vec![apple_album("am29", "Record 29", "Pine Lowry"), apple_album("am1", "Amber Row", "Pine Lowry")]);
+        assert_eq!(names(a.catalog_albums()), ["Amber Row"], "Record 29 is in the library, shown or not");
         assert_eq!(a.search.catalog.albums_found(), 2);
 
         // A misspelt query: the library finds nothing, Apple Music's fuzzy search still finds the
         // user's own album.
-        typed(&mut a, " flyod");
+        typed(&mut a, " lowyr");
         assert!(a.search_album_results().is_empty() && a.search_results().is_empty());
-        answer(&mut a, &n, "pink flyod", vec![], vec![apple_album("am3", "RECORD 03", "pink floyd"), apple_album("am1", "Animals", "Pink Floyd")]);
-        assert_eq!(names(a.catalog_albums()), ["Animals"]);
-        assert_eq!(rows(&a), ["[Apple Music]", "[Albums on Apple Music]", "album Animals"]);
+        answer(&mut a, &n, "pine lowyr", vec![], vec![apple_album("am3", "RECORD 03", "pine lowry"), apple_album("am1", "Amber Row", "Pine Lowry")]);
+        assert_eq!(names(a.catalog_albums()), ["Amber Row"]);
+        assert_eq!(rows(&a), ["[Apple Music]", "[Albums on Apple Music]", "album Amber Row"]);
     }
 
     #[test]
@@ -1499,15 +1564,11 @@ mod search_albums {
         let (mut a, _searches, _asked, n) = hooked();
         a.on_engine_event(Event::Ready { startup_ms: 1 });
         a.enable_highlight_prefetch();
-        pink(&mut a, &n);
+        pine(&mut a, &n);
         key(&mut a, KeyCode::Esc);
-        for _ in 0..5 {
-            ch(&mut a, 'j');
-        }
         sent(&mut a);
-        ch(&mut a, 'j');
-        assert_eq!(selected(&a), "album The Wall");
-        assert_eq!(sent(&mut a), vec![prefetch(&[])], "no song under the cursor");
+        to_row(&mut a, "album The Willow");
+        assert!(sent(&mut a).is_empty(), "no song under the cursor, and none before it");
         key(&mut a, KeyCode::Enter);
         assert_eq!(opened_ids(&a), ["w1", "w2"]);
         assert_eq!(sent(&mut a), vec![prefetch(&["w1"])], "the album's first track");
@@ -1517,7 +1578,7 @@ mod search_albums {
         assert_eq!(sent(&mut a), vec![prefetch(&[])]);
 
         // An Apple Music album: nothing while it loads, its first track once it came.
-        to_row(&mut a, "album Meddle");
+        to_row(&mut a, "album Marble Lane");
         sent(&mut a);
         key(&mut a, KeyCode::Enter);
         assert!(sent(&mut a).is_empty());
@@ -1528,13 +1589,13 @@ mod search_albums {
     #[test]
     fn a_and_shift_a_on_albums_in_search_queue_what_they_can() {
         let (mut a, _searches, _asked, n) = hooked();
-        pink(&mut a, &n);
-        to_row(&mut a, "album The Wall");
+        pine(&mut a, &n);
+        to_row(&mut a, "album The Willow");
         ch(&mut a, 'a');
         assert_eq!(queue_ids(&a), ["w1", "w2"], "a on a library album queues all of it");
         assert_eq!(a.status(), Some("Added to the queue: 2 songs"));
         // An Apple Music album's tracks are known once it is open.
-        to_row(&mut a, "album Meddle");
+        to_row(&mut a, "album Marble Lane");
         ch(&mut a, 'A');
         assert_eq!(queue_ids(&a), ["w1", "w2"]);
         assert_eq!(a.status(), Some("Open the album (Enter) to add its songs"));
@@ -1548,24 +1609,24 @@ mod search_albums {
     #[test]
     fn a_library_reload_keeps_an_opened_album_and_a_new_query_closes_it() {
         let (mut a, searches, _asked, n) = hooked();
-        pink(&mut a, &n);
-        to_row(&mut a, "album The Dark Side of the Moon");
+        pine(&mut a, &n);
+        to_row(&mut a, "album The Dim Side of the Hill");
         key(&mut a, KeyCode::Enter);
         let asked_before = searches.borrow().len();
         // A sync finished: the same query is searched again, the album stays open over it.
         n.send(Update::LibraryChanged("Library up to date".into()));
         a.poll_inbox();
         a.prepare();
-        assert_eq!(a.search_album().map(|al| al.open.item.name.as_str()), Some("The Dark Side of the Moon"));
+        assert_eq!(a.search_album().map(|al| al.open.item.name.as_str()), Some("The Dim Side of the Hill"));
         assert_eq!(searches.borrow().len(), asked_before, "the same query: Apple Music is not asked again");
         key(&mut a, KeyCode::Esc);
-        assert_eq!(selected(&a), "album The Dark Side of the Moon", "the results' cursor stayed put");
+        assert_eq!(selected(&a), "album The Dim Side of the Hill", "the results' cursor stayed put");
         // A new query (typed after `/`, which closes it anyway) never shows an old album.
         key(&mut a, KeyCode::Enter);
         ch(&mut a, '/');
-        typed(&mut a, " dark");
+        typed(&mut a, " dim");
         assert!(a.search_album().is_none());
-        assert_eq!(names(a.search_album_results()), ["The Dark Side of the Moon"]);
+        assert_eq!(names(a.search_album_results()), ["The Dim Side of the Hill"]);
     }
 
     #[test]
@@ -1584,7 +1645,7 @@ mod search_albums {
         assert_eq!(a.search_album_results().len(), ALBUM_RESULTS);
         let albums: Vec<Album> = (0..25).map(|i| apple_album(&format!("am{i}"), &format!("Apple Album {i}"), "Someone Else")).collect();
         answer(&mut a, &n, "album 1", (0..25).map(apple_song).collect(), albums);
-        let len = SEARCH_LIMIT + 1 + ALBUM_RESULTS + 1 + 1 + 25 + 1 + 25;
+        let len = SEARCH_LIMIT + 1 + ALBUM_RESULTS + 1 + 1 + 1 + 25 + 1 + 25;
         assert_eq!(a.search.row_count(), len);
         key(&mut a, KeyCode::Esc);
 
@@ -1597,7 +1658,7 @@ mod search_albums {
         for _ in 0..len {
             ch(&mut a, 'k');
         }
-        assert_eq!(a.search.cursor.selected, 0);
+        assert_eq!(a.search.cursor.selected, 1, "the first row below the Albums header");
         // The far ends, a thousand times; then open and leave the last album 200 times.
         for _ in 0..1000 {
             ch(&mut a, 'G');

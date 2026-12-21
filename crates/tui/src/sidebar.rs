@@ -1,8 +1,12 @@
 //! The sidebar, as the web app has it (PARITY UI track): Home, New, Radio and Search, then the
-//! Library (Recently Added, Artists, Albums, Songs, Made for You), then the Playlists (all of
-//! them, then each library playlist), then the Queue, and Settings at the bottom. It shows on the left of a terminal at least
-//! [`MIN_WIDTH`] columns wide unless the user turned it off (`b`, saved); Tab moves the focus
-//! between it and the content, and while it has the focus Up, Down and Enter work in it.
+//! Library (Recently Added, then Songs, Albums and Artists in the order of their tabs and number
+//! keys 5 to 7, then Made for You), then the Queue and Settings,
+//! then the Playlists (all of them, then each library playlist), which can be as long as the
+//! library holds, so the rows that matter stay above them. It shows on the left of a terminal at
+//! least [`MIN_WIDTH`] columns wide unless the user turned it off (`b`, saved); Tab moves the
+//! focus between it and the content, and while it has the focus Up, Down and Enter work in it.
+//! On a narrower terminal Tab (or `b`) opens it over the left of the screen instead, and
+//! choosing a row or Esc closes it.
 //!
 //! What it does with Enter lives with the app (crate::pages) and its drawing with the pages'
 //! (crate::ui's pages_ui); this is its rows and its cursor.
@@ -30,23 +34,23 @@ pub enum Entry {
 }
 
 /// The rows above the playlists.
-const TOP: [Entry; 12] = [
+const TOP: [Entry; 15] = [
     Entry::View(View::Home),
     Entry::View(View::New),
     Entry::View(View::Radio),
     Entry::View(View::Search),
     Entry::Heading("Library"),
     Entry::View(View::RecentlyAdded),
-    Entry::View(View::Artists),
-    Entry::View(View::Albums),
     Entry::View(View::Songs),
+    Entry::View(View::Albums),
+    Entry::View(View::Artists),
     Entry::View(View::MadeForYou),
+    Entry::Gap,
+    Entry::View(View::Queue),
+    Entry::Settings,
     Entry::Heading("Playlists"),
     Entry::View(View::Playlists),
 ];
-
-/// The rows below the playlists: the Queue, then Settings at the bottom.
-const BOTTOM: [Entry; 4] = [Entry::Gap, Entry::View(View::Queue), Entry::Gap, Entry::Settings];
 
 #[derive(Debug)]
 pub struct Sidebar {
@@ -69,7 +73,7 @@ impl Sidebar {
     }
 
     pub fn len(&self) -> usize {
-        TOP.len() + self.playlists.len() + BOTTOM.len()
+        TOP.len() + self.playlists.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -81,10 +85,7 @@ impl Sidebar {
             return Some(*e);
         }
         let j = i - TOP.len();
-        if j < self.playlists.len() {
-            return Some(Entry::Playlist(j));
-        }
-        BOTTOM.get(j - self.playlists.len()).copied()
+        (j < self.playlists.len()).then_some(Entry::Playlist(j))
     }
 
     /// What a row says.
@@ -103,9 +104,9 @@ impl Sidebar {
         matches!(self.entry(i), Some(Entry::View(_) | Entry::Playlist(_) | Entry::Settings))
     }
 
-    /// The row of Settings (the last one).
+    /// The row of Settings.
     pub fn settings_row(&self) -> usize {
-        self.len() - 1
+        TOP.iter().position(|e| *e == Entry::Settings).unwrap_or(0)
     }
 
     /// The row of a view.
@@ -177,18 +178,17 @@ mod tests {
                 "Search",
                 "Library",
                 "Recently Added",
-                "Artists",
-                "Albums",
                 "Songs",
+                "Albums",
+                "Artists",
                 "Made for You",
+                "",
+                "Queue",
+                "Settings",
                 "Playlists",
                 "All Playlists",
                 "List 0",
-                "List 1",
-                "",
-                "Queue",
-                "",
-                "Settings"
+                "List 1"
             ]
         );
         s.point_at(3, 20);
@@ -197,14 +197,17 @@ mod tests {
         s.step(Nav::Up, 20);
         assert_eq!(s.entry(s.cursor.selected), Some(Entry::View(View::Search)));
         s.step(Nav::Bottom, 20);
-        assert_eq!(s.entry(s.cursor.selected), Some(Entry::Settings), "Settings is at the bottom");
-        assert_eq!(s.settings_row(), s.cursor.selected);
-        s.step(Nav::Up, 20);
+        assert_eq!(s.entry(s.cursor.selected), Some(Entry::Playlist(1)));
+        // Queue and Settings sit above the playlists, so a long list never pushes them away.
+        assert_eq!(s.row_of(View::Queue), 11);
+        assert_eq!(s.settings_row(), 12);
+        s.point_at(s.settings_row(), 20);
+        s.step(Nav::Down, 20);
+        assert_eq!(s.entry(s.cursor.selected), Some(Entry::View(View::Playlists)), "over the Playlists heading");
+        s.point_at(s.row_of(View::MadeForYou), 20);
+        s.step(Nav::Down, 20);
         assert_eq!(s.entry(s.cursor.selected), Some(Entry::View(View::Queue)), "over the blank row");
-        s.step(Nav::Up, 20);
-        assert_eq!(s.entry(s.cursor.selected), Some(Entry::Playlist(1)), "over the blank row");
-        assert_eq!(s.row_of(View::Queue), s.len() - 3);
-        assert_eq!(s.playlist_row(0), 12);
+        assert_eq!(s.playlist_row(0), 15);
     }
 
     #[test]
@@ -212,6 +215,8 @@ mod tests {
         let mut s = with(500);
         s.step(Nav::Bottom, 10);
         assert_eq!(s.cursor.selected, s.len() - 1);
+        s.step(Nav::Top, 10);
+        s.step(Nav::Bottom, 10);
         assert!(s.cursor.top + 10 > s.cursor.selected && s.cursor.top <= s.cursor.selected);
         s.playlists.truncate(1);
         s.fit(10);

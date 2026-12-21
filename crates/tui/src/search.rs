@@ -15,7 +15,7 @@
 //! The catalogue is asked once per query (one request answers every kind: see crate::online),
 //! a channel send and never a wait; an answer for any query but the one in the box is ignored.
 //! When it comes, the row under the cursor stays under it (Top Results appear above without
-//! moving the selection), so Enter right after typing plays the library's best match whatever
+//! moving the selection), so Enter right after typing acts on the library's first row whatever
 //! the network does.
 //!
 //! Enter on a song plays it (the rest of its section follows in the queue); on an album it opens
@@ -79,6 +79,11 @@ pub struct SearchState {
     pub landing: Landing,
     /// The query changed and results are stale; searched once per batch of keys.
     pub(crate) dirty: bool,
+    /// Which sections show all their rows (bit per [`Section::bit`]); the others stop at
+    /// [`SECTION_ROWS`] and end in a "Show all" row. Cleared by a new query.
+    pub(crate) expanded: u16,
+    /// The query the results (and `expanded`) are for.
+    results_query: String,
 }
 
 /// Where the Apple Music section stands for the current query.
@@ -202,7 +207,27 @@ pub enum Section {
     CatalogShows,
 }
 
+/// How many rows a search section shows before its "Show all" row.
+pub const SECTION_ROWS: usize = 5;
+
 impl Section {
+    /// This section's bit in [`SearchState::expanded`] (0 for those that are never cut short).
+    fn bit(self) -> u16 {
+        match self {
+            Section::Songs => 1,
+            Section::Albums => 1 << 1,
+            Section::Artists => 1 << 2,
+            Section::Playlists => 1 << 3,
+            Section::CatalogArtists => 1 << 4,
+            Section::CatalogAlbums => 1 << 5,
+            Section::CatalogSongs => 1 << 6,
+            Section::CatalogPlaylists => 1 << 7,
+            Section::CatalogStations => 1 << 8,
+            Section::CatalogShows => 1 << 9,
+            Section::Browse(_) | Section::BrowseStatus | Section::Top | Section::AppleMusic => 0,
+        }
+    }
+
     /// A section of the library's results.
     pub fn in_library(self) -> bool {
         matches!(self, Section::Songs | Section::Albums | Section::Artists | Section::Playlists)
@@ -214,6 +239,9 @@ impl Section {
 pub enum SearchRow<'a> {
     /// A section's header (never selected).
     Header(Section),
+    /// The last row of a section cut short: "Show all", and how many rows that reveals. Enter
+    /// shows the rest.
+    More(Section, usize),
     /// A library song.
     Library(&'a Song),
     /// A library album.
@@ -239,7 +267,7 @@ impl SearchRow<'_> {
     /// The row as an item of its kind (what `.` and Enter act on); None for a header.
     pub fn item(self) -> Option<Item> {
         Some(match self {
-            SearchRow::Header(_) => return None,
+            SearchRow::Header(_) | SearchRow::More(..) => return None,
             SearchRow::Library(s) | SearchRow::Catalog(s) => Item::Song(s.clone()),
             SearchRow::Album(a) | SearchRow::CatalogAlbum(a) => Item::Album(a.clone()),
             SearchRow::Artist(a) | SearchRow::CatalogArtist(a) => Item::Artist(a.clone()),
@@ -256,7 +284,17 @@ impl SearchRow<'_> {
 struct Part {
     section: Section,
     header: bool,
+    /// Rows shown.
     len: usize,
+    /// Rows left out, when the section is cut short (one "Show all" row stands in for them).
+    hidden: usize,
+}
+
+impl Part {
+    /// Rows the part takes, header and "Show all" row included.
+    fn rows(&self) -> usize {
+        self.header as usize + self.len + (self.hidden > 0) as usize
+    }
 }
 
 /// The most sections a list has (the search's dozen; the browse shelves past this are not shown).
@@ -270,12 +308,12 @@ struct Layout {
 
 impl Layout {
     fn new() -> Layout {
-        Layout { parts: [Part { section: Section::Songs, header: false, len: 0 }; MAX_PARTS], n: 0 }
+        Layout { parts: [Part { section: Section::Songs, header: false, len: 0, hidden: 0 }; MAX_PARTS], n: 0 }
     }
 
-    fn push(&mut self, section: Section, header: bool, len: usize) {
+    fn push(&mut self, section: Section, header: bool, len: usize, hidden: usize) {
         if self.n < MAX_PARTS && (header || len > 0) {
-            self.parts[self.n] = Part { section, header, len };
+            self.parts[self.n] = Part { section, header, len, hidden };
             self.n += 1;
         }
     }
@@ -302,15 +340,25 @@ impl SearchState {
         self.query.trim().is_empty()
     }
 
+    /// `n` rows of `section` as (shown, hidden): all of them when it is expanded, else
+    /// [`SECTION_ROWS`] and the rest hidden behind a "Show all" row.
+    fn cut(&self, section: Section, n: usize) -> (usize, usize) {
+        if self.expanded & section.bit() != 0 || n <= SECTION_ROWS + 1 {
+            (n, 0)
+        } else {
+            (SECTION_ROWS, n - SECTION_ROWS)
+        }
+    }
+
     fn layout(&self) -> Layout {
         let mut l = Layout::new();
         if self.browsing() {
             match self.landing.state {
                 LandingState::Off => {}
-                LandingState::Loading | LandingState::Failed(_) if self.landing.shelves.is_empty() => l.push(Section::BrowseStatus, true, 0),
+                LandingState::Loading | LandingState::Failed(_) if self.landing.shelves.is_empty() => l.push(Section::BrowseStatus, true, 0, 0),
                 _ => {
                     for (i, shelf) in self.landing.shelves.iter().enumerate() {
-                        l.push(Section::Browse(i), !shelf.items.is_empty(), shelf.items.len());
+                        l.push(Section::Browse(i), !shelf.items.is_empty(), shelf.items.len(), 0);
                     }
                 }
             }
@@ -319,14 +367,21 @@ impl SearchState {
         let c = &self.catalog;
         let ready = c.state == CatalogState::Ready;
         let top = if ready { c.top.len() } else { 0 };
-        l.push(Section::Top, top > 0, top);
+        l.push(Section::Top, top > 0, top, 0);
+        // Each kind in a short section, the library's songs (often hundreds) after the kinds
+        // that are few: artists, albums and playlists stay in view.
+        let kind = |l: &mut Layout, section: Section, header: bool, n: usize| {
+            let (shown, hidden) = self.cut(section, n);
+            l.push(section, header, shown, hidden);
+        };
+        kind(&mut l, Section::Artists, !self.artists.is_empty(), self.artists.len());
+        kind(&mut l, Section::Albums, !self.albums.is_empty(), self.albums.len());
+        kind(&mut l, Section::Playlists, !self.playlists.is_empty(), self.playlists.len());
         // The library's songs need a header only below the Top Results.
-        l.push(Section::Songs, top > 0 && !self.results.is_empty(), self.results.len());
-        l.push(Section::Albums, !self.albums.is_empty(), self.albums.len());
-        l.push(Section::Artists, !self.artists.is_empty(), self.artists.len());
-        l.push(Section::Playlists, !self.playlists.is_empty(), self.playlists.len());
+        let songs_header = !self.results.is_empty() && (top > 0 || !self.artists.is_empty() || !self.albums.is_empty() || !self.playlists.is_empty());
+        kind(&mut l, Section::Songs, songs_header, self.results.len());
         if self.catalog_shown() {
-            l.push(Section::AppleMusic, true, 0);
+            l.push(Section::AppleMusic, true, 0, 0);
             if ready {
                 for (section, n) in [
                     (Section::CatalogArtists, c.artists.len()),
@@ -336,7 +391,7 @@ impl SearchState {
                     (Section::CatalogStations, c.stations.len()),
                     (Section::CatalogShows, c.shows.len()),
                 ] {
-                    l.push(section, n > 0, n);
+                    kind(&mut l, section, n > 0, n);
                 }
             }
         }
@@ -345,12 +400,20 @@ impl SearchState {
 
     /// Rows of the list, headers included.
     pub fn row_count(&self) -> usize {
-        self.layout().iter().map(|p| p.header as usize + p.len).sum()
+        self.layout().iter().map(Part::rows).sum()
     }
 
     /// The sections listed, in order.
     pub fn sections(&self) -> Vec<Section> {
         self.layout().iter().map(|p| p.section).collect()
+    }
+
+    /// Shows every row of the section under row `i` (its "Show all" row). False when there was
+    /// nothing hidden there.
+    pub(crate) fn expand_at(&mut self, i: usize) -> bool {
+        let Some(SearchRow::More(section, _)) = self.row(i) else { return false };
+        self.expanded |= section.bit();
+        true
     }
 
     pub fn row(&self, i: usize) -> Option<SearchRow<'_>> {
@@ -366,6 +429,12 @@ impl SearchState {
                 return self.item_row(p.section, at);
             }
             at -= p.len;
+            if p.hidden > 0 {
+                if at == 0 {
+                    return Some(SearchRow::More(p.section, p.hidden));
+                }
+                at -= 1;
+            }
         }
         None
     }
@@ -394,7 +463,7 @@ impl SearchState {
     pub fn section_of(&self, i: usize) -> Option<Section> {
         let mut at = i;
         for p in self.layout().iter() {
-            let n = p.header as usize + p.len;
+            let n = p.rows();
             if at < n {
                 return Some(p.section);
             }
@@ -410,7 +479,7 @@ impl SearchState {
             if p.section == section {
                 return Some(row);
             }
-            row += p.header as usize + p.len;
+            row += p.rows();
         }
         None
     }
@@ -426,14 +495,16 @@ impl SearchState {
         for p in self.layout().iter() {
             row += p.header as usize;
             if p.section == section {
-                return (j < p.len).then_some(row + j);
+                // `j == len` is the section's "Show all" row, while it is still cut short.
+                return (j < p.len || (j == p.len && p.hidden > 0)).then_some(row + j);
             }
-            row += p.len;
+            row += p.len + (p.hidden > 0) as usize;
         }
         None
     }
 
-    /// The section and index within it of the item on row `i` (None for headers).
+    /// The section and index within it of the item on row `i` (None for headers). A section's
+    /// "Show all" row is its index one past the last row shown.
     fn spot(&self, i: usize) -> Option<(Section, usize)> {
         let mut at = i;
         for p in self.layout().iter() {
@@ -446,7 +517,10 @@ impl SearchState {
             if at < p.len {
                 return Some((p.section, at));
             }
-            at -= p.len;
+            if p.hidden > 0 && at == p.len {
+                return Some((p.section, p.len));
+            }
+            at -= p.len + (p.hidden > 0) as usize;
         }
         None
     }
@@ -480,7 +554,11 @@ impl SearchState {
 
     /// The list and index within it of the song on row `i` (None for other rows).
     pub(super) fn target(&self, i: usize) -> Option<(ListRef, usize)> {
-        match self.spot(i)? {
+        let (section, j) = self.spot(i)?;
+        if matches!(self.row(i)?, SearchRow::More(..)) {
+            return None;
+        }
+        match (section, j) {
             (Section::Songs, j) => Some((ListRef::Search, j)),
             (Section::CatalogSongs, j) => Some((ListRef::Catalog, j)),
             (Section::Top, j) => matches!(self.catalog.top.get(j), Some(Item::Song(_))).then_some((ListRef::SearchTop, j)),
@@ -511,12 +589,13 @@ impl SearchState {
         }
     }
 
-    /// The cursor for a fresh list: on the library's first result (Enter plays the library's
-    /// best match, whatever Apple Music answers), else on the first row that is not a header.
+    /// The cursor for a fresh list: on the library's first row in display order (Artists, Albums,
+    /// Playlists, then Songs), so Top Results arriving above never push the cursor, and the
+    /// sections above it, off a short screen. Else on the first row that is not a header.
     pub(crate) fn reset_cursor(&mut self, rows: usize) {
         self.cursor = Cursor::default();
         let first_library =
-            [Section::Songs, Section::Albums, Section::Artists, Section::Playlists].into_iter().find_map(|s| self.row_of(s, 0));
+            [Section::Artists, Section::Albums, Section::Playlists, Section::Songs].into_iter().find_map(|s| self.row_of(s, 0));
         self.cursor.selected = first_library.or_else(|| self.first_selectable()).unwrap_or(0);
         self.cursor.fit(self.row_count(), rows);
     }
@@ -599,6 +678,16 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.search.dirty |= crate::online::searchable(&self.search.query);
     }
 
+    /// Rows of the search list, headers and "Show all" rows included.
+    pub fn search_row_count(&self) -> usize {
+        self.search.row_count()
+    }
+
+    /// The search row under the cursor.
+    pub fn search_row_at_cursor(&self) -> Option<SearchRow<'_>> {
+        self.search.row(self.search.cursor.selected)
+    }
+
     /// The search section under the cursor.
     pub fn search_cursor_section(&self) -> Option<Section> {
         self.search.section_of(self.search.cursor.selected)
@@ -672,7 +761,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if !self.catalog_answer_is_current(&query) || self.search.catalog.state == CatalogState::Ready {
             return;
         }
-        let rows = self.rows;
+        let rows = self.search_rows();
         let spot = self.search.spot(self.search.cursor.selected);
         let owned = owned_albums(&self.catalog, &found.albums);
         let s = &mut self.search;
@@ -724,7 +813,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Searches the library for the query in the box (songs, albums, artists, playlists), then
     /// lets the Apple Music section follow it; with the box empty, the browse categories show.
     pub(crate) fn run_search(&mut self) {
-        let rows = self.rows;
+        let rows = self.search_rows();
         let s = &mut self.search;
         s.dirty = false;
         // A new query closes an album opened from the old one's results. The same query searched
@@ -734,6 +823,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             s.album = None;
         }
         let keep_cursor = s.album.is_some();
+        if s.results_query != s.query {
+            s.expanded = 0;
+            s.results_query.clone_from(&s.query);
+        }
         if s.browsing() {
             s.results.clear();
             s.albums.clear();
@@ -822,6 +915,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             return;
         }
         let i = self.search.cursor.selected;
+        // "Show all": the rest of the section lists; the cursor stays, now on its first new row.
+        if self.search.expand_at(i) {
+            let rows = self.search_rows();
+            self.search.cursor.fit(self.search.row_count(), rows);
+            self.dirty = true;
+            return;
+        }
         if let Some((list, j)) = self.search.target(i) {
             self.play_list(list, j);
             return;
@@ -855,6 +955,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
         match s.row(s.cursor.selected) {
             None | Some(SearchRow::Header(_)) => false,
+            Some(SearchRow::More(..)) => true,
             Some(_) => s.song_at(s.cursor.selected).is_none_or(playable),
         }
     }
@@ -996,7 +1097,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
         }
         if self.search.browsing() && self.search.album.is_none() {
-            let rows = self.rows;
+            let rows = self.search_rows();
             let spot = self.search.spot(self.search.cursor.selected);
             self.search.keep_cursor(spot, rows);
         }

@@ -1092,7 +1092,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // The sidebar has the focus: its keys are its own, with any modifier, as outside Settings,
         // and choosing another place leaves Settings. Back keys close Settings, as on its rows,
         // rather than a page under it, and keys that act on the list under it stop here.
-        if self.sidebar.focused && self.sidebar_shown() {
+        if self.sidebar.focused {
             if code == KeyCode::Enter {
                 if self.sidebar.entry(self.sidebar.cursor.selected) != Some(crate::sidebar::Entry::Settings) {
                     self.close_settings();
@@ -1238,7 +1238,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Item::HideExplicit => self.toggle_hide_explicit(),
             Item::Plugin(i) => self.toggle_plugin(i),
             Item::Sidebar => {
-                self.browse_key(KeyCode::Char('b'));
+                self.flip_sidebar();
             }
             // Options: Enter and Right go forward, Left back.
             Item::AutoSync => {
@@ -2183,6 +2183,32 @@ mod tests {
     }
 
     #[test]
+    fn the_sidebar_over_a_narrow_terminal_takes_the_keys_in_settings_and_the_sidebar_item_still_flips_the_choice() {
+        let mut app = app_with(Saved { view: View::Songs, sidebar: true, ..Saved::default() });
+        app.resize(80, 24);
+        ch(&mut app, ',');
+        assert!(app.settings_open());
+        let row = app.settings_selected();
+        key(&mut app, KeyCode::Tab);
+        assert!(app.sidebar_overlay(), "Tab opens the sidebar over Settings");
+        let at = app.sidebar.cursor.selected;
+        key(&mut app, KeyCode::Down);
+        assert_ne!(app.sidebar.cursor.selected, at, "Down moves the overlay's cursor");
+        assert_eq!(app.settings_selected(), row, "and not the row under it");
+        key(&mut app, KeyCode::Esc);
+        assert!(app.settings_open(), "Esc closes the overlay, not Settings: {:?}", app.settings_selected());
+        assert!(!app.sidebar_overlay());
+        // The Sidebar item flips the saved choice at any width.
+        while app.settings_selected() != Some(Item::Sidebar) {
+            key(&mut app, KeyCode::Down);
+        }
+        key(&mut app, KeyCode::Enter);
+        assert!(!app.sidebar.on && !app.sidebar_overlay());
+        key(&mut app, KeyCode::Enter);
+        assert!(app.sidebar.on && !app.sidebar_overlay());
+    }
+
+    #[test]
     fn back_keys_in_settings_sidebar_close_settings_not_a_page_under_it() {
         let mut app = app();
         // An album open in the Albums view, with Settings over it and its sidebar focused.
@@ -2935,7 +2961,9 @@ mod tests {
         let mut app = app();
         assert!(app.sidebar_shown());
         key(&mut app, KeyCode::Tab);
-        key(&mut app, KeyCode::End);
+        while app.sidebar.entry(app.sidebar.cursor.selected) != Some(crate::sidebar::Entry::Settings) {
+            key(&mut app, KeyCode::Down);
+        }
         assert_eq!(app.sidebar.entry(app.sidebar.cursor.selected), Some(crate::sidebar::Entry::Settings));
         key(&mut app, KeyCode::Enter);
         assert!(app.settings_open() && !app.sidebar.focused);

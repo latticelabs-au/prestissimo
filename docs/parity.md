@@ -14,7 +14,7 @@ checklist Prestissimo is built against. Status: **have**,
 | Mute | have (`m`; the volume comes back) |
 | Up Next (the queue), with reordering and removing | have (view, add next, add last, remove) |
 | AutoPlay (keeps playing similar music when the queue ends) | have |
-| Lyrics, time-synced | have |
+| Lyrics, time-synced | have (lines wrap to the pane; synced ones follow the song, unsynced ones scroll with its progress) |
 | Media keys, headset buttons, the Windows media overlay | have |
 
 ## Search
@@ -83,11 +83,11 @@ are served: docs/radio.md.
 
 | Feature | Status |
 |---|---|
-| Songs, Albums, Playlists, with their track lists | have |
+| Songs, Albums, Playlists, with their track lists | have (an album lists numbered tracks with the artist only where it differs; a playlist keeps its artist and album columns) |
 | Play and Shuffle for an album or playlist | have |
-| Recently Added | have (a page of the albums and playlists added most recently, newest first) |
+| Recently Added | have (a page of the albums and playlists added most recently, newest first, as one vertical list with its count on the title row; `Up` / `Down` and `PageUp` / `PageDown` move through it) |
 | Artists (list, the artist's albums, Play and Shuffle) | have (Enter shows the artist's albums and songs in your library, `P` and `S` play them, and a line opens their Apple Music page) |
-| Made for You | have (the personal mixes and Replay, from the library and Home) |
+| Made for You | have (the personal mixes and Replay, from the library and Home, as one vertical list with its count) |
 | Pins | have (the first shelf of Recently Added; Pin and Unpin in the `.` menu of library songs, albums, playlists and artists that carry a library id, such as the Artists page's; an artist found by name in search has no id to pin, so its menu offers Go to Artist only) |
 | Favourite Songs (playlist) | have (as a playlist) |
 | Music Videos | n/a (video) |

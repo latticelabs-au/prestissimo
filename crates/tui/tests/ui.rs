@@ -439,9 +439,9 @@ fn answer_found(app: &mut TestApp, n: &prestissimo_tui::Notifier, query: &str, f
     app.poll_inbox();
 }
 
-/// The first list row (below the tabs, the box and the headings) containing `needle`.
+/// The first list row (below the tabs and the box) containing `needle`.
 fn list_row(term: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
-    screen(term).iter().enumerate().skip(3).take(prestissimo_tui::ui::list_rows(H)).find(|(_, l)| l.contains(needle)).map(|(y, _)| y as u16)
+    screen(term).iter().enumerate().skip(2).take(prestissimo_tui::ui::list_rows(H) + 1).find(|(_, l)| l.contains(needle)).map(|(y, _)| y as u16)
 }
 
 #[test]
@@ -469,14 +469,14 @@ fn the_search_view_lists_apple_music_songs_in_a_section_below_the_library() {
     }
     assert_eq!(asked.borrow().last().map(String::as_str), Some("neon"));
     draw(&mut term, &app);
-    // Two library rows (3 and 4), then the section header, waiting.
+    // Two library rows (2 and 3), then the section header, waiting.
     let header = list_row(&term, "Apple Music").expect("the section header");
-    assert_eq!(header, 5);
+    assert_eq!(header, 4);
     let s = screen(&term);
-    assert!(s[5].contains("Searching Apple Music..."), "{}", s[5]);
+    assert!(s[4].contains("Searching Apple Music..."), "{}", s[4]);
     assert!(!s[(H - 1) as usize].contains("Apple Music"), "not on the status line: {}", s[(H - 1) as usize]);
-    let title_x = s[5].find("Apple Music").unwrap() as u16;
-    assert_eq!(term.backend().buffer()[(title_x, 5)].fg, Color::Rgb(250, 45, 85));
+    let title_x = s[4].find("Apple Music").unwrap() as u16;
+    assert_eq!(term.backend().buffer()[(title_x, 4)].fg, Color::Rgb(250, 45, 85));
 
     // The answer: one of its songs is already in the library results and is not listed twice.
     let mut songs = vec![catalog_song(1)];
@@ -487,10 +487,10 @@ fn the_search_view_lists_apple_music_songs_in_a_section_below_the_library() {
     draw(&mut term, &app);
     let s = screen(&term);
     assert!(s[1].contains("2 songs · 2 on Apple Music"), "{}", s[1]);
-    assert!(s[5].contains("Apple Music") && s[5].contains("2 more songs") && !s[5].contains("Searching"), "{}", s[5]);
-    assert!(s[6].contains("Songs on Apple Music") && s[6].contains("2 songs"), "{}", s[6]);
-    assert!(s[7].contains("Catalogue Find 01") && s[7].contains("Somebody Elsewhere") && s[7].contains("3:21"), "{}", s[7]);
-    assert!(s[8].contains("Catalogue Find 02"), "{}", s[8]);
+    assert!(s[4].contains("Apple Music") && s[4].contains("2 more songs") && !s[4].contains("Searching"), "{}", s[4]);
+    assert!(s[5].contains("Songs on Apple Music") && s[5].contains("2 songs"), "{}", s[5]);
+    assert!(s[6].contains("Catalogue Find 01") && s[6].contains("Somebody Elsewhere") && s[6].contains("3:21"), "{}", s[6]);
+    assert!(s[7].contains("Catalogue Find 02"), "{}", s[7]);
     assert_eq!(s.iter().filter(|l| l.contains("Neon Rain")).count(), 1);
     // Idle afterwards: nothing to redraw.
     app.poll_inbox();
@@ -502,23 +502,24 @@ fn the_search_view_lists_apple_music_songs_in_a_section_below_the_library() {
     press(&mut app, KeyCode::Down);
     draw(&mut term, &app);
     let buf = term.backend().buffer();
-    assert_eq!(buf[(1, 7)].bg, Color::Rgb(46, 46, 58), "the first Apple Music row is selected");
+    // The box still has the focus (Down only moves the row Enter would act on): dimmed, not bright.
+    assert_eq!(buf[(1, 6)].bg, Color::Rgb(26, 26, 34), "the first Apple Music row is selected");
+    assert_ne!(buf[(1, 4)].bg, Color::Rgb(46, 46, 58), "a header never is");
     assert_ne!(buf[(1, 5)].bg, Color::Rgb(46, 46, 58), "a header never is");
-    assert_ne!(buf[(1, 6)].bg, Color::Rgb(46, 46, 58), "a header never is");
 
     // A query nothing in the library matches: the section is the whole list; a failure shows its
     // short reason in the header, in the warning colour, and never on the status line.
     press(&mut app, KeyCode::Char('x'));
     draw(&mut term, &app);
-    assert_eq!(list_row(&term, "Apple Music"), Some(3));
+    assert_eq!(list_row(&term, "Apple Music"), Some(2));
     assert!(screen(&term)[1].contains("none in your library"), "{}", screen(&term)[1]);
     n.send(prestissimo_tui::Update::CatalogFailed { query: "neonx".into(), message: "offline".into() });
     app.poll_inbox();
     draw(&mut term, &app);
     let s = screen(&term);
-    assert!(s[3].contains("Apple Music") && s[3].contains("offline") && !s[3].contains("Searching"), "{}", s[3]);
-    let x = s[3].find("offline").unwrap() as u16;
-    assert_eq!(term.backend().buffer()[(x, 3)].fg, Color::Yellow);
+    assert!(s[2].contains("Apple Music") && s[2].contains("offline") && !s[2].contains("Searching"), "{}", s[2]);
+    let x = s[2].find("offline").unwrap() as u16;
+    assert_eq!(term.backend().buffer()[(x, 2)].fg, Color::Yellow);
     assert!(!s[(H - 1) as usize].contains("offline"));
     assert_eq!(app.status(), None);
 }
@@ -574,7 +575,9 @@ fn search_keystrokes_with_25_apple_music_songs_shown_stay_within_budget() {
     draw(&mut term, &app);
     let bottom = t.elapsed();
     assert!(bottom < Duration::from_millis(16), "G took {bottom:?}");
-    assert!(list_row(&term, "Catalogue Find 24").is_some());
+    // The Apple Music songs are cut short: five rows, then "Show all".
+    assert!(list_row(&term, "Show 20 more songs").is_some());
+    assert!(list_row(&term, "Catalogue Find 24").is_none());
     assert!(!app.wants_tick());
 }
 
@@ -585,18 +588,18 @@ fn the_search_view_lists_albums_in_sections_and_opens_one_in_place() {
     let track = |id: &str, name: &str, album: &str, n: u32| prestissimo_apple::Song {
         catalog_id: Some(id.into()),
         name: name.into(),
-        artist: "Pink Floyd".into(),
+        artist: "Pine Lowry".into(),
         album: album.into(),
-        album_artist: Some("Pink Floyd".into()),
+        album_artist: Some("Pine Lowry".into()),
         duration_ms: 240_000,
         track_number: Some(n),
         year: Some(1973),
         ..Default::default()
     };
     let library = vec![
-        track("r1", "Speak to Me", "The Dark Side of the Moon", 1),
-        track("r2", "Breathe", "The Dark Side of the Moon", 2),
-        track("w1", "In the Flesh?", "The Wall", 1),
+        track("r1", "Speak to Nobody", "The Dim Side of the Hill", 1),
+        track("r2", "Breeze", "The Dim Side of the Hill", 2),
+        track("w1", "In the Meadow?", "The Willow", 1),
     ];
     let mut app = new_app(FakeCatalog::new(library), View::Search);
     let (n, _asked) = hook_catalog(&mut app);
@@ -605,49 +608,50 @@ fn the_search_view_lists_albums_in_sections_and_opens_one_in_place() {
     app.set_album_fetcher(move |id| log.borrow_mut().push(id));
     let mut term = terminal();
     press(&mut app, KeyCode::Char('/'));
-    for c in "pink".chars() {
+    for c in "pine".chars() {
         press(&mut app, KeyCode::Char(c));
     }
     let animals = prestissimo_apple::Album {
         catalog_id: Some("am1".into()),
-        name: "Animals".into(),
-        artist: "Pink Floyd".into(),
+        name: "Amber Row".into(),
+        artist: "Pine Lowry".into(),
         year: Some(1977),
         track_count: Some(5),
         ..Default::default()
     };
-    answer_found(&mut app, &n, "pink", prestissimo_tui::online::Found { songs: vec![catalog_song(1)], albums: vec![animals], ..Default::default() });
+    answer_found(&mut app, &n, "pine", prestissimo_tui::online::Found { songs: vec![catalog_song(1)], albums: vec![animals], ..Default::default() });
     draw(&mut term, &app);
     let s = screen(&term);
     assert!(s[1].contains("3 songs · 2 albums · 1 artist · 2 on Apple Music"), "{}", s[1]);
-    // Three library songs (rows 3 to 5), then the Albums section: name, artist, year, songs.
-    assert!(s[5].contains("Speak to Me"), "{}", s[5]);
-    assert!(s[6].contains("Albums") && s[6].contains("2 albums") && s[6].contains('─'), "{}", s[6]);
-    let title_x = s[6].find("Albums").unwrap() as u16;
-    assert_eq!(term.backend().buffer()[(title_x, 6)].fg, Color::Rgb(250, 45, 85));
-    for (y, album, songs) in [(7, "The Wall", "1 song"), (8, "The Dark Side of the Moon", "2 songs")] {
+    // The kinds that are few first: the artist, then the Albums section (name, artist, kind and
+    // year, songs), then the three library songs.
+    assert!(s[2].contains("Artists") && s[2].contains("1 artist in your library"), "{}", s[2]);
+    assert!(s[3].contains("Pine Lowry") && s[3].contains("Artist"), "{}", s[3]);
+    assert!(s[4].contains("Albums") && s[4].contains("2 albums") && s[4].contains('─'), "{}", s[4]);
+    let title_x = s[4].find("Albums").unwrap() as u16;
+    assert_eq!(term.backend().buffer()[(title_x, 4)].fg, Color::Rgb(250, 45, 85));
+    for (y, album, songs) in [(5, "The Willow", "1 song"), (6, "The Dim Side of the Hill", "2 songs")] {
         let l = &s[y];
-        assert!(l.contains(album) && l.contains("Pink Floyd") && l.contains("1973") && l.trim_end().ends_with(songs), "{l}");
+        assert!(l.contains(album) && l.contains("Pine Lowry") && l.contains("Album · 1973") && l.trim_end().ends_with(songs), "{l}");
     }
-    // The library's artist, then the Apple Music section: its albums, then its song, each under
-    // its own header.
-    assert!(s[9].contains("Artists") && s[9].contains("1 artist in your library"), "{}", s[9]);
-    assert!(s[10].contains("Pink Floyd") && s[10].contains("Artist"), "{}", s[10]);
+    assert!(s[7].contains("Songs") && s[7].contains("3 songs in your library"), "{}", s[7]);
+    assert!(s[8].contains("Breeze"), "{}", s[8]);
+    // Then the Apple Music section: its albums, then its song, each under its own header.
     assert!(s[11].contains("Apple Music") && s[11].contains("1 more song · 1 album"), "{}", s[11]);
     assert!(s[12].contains("Albums on Apple Music") && s[12].contains("1 album"), "{}", s[12]);
-    assert!(s[13].contains("Animals") && s[13].contains("1977") && s[13].trim_end().ends_with("5 songs"), "{}", s[13]);
+    assert!(s[13].contains("Amber Row") && s[13].contains("1977") && s[13].trim_end().ends_with("5 songs"), "{}", s[13]);
     assert!(s[14].contains("Songs on Apple Music"), "{}", s[14]);
     assert!(s[15].contains("Catalogue Find 01"), "{}", s[15]);
 
-    // The cursor steps over the Albums header onto the albums.
+    // The cursor starts on the first library row (the artist); Down steps over the Albums header
+    // onto the albums.
     press(&mut app, KeyCode::Esc);
-    for _ in 0..4 {
-        press(&mut app, KeyCode::Down);
-    }
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
     draw(&mut term, &app);
     let buf = term.backend().buffer();
-    assert_eq!(buf[(1, 8)].bg, Color::Rgb(46, 46, 58), "The Dark Side of the Moon is selected");
-    assert_ne!(buf[(1, 6)].bg, Color::Rgb(46, 46, 58), "a header never is");
+    assert_eq!(buf[(1, 6)].bg, Color::Rgb(46, 46, 58), "The Dim Side of the Hill is selected");
+    assert_ne!(buf[(1, 7)].bg, Color::Rgb(46, 46, 58), "a header never is");
 
     // Enter opens it in place: a breadcrumb, then its tracks like an opened album, under its
     // action line and the column headings; the help bar offers P and S.
@@ -656,27 +660,29 @@ fn the_search_view_lists_albums_in_sections_and_opens_one_in_place() {
     press(&mut app, KeyCode::Enter);
     draw(&mut term, &app);
     let s = screen(&term);
-    assert!(s[1].starts_with(" Search › The Dark Side of the Moon · Pink Floyd"), "{}", s[1]);
+    assert!(s[1].starts_with(" Search › The Dim Side of the Hill · Pine Lowry"), "{}", s[1]);
     assert!(s[2].contains(ui::ACTIONS), "the action line on the first list row: {}", s[2]);
-    assert!(s[3].contains("Title") && s[3].contains("Artist"), "{}", s[3]);
+    // Every track is by the album's artist, so there is no Artist heading over an empty column.
+    assert!(s[3].contains("Title") && s[3].contains("Time") && !s[3].contains("Artist"), "{}", s[3]);
     assert!(bottom(&term).contains("P play all  S shuffle all"), "{}", bottom(&term));
-    assert_eq!(list_row(&term, "Speak to Me"), Some(4));
-    assert_eq!(list_row(&term, "Breathe"), Some(5));
-    assert!(list_row(&term, "In the Flesh?").is_none(), "the results are not shown under it");
+    assert_eq!(list_row(&term, "Speak to Nobody"), Some(4));
+    assert_eq!(list_row(&term, "Breeze"), Some(5));
+    assert!(list_row(&term, "In the Meadow?").is_none(), "the results are not shown under it");
     // Esc: the results again, the album still selected.
     press(&mut app, KeyCode::Esc);
     draw(&mut term, &app);
-    assert!(screen(&term)[1].starts_with(" / pink"), "{}", screen(&term)[1]);
-    assert_eq!(term.backend().buffer()[(1, 8)].bg, Color::Rgb(46, 46, 58));
+    assert!(screen(&term)[1].starts_with(" / pine"), "{}", screen(&term)[1]);
+    assert_eq!(term.backend().buffer()[(1, 6)].bg, Color::Rgb(46, 46, 58));
 
     // An Apple Music album says "Loading..." until its tracks come from the album worker.
-    press(&mut app, KeyCode::Down);
-    press(&mut app, KeyCode::Down);
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Down);
+    }
     press(&mut app, KeyCode::Enter);
     assert_eq!(*albums_asked.borrow(), ["am1"]);
     draw(&mut term, &app);
     let s = screen(&term);
-    assert!(s[1].starts_with(" Search › Animals · Pink Floyd · Apple Music"), "{}", s[1]);
+    assert!(s[1].starts_with(" Search › Amber Row · Pine Lowry · Apple Music"), "{}", s[1]);
     assert!(find(&term, "Loading...").is_some());
     // Nothing to play yet: no action line, and the help bar does not offer P and S.
     assert!(!s[2].contains(ui::ACTIONS), "{}", s[2]);
@@ -753,7 +759,8 @@ fn a_page_of_shelves_draws_beside_the_sidebar_at_100_columns_and_alone_at_80() {
             assert_eq!(find(&term, "Recently Added"), Some((6, 2)), "the sidebar, under its Library heading");
             assert!(s[5].starts_with(" Library"), "{}", s[5]);
             assert_eq!(term.backend().buffer()[(2, 1)].fg, accent, "Home is where the user is");
-            assert_eq!(term.backend().buffer()[(x0 as u16 - 1, 10)].symbol(), "│");
+            // The sidebar's border, with a scroll mark where its rows run past the screen.
+            assert!(["│", "┃"].contains(&term.backend().buffer()[(x0 as u16 - 1, 10)].symbol()));
         } else {
             assert!(find(&term, "Recently Added").is_none(), "no sidebar below 100 columns");
         }

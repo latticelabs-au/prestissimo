@@ -113,7 +113,18 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
     if app.show_lyrics && !app.settings_open() {
         if body.width >= 70 {
             let lw = body.width * 2 / 5;
-            content(buf, Rect { width: body.width - lw, ..body }, app);
+            // The list takes the pane's border column too: its scroll bar stands there, and the
+            // pane's border leaves a cell that is already drawn, so one rule divides them.
+            content(buf, Rect { width: body.width - lw + 1, ..body }, app);
+            // Only the scroll bar may stand on that column: text that reached it is cleared, so
+            // the pane's border has no gap.
+            let border = body.x + body.width - lw;
+            for y in body.y..body.bottom() {
+                let cell = &mut buf[(border, y)];
+                if !matches!(cell.symbol(), " " | "│" | "┃") {
+                    cell.reset();
+                }
+            }
             lyrics(buf, Rect { x: body.x + body.width - lw, width: lw, ..body }, app);
         } else {
             lyrics(buf, body, app);
@@ -121,7 +132,23 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
     } else {
         content(buf, body, app);
     }
+    // Only the place with the focus shows a bright selection: the list's row is dimmed while the
+    // sidebar or the search box has the focus.
+    if app.sidebar.focused || (!app.settings_open() && app.search_focused()) {
+        dim_selection(buf, body);
+    }
     footer(buf, Rect::new(area.x, area.y + area.height - FOOTER_ROWS, area.width, FOOTER_ROWS), app);
+    // The sidebar on a terminal too narrow for it beside the list: over the left of the screen.
+    if app.sidebar_overlay() {
+        let w = crate::sidebar::WIDTH.min(area.width.saturating_sub(4));
+        let r = Rect::new(area.x, area.y + 1, w, rows + 2);
+        for y in r.y..r.bottom() {
+            for x in r.x..r.right() {
+                buf[(x, y)].reset();
+            }
+        }
+        pages_ui::sidebar(buf, r, app);
+    }
     // An open actions menu or dialog goes over everything (and has the text cursor, if any).
     if let Some(at) = actions_ui::overlay(buf, area, app) {
         return at;
@@ -134,6 +161,26 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
 }
 
 // ---- small helpers ----
+
+/// The background of a selected row in a list that does not have the focus.
+const DIMMED_BG: Color = Color::Rgb(26, 26, 34);
+
+/// Dims the selected row (what [`SELECTED_BG`] marks) in `r`: a list without the focus. Only
+/// the visible cells are touched.
+fn dim_selection(buf: &mut Buffer, r: Rect) {
+    let r = r.intersection(buf.area);
+    for y in r.y..r.bottom() {
+        if buf[(r.x, y)].bg != SELECTED_BG {
+            continue;
+        }
+        for x in r.x..r.right() {
+            let cell = &mut buf[(x, y)];
+            if cell.bg == SELECTED_BG {
+                cell.bg = DIMMED_BG;
+            }
+        }
+    }
+}
 
 fn thousands(n: usize) -> StackStr {
     let mut digits = StackStr::new();
@@ -156,6 +203,35 @@ fn centered(buf: &mut Buffer, area: Rect, text: &str, style: Style) {
     let w = (width(text) as u16).min(area.width);
     let x = area.x + (area.width - w) / 2;
     put(buf, x, area.y + area.height / 3, text, area.width, style);
+}
+
+/// What an empty library list says, the same in every view: that there is nothing, and what to
+/// do about it.
+fn empty_list(buf: &mut Buffer, area: Rect) {
+    centered(buf, area, "Nothing here yet", Style::new().fg(DIM));
+    // The hint breaks only between its three parts, so "Settings › Library › Sync now" is whole
+    // on any list wide enough to show it.
+    let parts = ["Sign in, then", "Settings › Library › Sync now", "brings your library in"];
+    let top = area.y + area.height / 3 + 1;
+    let room = (area.y + area.height).saturating_sub(top);
+    // The list's last column is the scroll bar's, and the lyrics border stands on it.
+    let usable = area.width.saturating_sub(1);
+    let mut lines: [String; 3] = Default::default();
+    let mut n = 0;
+    for part in parts {
+        let fits = n > 0 && width(&lines[n - 1]) + 1 + width(part) <= usable as usize;
+        if fits {
+            lines[n - 1].push(' ');
+            lines[n - 1].push_str(part);
+        } else {
+            lines[n] = part.to_string();
+            n += 1;
+        }
+    }
+    for (i, line) in lines[..n].iter().take(room as usize).enumerate() {
+        let w = (width(line) as u16).min(usable);
+        put(buf, area.x + (usable - w) / 2, top + i as u16, line, usable, Style::new().fg(DIM));
+    }
 }
 
 fn state_symbol(state: PlayState) -> &'static str {
@@ -334,7 +410,8 @@ struct SongCols {
 }
 
 use crate::look::MARK_W;
-const TIME_W: u16 = 8;
+/// Wide enough for "1:02:05" with a space before it and one after (and a heart before that).
+const TIME_W: u16 = 11;
 
 fn song_cols(x: u16, w: u16) -> SongCols {
     let avail = w.saturating_sub(MARK_W + TIME_W);
@@ -368,16 +445,16 @@ fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>
     match app.view {
         View::Search => search_ui::list(buf, area, app, by_id, state),
         View::Songs => {
-            song_headings(buf, head);
             let s = &app.songs;
             if s.total == 0 {
-                centered(buf, rows, "Your library is empty", Style::new().fg(DIM));
+                empty_list(buf, area);
             } else {
+                song_headings(buf, head);
                 song_rows(buf, rows, s.total, s.cursor, |i| s.row(i), by_id, state);
             }
         }
         View::Albums => match &app.albums.open {
-            Some(o) => opened_rows(buf, area, o.songs.len(), o.cursor, |i| o.song(i), by_id, state),
+            Some(o) => opened_rows(buf, area, o.songs.len(), o.cursor, |i| o.song(i), by_id, state, Kind::Album(&o.item.artist)),
             None => {
                 let c = &app.albums;
                 collection_rows(buf, head, rows, ("Album", "Artist", "Year"), c.items.len(), c.cursor, |i| {
@@ -387,7 +464,7 @@ fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>
             }
         },
         View::Playlists => match &app.playlists.open {
-            Some(o) => opened_rows(buf, area, o.songs.len(), o.cursor, |i| o.song(i), by_id, state),
+            Some(o) => opened_rows(buf, area, o.songs.len(), o.cursor, |i| o.song(i), by_id, state, Kind::Songs),
             None => {
                 let c = &app.playlists;
                 collection_rows(buf, head, rows, ("Playlist", "Curator", ""), c.items.len(), c.cursor, |i| {
@@ -413,6 +490,72 @@ fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>
     }
 }
 
+/// How a list of songs is laid out: the generic song columns (Title, Artist, Album, Time), or an
+/// album's (its track numbers, titles, the artist only where it differs from the album's, time).
+#[derive(Clone, Copy)]
+enum Kind<'k> {
+    Songs,
+    /// An album's tracks; its artist.
+    Album(&'k str),
+}
+
+/// Width of an album's track number column ("12", or "2.05" on a second disc).
+const NUM_W: u16 = 5;
+
+/// An album's columns: the track number first (in `title`'s place, which starts after it), the
+/// title, the artist where it differs, no album column.
+fn album_cols(x: u16, w: u16) -> SongCols {
+    let avail = w.saturating_sub(MARK_W + TIME_W + NUM_W);
+    let (t, a) = if w >= 60 {
+        let t = avail * 3 / 5;
+        (t, avail - t)
+    } else {
+        (avail, 0)
+    };
+    let tx = x + MARK_W + NUM_W;
+    SongCols { title: (tx, t), artist: (tx + t, a), album: (tx + t + a, 0), time_right: x + w - 2 }
+}
+
+fn cols_for(kind: Kind<'_>, x: u16, w: u16) -> SongCols {
+    match kind {
+        Kind::Songs => song_cols(x, w),
+        Kind::Album(_) => album_cols(x, w),
+    }
+}
+
+fn album_headings(buf: &mut Buffer, r: Rect, artists: bool) {
+    let style = Style::new().fg(DIM).add_modifier(Modifier::BOLD);
+    let c = album_cols(r.x, r.width);
+    put_right(buf, c.title.0.saturating_sub(2), r.y, "#", r.x, style);
+    put(buf, c.title.0, r.y, "Title", c.title.1, style);
+    // Only over a column that has something in it.
+    if artists {
+        put(buf, c.artist.0, r.y, "Artist", c.artist.1, style);
+    }
+    put_right(buf, c.time_right, r.y, "Time", r.x, style);
+}
+
+/// Whether an album's track is by someone other than the album's artist (the row then names them).
+fn other_artist(song: &Song, album_artist: &str) -> bool {
+    !(song.artist.is_empty() || song.artist == album_artist || song.album_artist.as_deref() == Some(song.artist.as_str()))
+}
+
+/// Whether the Artist heading is worth drawing: always over song columns, over an album's only
+/// when one of the visible rows names an artist (the rows shown, no more).
+fn artists_shown<'a>(kind: Kind<'_>, cursor: Cursor, height: usize, len: usize, get: &impl Fn(usize) -> Option<&'a Song>) -> bool {
+    match kind {
+        Kind::Songs => true,
+        Kind::Album(by) => (cursor.top..cursor.top.saturating_add(height).min(len)).any(|i| get(i).is_some_and(|s| other_artist(s, by))),
+    }
+}
+
+fn headings_for(buf: &mut Buffer, r: Rect, kind: Kind<'_>, artists: bool) {
+    match kind {
+        Kind::Songs => song_headings(buf, r),
+        Kind::Album(_) => album_headings(buf, r, artists),
+    }
+}
+
 fn song_headings(buf: &mut Buffer, r: Rect) {
     let style = crate::look::heading_style();
     let c = song_cols(r.x, r.width);
@@ -431,7 +574,21 @@ fn song_rows<'a>(
     current: Current<'_>,
     state: PlayState,
 ) {
-    let c = song_cols(r.x, r.width);
+    song_rows_as(buf, r, len, cursor, get, current, state, Kind::Songs);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn song_rows_as<'a>(
+    buf: &mut Buffer,
+    r: Rect,
+    len: usize,
+    cursor: Cursor,
+    get: impl Fn(usize) -> Option<&'a Song>,
+    current: Current<'_>,
+    state: PlayState,
+    kind: Kind<'_>,
+) {
+    let c = cols_for(kind, r.x, r.width);
     let end = cursor.top.saturating_add(r.height as usize).min(len);
     for (row, i) in (cursor.top..end).enumerate() {
         let y = r.y + row as u16;
@@ -440,7 +597,10 @@ fn song_rows<'a>(
         }
         let song = get(i);
         let mark = song.filter(|s| is_current(s, i, current, state)).map(|_| state);
-        song_row(buf, &c, r.x, y, song, mark);
+        match kind {
+            Kind::Songs => song_row(buf, &c, r.x, y, song, mark),
+            Kind::Album(artist) => album_row(buf, &c, r.x, y, song, mark, artist),
+        }
     }
     scrollbar(buf, r, len, cursor.top);
 }
@@ -481,6 +641,46 @@ fn song_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>,
     }
 }
 
+/// One track of an album at `y`: its number (disc and track on a later disc), its title, the
+/// artist only when it is not the album's, and its time.
+fn album_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>, mark: Option<PlayState>, album_artist: &str) {
+    let Some(song) = song else {
+        put(buf, c.title.0, y, "…", c.title.1, Style::new().fg(DIM));
+        return;
+    };
+    let (main, side) = if !playable(song) {
+        (Style::new().fg(DIM), Style::new().fg(DIM))
+    } else if mark.is_some() {
+        (Style::new().fg(ACCENT).add_modifier(Modifier::BOLD), Style::new().fg(ACCENT))
+    } else {
+        (Style::new(), Style::new().fg(MUTED))
+    };
+    if let Some(state) = mark {
+        put(buf, x + 1, y, state_symbol(state), 1, main);
+    }
+    if let Some(n) = song.track_number.filter(|&n| n > 0) {
+        let mut num = StackStr::new();
+        match song.disc_number.filter(|&d| d > 1) {
+            Some(d) => {
+                let _ = write!(num, "{d}.{n:02}");
+            }
+            None => {
+                let _ = write!(num, "{n}");
+            }
+        }
+        put_right(buf, c.title.0.saturating_sub(2), y, num.as_str(), x, side);
+    }
+    put(buf, c.title.0, y, &song.name, c.title.1.saturating_sub(1), main);
+    // Only a different artist is worth saying.
+    if other_artist(song, album_artist) {
+        put(buf, c.artist.0, y, &song.artist, c.artist.1.saturating_sub(1), side);
+    }
+    let time_x = put_right(buf, c.time_right, y, clock(song.duration_ms as f64 / 1000.0).as_str(), x, side);
+    if actions_ui::loved(song) {
+        put(buf, time_x.saturating_sub(2).max(x), y, actions_ui::HEART, 1, Style::new().fg(ACCENT));
+    }
+}
+
 type CollectionRow<'a> = (&'a str, &'a str, Option<u32>, Option<u32>);
 
 fn collection_rows<'a>(
@@ -493,7 +693,8 @@ fn collection_rows<'a>(
     get: impl Fn(usize) -> CollectionRow<'a>,
 ) {
     if len == 0 {
-        centered(buf, r, "Nothing here yet", Style::new().fg(DIM));
+        // The headings' row is part of the empty list's room, as in the Songs view.
+        empty_list(buf, Rect { y: head.y, height: r.height + head.height, ..r });
         return;
     }
     let num_w = 8u16;
@@ -544,20 +745,22 @@ fn opened_rows<'a>(
     get: impl Fn(usize) -> Option<&'a Song>,
     current: Current<'_>,
     state: PlayState,
+    kind: Kind<'_>,
 ) {
     if area.height == 0 {
         return;
     }
-    let c = song_cols(area.x, area.width);
+    let c = cols_for(kind, area.x, area.width);
     put(buf, c.title.0, area.y, ACTIONS, area.right().saturating_sub(c.title.0 + 1), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
     let below = area.height - 1;
     let head = Rect { y: area.y + 1, height: below.min(1), ..area };
     if head.height == 0 {
         return;
     }
-    song_headings(buf, head);
     let rows = Rect { y: area.y + 2, height: below - 1, ..area };
-    song_rows(buf, rows, len, showing(cursor, rows.height as usize), get, current, state);
+    let cursor = showing(cursor, rows.height as usize);
+    headings_for(buf, head, kind, artists_shown(kind, cursor, rows.height as usize, len, &get));
+    song_rows_as(buf, rows, len, cursor, get, current, state, kind);
 }
 
 /// `cursor` with its first row moved, if need be, so the selected row is among `rows` visible
@@ -681,7 +884,11 @@ pub fn hint_line_with(list_open: bool, on_shelf: bool, max: usize) -> String {
 
 fn lyrics<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>) {
     for y in area.y..area.bottom() {
-        buf[(area.x, y)].set_symbol("│").set_style(Style::new().fg(DIM));
+        let cell = &mut buf[(area.x, y)];
+        // The list's scroll bar may stand on the border column already.
+        if cell.symbol() == " " {
+            cell.set_symbol("│").set_style(Style::new().fg(DIM));
+        }
     }
     let inner = Rect::new(area.x + 2, area.y, area.width.saturating_sub(3), area.height);
     put(buf, inner.x, inner.y, "Lyrics", inner.width, Style::new().fg(DIM).add_modifier(Modifier::BOLD));
@@ -699,8 +906,43 @@ fn lyrics<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, 
     let synced = l.lines[0].start_ms.is_some();
     let now_ms = (app.player.shown.max(0.0) * 1000.0) as u32;
     let current = synced.then(|| l.lines.partition_point(|x| x.start_ms.unwrap_or(0) <= now_ms).checked_sub(1)).flatten();
-    let first = current.map_or(0, |c| c.saturating_sub(body.height as usize / 3));
-    for (row, (i, line)) in l.lines.iter().enumerate().skip(first).take(body.height as usize).enumerate() {
+    let (rows, w) = (body.height as usize, body.width as usize);
+    let first = match current {
+        // The current line a third of the way down: step back over the lines above it while the
+        // rows they take (wrapped) fit in that third.
+        Some(c) => {
+            let (mut first, mut used) = (c, 0);
+            while first > 0 {
+                let above = wrapped_rows(&l.lines[first - 1].text, w, rows + 1);
+                if used + above > rows / 3 {
+                    break;
+                }
+                used += above;
+                first -= 1;
+            }
+            first
+        }
+        // Unsynced lyrics follow the song: the further in, the further down the text.
+        None if !synced && app.player.duration > 0.0 => {
+            let frac = (app.player.shown / app.player.duration).clamp(0.0, 1.0);
+            // The last start is the one that fills the pane to the end of the text: walk back
+            // from the last line while the rows (wrapped) fit. At most `rows` lines.
+            let (mut last_start, mut used) = (l.lines.len(), 0);
+            while last_start > 0 {
+                let above = wrapped_rows(&l.lines[last_start - 1].text, w, rows + 1);
+                if used + above > rows {
+                    break;
+                }
+                used += above;
+                last_start -= 1;
+            }
+            // A line taller than the pane still shows: never start past the last line.
+            (frac * last_start.min(l.lines.len() - 1) as f64).round() as usize
+        }
+        None => 0,
+    };
+    let mut row = 0;
+    for (i, line) in l.lines.iter().enumerate().skip(first) {
         let style = if Some(i) == current {
             Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else if synced {
@@ -708,8 +950,59 @@ fn lyrics<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, 
         } else {
             Style::new()
         };
-        put(buf, body.x, body.y + row as u16, &line.text, body.width, style);
+        for part in wrap(&line.text, w) {
+            if row >= rows {
+                return;
+            }
+            put(buf, body.x, body.y + row as u16, part, body.width, style);
+            row += 1;
+        }
     }
+}
+
+/// `text` cut into lines of at most `w` cells, at spaces where it can be (a word longer than the
+/// line is cut where it must be); an empty text is one empty line. Nothing is allocated.
+fn wrap(text: &str, w: usize) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text.trim_end());
+    std::iter::from_fn(move || {
+        let s = rest?;
+        if w == 0 {
+            rest = None;
+            return Some(s);
+        }
+        // The longest prefix that fits, and the last space in it. The scan stops at the first
+        // cell past the line, so a row costs its own width, not the rest of the text.
+        let (mut end, mut cells, mut space, mut all) = (0, 0, None, true);
+        for (i, c) in s.char_indices() {
+            let cw = width(c.encode_utf8(&mut [0; 4]));
+            if cells + cw > w {
+                all = false;
+                break;
+            }
+            cells += cw;
+            end = i + c.len_utf8();
+            if c == ' ' {
+                space = Some(i);
+            }
+        }
+        if all {
+            rest = None;
+            return Some(s);
+        }
+        // Break at the space unless that leaves nothing (a long word at the start).
+        let (line, next) = match space.filter(|&i| i > 0) {
+            Some(i) if !s[end..].starts_with(' ') => (&s[..i], &s[i + 1..]),
+            _ => (&s[..end.max(s.chars().next().map_or(0, char::len_utf8))], &s[end.max(s.chars().next().map_or(0, char::len_utf8))..]),
+        };
+        rest = Some(next.trim_start());
+        Some(line.trim_end())
+    })
+}
+
+/// How many rows `text` takes at `w` cells, counted up to `cap` (a line past the pane is not
+/// measured further).
+fn wrapped_rows(text: &str, w: usize, cap: usize) -> usize {
+    wrap(text, w).take(cap).count()
 }
 
 // ---- footer ----

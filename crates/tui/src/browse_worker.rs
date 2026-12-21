@@ -153,11 +153,24 @@ pub fn list_page(title: &str, items: Vec<Item>) -> Page {
     Page { title: title.into(), shelves: vec![Shelf { title: title.into(), items }], ..Page::default() }
 }
 
+/// Gives each song the album's artist as its album artist when it has none, so an album page
+/// can tell which tracks are by someone else (a compilation's, or a track with a guest).
+pub fn with_album_artist(album: &Album, mut songs: Vec<Song>) -> Vec<Song> {
+    let by = album.artist.trim();
+    if !by.is_empty() {
+        for s in songs.iter_mut().filter(|s| s.album_artist.as_deref().is_none_or(|a| a.trim().is_empty())) {
+            s.album_artist = Some(by.to_string());
+        }
+    }
+    songs
+}
+
 /// An album's page: its name, its artist and year (unless the extras say otherwise), the
 /// extras' notes, its tracks as the first shelf, then the extras' shelves.
 pub fn album_page(album: &Album, songs: Vec<Song>, extras: Page) -> Page {
     let subtitle = if extras.subtitle.trim().is_empty() { album_line(album) } else { extras.subtitle };
     let title = if album.name.trim().is_empty() { extras.title } else { album.name.clone() };
+    let songs = with_album_artist(album, songs);
     let mut shelves = vec![Shelf { title: TRACKS.into(), items: songs.into_iter().map(Item::Song).collect() }];
     shelves.extend(extras.shelves);
     Page { title, subtitle, notes: extras.notes, shelves }
@@ -455,6 +468,16 @@ mod tests {
         assert_eq!(p.shelves[0].items.len(), 2);
         let p = playlist_page(songs);
         assert_eq!(p.shelves.len(), 1);
+    }
+
+    #[test]
+    fn an_album_page_gives_its_tracks_the_albums_artist() {
+        let album = Album { name: "Made-Up Mix".into(), artist: "Various Artists".into(), ..Album::default() };
+        let own = Song { name: "B".into(), album_artist: Some("Someone".into()), ..Song::default() };
+        let songs = vec![Song { name: "A".into(), artist: "Made-Up Band feat. Guest".into(), ..Song::default() }, own];
+        let p = album_page(&album, songs, Page::default());
+        let by: Vec<_> = p.shelves[0].items.iter().map(|i| if let Item::Song(s) = i { s.album_artist.clone() } else { None }).collect();
+        assert_eq!(by, [Some("Various Artists".to_string()), Some("Someone".to_string())]);
         let p = list_page("Artists", Vec::new());
         assert_eq!((p.title.as_str(), p.shelves[0].title.as_str()), ("Artists", "Artists"));
     }
