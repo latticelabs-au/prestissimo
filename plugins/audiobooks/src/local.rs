@@ -14,7 +14,8 @@
 //!   address, answers `/ping` with `{"success": true}`: TLS checks the certificate for the name
 //!   exactly as for the public address, which proves it is the same server. No token goes to a
 //!   host before that: `/ping` needs no sign-in. Plain http (Audiobookshelf's port 13378) is
-//!   never tried.
+//!   tried only after the https look found nothing, and only once a cover matched (see the last
+//!   item below), with no token sent before.
 //! - The route found is kept in the setting `local_route` and checked as the plugin starts with
 //!   one `/ping`, requests waiting for the answer (see `Client::hold_requests_until`). When that
 //!   fails, the plugin looks again.
