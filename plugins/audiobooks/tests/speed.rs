@@ -198,3 +198,75 @@ fn signed_in_slowly(abs: &FakeAbs) -> TestHost {
     abs.with(|s| s.delay = delay);
     test
 }
+
+/// How many full pages of the book list were read (the one-book page that asks the count is not
+/// one).
+fn page_reads(abs: &FakeAbs) -> usize {
+    abs.requests_to("/api/libraries/lib-books/items").iter().filter(|r| r.query("limit").as_deref() != Some("1")).count()
+}
+
+/// How many screens carrying the 5,000-row library have been shown.
+fn library_screens(test: &TestHost) -> usize {
+    let n = std::cell::Cell::new(0);
+    test.wait_until(Duration::ZERO, |calls| {
+        n.set(calls.iter().filter(|c| matches!(c, HostCall::Show(s) if is_library(s))).count());
+        true
+    });
+    n.get()
+}
+
+/// The mode opening again and again (#10) reads only the places and the shelves: with the
+/// server at 650 ms and 5,000 books, ten openings read no book list, build no Library and send no
+/// screen, whether the server dates its library or only counts its books. A library the server
+/// says changed is read again, and its screen is sent.
+#[test]
+fn opening_the_mode_again_reads_no_books_and_sends_no_screen_until_the_library_changes() {
+    for dated in [true, false] {
+        let abs = FakeAbs::start();
+        big_library(&abs);
+        abs.with(|s| {
+            if dated {
+                s.libraries["libraries"][0]["lastUpdate"] = json!(1_700_000_000_000i64);
+            }
+            s.delay = Some(SLOW);
+        });
+        let test = signed_in_slowly(&abs);
+        let (_place, _store) = answer_as_services(&test);
+        let mut plugin = plugin_with(&test, Config::standard());
+        let _budget = budget_lock();
+
+        plugin.event(Event::ModeOpened);
+        plugin.event(tab('2'));
+        wait_shown(&test, "the library", is_library);
+        assert_eq!(page_reads(&abs), BOOKS.div_ceil(500), "the first opening reads every book");
+        let (reads, screens, all) = (page_reads(&abs), library_screens(&test), shows(&test));
+
+        for _ in 0..10 {
+            plugin.event(Event::ModeClosed);
+            let started = Instant::now();
+            plugin.event(Event::ModeOpened);
+            assert!(started.elapsed() < WAKE, "an opening is handed over at once: {:?}", started.elapsed());
+            // The server answers each look in about two of its 650 ms.
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        // Every look is done: the last one was asked for within the last 650 ms.
+        std::thread::sleep(SLOW * 4);
+        assert_eq!(page_reads(&abs), reads, "no book list read again (dated: {dated})");
+        assert_eq!(library_screens(&test), screens, "no 5,000-row screen sent again (dated: {dated})");
+        assert_eq!(shows(&test), all, "nothing changed, so no screen at all (dated: {dated})");
+
+        // The server says the library changed: the next opening reads it and shows it.
+        abs.with(|s| {
+            s.items.push(light_item(BOOKS, 400, 8));
+            if dated {
+                s.libraries["libraries"][0]["lastUpdate"] = json!(1_700_000_999_000i64);
+            }
+        });
+        plugin.event(Event::ModeClosed);
+        plugin.event(Event::ModeOpened);
+        let waited = test.wait_until(Duration::from_secs(10), |calls| calls.iter().filter(|c| matches!(c, HostCall::Show(s) if is_library(s))).count() > screens);
+        assert!(waited, "the changed library was never shown (dated: {dated})");
+        assert_eq!(page_reads(&abs), reads + (BOOKS + 1).div_ceil(500), "read again, once (dated: {dated})");
+        plugin.event(Event::Quit);
+    }
+}

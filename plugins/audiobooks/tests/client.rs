@@ -365,8 +365,8 @@ fn libraries_are_the_book_libraries_in_order() {
     assert_eq!(
         libs,
         [
-            Library { id: "lib-1".into(), name: "Audiobooks".into(), display_order: 2 },
-            Library { id: "lib-2".into(), name: "Second".into(), display_order: 3 }
+            Library { id: "lib-1".into(), name: "Audiobooks".into(), display_order: 2, updated_ms: None },
+            Library { id: "lib-2".into(), name: "Second".into(), display_order: 3, updated_ms: None }
         ]
     );
 }

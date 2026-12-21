@@ -12,6 +12,10 @@ pub struct Library {
     pub name: String,
     /// The order the server shows libraries in, lowest first.
     pub display_order: i64,
+    /// When the server last changed anything in the library (`lastUpdate`, milliseconds since
+    /// 1970), when it says: a read book list is as new as this.
+    #[serde(default)]
+    pub updated_ms: Option<i64>,
 }
 
 /// A book's place in a series.

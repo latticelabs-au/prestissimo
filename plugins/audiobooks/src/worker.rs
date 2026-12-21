@@ -44,8 +44,9 @@ pub(crate) enum Work {
     SignInFailed { gen: u64, server: String, username: String, message: String },
     /// Home's shelves and the user's places, read with the sign-in `gen`.
     Home { gen: u64, shelves: Vec<PersonalShelf>, places: HashMap<String, Progress> },
-    /// Every book, read with the sign-in `gen`, with its orders and groups already made.
-    Books { gen: u64, library: Box<Library> },
+    /// Every book, read with the sign-in `gen`, with its orders and groups already made, and what
+    /// the server said of the library when it was read.
+    Books { gen: u64, library: Box<Library>, stamp: Stamp },
     /// A book, read for its page.
     BookLoaded { gen: u64, book: Box<Book> },
     /// A short thread's failure, to decide whether to sign in again.
@@ -70,6 +71,17 @@ pub(crate) enum Work {
     Route { gen: u64, found: Found },
     /// A request over the local route failed and went over the public address.
     RouteLost { gen: u64 },
+}
+
+/// What the server said of the library when its books were last read: the book list is read again
+/// only when this is no longer so.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Stamp {
+    library: String,
+    /// The library's `lastUpdate`, when the server sends one.
+    updated_ms: Option<i64>,
+    /// How many books were read.
+    total: usize,
 }
 
 /// The screen the mode shows.
@@ -122,6 +134,11 @@ pub(crate) struct Worker {
     pub(crate) home: Option<Vec<PersonalShelf>>,
     /// Every book, once read, with its orders and groups.
     pub(crate) library: Option<Library>,
+    /// What the server said of it when it was read.
+    stamp: Option<Stamp>,
+    /// What changed since the last screen was shown, while the mode was closed: the mode opening
+    /// shows a screen then. Otherwise the player's last screen stands (nothing is sent again).
+    stale: std::cell::Cell<bool>,
     /// The user's place in each book started, by book id.
     pub(crate) places: HashMap<String, Progress>,
     /// The book of the page open, once read.
@@ -201,6 +218,8 @@ impl Worker {
             sort: Sort::Title,
             home: None,
             library: None,
+            stamp: None,
+            stale: std::cell::Cell::new(true),
             places: HashMap::new(),
             book: None,
             page_place: RefCell::new(None),
@@ -234,7 +253,7 @@ impl Worker {
                 Work::Adopt { gen, client, fresh } if gen == self.client_gen => self.adopt(client, fresh),
                 Work::SignInFailed { gen, server, username, message } if gen == self.client_gen => self.sign_in_failed(server, username, message),
                 Work::Home { gen, shelves, places } if gen == self.client_gen => self.home_loaded(shelves, places),
-                Work::Books { gen, library } if gen == self.client_gen => self.books_loaded(*library),
+                Work::Books { gen, library, stamp } if gen == self.client_gen => self.books_loaded(*library, stamp),
                 Work::BookLoaded { gen, book } if gen == self.client_gen => self.book_loaded(book),
                 Work::Failed { gen, error } if gen == self.client_gen => self.failed(&error),
                 Work::Adopt { .. } | Work::SignInFailed { .. } | Work::Home { .. } | Work::Books { .. } | Work::BookLoaded { .. } | Work::Failed { .. } => {}
@@ -321,17 +340,21 @@ impl Worker {
         self.refresh_downloads();
     }
 
-    /// The first time, the kept sign-in, then the library; later, the library again (places may
-    /// have moved on in another app meanwhile).
+    /// The first time, the kept sign-in, then the library; later, only the places and the shelves
+    /// again (they may have moved on in another app meanwhile), and the books only when the server
+    /// says they changed. A screen is shown only when something changed since the last one: the
+    /// player draws the last screen it has.
     fn mode_opened(&mut self) {
         self.mode_open = true;
         if !self.restored {
             self.restore();
         } else if self.client.is_some() {
             self.look_again();
-            self.load_library();
+            self.load_library(false);
         }
-        self.show();
+        if self.stale.get() {
+            self.show();
+        }
     }
 
     /// The kept sign-in, once: as the mode first opens, or as a book plays on after a hand-over.
@@ -413,7 +436,7 @@ impl Worker {
             self.view = View::Signed;
         }
         if self.mode_open {
-            self.load_library();
+            self.load_library(true);
         }
         self.show();
     }
@@ -461,6 +484,7 @@ impl Worker {
         self.question = None;
         self.home = None;
         self.library = None;
+        self.stamp = None;
         self.downloads.forget_order();
         self.places.clear();
         self.stack.clear();
@@ -488,28 +512,44 @@ impl Worker {
     // ---- the books and a book's page (read on short threads) ----
 
     fn reload(&mut self) {
-        self.load_library();
+        self.load_library(true);
     }
 
-    /// Reads Home's shelves and the user's places, and every book, on a thread of their own:
-    /// Home shows as soon as its half is in, the Library when the books are. The orders and the
-    /// groups are made on that thread, never on the worker.
-    fn load_library(&mut self) {
+    /// Reads Home's shelves and the user's places, and the books, on a thread of their own: Home
+    /// shows as soon as its half is in, the Library when the books are. The orders and the groups
+    /// are made on that thread, never on the worker. With `full` (a sign-in, `r`) every book is
+    /// read; otherwise only when the server says the library changed since they were read (its
+    /// `lastUpdate`, or else its book count), and nothing of them is sent when it did not.
+    fn load_library(&mut self, full: bool) {
         let Some(client) = self.client.clone() else { return };
         let (me, gen) = (self.me.clone(), self.client_gen);
+        let known = if full || self.library.is_none() { None } else { self.stamp.clone() };
         spawn("audiobooks-library", move || {
             let read = || -> anyhow::Result<()> {
                 let libraries = client.libraries()?;
                 let library = libraries.first().ok_or_else(|| anyhow::anyhow!("The server has no book library."))?;
                 std::thread::scope(|scope| -> anyhow::Result<()> {
-                    let books = scope.spawn(|| client.books(&library.id));
+                    let books = scope.spawn(|| -> anyhow::Result<Option<Vec<BookSummary>>> {
+                        if let Some(known) = known.as_ref().filter(|k| k.library == library.id) {
+                            let unchanged = match (known.updated_ms, library.updated_ms) {
+                                (Some(then), Some(now)) => then == now,
+                                _ => client.books_page(&library.id, 0, 1)?.total == known.total,
+                            };
+                            if unchanged {
+                                return Ok(None);
+                            }
+                        }
+                        client.books(&library.id).map(Some)
+                    });
                     let shelves = scope.spawn(|| client.personalized(&library.id, 30));
                     let places = client.places();
                     let shelves = shelves.join().map_err(|_| anyhow::anyhow!("Reading the shelves failed."))??;
                     let places = places?.into_iter().map(|p| (p.item_id.clone(), p)).collect();
                     let _ = me.send(Work::Home { gen, shelves: screens::home_order(shelves), places });
-                    let books = books.join().map_err(|_| anyhow::anyhow!("Reading the books failed."))??;
-                    let _ = me.send(Work::Books { gen, library: Box::new(Library::new(books)) });
+                    if let Some(books) = books.join().map_err(|_| anyhow::anyhow!("Reading the books failed."))?? {
+                        let stamp = Stamp { library: library.id.clone(), updated_ms: library.updated_ms, total: books.len() };
+                        let _ = me.send(Work::Books { gen, library: Box::new(Library::new(books)), stamp });
+                    }
                     Ok(())
                 })
             };
@@ -519,14 +559,20 @@ impl Worker {
         });
     }
 
+    /// Home's shelves and the places as read: shown only when they are not what is known (a mode
+    /// opening that finds nothing moved sends no screen).
     fn home_loaded(&mut self, shelves: Vec<PersonalShelf>, places: HashMap<String, Progress>) {
+        if self.home.as_ref() == Some(&shelves) && self.places == places {
+            return;
+        }
         self.home = Some(shelves);
         self.places = places;
         self.show();
     }
 
-    fn books_loaded(&mut self, library: Library) {
+    fn books_loaded(&mut self, library: Library, stamp: Stamp) {
         self.library = Some(library);
+        self.stamp = Some(stamp);
         self.downloads.forget_order();
         self.show();
         // A cover is known now: the plain port can be looked for, when the https route is not.
@@ -672,8 +718,12 @@ impl Worker {
     /// one shown, and the mode opening shows it again.
     pub(crate) fn show(&self) {
         if self.mode_open {
+            self.stale.set(false);
             *self.page_place.borrow_mut() = self.place_on_page();
             self.host.show(self.screen());
+        } else {
+            // Something changed that the player has not seen: the next mode opening shows it.
+            self.stale.set(true);
         }
     }
 

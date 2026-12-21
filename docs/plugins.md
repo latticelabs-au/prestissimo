@@ -140,7 +140,7 @@ A busy or stuck plugin only holds itself up.
 |---|---|
 | `Started` | First, once the plugin runs. It comes at every start, in a headless player too. |
 | `PlayOn` | Right after `Started`, only in a window that took over from a headless player while this plugin played there. Play on from the place you noted at `Quit`. |
-| `ModeOpened` | Its mode came on screen (only for a plugin whose manifest has `mode = true`). Publish a screen with `Host::show`. |
+| `ModeOpened` | Its mode came on screen (only for a plugin whose manifest has `mode = true`). Publish a screen with `Host::show`. A later opening needs none when nothing changed since the last screen you showed: Prestissimo draws your last screen. |
 | `ModeClosed` | Another mode came on screen. What the plugin plays plays on. |
 | `Row { list, row }` | Enter on a row of a list. |
 | `Card { shelves, shelf, card }` | Enter on a card of a shelf: the ids of the shelves, the shelf and the card. |

@@ -163,6 +163,8 @@ struct WireLibrary {
     media_type: Option<String>,
     #[serde(default, deserialize_with = "num")]
     display_order: Option<f64>,
+    #[serde(default, deserialize_with = "num")]
+    last_update: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -541,7 +543,7 @@ pub(crate) fn libraries(body: &str) -> Result<Vec<Library>, AbsError> {
         .libraries
         .into_iter()
         .filter(|l| l.media_type.as_deref().is_none_or(|t| t == "book"))
-        .map(|l| Library { id: l.id, name: l.name.unwrap_or_default(), display_order: l.display_order.unwrap_or(0.0) as i64 })
+        .map(|l| Library { id: l.id, name: l.name.unwrap_or_default(), display_order: l.display_order.unwrap_or(0.0) as i64, updated_ms: l.last_update.map(|t| t as i64) })
         .collect();
     out.sort_by_key(|l| l.display_order);
     Ok(out)
