@@ -2508,6 +2508,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 p.hold = Hold::Released;
             }
             Event::Error { catalog_id, message, .. } => {
+                // A song that failed may have met an output that went away while another
+                // remains (the engine says only that the speakers were disconnected): look at
+                // what there is now, so a chosen output that is gone is dropped for the default.
+                self.ask_outputs_soon();
                 if catalog_id.as_deref().is_some_and(|id| !self.is_current(id)) {
                     // A failed prefetch: the song gets another chance when it plays.
                     return;

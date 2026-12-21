@@ -2809,6 +2809,20 @@ mod tests {
         assert_eq!(asked.borrow().len(), 1, "not again within {OUTPUTS_FRESH:?}");
     }
 
+    /// The engine reports an unplugged output as a plain error when another remains.
+    #[test]
+    fn the_player_looks_at_the_outputs_when_a_song_fails_too() {
+        let (mut app, asked) = with_worker(Saved::default());
+        app.set_output_state(state_file("look-error"));
+        asked.borrow_mut().clear();
+        app.outputs_asked = Some(Instant::now() - OUTPUTS_FRESH);
+        let error = prestissimo_protocol::Event::Error { catalog_id: None, message: "The speakers or headphones were disconnected.".into(), fatal: false };
+        app.on_engine_event(error.clone());
+        assert_eq!(*asked.borrow(), [Request::Outputs]);
+        app.on_engine_event(error);
+        assert_eq!(asked.borrow().len(), 1, "not again within {OUTPUTS_FRESH:?}");
+    }
+
     #[test]
     fn the_worker_lists_the_outputs_through_the_jobs() {
         struct Two;

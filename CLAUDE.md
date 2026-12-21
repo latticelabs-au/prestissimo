@@ -122,7 +122,7 @@ Library crates:
   on the network.
 - `prestissimo-media`: fMP4 and CENC parsing plus Windows PlayReady and a protected Media Foundation
   source. Vendored from snowlark under MPL-2.0; the four files listed in `crates/media/NOTICE.md`
-  stay unmodified. The rest of the repo is AGPL-3.0-only with the plugin exception
+  stay as vendored, bar the changes that file lists. The rest of the repo is AGPL-3.0-only with the plugin exception
   (`PLUGIN-EXCEPTION.md`), except the MIT crates, each with its own `LICENSE`: the SDK
   (`crates/plugin`), the stand-in plugin (`crates/plugin-fixture`) and the Audiobooks plugin
   (`plugins/audiobooks`), which depends on nothing AGPL, dev-dependencies included.
