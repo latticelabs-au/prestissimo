@@ -36,6 +36,9 @@ $ErrorActionPreference = 'Continue'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $template = Join-Path $PSScriptRoot 'prestissimo-plugin'
 $build = Join-Path $repo 'build.ps1'
+# This check builds a copy in %TEMP% with --manifest-path and --target-dir: build.ps1 builds those
+# here, never on a remote build machine.
+$env:PRESTISSIMO_BUILD_HOST = $null
 $work = Join-Path $env:TEMP 'prs-template'
 $copy = Join-Path $work 'plugin'
 $script:failed = 0

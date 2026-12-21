@@ -41,7 +41,13 @@ fn pump<C: prestissimo_tui::Catalog, E: prestissimo_tui::EngineLink>(
 #[test]
 #[ignore = "real engine, network, token and audio output: run by hand"]
 fn launch_search_play_next_quit_with_the_real_engine() {
-    let engine_exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/prestissimo-engine.exe");
+    // Beside the programs this test was built with (target\release, or target\<triple>\release from a
+    // remote build): the test program sits in their `deps` folder.
+    let engine_exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent()?.parent().map(|dir| dir.join("prestissimo-engine.exe")))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/prestissimo-engine.exe"));
     assert!(engine_exe.exists(), "build prestissimo-engine first: {}", engine_exe.display());
     std::env::set_var("PRESTISSIMO_ENGINE", &engine_exe);
     let library = prestissimo_library::open(&prestissimo_library::default_path()).expect("library");
@@ -130,7 +136,13 @@ fn launch_search_play_next_quit_with_the_real_engine() {
 #[test]
 #[ignore = "real engine, network, token and audio output: run by hand"]
 fn catalogue_search_finds_and_plays_a_song_from_apple_music() {
-    let engine_exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/prestissimo-engine.exe");
+    // Beside the programs this test was built with (target\release, or target\<triple>\release from a
+    // remote build): the test program sits in their `deps` folder.
+    let engine_exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent()?.parent().map(|dir| dir.join("prestissimo-engine.exe")))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/prestissimo-engine.exe"));
     assert!(engine_exe.exists(), "build prestissimo-engine first: {}", engine_exe.display());
     std::env::set_var("PRESTISSIMO_ENGINE", &engine_exe);
     let library = prestissimo_library::open(&prestissimo_library::default_path()).expect("library");

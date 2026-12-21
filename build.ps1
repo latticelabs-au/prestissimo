@@ -119,6 +119,36 @@ function Split-BuildArguments {
     }
 }
 
+# Cargo flags that name a place on this PC or change where the build puts things. The build
+# machine cannot use them (it sees a copy of the repository, builds for one target into its own
+# target folder), so remote mode refuses them. Returns the first one found, else $null.
+$script:BuildRefusedFlags = @('--manifest-path', '--target-dir', '--target', '--artifact-dir', '--build-dir', '--lockfile-path', '--config')
+function Get-BuildRefusedFlag {
+    param([string[]]$BuildArgs)
+    foreach ($a in $BuildArgs) {
+        $name = ($a -split '=', 2)[0]
+        if ($script:BuildRefusedFlags -contains $name) { return $name }
+    }
+    return $null
+}
+
+# Of the folders (one per package: its manifest folder), the names of those with a code example in
+# a doc comment under src. Remote mode cannot run doc tests (cargo cannot compile them without
+# running them), so these are the packages whose examples a remote `test` leaves unchecked.
+function Get-BuildDocTestPackages {
+    param([hashtable]$PackageDirs)
+    $fence = '^\s*//[/!]\s*```\s*(,?\s*(rust|no_run|should_panic|compile_fail|edition\d+))*\s*$'
+    $names = New-Object System.Collections.Generic.List[string]
+    foreach ($name in ($PackageDirs.Keys | Sort-Object)) {
+        $src = Join-Path $PackageDirs[$name] 'src'
+        if (-not (Test-Path -LiteralPath $src -PathType Container)) { continue }
+        foreach ($file in Get-ChildItem -LiteralPath $src -Recurse -Filter '*.rs' -File) {
+            if (Select-String -LiteralPath $file.FullName -Pattern $fence -Quiet) { $names.Add($name); break }
+        }
+    }
+    return $names.ToArray()
+}
+
 # The package name and version in a cargo package id (both the current and the old format).
 function ConvertFrom-CargoPackageId {
     param([string]$Id)
@@ -252,9 +282,9 @@ function Get-BuildStaleFiles {
     return $stale.ToArray()
 }
 
-# Of the files under Root, those the build machine's `size mtime path` lines do not match: not
-# there, another size, or another modification time (to the second). Only those are sent, and
-# they keep their times there, so cargo sees only what really changed.
+# Of the files under Root, those the `size mtime path` lines (this PC's values, as last sent) do
+# not match: not there, another size, or another modification time (to the second). Only those
+# are sent, so cargo sees only what really changed.
 function Get-BuildChangedFiles {
     param([string[]]$Files, [string[]]$RemoteStatLines, [string]$Root)
     $have = @{}
@@ -270,6 +300,27 @@ function Get-BuildChangedFiles {
         if (-not $have.ContainsKey($rel) -or $have[$rel] -ne $key) { $changed.Add($rel) }
     }
     return $changed.ToArray()
+}
+
+# The `size mtime path` lines (this PC's size and modification time, to the second) kept on the
+# build machine as the list of what it was sent. What changed is decided against this list, not
+# against the build machine's own file times, which are set when a file arrives.
+function Get-BuildListLines {
+    param([string[]]$Files, [string]$Root)
+    $prefix = $Root.TrimEnd('\') + '\'
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($rel in $Files) {
+        $info = [System.IO.FileInfo]::new($prefix + $rel.Replace('/', '\'))
+        $lines.Add([string]$info.Length + ' ' + [string]([DateTimeOffset]$info.LastWriteTimeUtc).ToUnixTimeSeconds() + ' ' + $rel)
+    }
+    return $lines.ToArray()
+}
+
+# How far the build machine's clock is ahead of this one, in ms, from its time (ms since 1970)
+# and this PC's time just before and after asking.
+function Get-BuildClockOffsetMs {
+    param([int64]$RemoteMs, [int64]$BeforeMs, [int64]$AfterMs)
+    return ($RemoteMs - [int64][Math]::Floor(($BeforeMs + $AfterMs) / 2))
 }
 
 # The files to copy: tracked and untracked, not ignored, that exist. Names stay plain ASCII on
@@ -289,6 +340,8 @@ function Get-BuildSyncFiles {
     $names = [Text.Encoding]::ASCII.GetString($bytes).Split([char]0) | Where-Object { $_ -ne '' } | Sort-Object -Unique -CaseSensitive
     $files = New-Object System.Collections.Generic.List[string]
     foreach ($n in $names) {
+        # Never the target folder, even a file somebody force-added to git.
+        if ($n -eq 'target' -or $n.StartsWith('target/')) { continue }
         if (Test-Path -LiteralPath (Join-Path $Root $n.Replace('/', '\')) -PathType Leaf) { $files.Add($n) }
     }
     return $files.ToArray()
@@ -350,10 +403,13 @@ function Invoke-BuildSsh {
 
 # -- the scripts that run on the build machine ------------------------------------------------
 
-# Unpacks the tree from stdin into the mirror. Arguments: mirror path, free GB needed. Files
-# this tool copied before and that are gone now are deleted (only those, one by one: nothing
-# else in the folder, and never the target folder, is touched).
-$script:BuildSyncScript = @'
+# First step of a copy. Stdin: a small archive with the new list of what is sent
+# (.prestissimo-sync-list.new) and the paths about to be unpacked (.prestissimo-sync-touch).
+# Arguments: mirror path, free GB needed. Files this tool sent before and that are gone from the
+# new list are deleted first (only those, one by one: nothing else in the folder, and never the
+# target folder), so a path that changes between a file and a folder unpacks cleanly after.
+# With nothing to unpack the new list is kept at once.
+$script:BuildPrepareScript = @'
 set -eu
 IFS= read -r _ || true
 m=$1
@@ -369,23 +425,60 @@ if [ "$avail" -lt $((need * 1048576)) ]; then
   echo "The build machine has only $((avail / 1048576)) GB free; a build needs at least $need GB. Free some space there, then run again." >&2
   exit 90
 fi
-prev=$(mktemp)
-trap 'rm -f "$prev" "$prev.old" "$prev.new"' EXIT
-if [ -f .prestissimo-sync-list ]; then cp .prestissimo-sync-list "$prev"; fi
+old=$(mktemp)
+new=$(mktemp)
+trap 'rm -f "$old" "$new"' EXIT
 tar -xzif - --no-same-owner
-if [ -s "$prev" ]; then
-  LC_ALL=C sort "$prev" > "$prev.old"
-  LC_ALL=C sort .prestissimo-sync-list > "$prev.new"
-  LC_ALL=C comm -23 "$prev.old" "$prev.new" | while IFS= read -r f; do
-    case $f in ''|/*|*..*) continue;; esac
+if [ -f .prestissimo-sync-list ]; then
+  sed 's/^[0-9]* [0-9]* //' .prestissimo-sync-list | LC_ALL=C sort > "$old"
+  sed 's/^[0-9]* [0-9]* //' .prestissimo-sync-list.new | LC_ALL=C sort > "$new"
+  LC_ALL=C comm -23 "$old" "$new" | while IFS= read -r f; do
+    case $f in ''|/*|*..*|target|target/*|.prestissimo-sync-*) continue;; esac
     rm -f -- "$f"
     rmdir -p --ignore-fail-on-non-empty -- "$(dirname -- "$f")" 2>/dev/null || true
   done
 fi
+if [ ! -s .prestissimo-sync-touch ]; then
+  mv -f .prestissimo-sync-list.new .prestissimo-sync-list
+  rm -f .prestissimo-sync-touch
+fi
 '@
 
-# Builds in place. Arguments: mirror path, toolchain, 1 to also print `cargo metadata`, then the
-# cargo arguments. Prints the artifact lines (the rest of cargo's output goes to stderr).
+# Second step. Stdin: the changed files. Arguments: mirror path. Unpacks them, then sets every
+# one to the build machine's own current time: cargo calls a source file fresh when it is not
+# newer than the unit's last compile, and this PC's clock and the time of the edit say nothing
+# about that. Unchanged files keep their times, so nothing else rebuilds. Last, the new list
+# replaces the old one.
+$script:BuildUnpackScript = @'
+set -eu
+IFS= read -r _ || true
+cd -- "$1"
+tar -xzif - --no-same-owner
+xargs -d '\n' touch -- < .prestissimo-sync-touch
+mv -f .prestissimo-sync-list.new .prestissimo-sync-list
+rm -f .prestissimo-sync-touch
+'@
+
+# What the build machine was sent before: this PC's `size mtime path` lines for the files that
+# are still there, after a first line `PRS-NOW <ms>` with its clock. A mirror that is not there
+# yet lists nothing but the clock.
+$script:BuildPrevScript = @'
+set -eu
+printf 'PRS-NOW %s\n' "$(( $(date +%s%N) / 1000000 ))"
+[ -d "$1" ] || exit 0
+cd -- "$1"
+[ -f .prestissimo-sync-list ] || exit 0
+while IFS= read -r line; do
+  rest=${line#* }
+  path=${rest#* }
+  if [ -f "$path" ]; then printf '%s\n' "$line"; fi
+done < .prestissimo-sync-list
+'@
+
+# Builds in place. Arguments: mirror path, toolchain, 1 to also print `cargo metadata`, the
+# SHA-256 of this PC's Cargo.lock (or -), then the cargo arguments. Prints PRS-LOCK-CHANGED when
+# the build left another Cargo.lock than the one it was sent, then the artifact lines (the rest
+# of cargo's output goes to stderr).
 $script:BuildRunScript = @'
 set -u
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -393,7 +486,8 @@ export RUSTUP_TOOLCHAIN=$2
 export XWIN_ACCEPT_LICENSE=1
 m=$1
 meta=$3
-shift 3
+lock=$4
+shift 4
 cd -- "$m" || exit 2
 t=x86_64-pc-windows-msvc
 if ! rustup target list --toolchain "$RUSTUP_TOOLCHAIN" --installed 2>/dev/null | grep -qx "$t"; then
@@ -403,6 +497,8 @@ mkdir -p target
 cargo xwin "$@" --target "$t" --message-format json-render-diagnostics > target/prestissimo-build.json
 rc=$?
 if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+if [ -f Cargo.lock ]; then now=$(sha256sum Cargo.lock | cut -d' ' -f1); else now=-; fi
+if [ "$now" != "$lock" ]; then echo PRS-LOCK-CHANGED; fi
 grep -E '"executable":"|\.dll"|"reason":"build-script-executed"' target/prestissimo-build.json || true
 if [ "$meta" = 1 ]; then
   echo PRS-METADATA
@@ -448,6 +544,53 @@ function Write-BuildStep {
     Write-Host "[remote] $Text"
 }
 
+# Copies what changed in the tree to the build machine, in two steps (see the scripts above), and
+# returns the paths that were sent. Run is a script block that runs one of those scripts there:
+# (the script's text, its arguments, a stdin file or $null, a stdout file or $null) and gives its exit code. The tests run the
+# scripts in a local bash instead of over ssh.
+function Sync-BuildTree {
+    param([string]$Root, [string[]]$Files, [string]$Mirror, [string]$Tar, [string]$Work, [scriptblock]$Run)
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    # What the build machine was sent before is its list, not its own file times (those are
+    # set as files arrive). It also tells the time there.
+    $haveFile = Join-Path $Work 'have.txt'
+    $beforeMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $code = & $Run $script:BuildPrevScript @($Mirror) $null $haveFile
+    $afterMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    if ($code -ne 0) { throw "Listing the build machine's copy failed (exit code $code)." }
+    $haveLines = @([IO.File]::ReadAllLines($haveFile) | Where-Object { $_ -notmatch '^PRS-NOW ' })
+    foreach ($l in [IO.File]::ReadAllLines($haveFile)) {
+        if ($l -match '^PRS-NOW (\d+)$') {
+            $offset = Get-BuildClockOffsetMs -RemoteMs ([int64]$Matches[1]) -BeforeMs $beforeMs -AfterMs $afterMs
+            if ([Math]::Abs($offset) -gt 1000) {
+                Write-Host ("warning: the build machine's clock is {0:N1} s {1} this PC's. Changed files get the build machine's time, so builds are right, but fix the clocks." -f ([Math]::Abs($offset) / 1000), $(if ($offset -gt 0) { 'ahead of' } else { 'behind' }))
+            }
+        }
+    }
+    $changed = @(Get-BuildChangedFiles -Files $Files -RemoteStatLines $haveLines -Root $Root)
+    $changedFile = Join-Path $Work 'changed.txt'
+    [IO.File]::WriteAllText($changedFile, (($changed -join "`n") + $(if ($changed.Count) { "`n" } else { '' })), $utf8)
+    $markerDir = Join-Path $Work 'marker'
+    New-Item -ItemType Directory -Path $markerDir | Out-Null
+    [IO.File]::WriteAllText((Join-Path $markerDir ($script:BuildSyncList + '.new')), (((Get-BuildListLines -Files $Files -Root $Root) -join "`n") + "`n"), $utf8)
+    Copy-Item -LiteralPath $changedFile -Destination (Join-Path $markerDir '.prestissimo-sync-touch')
+    $markerArchive = Join-Path $Work 'marker.tar.gz'
+    $code = Invoke-BuildNative -File $Tar -Arguments @('-czf', $markerArchive, '-C', $markerDir, ($script:BuildSyncList + '.new'), '.prestissimo-sync-touch')
+    if ($code -ne 0) { throw "tar.exe could not pack the tree (exit code $code)." }
+    # Step one removes what is gone (before anything unpacks over it) and checks the space.
+    $code = & $Run $script:BuildPrepareScript @($Mirror, [string]$script:BuildMinFreeGB) $markerArchive $null
+    if ($code -ne 0) { throw "Copying the tree to the build machine failed (exit code $code)." }
+    # Step two unpacks what changed and gives it the build machine's time.
+    if ($changed.Count -gt 0) {
+        $archive = Join-Path $Work 'changed.tar.gz'
+        $code = Invoke-BuildNative -File $Tar -Arguments @('-czf', $archive, '-C', $Root, '-T', $changedFile)
+        if ($code -ne 0) { throw "tar.exe could not pack the tree (exit code $code)." }
+        $code = & $Run $script:BuildUnpackScript @($Mirror) $archive $null
+        if ($code -ne 0) { throw "Copying the tree to the build machine failed (exit code $code)." }
+    }
+    return $changed
+}
+
 function Invoke-BuildRemote {
     param([string]$HostName, [string[]]$CargoArgs)
     $root = $PSScriptRoot
@@ -455,6 +598,10 @@ function Invoke-BuildRemote {
     $parsed = Split-BuildArguments $CargoArgs
     if ($parsed.Subcommand -ne 'build' -and $parsed.Subcommand -ne 'test') {
         throw "Remote build runs 'build' and 'test' only (got '$($parsed.Subcommand)'). Unset PRESTISSIMO_BUILD_HOST to run it here."
+    }
+    $refused = Get-BuildRefusedFlag $parsed.BuildArgs
+    if ($refused) {
+        throw "Remote build does not take $refused (it names a place on this PC, or changes where the build goes). Unset PRESTISSIMO_BUILD_HOST to run it here."
     }
     $mirror = ConvertTo-BuildMirrorPath $root
     $toolchain = Get-BuildToolchain
@@ -469,42 +616,10 @@ function Invoke-BuildRemote {
         # 1. Copy the tree.
         $watch = [Diagnostics.Stopwatch]::StartNew()
         $files = Get-BuildSyncFiles $root
-        $listFile = Join-Path $work 'files.txt'
-        $utf8 = New-Object Text.UTF8Encoding($false)
-        [IO.File]::WriteAllText($listFile, (($files -join "`n") + "`n"), $utf8)
-        $haveFile = Join-Path $work 'have.txt'
-        $code = Invoke-BuildSsh -HostName $HostName -RemoteCommand (Get-BuildRemoteCommand $script:BuildStatScript @($mirror)) -StdinFile $listFile -StdoutFile $haveFile
-        if ($code -ne 0) { throw "Listing the build machine's copy failed (exit code $code)." }
-        $changed = @(Get-BuildChangedFiles -Files $files -RemoteStatLines ([IO.File]::ReadAllLines($haveFile)) -Root $root)
-        $changedFile = Join-Path $work 'changed.txt'
-        [IO.File]::WriteAllText($changedFile, (($changed -join "`n") + "`n"), $utf8)
-        $markerDir = Join-Path $work 'marker'
-        New-Item -ItemType Directory -Path $markerDir | Out-Null
-        Copy-Item -LiteralPath $listFile -Destination (Join-Path $markerDir $script:BuildSyncList)
-        # Two archives one after the other (the marker, then what changed): bsdtar cannot take a
-        # second folder after -T. The build machine unpacks both (tar -i).
-        $archive = Join-Path $work 'tree.tar.gz'
-        $markerArchive = Join-Path $work 'marker.tar.gz'
-        $code = Invoke-BuildNative -File $tar -Arguments @('-czf', $markerArchive, '-C', $markerDir, $script:BuildSyncList)
-        if ($code -ne 0) { throw "tar.exe could not pack the tree (exit code $code)." }
-        $out = [IO.File]::Create($archive)
-        try {
-            $parts = @($markerArchive)
-            if ($changed.Count -gt 0) {
-                $changedArchive = Join-Path $work 'changed.tar.gz'
-                $code = Invoke-BuildNative -File $tar -Arguments @('-czf', $changedArchive, '-C', $root, '-T', $changedFile)
-                if ($code -ne 0) { throw "tar.exe could not pack the tree (exit code $code)." }
-                $parts = @($changedArchive, $markerArchive)
-            }
-            foreach ($part in $parts) {
-                $bytes = [IO.File]::ReadAllBytes($part)
-                $out.Write($bytes, 0, $bytes.Length)
-            }
-        }
-        finally { $out.Dispose() }
-        $remote = Get-BuildRemoteCommand $script:BuildSyncScript @($mirror, [string]$script:BuildMinFreeGB)
-        $code = Invoke-BuildSsh -HostName $HostName -RemoteCommand $remote -StdinFile $archive
-        if ($code -ne 0) { throw "Copying the tree to the build machine failed (exit code $code)." }
+        $changed = @(Sync-BuildTree -Root $root -Files $files -Mirror $mirror -Tar $tar -Work $work -Run {
+                param($Text, $Arguments, $StdinFile, $StdoutFile)
+                Invoke-BuildSsh -HostName $HostName -RemoteCommand (Get-BuildRemoteCommand $Text $Arguments) -StdinFile $StdinFile -StdoutFile $StdoutFile
+            })
         $times['sync'] = $watch.Elapsed.TotalSeconds
         Write-BuildStep ("copied $($changed.Count) of $($files.Count) files ({0:N1} s)" -f $times['sync'])
 
@@ -515,13 +630,20 @@ function Invoke-BuildRemote {
         $cargo += $parsed.BuildArgs
         $wantMeta = '0'
         if ($parsed.Subcommand -eq 'test' -and -not $parsed.NoRun) { $wantMeta = '1' }
-        $remote = Get-BuildRemoteCommand $script:BuildRunScript (@($mirror, $toolchain, $wantMeta) + $cargo)
+        $lockFile = Join-Path $root 'Cargo.lock'
+        $lockSha = '-'
+        if (Test-Path -LiteralPath $lockFile -PathType Leaf) { $lockSha = (Get-FileHash -LiteralPath $lockFile -Algorithm SHA256).Hash.ToLowerInvariant() }
+        $remote = Get-BuildRemoteCommand $script:BuildRunScript (@($mirror, $toolchain, $wantMeta, $lockSha) + $cargo)
         $out = Join-Path $work 'build.out'
         $code = Invoke-BuildSsh -HostName $HostName -RemoteCommand $remote -StdoutFile $out
         if ($code -ne 0) { Write-Host "The build failed (exit code $code)."; return $code }
         $times['build'] = $watch.Elapsed.TotalSeconds
         Write-BuildStep ("built ({0:N1} s)" -f $times['build'])
         $lines = [IO.File]::ReadAllLines($out, [Text.Encoding]::UTF8)
+        if ($lines -contains 'PRS-LOCK-CHANGED') {
+            Write-Host 'error: the build machine had to change Cargo.lock (a Cargo.toml has a dependency the lock does not match). A local build would have updated it here. Run `cargo update -w` here, commit the new Cargo.lock, then run again.'
+            return 1
+        }
         $metaAt = [Array]::IndexOf($lines, 'PRS-METADATA')
         $artifactLines = $lines
         $metadata = $null
@@ -566,8 +688,10 @@ function Invoke-BuildRemote {
         }
 
         # 4. Run the test programs here.
+        $only = @('--lib', '--bin', '--bins', '--test', '--tests', '--example', '--examples', '--bench', '--benches', '--all-targets')
+        $docApplies = (@($parsed.BuildArgs | Where-Object { $only -contains $_ }).Count -eq 0)
         $watch = [Diagnostics.Stopwatch]::StartNew()
-        $result = Invoke-BuildPrograms -Found $found -Metadata $metadata -Mirror $mirror -Root $root -Filters $parsed.Filters -ProgramArgs $parsed.ProgramArgs -NoFailFast $parsed.NoFailFast
+        $result = Invoke-BuildPrograms -Found $found -Metadata $metadata -Mirror $mirror -Root $root -Filters $parsed.Filters -ProgramArgs $parsed.ProgramArgs -NoFailFast $parsed.NoFailFast -DocTestsApply $docApplies
         $times['run'] = $watch.Elapsed.TotalSeconds
         Write-BuildStep ("times: sync {0:N1} s, build {1:N1} s, copy back {2:N1} s, run {3:N1} s" -f $times['sync'], $times['build'], $times['back'], $times['run'])
         return $result
@@ -579,18 +703,20 @@ function Invoke-BuildRemote {
 # package's CARGO_* variables, at below-normal priority, with the filter and the arguments after
 # '--'. Gives every program's result line at the end. Returns 0 only when every program passed.
 function Invoke-BuildPrograms {
-    param($Found, $Metadata, [string]$Mirror, [string]$Root, [string[]]$Filters, [string[]]$ProgramArgs, [bool]$NoFailFast)
+    param($Found, $Metadata, [string]$Mirror, [string]$Root, [string[]]$Filters, [string[]]$ProgramArgs, [bool]$NoFailFast, [bool]$DocTestsApply = $true)
     $byManifest = @{}
     if ($Metadata) { foreach ($p in $Metadata.packages) { $byManifest[[string]$p.manifest_path] = $p } }
     $argText = (@($Filters) + @($ProgramArgs) | ForEach-Object { ConvertTo-WinArg $_ }) -join ' '
     $summary = New-Object System.Collections.Generic.List[string]
     $passed = 0; $failed = 0; $ignored = 0
+    $dirs = @{}
     $allOk = $true
     foreach ($prog in $Found.Programs) {
         $exe = ConvertFrom-BuildMirrorPath -Remote $prog.Executable -Mirror $Mirror -Root $Root
         $manifestDir = ConvertFrom-BuildMirrorPath -Remote ($prog.ManifestPath.Substring(0, $prog.ManifestPath.LastIndexOf('/'))) -Mirror $Mirror -Root $Root
         $what = if ($prog.Kinds -contains 'test') { "tests\$($prog.TargetName)" } else { "unittests $($prog.TargetName)" }
         $label = "$($prog.Package) $what"
+        $dirs[$prog.Package] = $manifestDir
         Write-Host ''
         Write-Host "     Running $what ($($prog.Package))"
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -640,7 +766,13 @@ function Invoke-BuildPrograms {
     Write-Host 'Results by program:'
     foreach ($s in $summary) { Write-Host "  $s" }
     Write-Host ("Totals: {0} passed; {1} failed; {2} ignored; {3} programs" -f $passed, $failed, $ignored, $summary.Count)
-    Write-Host 'Doc tests are not run in remote mode.'
+    if ($DocTestsApply) {
+        $docs = @(Get-BuildDocTestPackages $dirs)
+        if ($docs.Count -gt 0) {
+            Write-Host ('Doc tests were NOT run in remote mode. Packages with examples in doc comments: ' + ($docs -join ', ') + '. Run `.\build.ps1 test --release --doc` here, with PRESTISSIMO_BUILD_HOST unset, before a release.')
+        }
+        else { Write-Host 'Doc tests are not run in remote mode (none of the packages tested has an example).' }
+    }
     if ($allOk) { return 0 }
     return 1
 }

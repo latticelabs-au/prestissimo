@@ -44,16 +44,24 @@ about 3 seconds.
   `/Users/me/src/prestissimo`, so create `/Users/me` there or make it writable). Tests bake paths in
   at compile time, and Windows reads such a path as the same folder on the current drive. Every
   worktree gets its own folder. A path with fewer than 3 folders is refused. Tracked and untracked
-  files that git does not ignore are copied, with their times, so uncommitted work builds and cargo
-  rebuilds only what changed. A file deleted here is deleted there; nothing else, and never the
-  `target` folder, is removed.
+  files that git does not ignore are copied, only those that changed since the last copy (the PC's
+  size and time are kept in a list there), so uncommitted work builds and cargo rebuilds only what
+  changed. Each file sent gets the build machine's own time, so an edit is never taken for older
+  than a compile that was already running; a clock more than a second off is reported. A file
+  deleted here is deleted there (before the new files unpack, so a file may become a folder);
+  nothing else, and never the `target` folder, is removed. If cargo there has to change
+  `Cargo.lock`, the run stops and asks you to update it here (`cargo update -w`).
 - Programs, DLLs and build script `out` folders come back to `target\x86_64-pc-windows-msvc\<profile>`
   (not `target\<profile>`, which only a build on this PC fills). `install.ps1 -NoBuild` installs
   whichever of the two was built last. `test` runs the test programs this build made, here, in each
   package's folder with its `CARGO_*` variables and at below-normal priority. `-p`, `--workspace`,
   `--test`, `--lib`, `--release`, `--no-fail-fast`, a name filter and `'--'` arguments work as above.
   Every program's result line is listed at the end; the exit code is non-zero on any failure. Doc
-  tests are not run. Only `build` and `test` run remotely.
+  tests are not run (cargo cannot compile them without running them): the output names the
+  packages with doc examples, and `.\build.ps1 test --release --doc` must still run here, with the
+  variable unset, before a release. Only `build` and `test` run remotely, and `--manifest-path`,
+  `--target-dir`, `--target` and the like are refused (unset the variable for those).
+  `plugins\audiobooks\install-dev.ps1` takes its DLL from the right folder by itself.
 - Never write the host name, an address or your user name into the repo: the host comes from the
   variable only.
 - `tests\build.tests.ps1` (no network) checks the argument handling, path mirroring and quoting:

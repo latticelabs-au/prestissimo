@@ -4,7 +4,8 @@
 
 .DESCRIPTION
     Builds the plugin through the repository's build.ps1 (build --release -p prestissimo-audiobooks),
-    then copies manifest.toml and target\release\audiobooks.dll into
+    then copies manifest.toml and target\release\audiobooks.dll (target\x86_64-pc-windows-msvc\release
+    when PRESTISSIMO_BUILD_HOST is set and the build ran on the build machine) into
     %LOCALAPPDATA%\prestissimo\plugins\audiobooks\, where Prestissimo finds it at its next start.
 
     Windows keeps a loaded plugin's DLL locked until the program that loaded it exits, so this
@@ -21,7 +22,8 @@ $ErrorActionPreference = 'Stop'
 $plugin = $PSScriptRoot
 $repo = (Resolve-Path -LiteralPath (Join-Path $plugin '..\..')).Path
 $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
-$dll = Join-Path $target 'release\audiobooks.dll'
+# A remote build (PRESTISSIMO_BUILD_HOST set, see build.ps1) puts the DLL under the target triple.
+$dll = if ($env:PRESTISSIMO_BUILD_HOST) { Join-Path $repo 'target\x86_64-pc-windows-msvc\release\audiobooks.dll' } else { Join-Path $target 'release\audiobooks.dll' }
 $manifest = Join-Path $plugin 'manifest.toml'
 
 # Stops with a sentence when a Prestissimo runs: prestissimo.exe, or prs.exe (the installer's

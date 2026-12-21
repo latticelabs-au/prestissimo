@@ -254,19 +254,106 @@ try {
     [IO.File]::WriteAllText((Join-Path $repo 'run.log'), 'l')
     $files = Get-BuildSyncFiles $repo
     Assert-Equal '.gitignore|sub/kept file.txt|tracked.txt|untracked.txt' ($files -join '|') 'tracked and untracked files, not ignored ones, not deleted ones'
+    & git -C $repo add -f target/x.exe 2>$null
+    $files = Get-BuildSyncFiles $repo
+    Assert-Equal '.gitignore|sub/kept file.txt|tracked.txt|untracked.txt' ($files -join '|') 'a file force-added under target is still never sent'
+
+    $docRoot = Join-Path $script:TempRoot 'docs'
+    New-Item -ItemType Directory -Path (Join-Path $docRoot 'with\src'), (Join-Path $docRoot 'without\src'), (Join-Path $docRoot 'texty\src') | Out-Null
+    $f3 = '```'
+    [IO.File]::WriteAllText((Join-Path $docRoot 'with\src\lib.rs'), ((@('//! Example:', '//!', "//! ${f3}no_run", '//! let x = 1;', "//! $f3")) -join "`n"))
+    [IO.File]::WriteAllText((Join-Path $docRoot 'without\src\lib.rs'), ((@("// $f3", 'fn main() {}')) -join "`n"))
+    [IO.File]::WriteAllText((Join-Path $docRoot 'texty\src\lib.rs'), ((@("/// ${f3}text", '/// not code')) -join "`n"))
+    Assert-Equal 'with' ((Get-BuildDocTestPackages @{ with = (Join-Path $docRoot 'with'); without = (Join-Path $docRoot 'without'); texty = (Join-Path $docRoot 'texty') }) -join '|') 'only packages with a runnable or compile-only doc example are named'
+
+    # -- the list kept on the build machine, the clock, flags that cannot go remote ---------------
+    $stampLines = Get-BuildListLines -Files @('tracked.txt', 'sub/kept file.txt') -Root $repo
+    $stampUnix = ([DateTimeOffset][IO.File]::GetLastWriteTimeUtc((Join-Path $repo 'tracked.txt'))).ToUnixTimeSeconds()
+    Assert-Equal "1 $stampUnix tracked.txt" $stampLines[0] 'a list line is size, time and path'
+    Assert-True ($stampLines[1].EndsWith(' sub/kept file.txt')) 'a path with a space stays whole'
+    Assert-Equal 0 @(Get-BuildChangedFiles -Files @('tracked.txt', 'sub/kept file.txt') -RemoteStatLines $stampLines -Root $repo).Count 'a file matching its list line is not sent again'
+    Assert-Equal 2700 (Get-BuildClockOffsetMs -RemoteMs 1002700 -BeforeMs 999900 -AfterMs 1000100) 'the clock offset is the remote time minus the midpoint'
+    Assert-Equal '--manifest-path' (Get-BuildRefusedFlag @('--release', '--manifest-path', 'C:\x\Cargo.toml')) 'a manifest path cannot go remote'
+    Assert-Equal '--target-dir' (Get-BuildRefusedFlag @('--target-dir=C:\t')) 'a target dir cannot either, in the = form'
+    Assert-Equal '--target' (Get-BuildRefusedFlag @('--target', 'x')) '--target cannot'
+    Assert-True ($null -eq (Get-BuildRefusedFlag @('--release', '-p', 'prestissimo-library', '--no-fail-fast'))) 'ordinary flags go'
 
     # -- the scripts for the build machine -----------------------------------------------------
     Assert-True ($script:BuildStatScript.Contains('[ -d "$1" ] || exit 0')) 'a mirror that is not there yet lists nothing'
-    foreach ($name in 'BuildSyncScript', 'BuildStatScript', 'BuildPackScript') {
+    foreach ($name in 'BuildPrepareScript', 'BuildUnpackScript', 'BuildStatScript', 'BuildPackScript') {
         Assert-True ((Get-Variable -Scope Script -Name $name).Value.Contains('IFS= read -r _')) "$name skips the first line of its input"
     }
-    Assert-True ($script:BuildSyncScript.Contains('fewer than 3 components')) 'the build machine also refuses a short mirror path'
-    Assert-True ($script:BuildSyncScript.Contains('-lt $((need * 1048576))')) 'the build machine is checked for free space'
+    Assert-True ($script:BuildPrepareScript.Contains('fewer than 3 components')) 'the build machine also refuses a short mirror path'
+    Assert-True ($script:BuildPrepareScript.Contains('-lt $((need * 1048576))')) 'the build machine is checked for free space'
+    Assert-True ($script:BuildPrepareScript.Contains('target|target/*')) 'the deletion pass skips the target folder'
+    Assert-True ($script:BuildUnpackScript.Contains('touch')) 'changed files get the build machine''s own time'
+    Assert-True ($script:BuildRunScript.Contains('PRS-LOCK-CHANGED')) 'a Cargo.lock the build rewrote is noticed'
     Assert-True ($script:BuildMinFreeGB -eq 10) 'the free space needed is 10 GB'
-    Assert-True ($script:BuildSyncScript -notmatch 'rm\s+-\w*r') 'no script removes a folder tree'
+    foreach ($name in 'BuildPrepareScript', 'BuildUnpackScript', 'BuildPrevScript') {
+        Assert-True ((Get-Variable -Scope Script -Name $name).Value -notmatch 'rm\s+-\w*r') "$name removes no folder tree"
+    }
     Assert-True ($script:BuildRunScript -notmatch 'rm\s+-\w*r') 'the build script removes nothing'
     Assert-True ($script:BuildRunScript.Contains('XWIN_ACCEPT_LICENSE=1')) 'the licence is accepted'
     Assert-True ($script:BuildRunScript.Contains('RUSTUP_TOOLCHAIN=$2')) 'the toolchain is pinned'
+
+    # -- the copy, run for real in a local bash (skipped when there is none) ----------------------
+    $git = Get-Command git -ErrorAction SilentlyContinue
+    $bash = $null
+    if ($git) {
+        $dir = Split-Path $git.Source -Parent
+        while ($dir -and -not $bash) {
+            foreach ($c in @((Join-Path $dir 'bin\bash.exe'), (Join-Path $dir 'usr\bin\bash.exe'))) { if (Test-Path -LiteralPath $c) { $bash = $c; break } }
+            $dir = Split-Path $dir -Parent
+        }
+    }
+    $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
+    if ($bash -and (Test-Path -LiteralPath $tarExe)) {
+        $mirrorWin = Join-Path $script:TempRoot 'mirror\a\b'
+        $mirrorPosix = '/' + (($mirrorWin -replace '^[A-Za-z]:', '') -replace '\\', '/').TrimStart('/')
+        $mirrorPosix = (& $bash -c "cygpath -u '$($mirrorWin -replace '\\', '/')'") | Select-Object -First 1
+        $src = Join-Path $script:TempRoot 'src'
+        New-Item -ItemType Directory -Path $src | Out-Null
+        $run = {
+            param($Text, $Arguments, $StdinFile, $StdoutFile)
+            Invoke-BuildNative -File $bash -Arguments (@('-c', $Text, 'prs') + $Arguments) -StdinFile $StdinFile -StdoutFile $StdoutFile
+        }
+        $sync = {
+            param($names)
+            $w = Join-Path $script:TempRoot ('w' + [guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $w | Out-Null
+            Sync-BuildTree -Root $src -Files $names -Mirror $mirrorPosix -Tar $tarExe -Work $w -Run $run
+        }
+        $put = { param($rel, $text) $f = Join-Path $src $rel.Replace('/', '\'); New-Item -ItemType Directory -Force -Path (Split-Path $f) | Out-Null; [IO.File]::WriteAllText($f, $text) }
+        & $put 'a.txt' 'one'
+        & $put 'docs/notes' 'a file'
+        & $put 'keep/x.rs' 'x'
+        $old = [datetime]'2020-01-01T00:00:00Z'
+        foreach ($f in Get-ChildItem -LiteralPath $src -Recurse -File) { $f.LastWriteTimeUtc = $old }
+        $changed = @(& $sync @('a.txt', 'docs/notes', 'keep/x.rs'))
+        Assert-Equal 3 $changed.Count 'the first copy sends everything'
+        $remoteA = Join-Path $mirrorWin 'a.txt'
+        Assert-True ((Get-Item -LiteralPath $remoteA).LastWriteTimeUtc -gt [datetime]::UtcNow.AddMinutes(-5)) 'a sent file gets the build machine''s time, not the PC''s old one (cargo would call it fresh)'
+        $kept = (Get-Item -LiteralPath (Join-Path $mirrorWin 'keep\x.rs')).LastWriteTimeUtc
+        New-Item -ItemType Directory -Force -Path (Join-Path $mirrorWin 'target') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $mirrorWin 'target\built.o'), 'o')
+        Assert-Equal 0 @(& $sync @('a.txt', 'docs/notes', 'keep/x.rs')).Count 'nothing changed, nothing is sent'
+        Assert-Equal $kept.Ticks (Get-Item -LiteralPath (Join-Path $mirrorWin 'keep\x.rs')).LastWriteTimeUtc.Ticks 'an unchanged file keeps its time'
+        # A file becomes a folder (and later the reverse): the copy still goes through.
+        Remove-Item -LiteralPath (Join-Path $src 'docs\notes')
+        & $put 'docs/notes/one.md' 'n'
+        Assert-Equal 1 @(& $sync @('a.txt', 'docs/notes/one.md', 'keep/x.rs')).Count 'a file replaced by a folder is copied'
+        Assert-True (Test-Path -LiteralPath (Join-Path $mirrorWin 'docs\notes\one.md') -PathType Leaf) 'the folder is there'
+        Remove-Item -LiteralPath (Join-Path $src 'docs\notes') -Recurse
+        & $put 'docs/notes' 'a file again'
+        Assert-Equal 1 @(& $sync @('a.txt', 'docs/notes', 'keep/x.rs')).Count 'a folder replaced by a file is copied'
+        Assert-True (Test-Path -LiteralPath (Join-Path $mirrorWin 'docs\notes') -PathType Leaf) 'the file is there'
+        # A file that is gone is removed there; the target folder is not touched.
+        Remove-Item -LiteralPath (Join-Path $src 'keep\x.rs')
+        @(& $sync @('a.txt', 'docs/notes')) | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $mirrorWin 'keep\x.rs'))) 'a deleted file is deleted there'
+        Assert-True (Test-Path -LiteralPath (Join-Path $mirrorWin 'target\built.o')) 'the target folder is left alone'
+    }
+    else { Write-Host 'skipped: the copy test needs Git for Windows'' bash and tar.exe' }
 
     # -- speed of the pure parts -----------------------------------------------------------------
     # A 50,000-line stat listing (far more than a real build) must be read well inside a second.

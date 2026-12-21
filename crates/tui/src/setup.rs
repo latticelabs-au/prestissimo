@@ -1770,10 +1770,15 @@ impl WebPlaces {
 }
 
 /// The relay Worker's folder for prestissimo.exe in `exe_dir`: `relay` next to it (install.ps1 copies it
-/// there), else `relay` at the root of the source checkout prestissimo.exe was built in (target\release).
+/// there), else `relay` at the root of the source checkout prestissimo.exe was built in (below its
+/// `target` folder: target\release, or target\x86_64-pc-windows-msvc\release from a remote build).
 pub(crate) fn worker_dir_near(exe_dir: &Path) -> Option<PathBuf> {
     let installed = exe_dir.join("relay");
-    let checkout = exe_dir.parent().and_then(Path::parent).map(|root| root.join("relay"));
+    let checkout = exe_dir
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|n| n == "target"))
+        .and_then(Path::parent)
+        .map(|root| root.join("relay"));
     std::iter::once(installed).chain(checkout).find(|d| is_worker_dir(d))
 }
 
@@ -5691,6 +5696,9 @@ mod web_tests {
         assert_eq!(worker_dir_near(&release), None, "a folder without a Wrangler config is not the Worker");
         fs::write(relay.join("wrangler.jsonc"), "{}").unwrap();
         assert_eq!(worker_dir_near(&release), Some(relay.clone()), "a source checkout's relay folder");
+        let remote_release = checkout.join("target").join("x86_64-pc-windows-msvc").join("release");
+        fs::create_dir_all(&remote_release).unwrap();
+        assert_eq!(worker_dir_near(&remote_release), Some(relay.clone()), "a remote build's programs sit one folder deeper");
         let next_to = release.join("relay");
         fs::create_dir_all(&next_to).unwrap();
         fs::write(next_to.join("package.json"), "{}").unwrap();
