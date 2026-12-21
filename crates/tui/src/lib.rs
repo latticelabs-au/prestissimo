@@ -233,7 +233,8 @@ where
         if !ticking {
             next_tick = None;
         }
-        let first = match tick_due.into_iter().chain(save_due).min() {
+        let quit_due = app.quit_prompt_due();
+        let first = match tick_due.into_iter().chain(save_due).chain(quit_due).min() {
             None => match rx.recv() {
                 Ok(w) => Some(w),
                 Err(_) => return Ok(stats),
@@ -246,6 +247,7 @@ where
         };
         if first.is_none() {
             let now = Instant::now();
+            app.expire_quit_prompt(now);
             if let Some(due) = tick_due.filter(|&due| now >= due) {
                 next_tick = Some((due + TICK).max(now + TICK / 2));
                 app.on_tick(now);
@@ -333,6 +335,26 @@ mod tests {
         assert!(stats.wakes <= 3, "{stats:?}");
         // 400 ms of idling plus the work itself.
         assert!(took < Duration::from_millis(400 + 250), "the loop took {took:?}");
+    }
+
+    /// The Ctrl+C question closes by itself when its two seconds are up: the loop wakes once at
+    /// that moment (it has no timer otherwise), and the status line is clear again.
+    #[test]
+    fn the_ctrl_c_question_is_taken_off_the_screen_when_its_window_closes() {
+        let (mut app, mut term) = setup(10);
+        let (tx, rx) = mpsc::channel();
+        tx.send(Wake::Input(TermEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)))).unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(crate::app::QUIT_CONFIRM + Duration::from_millis(500));
+            drop(tx);
+        });
+        let t = Instant::now();
+        let stats = event_loop(&mut term, &mut app, &rx, &AtomicBool::new(false), true, None, None).unwrap();
+        closer.join().unwrap();
+        assert!(t.elapsed() >= crate::app::QUIT_CONFIRM, "it was open its whole window");
+        assert_eq!(app.status(), None, "cleared by the wake at its deadline");
+        assert_eq!(stats.ticks, 0, "and no timer ran: {stats:?}");
+        assert!(stats.frames >= 3, "drawn first, with the question, then without it: {stats:?}");
     }
 
     #[test]

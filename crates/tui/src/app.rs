@@ -63,6 +63,9 @@ pub const SEARCH_LIMIT: usize = 500;
 /// Most library albums the search view's "Albums" section shows for one query.
 pub const ALBUM_RESULTS: usize = 25;
 pub const SEEK_STEP: f64 = 5.0;
+/// What the status line asks after a first Ctrl+C.
+const QUIT_PROMPT: &str = "Press Ctrl+C again to quit";
+
 /// A second Ctrl+C within this long of the first quits; any other key cancels the first.
 pub const QUIT_CONFIRM: Duration = Duration::from_secs(2);
 /// Previous restarts the song instead once it has played this long (seconds).
@@ -2345,8 +2348,28 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             return;
         }
         self.quit_armed = Some(now + QUIT_CONFIRM);
-        self.status = Some("Press Ctrl+C again to quit".into());
+        self.status = Some(QUIT_PROMPT.into());
         self.dirty = true;
+    }
+
+    /// When the Ctrl+C question closes, while it is open: the loop wakes once then (no timer
+    /// before or after) and calls [`App::expire_quit_prompt`].
+    pub fn quit_prompt_due(&self) -> Option<Instant> {
+        self.quit_armed
+    }
+
+    /// The window of the Ctrl+C question closed (`now` is at or past [`App::quit_prompt_due`]):
+    /// the question leaves the status line, so a press after that is a first one again, as the
+    /// screen says.
+    pub fn expire_quit_prompt(&mut self, now: Instant) {
+        if !self.quit_armed.is_some_and(|until| now >= until) {
+            return;
+        }
+        self.quit_armed = None;
+        if self.status.as_deref() == Some(QUIT_PROMPT) {
+            self.status = None;
+            self.dirty = true;
+        }
     }
 
     fn quit(&mut self) {
@@ -2742,6 +2765,34 @@ mod tests {
         assert_eq!(a.status(), Some("Press Ctrl+C again to quit"));
         ctrl_c(&mut a);
         assert!(a.should_quit());
+    }
+
+    #[test]
+    fn the_question_leaves_the_status_line_when_its_window_closes() {
+        let mut a = app(3);
+        assert_eq!(a.quit_prompt_due(), None, "no deadline while nothing is asked");
+        ctrl_c(&mut a);
+        let due = a.quit_prompt_due().expect("a deadline while it is asked");
+        a.expire_quit_prompt(due - Duration::from_millis(1));
+        assert_eq!(a.status(), Some("Press Ctrl+C again to quit"), "still open");
+        a.expire_quit_prompt(due);
+        assert_eq!(a.status(), None, "closed with its window");
+        assert_eq!(a.quit_prompt_due(), None, "and no wake after it");
+        // What the screen says is what happens: this is a first press again.
+        ctrl_c(&mut a);
+        assert!(!a.should_quit());
+        assert_eq!(a.status(), Some("Press Ctrl+C again to quit"));
+    }
+
+    #[test]
+    fn a_message_that_replaced_the_question_stays_when_its_window_closes() {
+        let mut a = app(3);
+        ctrl_c(&mut a);
+        a.set_status("Synced");
+        let due = a.quit_prompt_due().unwrap();
+        a.expire_quit_prompt(due);
+        assert_eq!(a.status(), Some("Synced"));
+        assert_eq!(a.quit_prompt_due(), None);
     }
 
     #[test]
