@@ -122,7 +122,7 @@ pub struct PluginsInfo {
 fn page_screen(entry: &PluginEntry, form: Form) -> Screen {
     let about: Vec<&str> = [entry.version.as_str(), entry.author.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
     let header = (!about.is_empty()).then(|| about.join(" · "));
-    Screen { header, body: Body::Form(form), actions: Vec::new(), back: Some("Plugins".into()) }
+    Screen { header, body: Body::Form(form), actions: Vec::new(), back: Some("Plugins".into()), ..Screen::default() }
 }
 
 /// Whether a key on a page over Settings (a plugin's settings page, or the marketplace) goes on

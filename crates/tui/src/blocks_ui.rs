@@ -12,8 +12,9 @@
 //! thousands of rows draws as fast as one of ten.
 
 use super::blocks::{list_of, BlockView, Entry};
-use crate::look::{hline, progress, put, put_right, width, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
-use prestissimo_plugin::{Body, Form, Line, List, Page, Search, Tone};
+use super::pages::{cards_fit, shelf_left, ShelfPos, CARD_W};
+use crate::look::{self, hline, progress, put, put_right, width, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use prestissimo_plugin::{Align, Body, Column, Form, Line, List, Page, Search, Shelves, Tone, Width};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -40,6 +41,13 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView, now_playing: Option<
     if area.width < 3 || area.height == 0 {
         return;
     }
+    // Tabs take the first row, like Apple Music's.
+    let area = if view.screen.tabs.is_empty() || area.height < 5 {
+        area
+    } else {
+        tabs(buf, Rect { height: 1, ..area }, view);
+        Rect { y: area.y + 1, height: area.height - 1, ..area }
+    };
     let x = area.x + 1;
     let w = area.width - 2;
     let muted = Style::new().fg(MUTED);
@@ -57,6 +65,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView, now_playing: Option<
     let body = Rect::new(x, area.y + 2, w, area.height - 3 - now_rows);
     match &view.screen.body {
         Body::List(list) => list_rows(buf, body, view, list),
+        Body::Shelves(shelves) => shelves_body(buf, body, view, shelves),
         Body::Page(page) => page_body(buf, body, view, page),
         Body::Form(form) => form_body(buf, body, view, form),
         Body::Text(lines) => text_body(buf, body, view, lines),
@@ -155,6 +164,17 @@ fn list_rows(buf: &mut Buffer, r: Rect, view: &BlockView, list: &List) {
     if r.height == 0 {
         return;
     }
+    let columns = layout(&list.columns, r.width.saturating_sub(2 + if state.mark_width > 0 { state.mark_width + 1 } else { 0 }));
+    if let Some(columns) = &columns {
+        let start = r.x + 2 + if state.mark_width > 0 { state.mark_width + 1 } else { 0 };
+        for (column, &(offset, w)) in list.columns.iter().zip(columns) {
+            cell(buf, start + offset, r.y, w, &column.title, column.align, look::heading_style());
+        }
+        r = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
+        if r.height == 0 {
+            return;
+        }
+    }
     let h = r.height as usize;
     state.page.set(h);
     let len = state.shown.len();
@@ -199,6 +219,21 @@ fn list_rows(buf: &mut Buffer, r: Rect, view: &BlockView, list: &List) {
                     }
                     x += mark_w + 1;
                 }
+                if let Some(columns) = &columns {
+                    let last = columns.len().saturating_sub(1);
+                    for (c, (&(offset, w), column)) in columns.iter().zip(&list.columns).enumerate() {
+                        // A row with no cells says its text first and its detail last.
+                        let text = match row.cells.get(c) {
+                            Some(cell) => cell.as_str(),
+                            None if row.cells.is_empty() && c == 0 => row.text.as_str(),
+                            None if row.cells.is_empty() && c == last => row.detail.as_deref().unwrap_or(""),
+                            None => "",
+                        };
+                        let style = if c == 0 || row.dim { text_style } else { Style::new().fg(if row.dim { DIM } else { MUTED }) };
+                        cell(buf, x + offset, y, w, text, column.align, style);
+                    }
+                    continue;
+                }
                 let right = match &row.detail {
                     Some(detail) => put_right(buf, line.right(), y, detail, x + 4, Style::new().fg(if row.dim { DIM } else { MUTED })),
                     None => line.right(),
@@ -206,6 +241,109 @@ fn list_rows(buf: &mut Buffer, r: Rect, view: &BlockView, list: &List) {
                 put(buf, x, y, &row.text, right.saturating_sub(x + 1), text_style);
             }
         }
+    }
+}
+
+/// The offset and width of each column of a table in `room` cells: fixed columns keep theirs,
+/// fill columns share what is left equally, one cell apart. None without columns.
+fn layout(columns: &[Column], room: u16) -> Option<Vec<(u16, u16)>> {
+    if columns.is_empty() {
+        return None;
+    }
+    let gaps = columns.len() as u16 - 1;
+    let fixed: u16 = columns.iter().map(|c| if let Width::Fixed(w) = c.width { w } else { 0 }).fold(0u16, u16::saturating_add);
+    let fills = columns.iter().filter(|c| c.width == Width::Fill).count() as u16;
+    let left = room.saturating_sub(fixed.saturating_add(gaps));
+    let share = if fills > 0 { left / fills } else { 0 };
+    let mut x = 0u16;
+    Some(
+        columns
+            .iter()
+            .map(|c| {
+                let w = match c.width {
+                    Width::Fixed(w) => w,
+                    Width::Fill => share,
+                };
+                let at = (x, w);
+                x = x.saturating_add(w).saturating_add(1);
+                at
+            })
+            .collect(),
+    )
+}
+
+/// A cell of `w` cells at `x`, aligned.
+fn cell(buf: &mut Buffer, x: u16, y: u16, w: u16, text: &str, align: Align, style: Style) {
+    if w == 0 {
+        return;
+    }
+    match align {
+        Align::Left => {
+            put(buf, x, y, text, w, style);
+        }
+        Align::Right => {
+            // Right aligned within its column: never past the column's end, never before its start.
+            put_right(buf, x + w, y, text, x, style);
+        }
+    }
+}
+
+/// The tabs: "1 Home  2 Library", the selected one lit.
+fn tabs(buf: &mut Buffer, r: Rect, view: &BlockView) {
+    let mut x = r.x;
+    for tab in &view.screen.tabs {
+        x = look::tab(buf, x, r.y, r.right(), tab.key, &tab.label, tab.selected, 1);
+    }
+}
+
+/// Shelves of cards, as Apple Music draws its pages (the same drawing, in `crate::look`): each
+/// shelf is its header, the cards' lines and a blank row; the shelves scroll to keep the one
+/// under the cursor in view.
+fn shelves_body(buf: &mut Buffer, r: Rect, view: &BlockView, shelves: &Shelves) {
+    if r.height == 0 {
+        return;
+    }
+    let state = &view.shelves;
+    if shelves.shelves.is_empty() {
+        put(buf, r.x, r.y, "Nothing here.", r.width, Style::new().fg(MUTED));
+        return;
+    }
+    let shelf_h = state.lines as usize + 2;
+    let fit = (r.height as usize / shelf_h).max(1);
+    state.fit.set(fit);
+    let len = shelves.shelves.len();
+    let sel = state.sel.min(len - 1);
+    let mut top = state.top.get().min(len.saturating_sub(fit));
+    if sel < top {
+        top = sel;
+    } else if sel >= top + fit {
+        top = sel + 1 - fit;
+    }
+    state.top.set(top);
+    let cards = cards_fit(r.width as usize);
+    for (n, (i, shelf)) in shelves.shelves.iter().enumerate().skip(top).take(fit).enumerate() {
+        let y = r.y + (n * shelf_h) as u16;
+        let sr = Rect::new(r.x, y, r.width, (shelf_h as u16).min(r.bottom() - y));
+        let count = shelf.cards.len();
+        let item = state.item.get(i).copied().unwrap_or(0).min(count.saturating_sub(1));
+        let selected = i == sel;
+        let text = if selected && count > 0 { format!("{} of {count}", item + 1) } else { count.to_string() };
+        look::shelf_header(buf, sr, &shelf.title, &text, selected);
+        if count == 0 {
+            continue;
+        }
+        let left = shelf_left(ShelfPos { item, left: state.left.get(i).map_or(0, |c| c.get()) }, count, cards);
+        if let Some(c) = state.left.get(i) {
+            c.set(left);
+        }
+        // Only the cards on screen are touched; a marked one makes its title here.
+        let marked: Vec<(usize, String)> = (left..(left + cards).min(count)).filter_map(|c| shelf.cards[c].mark.as_ref().map(|m| (c, format!("{m} {}", shelf.cards[c].title)))).collect();
+        look::shelf_cards(buf, sr, CARD_W, left, cards, count, selected.then_some(item), state.lines, |c| {
+            let card = &shelf.cards[c];
+            let title = marked.iter().find(|(m, _)| *m == c).map_or(card.title.as_str(), |(_, t)| t.as_str());
+            let third = (card.progress.is_some() || card.detail.is_some()).then(|| (card.progress, card.detail.as_deref().unwrap_or("")));
+            look::CardFace { title, second: &card.subtitle, third, lit: card.mark.is_some() }
+        });
     }
 }
 

@@ -252,7 +252,7 @@ impl prestissimo_tui::inproc::Plugin for BuiltIn {
 }
 
 fn text_screen(header: &str) -> Screen {
-    Screen { header: Some(header.into()), body: Body::Text(vec![Line { spans: vec![Span { text: "Body".into(), tone: Tone::Normal }] }]), actions: Vec::new(), back: None }
+    Screen { header: Some(header.into()), body: Body::Text(vec![Line { spans: vec![Span { text: "Body".into(), tone: Tone::Normal }] }]), actions: Vec::new(), back: None, ..Screen::default() }
 }
 
 /// Held by the tests that measure time, so none of them shares the CPU with another.

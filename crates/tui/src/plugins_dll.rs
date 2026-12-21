@@ -83,7 +83,7 @@ impl DllPlugin {
     /// A plugin running on `runner`. Until it publishes a screen, its mode says it is opening.
     pub fn new(manifest: Manifest, runner: Runner) -> DllPlugin {
         let mut view = BlockView::new();
-        view.set(Screen { header: None, body: Body::Text(vec![line(&format!("Opening {}...", manifest.name), Tone::Muted)]), actions: Vec::new(), back: None });
+        view.set(Screen { header: None, body: Body::Text(vec![line(&format!("Opening {}...", manifest.name), Tone::Muted)]), actions: Vec::new(), back: None, ..Screen::default() });
         let (index, services) = (runner.index(), Arc::clone(runner.services()));
         DllPlugin { manifest, index, services, runner: Some(runner), view, stopped: false, quit_by: None, headless: false }
     }
@@ -182,7 +182,7 @@ impl DllPlugin {
                 let header = self.view.screen().header.clone();
                 self.view.clear();
                 let body = Body::Text(vec![line(&why, Tone::Warn), line("It starts again the next time Prestissimo starts.", Tone::Muted)]);
-                self.view.set(Screen { header, body, actions: Vec::new(), back: None });
+                self.view.set(Screen { header, body, actions: Vec::new(), back: None, ..Screen::default() });
             }
         }
     }

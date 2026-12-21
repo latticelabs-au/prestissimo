@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::app::blocks_ui::{draw, NowLine};
-use prestissimo_plugin::{Action, Body, Event, Field, Form, Line, List, Page, Row, Screen, Search, Section, Span, Tone};
+use prestissimo_plugin::{Action, Align, Body, Card, Column, Event, Field, Form, Line, List, Page, Row, Screen, Search, Section, Shelf, Shelves, Span, Tab, Tone, Width};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use std::collections::BTreeMap;
@@ -33,11 +33,11 @@ fn rows(ids: &[&str]) -> Vec<Row> {
 }
 
 fn list(id: &str, sections: Vec<Section>, search: Search, cursor: Option<&str>) -> List {
-    List { id: id.into(), sections, search, cursor: cursor.map(str::to_owned) }
+    List { id: id.into(), sections, search, cursor: cursor.map(str::to_owned), columns: Vec::new() }
 }
 
 fn list_screen(list: List) -> Screen {
-    Screen { header: Some("me · audiobooks.example.com".into()), body: Body::List(list), actions: Vec::new(), back: None }
+    Screen { header: Some("me · audiobooks.example.com".into()), body: Body::List(list), actions: Vec::new(), back: None, tabs: Vec::new() }
 }
 
 /// The rows the list shows, by id, headings left out.
@@ -214,6 +214,7 @@ fn the_cursor_stays_on_its_row_when_a_new_screen_arrives() {
         body: Body::Page(Page { title: "The Way of Kites".into(), byline: Some("Brandon Marlow".into()), info: vec!["45 h".into()], status: None, list: list("chapters", section(ids), Search::Off, None) }),
         actions: Vec::new(),
         back: None,
+        tabs: Vec::new(),
     };
     view.set(page(&["c1", "c2", "c3"]));
     key(&mut view, KeyCode::End);
@@ -237,6 +238,7 @@ fn sign_in(busy: bool, message: Option<&str>) -> Screen {
         }),
         actions: Vec::new(),
         back: None,
+        tabs: Vec::new(),
     }
 }
 
@@ -389,7 +391,7 @@ fn every_body_draws_in_the_smallest_area() {
         for now in [None, Some(&now)] {
             for extra in 0..4 {
                 let mut view = BlockView::new();
-                view.set(Screen { header: Some("A header much longer than the area".into()), body: body.clone(), actions: vec![Action { key: 'D', label: "download".into(), on_row: true }], back: Some("library".into()) });
+                view.set(Screen { header: Some("A header much longer than the area".into()), body: body.clone(), actions: vec![Action { key: 'D', label: "download".into(), on_row: true }], back: Some("library".into()), tabs: Vec::new() });
                 match extra {
                     1 => view.notice("A notice longer than the area is wide".into()),
                     2 => view.ask("q".into(), "A question longer than the area is wide?".into()),
@@ -489,7 +491,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
 
     // A book's page: Esc and Backspace go back to the library.
     let chapters = list("chapters", vec![Section { title: None, rows: rows(&["c1", "c2"]) }], Search::Off, None);
-    let page = Screen { header: None, body: Body::Page(Page { title: "Dusk".into(), byline: None, info: Vec::new(), status: None, list: chapters }), actions: Vec::new(), back: None };
+    let page = Screen { header: None, body: Body::Page(Page { title: "Dusk".into(), byline: None, info: Vec::new(), status: None, list: chapters }), actions: Vec::new(), back: None, tabs: Vec::new() };
     view.set(back(page, "library"));
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
@@ -512,7 +514,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert!(hints.contains("/ search   Esc servers   0 Apple Music"), "{hints}");
 
     // Text goes back the same way.
-    view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: Some("library".into()) });
+    view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: Some("library".into()), tabs: Vec::new() });
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
 
@@ -521,7 +523,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Answer { id: "remove".into(), yes: false }));
 
     // Without a place to go back to, both are the player's, and the hints name none.
-    view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: None });
+    view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: None, tabs: Vec::new() });
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Ignored);
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Ignored);
     assert!(!line(&drawn(&view, 100, 12, None), 11).contains("Esc"));
@@ -592,4 +594,259 @@ fn the_hints_name_the_player_keys_while_the_service_plays_for_the_plugin() {
     assert!(!hints(&view, Some(&now)).contains("Space"), "{}", hints(&view, Some(&now)));
     view.set(sign_in(false, None));
     assert!(!hints(&view, Some(&now)).contains("Space"), "{}", hints(&view, Some(&now)));
+}
+
+// ---- tabs, shelves and tables ----
+
+fn tabs(selected: usize) -> Vec<Tab> {
+    ["Home", "Library", "Series"].iter().enumerate().map(|(i, label)| Tab { key: char::from(b'1' + i as u8), label: (*label).into(), selected: i == selected }).collect()
+}
+
+fn card(id: &str, title: &str) -> Card {
+    Card { id: id.into(), title: title.into(), subtitle: format!("by {title}"), ..Card::default() }
+}
+
+fn shelf(id: &str, cards: Vec<Card>) -> Shelf {
+    Shelf { id: id.into(), title: format!("Shelf {id}"), cards }
+}
+
+fn shelves_screen(shelves: Vec<Shelf>) -> Screen {
+    Screen {
+        header: Some("me".into()),
+        body: Body::Shelves(Shelves { id: "home".into(), shelves }),
+        actions: vec![Action { key: 'P', label: "play".into(), on_row: true }],
+        tabs: tabs(0),
+        ..Screen::default()
+    }
+}
+
+fn sample_shelves() -> Screen {
+    shelves_screen(vec![
+        shelf("a", vec![card("a1", "One"), card("a2", "Two"), card("a3", "Three")]),
+        shelf("empty", Vec::new()),
+        shelf("b", vec![card("b1", "Four"), card("b2", "Five")]),
+        shelf("c", vec![card("c1", "Six")]),
+    ])
+}
+
+#[test]
+fn a_tabs_key_sends_an_action_with_no_row_except_in_a_form_or_a_search() {
+    let mut view = BlockView::new();
+    view.set(Screen { tabs: tabs(0), ..list_screen(list("books", section(&["a", "b"]), Search::Local, None)) });
+    assert_eq!(key(&mut view, KeyCode::Char('2')), KeyOutcome::Send(Event::Action { key: '2', row: None }));
+    assert_eq!(key(&mut view, KeyCode::Char('1')), KeyOutcome::Send(Event::Action { key: '1', row: None }), "the selected tab's key too: it goes back to the tab's first page");
+    assert_eq!(key(&mut view, KeyCode::Char('9')), KeyOutcome::Ignored, "a key that is no tab's is the player's");
+    // A held key sends nothing again.
+    assert_eq!(view.key(KeyEvent::new_with_kind(KeyCode::Char('3'), KeyModifiers::NONE, KeyEventKind::Repeat)), KeyOutcome::Handled);
+    // While a search box is open the digits are typed.
+    key(&mut view, KeyCode::Char('/'));
+    assert_eq!(key(&mut view, KeyCode::Char('2')), KeyOutcome::Handled);
+    assert_eq!(view.query(), Some("2"));
+    // The tabs are drawn on the first row, the header under them, the selected tab lit.
+    let mut view = BlockView::new();
+    view.set(Screen { tabs: tabs(1), ..list_screen(list("books", section(&["a"]), Search::Off, None)) });
+    let buf = drawn(&view, 80, 12, None);
+    assert!(line(&buf, 0).contains("1 Home") && line(&buf, 0).contains("2 Library") && line(&buf, 0).contains("3 Series"), "{}", line(&buf, 0));
+    assert!(line(&buf, 1).contains("me · audiobooks"), "{}", line(&buf, 1));
+    let at = line(&buf, 0).find("2 Library").unwrap();
+    assert!(buf[(at as u16, 0)].modifier.contains(ratatui::style::Modifier::UNDERLINED), "the selected tab is underlined");
+    let home = line(&buf, 0).find("1 Home").unwrap();
+    assert!(!buf[(home as u16, 0)].modifier.contains(ratatui::style::Modifier::UNDERLINED));
+    // A form's fields take digits.
+    let mut view = BlockView::new();
+    view.set(Screen { tabs: tabs(0), ..sign_in(false, None) });
+    assert_eq!(key(&mut view, KeyCode::Char('2')), KeyOutcome::Handled);
+}
+
+fn section(ids: &[&str]) -> Vec<Section> {
+    vec![Section { title: None, rows: rows(ids) }]
+}
+
+#[test]
+fn shelves_move_as_apple_musics_pages_do_and_enter_sends_the_card() {
+    let mut view = BlockView::new();
+    view.set(sample_shelves());
+    assert_eq!(view.selected_row(), Some("a1"));
+    assert_eq!(key(&mut view, KeyCode::Right), KeyOutcome::Handled);
+    assert_eq!(key(&mut view, KeyCode::Right), KeyOutcome::Handled);
+    key(&mut view, KeyCode::Right);
+    assert_eq!(view.selected_row(), Some("a3"), "Right stops at the last card");
+    key(&mut view, KeyCode::Left);
+    assert_eq!(view.selected_row(), Some("a2"));
+    assert_eq!(key(&mut view, KeyCode::Enter), KeyOutcome::Send(Event::Card { shelves: "home".into(), shelf: "a".into(), card: "a2".into() }));
+    // Down skips the empty shelf; each shelf keeps its own card.
+    key(&mut view, KeyCode::Down);
+    assert_eq!(view.selected_row(), Some("b1"));
+    key(&mut view, KeyCode::Right);
+    key(&mut view, KeyCode::Down);
+    assert_eq!(view.selected_row(), Some("c1"));
+    key(&mut view, KeyCode::Down);
+    assert_eq!(view.selected_row(), Some("c1"), "Down stops at the last shelf");
+    key(&mut view, KeyCode::Up);
+    assert_eq!(view.selected_row(), Some("b2"), "the shelf's own card");
+    key(&mut view, KeyCode::Home);
+    assert_eq!(view.selected_row(), Some("a2"));
+    key(&mut view, KeyCode::End);
+    assert_eq!(view.selected_row(), Some("c1"));
+    // An action on a row is the card under the cursor.
+    assert_eq!(key(&mut view, KeyCode::Char('P')), KeyOutcome::Send(Event::Action { key: 'P', row: Some("c1".into()) }));
+    // The tabs work here too.
+    assert_eq!(key(&mut view, KeyCode::Char('2')), KeyOutcome::Send(Event::Action { key: '2', row: None }));
+    assert_eq!(key(&mut view, KeyCode::Char('x')), KeyOutcome::Ignored);
+    // A new screen with the same shelves keeps the cursor on its shelf and card.
+    key(&mut view, KeyCode::Up);
+    key(&mut view, KeyCode::Left);
+    assert_eq!(view.selected_row(), Some("b1"));
+    view.set(sample_shelves());
+    assert_eq!(view.selected_row(), Some("b1"));
+    // A card that went leaves the shelf's first one.
+    let mut next = sample_shelves();
+    if let Body::Shelves(s) = &mut next.body {
+        s.shelves[2].cards.remove(0);
+    }
+    view.set(next);
+    assert_eq!(view.selected_row(), Some("b2"), "the shelf is the same, the card went: the first of what is left");
+    // Shelves of another id start afresh.
+    let mut other = sample_shelves();
+    if let Body::Shelves(s) = &mut other.body {
+        s.id = "series".into();
+    }
+    view.set(other);
+    assert_eq!(view.selected_row(), Some("a1"));
+}
+
+#[test]
+fn shelves_draw_as_apple_musics_do_with_a_progress_line_and_scroll_marks() {
+    let mut cards: Vec<Card> = (0..9).map(|i| card(&format!("c{i}"), &format!("Book {i}"))).collect();
+    cards[0].progress = Some(0.5);
+    cards[0].detail = Some("2 h left".into());
+    cards[0].mark = Some("▶".into());
+    let mut view = BlockView::new();
+    view.set(shelves_screen(vec![shelf("a", cards), shelf("b", vec![card("b1", "Other")])]));
+    let buf = drawn(&view, 80, 16, None);
+    let all = text(&buf);
+    assert!(all.contains("Shelf a") && all.contains("1 of 9"), "{all}");
+    assert!(all.lines().any(|l| l.contains("Shelf b") && l.trim_end().ends_with(" 1")), "the shelf not selected says how many cards: {all}");
+    assert!(all.contains("▶ Book 0") && all.contains("by Book 0"), "{all}");
+    assert!(all.contains("━━━") && all.contains("2 h left"), "a progress line, then the words: {all}");
+    assert!(all.contains('›') && !all.contains('‹'), "more to the right only: {all}");
+    // Right past the cards that fit scrolls them, with a mark on the left.
+    for _ in 0..8 {
+        key(&mut view, KeyCode::Right);
+    }
+    let buf = drawn(&view, 80, 16, None);
+    assert!(text(&buf).contains("9 of 9") && text(&buf).contains("Book 8") && text(&buf).contains('‹'), "{}", text(&buf));
+    // The shelves scroll in a short area: the one under the cursor is always drawn.
+    key(&mut view, KeyCode::Down);
+    let buf = drawn(&view, 80, 8, None);
+    assert!(text(&buf).contains("Shelf b") && text(&buf).contains("Other"), "{}", text(&buf));
+}
+
+#[test]
+fn a_table_has_a_header_row_and_cells_aligned_in_their_columns() {
+    let columns = vec![
+        Column { title: "Title".into(), width: Width::Fill, align: Align::Left },
+        Column { title: "Author".into(), width: Width::Fill, align: Align::Left },
+        Column { title: "Length".into(), width: Width::Fixed(11), align: Align::Right },
+    ];
+    let cells = |a: &str, b: &str, c: &str| vec![a.to_owned(), b.to_owned(), c.to_owned()];
+    let rows = vec![
+        Row { cells: cells("Dusk", "Frank Hammond", "21 h 2 min"), search: Some("Dusk Frank Hammond".into()), ..row("b1", "Dusk") },
+        Row { cells: cells("Emma", "Jane Austen", "9 h"), ..row("b2", "Emma") },
+        Row { detail: Some("1 h".into()), ..row("b3", "No cells") },
+    ];
+    let mut view = BlockView::new();
+    view.set(list_screen(List { columns, ..list("library", vec![Section { title: None, rows }], Search::Local, None) }));
+    let buf = drawn(&view, 80, 12, None);
+    let out = text(&buf);
+    let header = out.lines().nth(2).unwrap();
+    assert!(header.contains("Title") && header.contains("Author") && header.trim_end().ends_with("Length"), "{header:?}");
+    assert!(buf[(header.find("Title").unwrap() as u16, 2)].modifier.contains(ratatui::style::Modifier::BOLD), "headings are drawn as Apple Music's song lists");
+    let dusk = out.lines().nth(3).unwrap();
+    let at = |line: &str, word: &str| line.chars().take_while(|_| true).collect::<Vec<_>>().windows(word.len()).position(|w| w.iter().collect::<String>() == word).unwrap();
+    assert_eq!(at(dusk, "Frank"), at(header, "Author"), "{out}");
+    assert_eq!(dusk.trim_end().chars().count(), header.trim_end().chars().count(), "a right aligned cell ends where its heading does: {out}");
+    assert!(dusk.trim_end().ends_with("21 h 2 min"));
+    assert!(out.lines().nth(5).unwrap().contains("No cells") && out.lines().nth(5).unwrap().trim_end().ends_with("1 h"), "a row with no cells says its text first and its detail last: {out}");
+    // The cursor and a local search work on a table as on a list.
+    key(&mut view, KeyCode::Down);
+    assert_eq!(view.selected_row(), Some("b2"));
+    key(&mut view, KeyCode::Char('/'));
+    typed(&mut view, "frank");
+    assert_eq!(shown(&view), ["b1"]);
+}
+
+/// The largest plausible library, as tabs, shelves and tables carry it: every key within a
+/// frame, with the frame drawn, at 5,000 books.
+#[test]
+fn tabs_shelves_and_tables_hold_a_frame_at_5000_books() {
+    let columns = vec![
+        Column { title: "Title".into(), width: Width::Fill, align: Align::Left },
+        Column { title: "Author".into(), width: Width::Fill, align: Align::Left },
+        Column { title: "Series".into(), width: Width::Fill, align: Align::Left },
+        Column { title: "Length".into(), width: Width::Fixed(11), align: Align::Right },
+        Column { title: "Left".into(), width: Width::Fixed(13), align: Align::Right },
+    ];
+    let table = |sort: usize| {
+        let rows: Vec<Row> = (0..5_000)
+            .map(|i| {
+                let n = (i * 7 + sort) % 5_000;
+                Row { cells: vec![format!("Book {n:04}"), format!("Author {}", n % 400), format!("Series {} #{}", n % 90, n % 9), "10 h 3 min".into(), "4 h 10 min left".into()], search: Some(format!("Book {n:04} Author {}", n % 400)), mark: (n % 50 == 0).then(|| "↓".to_owned()), ..row(&format!("b{n}"), &format!("Book {n:04}")) }
+            })
+            .collect();
+        Screen { tabs: tabs(1), ..list_screen(List { columns: columns.clone(), ..list("library", vec![Section { title: None, rows }], Search::Local, None) }) }
+    };
+    let home = || {
+        shelves_screen((0..5).map(|s| shelf(&format!("s{s}"), (0..30).map(|i| Card { progress: Some(0.3), detail: Some("3 h left".into()), ..card(&format!("c{s}-{i}"), &format!("Book {i}")) }).collect())).collect())
+    };
+    let (home_a, library_a, library_b) = (home(), table(0), table(1));
+    let area = Rect::new(0, 0, 200, 60);
+    let mut buf = Buffer::empty(area);
+    let mut view = BlockView::new();
+    let _budget = crate::budget_lock();
+    // A tab key, and the screen it brings (5,000 rows made once by the plugin) set and drawn.
+    let mut tab_switch = |view: &mut BlockView, tab: char, screen: Screen| {
+        let started = Instant::now();
+        assert_eq!(view.key(press(KeyCode::Char(tab))), KeyOutcome::Send(Event::Action { key: tab, row: None }));
+        view.set(screen);
+        buf.reset();
+        draw(&mut buf, area, view, None);
+        started.elapsed()
+    };
+    view.set(home_a.clone());
+    let mut worst = Duration::ZERO;
+    for i in 0..40 {
+        let (tab, screen) = match i % 4 {
+            0 => ('2', library_a.clone()),
+            1 => ('1', home_a.clone()),
+            2 => ('2', library_b.clone()),
+            _ => ('1', home_a.clone()),
+        };
+        let took = tab_switch(&mut view, tab, screen);
+        println!("tab {i}: {:.3} ms", took.as_secs_f64() * 1000.0);
+        worst = worst.max(took);
+    }
+    println!("worst of 40 tab switches (key, 5,000-row screen set, frame) at 5,000 books: {:.3} ms", worst.as_secs_f64() * 1000.0);
+    assert!(worst < Duration::from_millis(16), "{worst:?}");
+
+    // Moves through shelves, then through the table.
+    let mut moves = |view: &mut BlockView, codes: &[KeyCode], n: usize| {
+        let mut worst = Duration::ZERO;
+        for i in 0..n {
+            let started = Instant::now();
+            view.key(press(codes[i % codes.len()]));
+            buf.reset();
+            draw(&mut buf, area, view, None);
+            worst = worst.max(started.elapsed());
+        }
+        worst
+    };
+    view.set(home_a);
+    let worst = moves(&mut view, &[KeyCode::Right, KeyCode::Right, KeyCode::Down, KeyCode::Left, KeyCode::Up, KeyCode::PageDown, KeyCode::PageUp], 700);
+    println!("worst of 700 shelf moves with a frame: {:.3} ms", worst.as_secs_f64() * 1000.0);
+    assert!(worst < Duration::from_millis(16), "{worst:?}");
+    view.set(library_a);
+    let worst = moves(&mut view, &[KeyCode::Down, KeyCode::Down, KeyCode::PageDown, KeyCode::Up, KeyCode::PageUp, KeyCode::End, KeyCode::Home], 700);
+    println!("worst of 700 table moves with a frame over 5,000 rows: {:.3} ms", worst.as_secs_f64() * 1000.0);
+    assert!(worst < Duration::from_millis(16), "{worst:?}");
 }

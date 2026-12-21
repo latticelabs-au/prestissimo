@@ -83,9 +83,10 @@ impl RecentlyPlayed {
         };
         self.host.show(Screen {
             header: Some(header),
-            body: Body::List(List { id: LIST.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None }),
+            body: Body::List(List { id: LIST.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, ..List::default() }),
             actions: vec![Action { key: 'c', label: "clear".into(), on_row: false }],
             back: None,
+            ..Screen::default()
         });
     }
 }

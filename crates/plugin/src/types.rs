@@ -29,6 +29,8 @@ pub enum Event {
     ModeClosed,
     /// Enter on a row of a list.
     Row { list: String, row: String },
+    /// Enter on a card of a shelf: the ids of the [`Shelves`], the [`Shelf`] and the [`Card`].
+    Card { shelves: String, shelf: String, card: String },
     /// An action key, with the row under the cursor when the action is `on_row`.
     Action {
         key: char,
@@ -84,6 +86,7 @@ impl std::fmt::Debug for Event {
             Event::ModeOpened => f.write_str("ModeOpened"),
             Event::ModeClosed => f.write_str("ModeClosed"),
             Event::Row { list, row } => f.debug_struct("Row").field("list", list).field("row", row).finish(),
+            Event::Card { shelves, shelf, card } => f.debug_struct("Card").field("shelves", shelves).field("shelf", shelf).field("card", card).finish(),
             Event::Action { key, row } => f.debug_struct("Action").field("key", key).field("row", row).finish(),
             Event::Form { form, values } => f.debug_struct("Form").field("form", form).field("values", &Values(values)).finish(),
             Event::Search { list, query } => f.debug_struct("Search").field("list", list).field("query", query).finish(),
@@ -102,6 +105,11 @@ impl std::fmt::Debug for Event {
 /// A whole screen, drawn by Prestissimo in its own look.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Screen {
+    /// A row of tabs under the player's top row, like Apple Music's `1 Home  2 New`. The key of
+    /// a tab sends [`Event::Action`] with no row, wherever the cursor is (but in a form, or while
+    /// a search box is open).
+    #[serde(default)]
+    pub tabs: Vec<Tab>,
     /// A line above the body, for example the account.
     #[serde(default)]
     pub header: Option<String>,
@@ -116,11 +124,23 @@ pub struct Screen {
     pub back: Option<String>,
 }
 
+/// One tab of a screen's row of tabs. The selected one is drawn in the accent colour, underlined.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Tab {
+    /// Drawn before the label (`1`), and sent as [`Event::Action`] when pressed.
+    pub key: char,
+    pub label: String,
+    #[serde(default)]
+    pub selected: bool,
+}
+
 /// The building block a screen is made of.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Body {
     List(List),
+    /// Shelves of cards, drawn as Apple Music draws its pages.
+    Shelves(Shelves),
     Page(Page),
     Form(Form),
     Text(Vec<Line>),
@@ -156,6 +176,80 @@ pub struct List {
     /// The row the cursor starts on, by id, when the list first shows.
     #[serde(default)]
     pub cursor: Option<String>,
+    /// Makes the list a table: a header row is drawn, and each [`Row::cells`] is aligned under
+    /// its column, as Apple Music's song lists are. Without columns, a row is its text and detail.
+    #[serde(default)]
+    pub columns: Vec<Column>,
+}
+
+/// One column of a table.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Column {
+    pub title: String,
+    #[serde(default)]
+    pub width: Width,
+    #[serde(default)]
+    pub align: Align,
+}
+
+/// How wide a column is.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Width {
+    /// A share of what the fixed columns leave. Fill columns share it equally.
+    #[default]
+    Fill,
+    /// This many cells.
+    Fixed(u16),
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum Align {
+    #[default]
+    Left,
+    Right,
+}
+
+/// Rows of cards, one row of cards per shelf, with the cursor and scrolling handled by
+/// Prestissimo. Up and Down move between shelves, Left and Right within one, and Enter sends
+/// [`Event::Card`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Shelves {
+    /// Names the shelves in events. While each new screen has shelves with the same id, the
+    /// cursor stays on its card.
+    pub id: String,
+    #[serde(default)]
+    pub shelves: Vec<Shelf>,
+}
+
+/// A titled row of cards.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Shelf {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub cards: Vec<Card>,
+}
+
+/// One card of a shelf: a title, a line under it, and a third line that is a progress bar when
+/// the card has a progress.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Card {
+    /// Sent back in [`Event::Card`].
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    /// A line of words under the subtitle ("2 h 10 min left"), drawn after the progress bar.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// From 0 to 1: a progress line on the card.
+    #[serde(default)]
+    pub progress: Option<f32>,
+    /// A short mark before the title (▶, ↓).
+    #[serde(default)]
+    pub mark: Option<String>,
 }
 
 /// How `/` searches a list.
@@ -198,6 +292,10 @@ pub struct Row {
     /// What a local search matches, when it differs from `text`.
     #[serde(default)]
     pub search: Option<String>,
+    /// The cells of a row in a table ([`List::columns`]), one per column. A table's row with
+    /// none shows its `text` in the first column and its `detail` in the last.
+    #[serde(default)]
+    pub cells: Vec<String>,
 }
 
 /// A title, a byline, a few info lines and a status line, then a list (a book's chapters).
