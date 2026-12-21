@@ -328,9 +328,11 @@ fn a_reopen_after_ten_minutes_reads_the_books_once_and_shows_only_what_changed()
 
     // `r` reads at once, however recent the last read was.
     let reads = page_reads(&abs);
+    let screens = library_screens(&test);
     plugin.event(Event::Action { key: 'r', row: None });
     std::thread::sleep(SLOW * 8);
     assert_eq!(page_reads(&abs), reads + BOOKS.div_ceil(500), "r reads every book again");
+    assert_eq!(library_screens(&test), screens, "r on an unchanged list sends no library screen");
     plugin.event(Event::Quit);
 }
 
@@ -388,7 +390,7 @@ fn a_rename_that_leaves_updated_at_alone_is_shown_by_r_and_by_a_late_reopen() {
     wait_shown(&test, "the library", is_library);
     std::thread::sleep(SLOW * 3);
 
-    // An author renamed, `updatedAt` unmoved: `r` shows it at once, whatever the signature.
+    // An author renamed, `updatedAt` unmoved: the signature covers the names, so `r` shows it at once.
     abs.with(|s| s.items[9]["media"]["metadata"]["authorName"] = json!("Renamed Author"));
     let screens = library_screens(&test);
     plugin.event(Event::Action { key: 'r', row: None });
