@@ -143,6 +143,9 @@ struct Session {
     position: f64,
     /// Since when it has been paused with its player open.
     paused_at: Option<Instant>,
+    /// The player moved to the system default output by itself (the one chosen failed), so it
+    /// is on the default already.
+    fell_back: bool,
     /// The track the plugin last heard of.
     track: Option<usize>,
     /// The chapter the watchers were last told of, by its number: the place moving into another
@@ -436,6 +439,7 @@ impl Shared {
             BookEvent::Error { message, fatal } => Some(PlayerEvent::Error { message, fatal }),
             BookEvent::OutputFellBack => {
                 // Not a plugin's business: the harness is told, and looks at the outputs.
+                s.fell_back = true;
                 self.fell_back.store(true, Ordering::Release);
                 if let Some(changed) = &self.changed {
                     changed(s.plugin);
@@ -565,6 +569,7 @@ impl PlayerService {
             generation,
             position: resolved.at,
             paused_at: None,
+            fell_back: false,
             track: None,
             told_chapter: None,
         });
@@ -603,6 +608,7 @@ impl PlayerService {
         s.player = Some(player);
         s.generation = next;
         s.paused_at = None;
+        s.fell_back = false;
         st.generation = next;
         Ok(())
     }
@@ -749,9 +755,15 @@ impl PlayerService {
         if st.device == device {
             return Ok(());
         }
+        let to_default = device.is_none();
         st.device = device;
         let next = st.generation + 1;
         let Some(s) = st.session.as_mut() else { return Ok(()) };
+        // A player that fell back to the default by itself is there already: the choice is
+        // noted and nothing starts again.
+        if to_default && s.fell_back {
+            return Ok(());
+        }
         let Some(player) = s.player.take() else { return Ok(()) };
         let was_playing = !player.is_paused();
         s.position = player.position();
@@ -769,6 +781,7 @@ impl PlayerService {
                 Ok(player) => {
                     s.player = Some(player);
                     s.paused_at = None;
+                    s.fell_back = false;
                 }
                 // Left paused at its place: playing it again tries once more.
                 Err(why) => {

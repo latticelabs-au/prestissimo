@@ -604,3 +604,28 @@ fn a_book_that_moves_to_another_output_by_itself_is_reported_once() {
     assert!(!player.take_output_fallback(), "asking clears it");
     player.command(0, PlayerCommand::Stop).unwrap();
 }
+
+/// A book that fell back to the default output by itself is on it already: the harness then
+/// choosing the default for it opens no second player (a second gap).
+#[test]
+fn a_book_that_fell_back_by_itself_is_not_restarted_when_the_default_is_chosen() {
+    let dir = folder("fell_back_no_restart");
+    let opened = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&opened);
+    let output: Outputs = Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::new(Unplugged { inner: NullOutput::paced(2.0), writes: 0 }) as Box<dyn AudioOutput>
+    });
+    let player = PlayerService::new(output, |_, _| {});
+    player.set_output(Some("{headphones}".into())).unwrap();
+    player.play(0, request(tracks(&dir, 1, 4), "Moved")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !player.take_output_fallback() {
+        assert!(Instant::now() < deadline, "never reported");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let n = opened.load(Ordering::SeqCst);
+    player.set_output(None).unwrap();
+    assert_eq!(opened.load(Ordering::SeqCst), n, "the player was started again");
+    player.command(0, PlayerCommand::Stop).unwrap();
+}
