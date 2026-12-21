@@ -30,6 +30,35 @@ the test binary: `.\build.ps1 test --release -p prestissimo-mcp --test wrangler_
 `build.ps1` also splits an argument with spaces into several, quoted or not: build first, then run
 the binary in `target\release` (or `target\release\examples`) directly for such arguments.
 
+Remote build (optional). Set `PRESTISSIMO_BUILD_HOST` to an ssh destination (`user@build-box`) and
+`.\build.ps1 build ...` and `.\build.ps1 test ...` run on that Linux machine instead. Without the
+variable nothing changes. It takes seconds when little changed: an unchanged one-crate test run is
+about 3 seconds.
+- On the PC it needs only what Windows ships: `ssh.exe` (key login, no prompts), `C:\Windows\System32\tar.exe`
+  and git. Not Git Bash, rsync or WSL.
+- On the build machine: Linux with bash, rsync not needed, rustup with the PC's exact stable version
+  (`rustc --version` here), `cargo-xwin`, clang, lld, cmake and nasm, and at least 10 GB free (the
+  build refuses below that). The script adds the `x86_64-pc-windows-msvc` target to that toolchain
+  when it is missing and accepts the Xwin licence (`XWIN_ACCEPT_LICENSE=1`).
+- The tree goes to the PC's own path minus the drive letter (`C:\Users\me\src\prestissimo` becomes
+  `/Users/me/src/prestissimo`, so create `/Users/me` there or make it writable). Tests bake paths in
+  at compile time, and Windows reads such a path as the same folder on the current drive. Every
+  worktree gets its own folder. A path with fewer than 3 folders is refused. Tracked and untracked
+  files that git does not ignore are copied, with their times, so uncommitted work builds and cargo
+  rebuilds only what changed. A file deleted here is deleted there; nothing else, and never the
+  `target` folder, is removed.
+- Programs, DLLs and build script `out` folders come back to `target\x86_64-pc-windows-msvc\<profile>`
+  (not `target\<profile>`, which only a build on this PC fills). `install.ps1 -NoBuild` installs
+  whichever of the two was built last. `test` runs the test programs this build made, here, in each
+  package's folder with its `CARGO_*` variables and at below-normal priority. `-p`, `--workspace`,
+  `--test`, `--lib`, `--release`, `--no-fail-fast`, a name filter and `'--'` arguments work as above.
+  Every program's result line is listed at the end; the exit code is non-zero on any failure. Doc
+  tests are not run. Only `build` and `test` run remotely.
+- Never write the host name, an address or your user name into the repo: the host comes from the
+  variable only.
+- `tests\build.tests.ps1` (no network) checks the argument handling, path mirroring and quoting:
+  `powershell -NoProfile -ExecutionPolicy Bypass -File tests\build.tests.ps1`.
+
 Ignored tests, run by hand only:
 - `crates/apple/tests/live.rs`, `live_browse.rs`: the live Apple Music API, need `PRESTISSIMO_USER_TOKEN`
   (or a saved sign-in). Usage notes are in each file's header (`--test-threads=1`, which to skip).

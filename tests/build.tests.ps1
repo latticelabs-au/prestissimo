@@ -106,6 +106,21 @@ try {
     Assert-Equal 0 $code 'the echo child ran'
     Assert-Equal ($odd -join [char]0) ([IO.File]::ReadAllText($outFile)) 'awkward arguments reach a child process unchanged'
 
+    # Files go in and out of a child byte for byte, after the first line it skips (a tar archive must
+    # not gain a byte order mark).
+    $cat = Join-Path $script:TempRoot 'cat.ps1'
+    [IO.File]::WriteAllText($cat, '$i = [Console]::OpenStandardInput(); $o = [Console]::OpenStandardOutput(); do { $b = $i.ReadByte() } while ($b -ne 10 -and $b -ne -1); $i.CopyTo($o); $o.Flush()')
+    $bytes = New-Object byte[] 300000
+    for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = $i % 256 }
+    $inFile = Join-Path $script:TempRoot 'in.bin'
+    $outBin = Join-Path $script:TempRoot 'out.bin'
+    [IO.File]::WriteAllBytes($inFile, $bytes)
+    $code = Invoke-BuildNative -File 'powershell.exe' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $cat) -StdinFile $inFile -StdoutFile $outBin
+    Assert-Equal 0 $code 'the copying child ran'
+    Assert-Equal $bytes.Length ([IO.File]::ReadAllBytes($outBin).Length) 'binary input and output keep their length'
+    Assert-True ([Linq.Enumerable]::SequenceEqual([byte[]]$bytes, [byte[]][IO.File]::ReadAllBytes($outBin))) 'and every byte'
+    Assert-Equal 3 (Invoke-BuildNative -File 'cmd.exe' -Arguments @('/c', 'exit 3')) 'the exit code comes back'
+
     # -- host name ------------------------------------------------------------------------
     Assert-True (Test-BuildHostName 'buildbox') 'a plain host name'
     Assert-True (Test-BuildHostName 'me@build-box.example.org') 'user@host'
@@ -212,6 +227,16 @@ try {
     ) -Root $root
     Assert-Equal 'target/x/size.exe|target/x/time.exe|target/x/missing.exe|target/x/with space.dll' ($stale -join '|') 'only changed, newer or missing files are copied back'
 
+    # Of the tree to copy, only what the build machine does not already have, as it is.
+    [IO.File]::WriteAllText((Join-Path $root 'target\x\new.exe'), 'n')
+    $changed = Get-BuildChangedFiles -Files @('target/x/same.exe', 'target/x/size.exe', 'target/x/time.exe', 'target/x/new.exe') -RemoteStatLines @(
+        "3 $unix target/x/same.exe",
+        "3 $unix target/x/size.exe",
+        "3 $($unix + 1) target/x/time.exe",
+        'bad line'
+    ) -Root $root
+    Assert-Equal 'target/x/size.exe|target/x/time.exe|target/x/new.exe' ($changed -join '|') 'a file the build machine has unchanged is not sent again'
+
     # -- the tree to copy ---------------------------------------------------------------------
     $repo = Join-Path $script:TempRoot 'repo'
     New-Item -ItemType Directory -Path (Join-Path $repo 'sub') | Out-Null
@@ -231,6 +256,10 @@ try {
     Assert-Equal '.gitignore|sub/kept file.txt|tracked.txt|untracked.txt' ($files -join '|') 'tracked and untracked files, not ignored ones, not deleted ones'
 
     # -- the scripts for the build machine -----------------------------------------------------
+    Assert-True ($script:BuildStatScript.Contains('[ -d "$1" ] || exit 0')) 'a mirror that is not there yet lists nothing'
+    foreach ($name in 'BuildSyncScript', 'BuildStatScript', 'BuildPackScript') {
+        Assert-True ((Get-Variable -Scope Script -Name $name).Value.Contains('IFS= read -r _')) "$name skips the first line of its input"
+    }
     Assert-True ($script:BuildSyncScript.Contains('fewer than 3 components')) 'the build machine also refuses a short mirror path'
     Assert-True ($script:BuildSyncScript.Contains('-lt $((need * 1048576))')) 'the build machine is checked for free space'
     Assert-True ($script:BuildMinFreeGB -eq 10) 'the free space needed is 10 GB'

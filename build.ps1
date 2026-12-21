@@ -252,6 +252,26 @@ function Get-BuildStaleFiles {
     return $stale.ToArray()
 }
 
+# Of the files under Root, those the build machine's `size mtime path` lines do not match: not
+# there, another size, or another modification time (to the second). Only those are sent, and
+# they keep their times there, so cargo sees only what really changed.
+function Get-BuildChangedFiles {
+    param([string[]]$Files, [string[]]$RemoteStatLines, [string]$Root)
+    $have = @{}
+    foreach ($line in $RemoteStatLines) {
+        $parts = $line.Split(' ', 3)
+        if ($parts.Count -eq 3) { $have[$parts[2]] = $parts[0] + ' ' + $parts[1] }
+    }
+    $prefix = $Root.TrimEnd('\') + '\'
+    $changed = New-Object System.Collections.Generic.List[string]
+    foreach ($rel in $Files) {
+        $info = [System.IO.FileInfo]::new($prefix + $rel.Replace('/', '\'))
+        $key = [string]$info.Length + ' ' + [string]([DateTimeOffset]$info.LastWriteTimeUtc).ToUnixTimeSeconds()
+        if (-not $have.ContainsKey($rel) -or $have[$rel] -ne $key) { $changed.Add($rel) }
+    }
+    return $changed.ToArray()
+}
+
 # The files to copy: tracked and untracked, not ignored, that exist. Names stay plain ASCII on
 # purpose (tar.exe and the build machine then agree on them).
 function Get-BuildSyncFiles {
@@ -277,15 +297,48 @@ function Get-BuildSyncFiles {
 # -- running programs -----------------------------------------------------------------------
 
 # Runs a program to the end with the arguments quoted properly; its input and output may be files
-# (binary safe). Its error output goes to this window. Returns the exit code.
+# (binary safe; the program must skip the first line of its input, see below). Its error output
+# goes to this window. Returns the exit code.
 function Invoke-BuildNative {
     param([string]$File, [string[]]$Arguments, [string]$StdinFile, [string]$StdoutFile)
-    $text = (@($Arguments | ForEach-Object { ConvertTo-WinArg $_ })) -join ' '
-    $splat = @{ FilePath = $File; ArgumentList = $text; NoNewWindow = $true; Wait = $true; PassThru = $true }
-    if ($StdinFile) { $splat.RedirectStandardInput = $StdinFile }
-    if ($StdoutFile) { $splat.RedirectStandardOutput = $StdoutFile }
-    $p = Start-Process @splat
-    return $p.ExitCode
+    # System.Diagnostics.Process directly: Start-Process -Wait costs a second a call.
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $found = Get-Command $File -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $psi.FileName = if ($found) { $found.Source } else { $File }
+    $psi.Arguments = (@($Arguments | ForEach-Object { ConvertTo-WinArg $_ })) -join ' '
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = [bool]$StdinFile
+    $psi.RedirectStandardOutput = [bool]$StdoutFile
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $outStream = $null
+    $copy = $null
+    try {
+        if ($StdoutFile) {
+            $outStream = [System.IO.File]::Create($StdoutFile)
+            $copy = $p.StandardOutput.BaseStream.CopyToAsync($outStream)
+        }
+        if ($StdinFile) {
+            # The StreamWriter around the pipe may have written a byte order mark when it was made
+            # (it depends on the console's code page). So the input starts with a line the program
+            # skips: the mark, if there is one, and a newline. The file follows byte for byte.
+            $in = [System.IO.File]::OpenRead($StdinFile)
+            try {
+                $stream = $p.StandardInput.BaseStream
+                $stream.WriteByte(10)
+                $in.CopyTo($stream)
+                $stream.Close()
+            }
+            catch [System.IO.IOException] { }
+            finally { $in.Dispose() }
+        }
+        if ($copy) { $copy.Wait() }
+        $p.WaitForExit()
+        return $p.ExitCode
+    }
+    finally {
+        if ($outStream) { $outStream.Dispose() }
+        $p.Dispose()
+    }
 }
 
 function Invoke-BuildSsh {
@@ -302,6 +355,7 @@ function Invoke-BuildSsh {
 # else in the folder, and never the target folder, is touched).
 $script:BuildSyncScript = @'
 set -eu
+IFS= read -r _ || true
 m=$1
 need=$2
 case $m in /*) ;; *) echo "mirror path is not absolute: $m" >&2; exit 2;; esac
@@ -318,7 +372,7 @@ fi
 prev=$(mktemp)
 trap 'rm -f "$prev" "$prev.old" "$prev.new"' EXIT
 if [ -f .prestissimo-sync-list ]; then cp .prestissimo-sync-list "$prev"; fi
-tar -xf - --no-same-owner
+tar -xzif - --no-same-owner
 if [ -s "$prev" ]; then
   LC_ALL=C sort "$prev" > "$prev.old"
   LC_ALL=C sort .prestissimo-sync-list > "$prev.new"
@@ -357,9 +411,11 @@ fi
 '@
 
 # Lists the files (stdin, one path a line, relative to the mirror; a folder means every file in
-# it) as `size mtime path`.
+# it) as `size mtime path`. A mirror that is not there yet lists nothing.
 $script:BuildStatScript = @'
 set -eu
+IFS= read -r _ || true
+[ -d "$1" ] || exit 0
 cd -- "$1"
 xargs -d '\n' sh -c 'find "$@" -type f -exec stat -c "%s %Y %n" {} + || true' prs
 '@
@@ -367,6 +423,7 @@ xargs -d '\n' sh -c 'find "$@" -type f -exec stat -c "%s %Y %n" {} + || true' pr
 # Packs the files (stdin, one path a line) to stdout.
 $script:BuildPackScript = @'
 set -eu
+IFS= read -r _ || true
 cd -- "$1"
 tar --hard-dereference -cf - -T -
 '@
@@ -413,20 +470,43 @@ function Invoke-BuildRemote {
         $watch = [Diagnostics.Stopwatch]::StartNew()
         $files = Get-BuildSyncFiles $root
         $listFile = Join-Path $work 'files.txt'
-        [IO.File]::WriteAllText($listFile, (($files -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+        $utf8 = New-Object Text.UTF8Encoding($false)
+        [IO.File]::WriteAllText($listFile, (($files -join "`n") + "`n"), $utf8)
+        $haveFile = Join-Path $work 'have.txt'
+        $code = Invoke-BuildSsh -HostName $HostName -RemoteCommand (Get-BuildRemoteCommand $script:BuildStatScript @($mirror)) -StdinFile $listFile -StdoutFile $haveFile
+        if ($code -ne 0) { throw "Listing the build machine's copy failed (exit code $code)." }
+        $changed = @(Get-BuildChangedFiles -Files $files -RemoteStatLines ([IO.File]::ReadAllLines($haveFile)) -Root $root)
+        $changedFile = Join-Path $work 'changed.txt'
+        [IO.File]::WriteAllText($changedFile, (($changed -join "`n") + "`n"), $utf8)
         $markerDir = Join-Path $work 'marker'
         New-Item -ItemType Directory -Path $markerDir | Out-Null
         Copy-Item -LiteralPath $listFile -Destination (Join-Path $markerDir $script:BuildSyncList)
-        $archive = Join-Path $work 'tree.tar'
-        $code = Invoke-BuildNative -File $tar -Arguments @('-cf', $archive, '-C', $root, '-T', $listFile)
+        # Two archives one after the other (the marker, then what changed): bsdtar cannot take a
+        # second folder after -T. The build machine unpacks both (tar -i).
+        $archive = Join-Path $work 'tree.tar.gz'
+        $markerArchive = Join-Path $work 'marker.tar.gz'
+        $code = Invoke-BuildNative -File $tar -Arguments @('-czf', $markerArchive, '-C', $markerDir, $script:BuildSyncList)
         if ($code -ne 0) { throw "tar.exe could not pack the tree (exit code $code)." }
-        $code = Invoke-BuildNative -File $tar -Arguments @('-rf', $archive, '-C', $markerDir, $script:BuildSyncList)
-        if ($code -ne 0) { throw "tar.exe could not pack the tree (exit code $code)." }
+        $out = [IO.File]::Create($archive)
+        try {
+            $parts = @($markerArchive)
+            if ($changed.Count -gt 0) {
+                $changedArchive = Join-Path $work 'changed.tar.gz'
+                $code = Invoke-BuildNative -File $tar -Arguments @('-czf', $changedArchive, '-C', $root, '-T', $changedFile)
+                if ($code -ne 0) { throw "tar.exe could not pack the tree (exit code $code)." }
+                $parts = @($changedArchive, $markerArchive)
+            }
+            foreach ($part in $parts) {
+                $bytes = [IO.File]::ReadAllBytes($part)
+                $out.Write($bytes, 0, $bytes.Length)
+            }
+        }
+        finally { $out.Dispose() }
         $remote = Get-BuildRemoteCommand $script:BuildSyncScript @($mirror, [string]$script:BuildMinFreeGB)
         $code = Invoke-BuildSsh -HostName $HostName -RemoteCommand $remote -StdinFile $archive
         if ($code -ne 0) { throw "Copying the tree to the build machine failed (exit code $code)." }
         $times['sync'] = $watch.Elapsed.TotalSeconds
-        Write-BuildStep ("copied $($files.Count) files ({0:N1} s)" -f $times['sync'])
+        Write-BuildStep ("copied $($changed.Count) of $($files.Count) files ({0:N1} s)" -f $times['sync'])
 
         # 2. Build there.
         $watch = [Diagnostics.Stopwatch]::StartNew()
