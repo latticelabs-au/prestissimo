@@ -606,3 +606,32 @@ fn a_lost_session_opens_a_new_one_when_the_book_plays_on() {
     assert!(request.tracks[0].source.contains("/ses-2/"), "{request:?}");
     assert!(abs.with(|s| s.sessions.contains("ses-2")));
 }
+
+/// A book that plays on while the mode is closed moves its place: the next opening shows a screen
+/// again at once (from the places known), not the one from before the mode closed.
+#[test]
+fn a_place_moved_while_the_mode_is_closed_is_shown_when_it_opens_again() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_millis(100), Duration::from_secs(3_600)));
+    press_play(&test, &mut plugin, A);
+    set(&place, 0.0);
+    player(&mut plugin, PlayerEvent::Playing { at: 0.0 });
+    plugin.event(Event::ModeClosed);
+    let reports = abs.requests_to("/api/session/ses-1/sync").len();
+    for i in 1..=8 {
+        set(&place, 30.0 * i as f64);
+        player(&mut plugin, PlayerEvent::Position { at: 30.0 * i as f64 });
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    eventually("a report of the moved place", || abs.requests_to("/api/session/ses-1/sync").len() > reports);
+    std::thread::sleep(Duration::from_millis(300));
+    // A slow server: whatever is shown in the first 300 ms comes from what is known.
+    abs.with(|s| s.delay = Some(Duration::from_millis(650)));
+    let before = test.calls().iter().filter(|c| matches!(c, HostCall::Show(_))).count();
+    plugin.event(Event::ModeOpened);
+    assert!(
+        test.wait_until(Duration::from_millis(300), |calls| calls.iter().filter(|c| matches!(c, HostCall::Show(_))).count() > before),
+        "no screen when the mode opened again"
+    );
+    plugin.event(Event::Quit);
+}

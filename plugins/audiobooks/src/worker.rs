@@ -13,7 +13,7 @@
 //! no timer, so an idle plugin costs no CPU. While a book plays, the player service's position
 //! events drive the reports.
 
-use crate::abs::{AbsError, Book, BookSummary, Client, Credentials, PersonalShelf, Progress};
+use crate::abs::{AbsError, Book, BookSummary, BooksProbe, Client, Credentials, PersonalShelf, Progress};
 use crate::carry_over::{carry_over, CREDENTIALS};
 use crate::downloads::DownloadsView;
 use crate::lane::Lane;
@@ -47,6 +47,9 @@ pub(crate) enum Work {
     /// Every book, read with the sign-in `gen`, with its orders and groups already made, and what
     /// the server said of the library when it was read.
     Books { gen: u64, library: Box<Library>, stamp: Stamp },
+    /// The thread that reads the library for the sign-in `gen` is done (whatever it brought, or
+    /// failed to): another read of the books may start.
+    ReadDone { gen: u64 },
     /// A book, read for its page.
     BookLoaded { gen: u64, book: Box<Book> },
     /// A short thread's failure, to decide whether to sign in again.
@@ -78,10 +81,13 @@ pub(crate) enum Work {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Stamp {
     library: String,
-    /// The library's `lastUpdate`, when the server sends one.
+    /// The library's `lastUpdate`, when the server sends one. The server moves it for a full scan
+    /// only, never for a book its watcher adds or an edit, so it is an extra trigger and never
+    /// the proof that nothing changed.
     updated_ms: Option<i64>,
-    /// How many books were read.
-    total: usize,
+    /// What the one-row look at the books said: the server's count and the book changed most
+    /// lately.
+    probe: BooksProbe,
 }
 
 /// The screen the mode shows.
@@ -136,6 +142,9 @@ pub(crate) struct Worker {
     pub(crate) library: Option<Library>,
     /// What the server said of it when it was read.
     stamp: Option<Stamp>,
+    /// The sign-in whose book read is in flight, if one is: a mode opening in the meantime reads
+    /// only the places and the shelves.
+    books_reading: Option<u64>,
     /// What changed since the last screen was shown, while the mode was closed: the mode opening
     /// shows a screen then. Otherwise the player's last screen stands (nothing is sent again).
     stale: std::cell::Cell<bool>,
@@ -219,6 +228,7 @@ impl Worker {
             home: None,
             library: None,
             stamp: None,
+            books_reading: None,
             stale: std::cell::Cell::new(true),
             places: HashMap::new(),
             book: None,
@@ -256,7 +266,8 @@ impl Worker {
                 Work::Books { gen, library, stamp } if gen == self.client_gen => self.books_loaded(*library, stamp),
                 Work::BookLoaded { gen, book } if gen == self.client_gen => self.book_loaded(book),
                 Work::Failed { gen, error } if gen == self.client_gen => self.failed(&error),
-                Work::Adopt { .. } | Work::SignInFailed { .. } | Work::Home { .. } | Work::Books { .. } | Work::BookLoaded { .. } | Work::Failed { .. } => {}
+                Work::ReadDone { gen } if gen == self.client_gen => self.books_reading = None,
+                Work::Adopt { .. } | Work::SignInFailed { .. } | Work::Home { .. } | Work::Books { .. } | Work::BookLoaded { .. } | Work::Failed { .. } | Work::ReadDone { .. } => {}
                 Work::SessionOpened { token, result, at, epoch, asked_ms, client } => self.session_opened(token, result, at, epoch, asked_ms, client),
                 Work::Synced { generation, place, listened, result, server_ms } => self.synced(generation, place, listened, result, server_ms),
                 Work::ResumeChecked { generation, elsewhere, epoch, asked_ms } => self.resume_checked(generation, elsewhere, epoch, asked_ms),
@@ -485,6 +496,7 @@ impl Worker {
         self.home = None;
         self.library = None;
         self.stamp = None;
+        self.books_reading = None;
         self.downloads.forget_order();
         self.places.clear();
         self.stack.clear();
@@ -518,36 +530,45 @@ impl Worker {
     /// Reads Home's shelves and the user's places, and the books, on a thread of their own: Home
     /// shows as soon as its half is in, the Library when the books are. The orders and the groups
     /// are made on that thread, never on the worker. With `full` (a sign-in, `r`) every book is
-    /// read; otherwise only when the server says the library changed since they were read (its
-    /// `lastUpdate`, or else its book count), and nothing of them is sent when it did not.
+    /// read; otherwise only when the server says the library changed since they were read (one
+    /// row asked for each time: the count and the book changed most lately, and the library's
+    /// `lastUpdate` as an extra sign), and nothing of them is sent when it did not. While a read
+    /// of the books is in flight, an opening reads no books at all.
     fn load_library(&mut self, full: bool) {
         let Some(client) = self.client.clone() else { return };
         let (me, gen) = (self.me.clone(), self.client_gen);
+        let reading = !full && self.books_reading == Some(gen);
+        if !reading {
+            self.books_reading = Some(gen);
+        }
         let known = if full || self.library.is_none() { None } else { self.stamp.clone() };
         spawn("audiobooks-library", move || {
             let read = || -> anyhow::Result<()> {
                 let libraries = client.libraries()?;
                 let library = libraries.first().ok_or_else(|| anyhow::anyhow!("The server has no book library."))?;
                 std::thread::scope(|scope| -> anyhow::Result<()> {
-                    let books = scope.spawn(|| -> anyhow::Result<Option<Vec<BookSummary>>> {
+                    let books = scope.spawn(|| -> anyhow::Result<Option<(Vec<BookSummary>, BooksProbe)>> {
+                        if reading {
+                            return Ok(None);
+                        }
+                        // Asked before the books, so a change while they are read is seen next time.
+                        let probe = client.books_probe(&library.id)?;
                         if let Some(known) = known.as_ref().filter(|k| k.library == library.id) {
-                            let unchanged = match (known.updated_ms, library.updated_ms) {
-                                (Some(then), Some(now)) => then == now,
-                                _ => client.books_page(&library.id, 0, 1)?.total == known.total,
-                            };
-                            if unchanged {
+                            let dated_apart = matches!((known.updated_ms, library.updated_ms), (Some(then), Some(now)) if then != now);
+                            if !dated_apart && known.probe == probe {
                                 return Ok(None);
                             }
                         }
-                        client.books(&library.id).map(Some)
+                        let books = client.books(&library.id)?;
+                        Ok(Some((books, probe)))
                     });
                     let shelves = scope.spawn(|| client.personalized(&library.id, 30));
                     let places = client.places();
                     let shelves = shelves.join().map_err(|_| anyhow::anyhow!("Reading the shelves failed."))??;
                     let places = places?.into_iter().map(|p| (p.item_id.clone(), p)).collect();
                     let _ = me.send(Work::Home { gen, shelves: screens::home_order(shelves), places });
-                    if let Some(books) = books.join().map_err(|_| anyhow::anyhow!("Reading the books failed."))?? {
-                        let stamp = Stamp { library: library.id.clone(), updated_ms: library.updated_ms, total: books.len() };
+                    if let Some((books, probe)) = books.join().map_err(|_| anyhow::anyhow!("Reading the books failed."))?? {
+                        let stamp = Stamp { library: library.id.clone(), updated_ms: library.updated_ms, probe };
                         let _ = me.send(Work::Books { gen, library: Box::new(Library::new(books)), stamp });
                     }
                     Ok(())
@@ -556,6 +577,7 @@ impl Worker {
             if let Err(error) = read() {
                 let _ = me.send(Work::Failed { gen, error });
             }
+            let _ = me.send(Work::ReadDone { gen });
         });
     }
 
@@ -723,6 +745,15 @@ impl Worker {
             self.host.show(self.screen());
         } else {
             // Something changed that the player has not seen: the next mode opening shows it.
+            self.stale.set(true);
+        }
+    }
+
+    /// A place moved: while the mode is closed, the screen the player holds says the old one, so
+    /// the next opening shows a new screen. While it is open nothing is shown (see
+    /// `follow_page`).
+    pub(crate) fn stale_when_closed(&self) {
+        if !self.mode_open {
             self.stale.set(true);
         }
     }

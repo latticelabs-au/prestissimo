@@ -622,8 +622,14 @@ fn route(state: &Mutex<AbsState>, req: &Request) -> Response {
             let limit: usize = req.query("limit").and_then(|v| v.parse().ok()).unwrap_or(0);
             let page: usize = req.query("page").and_then(|v| v.parse().ok()).unwrap_or(0);
             let total = s.items.len();
+            let mut ordered: Vec<Value> = s.items.clone();
+            if req.query("sort").as_deref() == Some("updatedAt") && req.query("desc").as_deref() == Some("1") {
+                // Changed most lately first; of equal times, the one added last (a stable sort).
+                ordered.reverse();
+                ordered.sort_by_key(|i| std::cmp::Reverse(i["updatedAt"].as_i64().unwrap_or(0)));
+            }
             let results: Vec<Value> =
-                if limit == 0 { s.items.clone() } else { s.items.iter().skip(page * limit).take(limit).cloned().collect() };
+                if limit == 0 { ordered } else { ordered.iter().skip(page * limit).take(limit).cloned().collect() };
             Response::json(
                 200,
                 &json!({ "results": results, "total": total, "limit": limit.to_string(), "page": page.to_string(),

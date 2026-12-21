@@ -81,6 +81,15 @@ pub struct BooksPage {
     pub total: usize,
 }
 
+/// What one cheap request says of a library's books: see `Client::books_probe`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BooksProbe {
+    /// How many books the library holds in all.
+    pub total: usize,
+    /// The book changed most lately: its id and the time it changed.
+    pub newest: Option<(String, i64)>,
+}
+
 /// A chapter, in book time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Chapter {

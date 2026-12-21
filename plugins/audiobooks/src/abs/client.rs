@@ -594,6 +594,15 @@ impl Client {
         Ok(wire::books_page(&self.call_ok(Method::Get, &path, None)?.body)?)
     }
 
+    /// A cheap look at whether a library's books changed (blocking): how many books it holds and
+    /// the one changed most lately, from one row. Added, removed and edited books all move it,
+    /// which the library's own `lastUpdate` does not for a book the server's watcher picks up.
+    pub fn books_probe(&self, library_id: &str) -> anyhow::Result<BooksProbe> {
+        let path = format!("/api/libraries/{}/items?limit=1&page=0&minified=1&sort=updatedAt&desc=1", encode(library_id));
+        let page = wire::books_page(&self.call_ok(Method::Get, &path, None)?.body)?;
+        Ok(BooksProbe { total: page.total, newest: page.books.first().map(|b| (b.id.clone(), b.updated_at_ms)) })
+    }
+
     /// Every book in a library, oldest added first (blocking). Reads the first page of 500, then
     /// the rest four at a time, so 5,000 books take about as long as four pages read one after
     /// another. A book that moves between pages while they are read (one added meanwhile)

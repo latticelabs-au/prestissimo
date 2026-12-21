@@ -567,9 +567,13 @@ impl Worker {
             last_update_ms: 0,
             hidden_from_continue_listening: false,
         });
+        let moved = (entry.current_time - at).abs() > f64::EPSILON || entry.is_finished != finished;
         entry.current_time = at;
         entry.duration = entry.duration.max(duration);
         entry.is_finished = finished;
+        if moved {
+            self.stale_when_closed();
+        }
     }
 
     /// Ends the listening session: the book stopped in the player service (unless the service
