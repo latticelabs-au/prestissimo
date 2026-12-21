@@ -122,6 +122,41 @@ pub fn put_right(buf: &mut Buffer, right: u16, y: u16, s: &str, min_x: u16, styl
     x
 }
 
+/// `text` on the row a third of the way down `area`, centred.
+pub fn centered(buf: &mut Buffer, area: Rect, text: &str, style: Style) {
+    if area.height == 0 {
+        return;
+    }
+    let w = (width(text) as u16).min(area.width);
+    let x = area.x + (area.width - w) / 2;
+    put(buf, x, area.y + area.height / 3, text, area.width, style);
+}
+
+/// What an empty list says, in every mode: `text` centred in dim, and under it the next step, if
+/// there is one, in `steps` (broken only between its parts, so a part stays whole on any list
+/// wide enough to show it).
+pub fn empty_list(buf: &mut Buffer, area: Rect, text: &str, steps: &[&str]) {
+    centered(buf, area, text, Style::new().fg(DIM));
+    let top = area.y + area.height / 3 + 1;
+    let room = (area.y + area.height).saturating_sub(top);
+    // The list's last column is the scroll bar's, and the lyrics border stands on it.
+    let usable = area.width.saturating_sub(1);
+    let mut lines: Vec<String> = Vec::with_capacity(steps.len());
+    for part in steps {
+        match lines.last_mut() {
+            Some(last) if width(last) + 1 + width(part) <= usable as usize => {
+                last.push(' ');
+                last.push_str(part);
+            }
+            _ => lines.push((*part).to_string()),
+        }
+    }
+    for (i, line) in lines.iter().take(room as usize).enumerate() {
+        let w = (width(line) as u16).min(usable);
+        put(buf, area.x + (usable - w) / 2, top + i as u16, line, usable, Style::new().fg(DIM));
+    }
+}
+
 /// The title row of every view, Apple Music's and a plugin's alike: where it is as a breadcrumb
 /// (the last part bold, the ones before it muted; a long one keeps the first part and the last
 /// two, the rest an ellipsis), then its `count` in muted ("5,000 books"), and at the right edge a

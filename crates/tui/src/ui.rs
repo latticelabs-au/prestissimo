@@ -8,14 +8,14 @@
 use crate::app::{blocks_ui, playable, source, App, Cursor, PlayState, View};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
-use prestissimo_apple::Song;
+use prestissimo_apple::{LyricLine, Song};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 use std::fmt::Write as _;
 // The player's look, shared with plugins (and so with the child modules here).
-use crate::look::{clock, hline, scrollbar, put, put_right, width, StackStr, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use crate::look::{centered, clock, hline, scrollbar, put, put_right, width, StackStr, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
 
 /// The actions menu's boxes and the Favourite hearts (PARITY ACTIONS track): a child module, so
 /// it draws with the helpers here.
@@ -196,42 +196,12 @@ fn thousands(n: usize) -> StackStr {
     s
 }
 
-fn centered(buf: &mut Buffer, area: Rect, text: &str, style: Style) {
-    if area.height == 0 {
-        return;
-    }
-    let w = (width(text) as u16).min(area.width);
-    let x = area.x + (area.width - w) / 2;
-    put(buf, x, area.y + area.height / 3, text, area.width, style);
-}
-
 /// What an empty library list says, the same in every view: that there is nothing, and what to
 /// do about it.
 fn empty_list(buf: &mut Buffer, area: Rect) {
-    centered(buf, area, "Nothing here yet", Style::new().fg(DIM));
     // The hint breaks only between its three parts, so "Settings › Library › Sync now" is whole
     // on any list wide enough to show it.
-    let parts = ["Sign in, then", "Settings › Library › Sync now", "brings your library in"];
-    let top = area.y + area.height / 3 + 1;
-    let room = (area.y + area.height).saturating_sub(top);
-    // The list's last column is the scroll bar's, and the lyrics border stands on it.
-    let usable = area.width.saturating_sub(1);
-    let mut lines: [String; 3] = Default::default();
-    let mut n = 0;
-    for part in parts {
-        let fits = n > 0 && width(&lines[n - 1]) + 1 + width(part) <= usable as usize;
-        if fits {
-            lines[n - 1].push(' ');
-            lines[n - 1].push_str(part);
-        } else {
-            lines[n] = part.to_string();
-            n += 1;
-        }
-    }
-    for (i, line) in lines[..n].iter().take(room as usize).enumerate() {
-        let w = (width(line) as u16).min(usable);
-        put(buf, area.x + (usable - w) / 2, top + i as u16, line, usable, Style::new().fg(DIM));
-    }
+    crate::look::empty_list(buf, area, "Nothing here yet", &["Sign in, then", "Settings › Library › Sync now", "brings your library in"]);
 }
 
 fn state_symbol(state: PlayState) -> &'static str {
@@ -347,56 +317,33 @@ fn content<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C,
 }
 
 fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) -> Option<Position> {
-    let heading = Style::new().add_modifier(Modifier::BOLD);
-    let muted = Style::new().fg(MUTED);
-    let count_line = |buf: &mut Buffer, name: &str, n: usize, unit: &str| {
-        let x = put(buf, r.x + 1, r.y, name, r.width, heading);
+    // Every row but Search's is the one shared title row ([`crate::look::title_row`]), as a page's
+    // and a plugin's are.
+    let row = |buf: &mut Buffer, crumbs: &[&str], count: &str| {
+        crate::look::title_row(buf, r.x + 1, r.right().saturating_sub(1), r.y, crumbs, count, "");
+    };
+    let counted = |n: usize, unit: &str| {
         let mut s = StackStr::new();
-        let _ = write!(s, "  {} {unit}", thousands(n).as_str());
-        put(buf, x, r.y, s.as_str(), r.right().saturating_sub(x), muted);
+        let _ = write!(s, "{} {unit}", thousands(n).as_str());
+        s
     };
     match app.view {
-        View::Search => search_ui::title(buf, r, app),
-        View::Songs => {
-            count_line(buf, "Songs", app.songs.total, "songs");
-            None
-        }
-        View::Albums => {
-            match &app.albums.open {
-                Some(o) => {
-                    let mut x = put(buf, r.x + 1, r.y, "Albums › ", r.width, muted);
-                    x = put(buf, x, r.y, &o.item.name, r.right().saturating_sub(x), heading);
-                    x = put(buf, x, r.y, " · ", r.right().saturating_sub(x), muted);
-                    put(buf, x, r.y, &o.item.artist, r.right().saturating_sub(x), muted);
-                }
-                None => count_line(buf, "Albums", app.albums.items.len(), "albums"),
-            }
-            None
-        }
-        View::Playlists => {
-            match &app.playlists.open {
-                Some(o) => {
-                    let x = put(buf, r.x + 1, r.y, "Playlists › ", r.width, muted);
-                    let x = put(buf, x, r.y, &o.item.name, r.right().saturating_sub(x), heading);
-                    let mut s = StackStr::new();
-                    let _ = write!(s, "  {} songs", thousands(o.songs.len()).as_str());
-                    put(buf, x, r.y, s.as_str(), r.right().saturating_sub(x), muted);
-                }
-                None => count_line(buf, "Playlists", app.playlists.items.len(), "playlists"),
-            }
-            None
-        }
-        View::Queue => {
-            count_line(buf, "Queue", app.queue.len(), "songs");
-            None
-        }
+        View::Search => return search_ui::title(buf, r, app),
+        View::Songs => row(buf, &["Songs"], counted(app.songs.total, "songs").as_str()),
+        View::Albums => match &app.albums.open {
+            Some(o) => row(buf, &["Albums", &o.item.name], &o.item.artist),
+            None => row(buf, &["Albums"], counted(app.albums.items.len(), "albums").as_str()),
+        },
+        View::Playlists => match &app.playlists.open {
+            Some(o) => row(buf, &["Playlists", &o.item.name], counted(o.songs.len(), "songs").as_str()),
+            None => row(buf, &["Playlists"], counted(app.playlists.items.len(), "playlists").as_str()),
+        },
+        View::Queue => row(buf, &["Queue"], counted(app.queue.len(), "songs").as_str()),
         // A page view's page draws its own title (see [`pages_ui`]); this only shows before it
         // exists.
-        View::Home | View::New | View::Radio | View::RecentlyAdded | View::MadeForYou | View::Artists => {
-            put(buf, r.x + 1, r.y, app.view.title(), r.width.saturating_sub(1), heading);
-            None
-        }
+        View::Home | View::New | View::Radio | View::RecentlyAdded | View::MadeForYou | View::Artists => row(buf, &[app.view.title()], ""),
     }
+    None
 }
 
 // ---- lists ----
@@ -524,7 +471,7 @@ fn cols_for(kind: Kind<'_>, x: u16, w: u16) -> SongCols {
 }
 
 fn album_headings(buf: &mut Buffer, r: Rect, artists: bool) {
-    let style = Style::new().fg(DIM).add_modifier(Modifier::BOLD);
+    let style = crate::look::heading_style();
     let c = album_cols(r.x, r.width);
     put_right(buf, c.title.0.saturating_sub(2), r.y, "#", r.x, style);
     put(buf, c.title.0, r.y, "Title", c.title.1, style);
@@ -614,6 +561,26 @@ fn is_current(song: &Song, i: usize, current: Current<'_>, state: PlayState) -> 
         }
 }
 
+/// The styles of a song row, the same in song lists and album pages: the title's, and the
+/// other columns': dim when it cannot play, in the accent while it is the current song.
+fn row_styles(song: &Song, mark: Option<PlayState>) -> (Style, Style) {
+    if !playable(song) {
+        (Style::new().fg(DIM), Style::new().fg(DIM))
+    } else if mark.is_some() {
+        (Style::new().fg(ACCENT).add_modifier(Modifier::BOLD), Style::new().fg(ACCENT))
+    } else {
+        (Style::new(), Style::new().fg(MUTED))
+    }
+}
+
+/// The end of every song row: its time at the right, and a heart before it for a Favourite.
+fn row_time(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: &Song, side: Style) {
+    let time_x = put_right(buf, c.time_right, y, clock(song.duration_ms as f64 / 1000.0).as_str(), x, side);
+    if actions_ui::loved(song) {
+        put(buf, time_x.saturating_sub(2).max(x), y, actions_ui::HEART, 1, Style::new().fg(ACCENT));
+    }
+}
+
 /// One song row at `y`; `mark` is the play state when it is the current song. A row not loaded
 /// yet shows an ellipsis.
 fn song_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>, mark: Option<PlayState>) {
@@ -621,24 +588,14 @@ fn song_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>,
         put(buf, c.title.0, y, "…", c.title.1, Style::new().fg(DIM));
         return;
     };
-    let (main, side) = if !playable(song) {
-        (Style::new().fg(DIM), Style::new().fg(DIM))
-    } else if mark.is_some() {
-        (Style::new().fg(ACCENT).add_modifier(Modifier::BOLD), Style::new().fg(ACCENT))
-    } else {
-        (Style::new(), Style::new().fg(MUTED))
-    };
+    let (main, side) = row_styles(song, mark);
     if let Some(state) = mark {
         put(buf, x + 1, y, state_symbol(state), 1, main);
     }
     put(buf, c.title.0, y, &song.name, c.title.1.saturating_sub(1), main);
     put(buf, c.artist.0, y, &song.artist, c.artist.1.saturating_sub(1), side);
     put(buf, c.album.0, y, &song.album, c.album.1.saturating_sub(1), side);
-    let time_x = put_right(buf, c.time_right, y, clock(song.duration_ms as f64 / 1000.0).as_str(), x, side);
-    // A Favourite: a heart before its time.
-    if actions_ui::loved(song) {
-        put(buf, time_x.saturating_sub(2).max(x), y, actions_ui::HEART, 1, Style::new().fg(ACCENT));
-    }
+    row_time(buf, c, x, y, song, side);
 }
 
 /// One track of an album at `y`: its number (disc and track on a later disc), its title, the
@@ -648,13 +605,7 @@ fn album_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>
         put(buf, c.title.0, y, "…", c.title.1, Style::new().fg(DIM));
         return;
     };
-    let (main, side) = if !playable(song) {
-        (Style::new().fg(DIM), Style::new().fg(DIM))
-    } else if mark.is_some() {
-        (Style::new().fg(ACCENT).add_modifier(Modifier::BOLD), Style::new().fg(ACCENT))
-    } else {
-        (Style::new(), Style::new().fg(MUTED))
-    };
+    let (main, side) = row_styles(song, mark);
     if let Some(state) = mark {
         put(buf, x + 1, y, state_symbol(state), 1, main);
     }
@@ -675,10 +626,7 @@ fn album_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>
     if other_artist(song, album_artist) {
         put(buf, c.artist.0, y, &song.artist, c.artist.1.saturating_sub(1), side);
     }
-    let time_x = put_right(buf, c.time_right, y, clock(song.duration_ms as f64 / 1000.0).as_str(), x, side);
-    if actions_ui::loved(song) {
-        put(buf, time_x.saturating_sub(2).max(x), y, actions_ui::HEART, 1, Style::new().fg(ACCENT));
-    }
+    row_time(buf, c, x, y, song, side);
 }
 
 type CollectionRow<'a> = (&'a str, &'a str, Option<u32>, Option<u32>);
@@ -919,7 +867,7 @@ fn lyrics<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, 
         }
         None => 0,
     };
-    app.note_lyrics_first(first);
+    app.note_lyrics_drawn(first, rows, w);
     let mut row = 0;
     for (i, line) in l.lines.iter().enumerate().skip(first) {
         let style = if Some(i) == current {
@@ -978,6 +926,38 @@ fn wrap(text: &str, w: usize) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The first line of the lyrics a page down starts at, when the pane shows `rows` rows `w` cells
+/// wide from line `first`: the first line that did not show whole, so no line goes unseen (at
+/// least the next one when one line fills the pane).
+pub(crate) fn lyrics_page_down(lines: &[LyricLine], first: usize, rows: usize, w: usize) -> usize {
+    let mut used = 0;
+    for (i, line) in lines.iter().enumerate().skip(first) {
+        used += wrapped_rows(&line.text, w, rows + 1);
+        if used > rows {
+            return i.max(first + 1);
+        }
+    }
+    lines.len().saturating_sub(1)
+}
+
+/// The first line of the lyrics a page up starts at: the lines above `first` that fill the pane,
+/// at least the one before it.
+pub(crate) fn lyrics_page_up(lines: &[LyricLine], first: usize, rows: usize, w: usize) -> usize {
+    let (mut at, mut used) = (first.min(lines.len()), 0);
+    while at > 0 {
+        let r = wrapped_rows(&lines[at - 1].text, w, rows + 1);
+        if used + r > rows && at < first {
+            break;
+        }
+        used += r;
+        at -= 1;
+        if used > rows {
+            break;
+        }
+    }
+    at
+}
+
 /// How many rows `text` takes at `w` cells, counted up to `cap` (a line past the pane is not
 /// measured further).
 fn wrapped_rows(text: &str, w: usize, cap: usize) -> usize {
@@ -1014,13 +994,12 @@ fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C
         put(buf, r.x + 1, r.y, "Loading…", room, muted);
     } else if let Some(view) = app.plugin_page_view() {
         // A plugin's settings page, or the marketplace: its own keys.
-        put(buf, r.x + 1, r.y, &blocks_ui::hints(view), room, dim);
+        put(buf, r.x + 1, r.y, &source::fit_hints(blocks_ui::hint_list(view), room as usize), room, dim);
     } else if app.settings_open() {
         put(buf, r.x + 1, r.y, crate::app::settings::HINT, room, dim);
     } else if let Some(plugin) = app.open_plugin_screen() {
-        let own = source::Hint::new(plugin.hints(), 0, 0);
         let shared = if plugin.typing() { Vec::new() } else { source::shared_hints(app.mode_caps(), plugin.arrows_move(), |c| plugin.uses_key(c)) };
-        put(buf, r.x + 1, r.y, &source::fit_hints(std::iter::once(own).chain(shared).collect(), room as usize), room, dim);
+        put(buf, r.x + 1, r.y, &source::fit_hints(plugin.hints().into_iter().chain(shared).collect(), room as usize), room, dim);
     } else {
         put(buf, r.x + 1, r.y, &hint_line_with(app.list_open(), app.page_on_shelf(), room as usize), room, dim);
     }
@@ -1056,6 +1035,26 @@ mod tests {
             }
         }
         assert!(hint_line(false, 80).contains(source::SPACE_HINT));
+    }
+
+    /// A plugin's own hints carry ranks as Apple Music's do, so a long set (Audiobooks' Library
+    /// tab) drops its own low-rank ones with the shared ones in the one order, and the shared
+    /// hints that Apple Music keeps at that width are kept in the plugin's mode too.
+    #[test]
+    fn a_long_set_of_plugin_hints_leaves_the_same_shared_hints_as_apple_music() {
+        let own = |texts: &[(&str, u8)]| -> Vec<source::Hint> { texts.iter().enumerate().map(|(i, (t, r))| source::Hint::new(t.to_string(), *r, 10 + i as u16)).collect() };
+        let library = own(&[("P play", 2), ("s sort: title", 2), ("r refresh", 2), ("X sign out", 2), ("/ search", 1), ("0 Apple Music", 4)]);
+        let shared = source::shared_hints(source::Caps::default(), false, |_| false);
+        for max in [79, 60] {
+            let music = hint_line(false, max);
+            let plugin = source::fit_hints(library.iter().cloned().chain(shared.iter().cloned()).collect(), max);
+            assert!(width(&plugin) <= max, "{plugin}");
+            for h in shared.iter().filter(|h| h.rank <= 1) {
+                assert!(music.contains(&*h.text) && plugin.contains(&*h.text), "{} at {max}\nmusic: {music}\nplugin: {plugin}", h.text);
+            }
+            // Dropped by rank: the way to the next mode before the plugin's actions' keys.
+            assert!(!plugin.contains("0 Apple Music") || plugin.contains("X sign out"), "{plugin}");
+        }
     }
 
     #[test]

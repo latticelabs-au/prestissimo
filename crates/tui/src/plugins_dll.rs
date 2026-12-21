@@ -174,8 +174,8 @@ impl Plugin for DllPlugin {
         self.view.screen().actions.iter().any(|a| a.key == key)
     }
 
-    fn hints(&self) -> String {
-        blocks_ui::hints(&self.view)
+    fn hints(&self) -> Vec<crate::app::source::Hint> {
+        blocks_ui::hint_list(&self.view)
     }
 
     fn question(&self) -> Option<&str> {

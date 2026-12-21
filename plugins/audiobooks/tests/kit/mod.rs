@@ -126,7 +126,7 @@ pub fn is_sign_in(screen: &Screen) -> bool {
 /// The text of a text screen, its lines joined.
 /// Whether the screen is a tab's loading screen: its title row says "Loading...".
 pub fn is_loading(screen: &Screen) -> bool {
-    screen.header.as_deref().is_some_and(|h| h.contains("Loading..."))
+    screen.loading
 }
 
 pub fn text_of(screen: &Screen) -> String {

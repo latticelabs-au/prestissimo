@@ -89,9 +89,9 @@ pub trait Plugin: Send {
         false
     }
 
-    /// Its own key hints for the status line, left of the player's ("Enter open   0 Apple Music").
-    fn hints(&self) -> String {
-        String::new()
+    /// Its own key hints for the status line, each with the rank and place Apple Music's own have, fitted with the player's by the one function both modes use.
+    fn hints(&self) -> Vec<crate::app::source::Hint> {
+        Vec::new()
     }
 
     /// The yes or no question it asks, which the status line shows in place of everything but

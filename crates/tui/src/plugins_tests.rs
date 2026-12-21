@@ -113,8 +113,9 @@ impl Plugin for Fake {
         // Leaked for the test: the stand-in's question is a few bytes, asked once.
         self.0.lock().unwrap().question.clone().map(|q| &*Box::leak(q.into_boxed_str()))
     }
-    fn hints(&self) -> String {
-        "Enter open   0 Apple Music".into()
+    fn hints(&self) -> Vec<crate::app::source::Hint> {
+        use crate::app::source::Hint;
+        vec![Hint::new("Enter open", 0, 10), Hint::new("0 Apple Music", 4, 11)]
     }
     fn has_chapters(&self) -> bool {
         self.0.lock().unwrap().chapters
@@ -597,7 +598,7 @@ fn both_modes_with_something_playing_draw_the_same_bar_and_status_rows() {
     for hints in [&apple[3], &plugin[3]] {
         assert!(hints.contains("space pause") && hints.contains("+/- volume") && hints.contains("q quit"), "{hints}");
     }
-    assert!(plugin[3].starts_with(" Enter open   0 Apple Music"), "the plugin's own hints come first: {}", plugin[3]);
+    assert!(plugin[3].starts_with(" Enter open  0 Apple Music"), "the plugin's own hints come first: {}", plugin[3]);
     // A message goes on the status line in every mode, and the next key clears it.
     app.set_status("The engine said something");
     assert!(footer(&app, 120)[3].contains("The engine said something"));

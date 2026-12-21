@@ -433,8 +433,9 @@ pub struct App<C, E> {
     /// Where the user scrolled unsynced lyrics to, for one song: the pane follows the song again
     /// on a new one (see [`App::scroll_lyrics`]).
     lyrics_scroll: Option<LyricsScroll>,
-    /// The first line the pane last drew, where a scroll starts from. Set while drawing.
-    lyrics_drawn_first: std::cell::Cell<usize>,
+    /// What the pane last drew: its first line, its rows and its width. A scroll starts from
+    /// it. Set while drawing.
+    lyrics_drawn: std::cell::Cell<(usize, usize, usize)>,
     pub(crate) status: Option<String>,
     /// The status line holds a fatal engine error: background messages (a library sync, a
     /// media-key problem) do not replace it; the user's next key, media key or command does.
@@ -549,7 +550,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             show_lyrics: saved.lyrics,
             lyrics: None,
             lyrics_scroll: None,
-            lyrics_drawn_first: std::cell::Cell::new(0),
+            lyrics_drawn: std::cell::Cell::new((0, 0, 0)),
             status: None,
             status_sticky: false,
             rows: 20,
@@ -1382,16 +1383,32 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// again on the next song. False when there is nothing to scroll (the pane is closed, the lyrics
     /// are synced or missing, or a plugin's mode is on screen), so the key is left to others.
     pub(crate) fn scroll_lyrics(&mut self, by: isize) -> bool {
+        self.scroll_lyrics_with(|_, base, _| (base as isize + by).max(0) as usize)
+    }
+
+    /// A page: the lines the pane shows (as wrapped), not a count of lines, so none is skipped.
+    pub(crate) fn scroll_lyrics_page(&mut self, down: bool) -> bool {
+        self.scroll_lyrics_with(|lines, base, (rows, w)| {
+            if down {
+                crate::ui::lyrics_page_down(lines, base, rows.max(1), w.max(1))
+            } else {
+                crate::ui::lyrics_page_up(lines, base, rows.max(1), w.max(1))
+            }
+        })
+    }
+
+    fn scroll_lyrics_with(&mut self, to: impl FnOnce(&[LyricLine], usize, (usize, usize)) -> usize) -> bool {
         if self.plugin.is_some() || !self.show_lyrics || self.settings_shown() {
             return false;
         }
         let Some(l) = self.current_lyrics().filter(|l| l.lines.first().is_some_and(|x| x.start_ms.is_none())) else { return false };
         let (id, len) = (l.catalog_id.clone(), l.lines.len());
+        let (drawn_first, rows, w) = self.lyrics_drawn.get();
         let base = match &self.lyrics_scroll {
             Some(s) if s.id == id => s.first,
-            _ => self.lyrics_drawn_first.get(),
+            _ => drawn_first,
         };
-        let first = (base as isize + by).clamp(0, len as isize - 1) as usize;
+        let first = to(&l.lines, base, (rows, w)).min(len - 1);
         self.lyrics_scroll = Some(LyricsScroll { id, first });
         self.dirty = true;
         true
@@ -1403,9 +1420,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.lyrics_scroll.as_ref().filter(|s| s.id == id).map(|s| s.first)
     }
 
-    /// The first lyric line the pane drew (what a scroll starts from).
-    pub(crate) fn note_lyrics_first(&self, first: usize) {
-        self.lyrics_drawn_first.set(first);
+    /// What the lyrics pane drew: its first line, rows and width (what a scroll starts from).
+    pub(crate) fn note_lyrics_drawn(&self, first: usize, rows: usize, w: usize) {
+        self.lyrics_drawn.set((first, rows, w));
     }
 
     pub fn current_lyrics(&self) -> Option<&Lyrics> {

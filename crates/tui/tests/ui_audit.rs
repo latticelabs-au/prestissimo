@@ -330,6 +330,36 @@ fn every_empty_library_view_says_the_same_and_what_to_do() {
     }
 }
 
+// ---- #11 ----
+
+/// Every view's title row is the one shared row: the breadcrumb's last part bold and the parts
+/// before it muted, the count muted.
+#[test]
+fn every_title_row_is_the_shared_one_with_the_prefix_muted() {
+    use ratatui::style::Modifier;
+    let (w, h) = (120, 40);
+    let bold_at = |term: &Terminal<TestBackend>, text: &str| -> (bool, bool) {
+        let buf = term.backend().buffer();
+        let row = line(buf, 1);
+        let at = row.find(text).unwrap_or_else(|| panic!("{text} in {row}"));
+        let x = row[..at].chars().count() as u16;
+        let cell = &buf[(x, 1)];
+        (cell.modifier.contains(Modifier::BOLD), cell.fg == ratatui::style::Color::Reset)
+    };
+    let mut app = app_at(FakeCatalog::demo(300), View::Albums, false, w, h);
+    press(&mut app, KeyCode::Enter);
+    let term = draw(&app, w, h);
+    let lines = screen(&term);
+    let name = lines[1].split(" › ").nth(1).unwrap().split("  ").next().unwrap().to_string();
+    assert_eq!(bold_at(&term, "Albums"), (false, false), "the prefix is muted: {}", lines[1]);
+    assert_eq!(bold_at(&term, &name).0, true, "the last part is bold: {}", lines[1]);
+    // A list's title and its count.
+    let app = app_at(FakeCatalog::demo(300), View::Songs, false, w, h);
+    let term = draw(&app, w, h);
+    assert!(bold_at(&term, "Songs").0, "{}", screen(&term)[1]);
+    assert_eq!(bold_at(&term, "300 songs").0, false, "the count is muted: {}", screen(&term)[1]);
+}
+
 // ---- #28 ----
 
 #[test]
@@ -338,10 +368,12 @@ fn an_album_lists_numbered_tracks_without_repeating_its_artist_and_a_playlist_ke
     let mut app = app_at(FakeCatalog::demo(300), View::Albums, false, w, h);
     press(&mut app, KeyCode::Enter);
     let lines = screen(&draw(&app, w, h));
-    // The title row reads "Albums › Name · Artist"; the artist is not repeated on any track.
-    let artist = lines[1].rsplit(" · ").next().unwrap().trim().to_string();
+    // The title row is the shared one: "Albums › Name", then the artist as its count, two spaces
+    // apart; the artist is not repeated on any track.
+    let rest = lines[1].split(" › ").nth(1).unwrap().trim_end();
+    let (name, artist) = rest.split_once("  ").expect("the artist after the name");
+    let (name, artist) = (name.to_string(), artist.trim().to_string());
     assert!(!artist.is_empty(), "{}", lines[1]);
-    let name = lines[1].split(" › ").nth(1).unwrap().split(" · ").next().unwrap().to_string();
     assert_eq!(lines.iter().filter(|l| l.contains(&artist)).count(), 1, "the artist is on the title row only: {lines:#?}");
     assert_eq!(lines.iter().filter(|l| l.contains(&name)).count(), 1, "so is the album: {lines:#?}");
     assert!(lines[3].contains('#') && lines[3].contains("Title") && lines[3].contains("Time") && !lines[3].contains("Album"), "{}", lines[3]);
@@ -485,6 +517,14 @@ fn first_lyric(lines: &[String]) -> Option<usize> {
     text[at..].split(' ').next()?.parse().ok()
 }
 
+/// The number of the last lyric line with its number on show.
+fn last_lyric(lines: &[String]) -> Option<usize> {
+    let w = lines.first().map_or(0, |l| l.chars().count());
+    let pane: Vec<String> = lines[3..lines.len() - 5].iter().map(|l| l.chars().skip(w * 3 / 5 + 1).collect::<String>().trim().to_owned()).collect();
+    let text = pane.join(" ");
+    text.match_indices("number ").filter_map(|(at, m)| text[at + m.len()..].split(' ').next()?.parse().ok()).last()
+}
+
 /// Shift+Up, Shift+Down, Shift+PageUp and Shift+PageDown scroll unsynced lyrics (#23): a line or a
 /// page at a time, kept while the song plays on, and the pane follows the next song again. They
 /// are the plain arrows when the pane is closed or its lyrics are synced.
@@ -500,12 +540,17 @@ fn shift_with_the_arrows_scrolls_unsynced_lyrics_until_the_next_song() {
         assert_eq!(first_lyric(&screen(&draw(&app, w, h))), Some(5), "{w}: five lines down");
         shift(&mut app, KeyCode::Up);
         assert_eq!(first_lyric(&screen(&draw(&app, w, h))), Some(4), "{w}");
-        let before = first_lyric(&screen(&draw(&app, w, h))).unwrap();
+        let shown = screen(&draw(&app, w, h));
+        let before = first_lyric(&shown).unwrap();
+        let last = last_lyric(&shown).unwrap();
         shift(&mut app, KeyCode::PageDown);
         let paged = first_lyric(&screen(&draw(&app, w, h))).unwrap();
-        assert!(paged >= before + (h as usize - 8).min(10), "{w}: a page down: {before} to {paged}");
+        // A page goes by what was drawn, wrapped lines and all: no line goes by unseen.
+        assert!(paged > before && paged <= last + 1, "{w}: a page down: {before} to {paged}, the last shown was {last}");
+        assert!(paged >= last, "{w}: and it is a whole page: {before} to {paged}, the last shown was {last}");
         shift(&mut app, KeyCode::PageUp);
-        assert_eq!(first_lyric(&screen(&draw(&app, w, h))), Some(before), "{w}: and back");
+        let up = first_lyric(&screen(&draw(&app, w, h))).unwrap();
+        assert!(up <= before && before - up <= 1, "{w}: and back: {up} for {before}");
         // Never past either end.
         for _ in 0..80 {
             shift(&mut app, KeyCode::Up);

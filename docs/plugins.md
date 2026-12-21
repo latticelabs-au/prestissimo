@@ -225,14 +225,18 @@ pub struct Screen {
     pub body: Body,              // List, Shelves, Page, Form or Text
     pub actions: Vec<Action>,    // single keys in the status line's hints
     pub back: Option<String>,    // where going back leads, shown as `Esc <back>`
+    pub loading: bool,           // the body is not in yet: "Loading..." is drawn once, centred
 }
 ```
 
 - **The title row.** `header` is drawn as Apple Music draws "Songs  2,000 songs": the text up to
   the first two spaces is the view's title (bold), the rest is its count or state (muted, and
-  "Loading..." while it loads). A tab character in it puts what follows at the right edge, dim:
+  "Updating..." while it refreshes). A tab character in it puts what follows at the right edge, dim:
   the account or route. A list draws a scrollbar when its rows do not all fit, and a row whose
   `mark` is `▶` is lit as Apple Music lights its playing song.
+- **`loading`.** While a screen's books or rows are on their way, publish it with `loading: true`
+  (the title row and tabs as they will be): Prestissimo draws "Loading..." once, centred in the
+  body, as it does for its own views, and draws no body.
 - **`Body::List(List)`**: rows in sections. `List { id, sections, search, cursor }`. Each
   `Section { title, rows }` has an optional heading ("Continue Listening"). Each
   `Row { id, text, detail, mark, dim, search }` has an id sent back in events, a right-hand

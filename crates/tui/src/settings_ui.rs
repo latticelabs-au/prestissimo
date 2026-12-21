@@ -24,10 +24,11 @@ const MAX_W: u16 = 76;
 /// The title row: "Settings" (or "Settings › Plugins › <name>" on a plugin's page), and the
 /// version on the right.
 pub(super) fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
+    // The shared title row: "Settings › Plugins › Name" as a breadcrumb, the version at the right.
     let title = app.plugin_page_title();
-    let x = put(buf, r.x + 1, r.y, title.as_deref().unwrap_or("Settings"), r.width.saturating_sub(1), Style::new().add_modifier(Modifier::BOLD));
+    let crumbs: Vec<&str> = title.as_deref().unwrap_or("Settings").split(" › ").collect();
     let version = format!("Prestissimo {VERSION}");
-    put_right(buf, r.right().saturating_sub(1), r.y, &version, x + 2, Style::new().fg(MUTED));
+    crate::look::title_row(buf, r.x + 1, r.right().saturating_sub(1), r.y, &crumbs, "", &version);
 }
 
 fn tone_style(tone: Tone) -> Style {

@@ -12,6 +12,7 @@
 //! thousands of rows draws as fast as one of ten.
 
 use super::blocks::{list_of, BlockView, Entry};
+use super::source;
 use super::pages::{cards_fit, shelf_left, ShelfPos, CARD_W};
 use crate::look::{self, hline, put, put_right, width, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
 use prestissimo_plugin::{Align, Body, Column, Form, Line, List, Page, Search, Shelves, Tone, Width};
@@ -43,6 +44,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView) {
     }
     hline(buf, area.x, area.y + 1, area.width, "─", Style::new().fg(DIM));
     let body = Rect::new(x, area.y + 2, w, area.height - 2);
+    if view.screen.loading {
+        // Said once, in the body, as Apple Music's own views say it.
+        look::centered(buf, body, "Loading...", Style::new().fg(DIM));
+        return;
+    }
     match &view.screen.body {
         Body::List(list) => list_rows(buf, body, view, list),
         Body::Shelves(shelves) => shelves_body(buf, body, view, shelves),
@@ -69,47 +75,66 @@ fn title_row(buf: &mut Buffer, x: u16, y: u16, w: u16, header: &str) {
     look::title_row(buf, x, x + w, y, &crumbs[..n], count, note);
 }
 
-/// The screen's own key hints for the status line: its actions, `/ search`, `Esc` and where it
+/// The screen's own key hints for the status line, each with a rank and a place as Apple Music's
+/// own hints have: its actions, `/ search`, `Esc` and where it
 /// goes back to, and `0` with the next mode's title. In a form or a search box, the keys of that.
-/// Empty while a question is open (the status line shows the question then).
-pub fn hints(view: &BlockView) -> String {
+/// The status line fits them with the shared transport hints through one function
+/// ([`source::fit_hints`]), so both modes drop the same ones first. Empty while a question is open
+/// (the status line shows the question then).
+pub fn hint_list(view: &BlockView) -> Vec<source::Hint> {
     if view.question.is_some() {
-        return String::new();
+        return Vec::new();
     }
-    // Two spaces between hints, as the player's own hints are joined.
-    let mut parts: Vec<String> = Vec::new();
+    // Ranks as Apple Music's: what the screen is for stays longest, the way to the next mode goes
+    // first. Places keep the order they are said in, ahead of the player's own keys.
+    let mut parts: Vec<source::Hint> = Vec::new();
+    let mut add = |text: String, rank: u8| {
+        let at = (parts.len() as u16).min(80) + 10;
+        parts.push(source::Hint::new(text, rank, at));
+    };
     let next = &view.next_mode;
     match &view.screen.body {
         Body::Form(form) => {
-            parts.push("Tab next field".into());
-            parts.push(format!("Enter {}", form.submit));
+            add("Tab next field".into(), 0);
+            add(format!("Enter {}", form.submit), 0);
             if let Some(back) = &view.screen.back {
-                parts.push(format!("Esc {back}"));
+                add(format!("Esc {back}"), 2);
             }
             if !next.is_empty() {
-                parts.push(format!("Alt+0 {next}"));
+                add(format!("Alt+0 {next}"), 4);
             }
         }
         _ if view.list.query.is_some() => {
-            parts.extend(["type to search", "↑/↓ choose", "Enter open", "Esc clear"].map(str::to_owned));
+            add("type to search".into(), 0);
+            add("↑/↓ choose".into(), 1);
+            add("Enter open".into(), 0);
+            add("Esc clear".into(), 0);
             if !next.is_empty() {
-                parts.push(format!("Alt+0 {next}"));
+                add(format!("Alt+0 {next}"), 4);
             }
         }
         _ => {
-            parts.extend(view.screen.actions.iter().map(|a| format!("{} {}", a.key, a.label)));
+            for a in &view.screen.actions {
+                add(format!("{} {}", a.key, a.label), 2);
+            }
             if list_of(&view.screen).is_some_and(|l| l.search != Search::Off) {
-                parts.push("/ search".into());
+                add("/ search".into(), 1);
             }
             if let Some(back) = &view.screen.back {
-                parts.push(format!("Esc {back}"));
+                add(format!("Esc {back}"), 2);
             }
             if !next.is_empty() {
-                parts.push(format!("0 {next}"));
+                add(format!("0 {next}"), 4);
             }
         }
     }
-    parts.join("  ")
+    parts
+}
+
+/// The screen's hints in one line, two spaces apart, all of them (for tests).
+#[cfg(test)]
+pub fn hints(view: &BlockView) -> String {
+    hint_list(view).iter().map(|h| h.text.as_ref()).collect::<Vec<_>>().join("  ")
 }
 
 /// A list in `r`: the search box on its first row while open, then the rows from the first one
@@ -151,8 +176,8 @@ fn list_rows(buf: &mut Buffer, r: Rect, view: &BlockView, list: &List) {
     state.page.set(h);
     let len = state.shown.len();
     if len == 0 {
-        let empty = if state.query.as_deref().is_some_and(|q| !q.trim().is_empty()) { "Nothing found." } else { "Nothing here." };
-        put(buf, r.x, r.y, empty, r.width, Style::new().fg(MUTED));
+        let empty = if state.query.as_deref().is_some_and(|q| !q.trim().is_empty()) { "Nothing found" } else { "Nothing here yet" };
+        look::empty_list(buf, r, empty, &[]);
         return;
     }
     let cursor = state.cursor.min(len - 1);
@@ -285,7 +310,7 @@ fn shelves_body(buf: &mut Buffer, r: Rect, view: &BlockView, shelves: &Shelves) 
     }
     let state = &view.shelves;
     if shelves.shelves.is_empty() {
-        put(buf, r.x, r.y, "Nothing here.", r.width, Style::new().fg(MUTED));
+        look::empty_list(buf, r, "Nothing here yet", &[]);
         return;
     }
     let shelf_h = state.lines as usize + 2;

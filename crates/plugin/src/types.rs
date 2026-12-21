@@ -124,6 +124,11 @@ pub struct Screen {
     /// page or text. Without it, neither goes back.
     #[serde(default)]
     pub back: Option<String>,
+    /// The books or rows are not in yet: Prestissimo draws "Loading..." once, centred in the
+    /// body, as it does for its own views, and `body` is not drawn. The title row keeps its
+    /// notes (an account, "Updating...").
+    #[serde(default)]
+    pub loading: bool,
 }
 
 /// One tab of a screen's row of tabs. The selected one is drawn in the accent colour, underlined.

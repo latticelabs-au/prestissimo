@@ -269,16 +269,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // Shift+Up and Shift+Down scroll unsynced lyrics a line, Shift+PageUp and Shift+PageDown a
         // page, while the pane shows them (otherwise the key is someone else's).
         if key.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) {
-            let page = self.rows.max(1) as isize;
-            let by = match key.code {
-                KeyCode::Up => -1,
-                KeyCode::Down => 1,
-                KeyCode::PageUp => -page,
-                KeyCode::PageDown => page,
-                _ => 0,
-            };
-            if by != 0 {
-                return self.scroll_lyrics(by);
+            match key.code {
+                KeyCode::Up => return self.scroll_lyrics(-1),
+                KeyCode::Down => return self.scroll_lyrics(1),
+                KeyCode::PageUp => return self.scroll_lyrics_page(false),
+                KeyCode::PageDown => return self.scroll_lyrics_page(true),
+                _ => {}
             }
         }
         let op = match key.code {

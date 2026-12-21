@@ -37,7 +37,7 @@ fn list(id: &str, sections: Vec<Section>, search: Search, cursor: Option<&str>) 
 }
 
 fn list_screen(list: List) -> Screen {
-    Screen { header: Some("me · audiobooks.example.com".into()), body: Body::List(list), actions: Vec::new(), back: None, tabs: Vec::new() }
+    Screen { header: Some("me · audiobooks.example.com".into()), body: Body::List(list), actions: Vec::new(), back: None, tabs: Vec::new(), loading: false }
 }
 
 /// The rows the list shows, by id, headings left out.
@@ -215,6 +215,7 @@ fn the_cursor_stays_on_its_row_when_a_new_screen_arrives() {
         actions: Vec::new(),
         back: None,
         tabs: Vec::new(),
+        loading: false,
     };
     view.set(page(&["c1", "c2", "c3"]));
     key(&mut view, KeyCode::End);
@@ -239,6 +240,7 @@ fn sign_in(busy: bool, message: Option<&str>) -> Screen {
         actions: Vec::new(),
         back: None,
         tabs: Vec::new(),
+        loading: false,
     }
 }
 
@@ -385,7 +387,7 @@ fn every_body_draws_in_the_smallest_area() {
         {
             for extra in 0..3 {
                 let mut view = BlockView::new();
-                view.set(Screen { header: Some("A header much longer than the area".into()), body: body.clone(), actions: vec![Action { key: 'D', label: "download".into(), on_row: true }], back: Some("library".into()), tabs: Vec::new() });
+                view.set(Screen { header: Some("A header much longer than the area".into()), body: body.clone(), actions: vec![Action { key: 'D', label: "download".into(), on_row: true }], back: Some("library".into()), tabs: Vec::new(), loading: false });
                 match extra {
                     1 => view.ask("q".into(), "A question longer than the area is wide?".into()),
                     2 => {
@@ -480,7 +482,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
 
     // A book's page: Esc and Backspace go back to the library.
     let chapters = list("chapters", vec![Section { title: None, rows: rows(&["c1", "c2"]) }], Search::Off, None);
-    let page = Screen { header: None, body: Body::Page(Page { title: "Dusk".into(), byline: None, info: Vec::new(), status: None, list: chapters, ..Page::default() }), actions: Vec::new(), back: None, tabs: Vec::new() };
+    let page = Screen { header: None, body: Body::Page(Page { title: "Dusk".into(), byline: None, info: Vec::new(), status: None, list: chapters, ..Page::default() }), actions: Vec::new(), back: None, tabs: Vec::new(), loading: false };
     view.set(back(page, "library"));
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
@@ -503,7 +505,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert!(hints.contains("/ search  Esc servers  0 Apple Music"), "{hints}");
 
     // Text goes back the same way.
-    view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: Some("library".into()), tabs: Vec::new() });
+    view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: Some("library".into()), tabs: Vec::new(), loading: false });
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
 
@@ -512,7 +514,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Answer { id: "remove".into(), yes: false }));
 
     // Without a place to go back to, both are the player's, and the hints name none.
-    view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: None, tabs: Vec::new() });
+    view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: None, tabs: Vec::new(), loading: false });
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Ignored);
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Ignored);
     assert!(!screen_hints(&view).contains("Esc"));

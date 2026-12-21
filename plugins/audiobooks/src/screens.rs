@@ -199,13 +199,14 @@ pub fn text(header: Option<String>, text: &str, actions: Vec<Action>, back: Opti
 }
 
 /// A tab's screen with its tabs, while its books load.
-/// `account` is the header's account and route; the title row says "Loading..." at the right,
-/// before the account, as Apple Music's says its notes.
+/// `account` is the header's account and route. The body says "Loading..." once, centred, drawn
+/// by the player as it draws Apple Music's.
 pub fn loading(account: &str, tab: Tab) -> Screen {
     Screen {
         tabs: tab_bar(tab),
-        header: Some(title_row(tab.title(), "", &if account.is_empty() { "Loading...".to_owned() } else { format!("Loading... · {account}") })),
+        header: Some(title_row(tab.title(), "", account)),
         body: Body::Text(Vec::new()),
+        loading: true,
         actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
         ..Screen::default()
     }
@@ -281,7 +282,7 @@ pub fn home(ctx: &Ctx, shelves: &[PersonalShelf]) -> Screen {
                 .collect(),
         })
         .collect();
-    Screen { tabs: tab_bar(Tab::Home), header: ctx.title("Home", ""), body: Body::Shelves(Shelves { id: HOME.into(), shelves }), actions: home_actions(), back: None }
+    Screen { tabs: tab_bar(Tab::Home), header: ctx.title("Home", ""), body: Body::Shelves(Shelves { id: HOME.into(), shelves }), actions: home_actions(), back: None, loading: false }
 }
 
 /// The shelf's title: ours for the server's own shelves, else the server's words.
@@ -332,6 +333,7 @@ pub fn library_table(ctx: &Ctx, lib: &Library, sort: Sort) -> Screen {
         body: Body::List(List { id: LIBRARY.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns }),
         actions: library_actions(sort),
         back: None,
+        loading: false,
     }
 }
 
@@ -354,6 +356,7 @@ pub fn series_table(ctx: &Ctx, lib: &Library) -> Screen {
         body: Body::List(List { id: SERIES.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns }),
         actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
         back: None,
+        loading: false,
     }
 }
 
@@ -381,6 +384,7 @@ pub fn series_page(ctx: &Ctx, lib: &Library, name: &str, back: &str) -> Screen {
         body: Body::Page(Page { title: name.to_owned(), byline: Some(format!("{} books · {done} finished", group.books.len())), list, ..Page::default() }),
         actions: vec![action('P', "play", true), action('X', "sign out", false)],
         back: Some(back.to_owned()),
+        loading: false,
     }
 }
 
@@ -394,6 +398,7 @@ pub fn authors_table(ctx: &Ctx, lib: &Library) -> Screen {
         body: Body::List(List { id: AUTHORS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns }),
         actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
         back: None,
+        loading: false,
     }
 }
 
@@ -429,6 +434,7 @@ pub fn author_page(ctx: &Ctx, lib: &Library, name: &str, back: &str) -> Screen {
         body: Body::Shelves(Shelves { id: AUTHOR.into(), shelves }),
         actions: vec![action('P', "play", true), action('X', "sign out", false)],
         back: Some(back.to_owned()),
+        loading: false,
     }
 }
 
@@ -462,6 +468,7 @@ pub fn downloads_table(ctx: &Ctx, jobs: &[prestissimo_plugin::DownloadStatus], l
         body: Body::List(list),
         actions: vec![action('D', "download or stop", true), action('x', "remove", true), action('X', "sign out", false)],
         back: None,
+        loading: false,
     }
 }
 
@@ -588,6 +595,7 @@ pub fn book_page(account: &str, summary: &BookSummary, book: Option<&Book>, plac
         body: Body::Page(Page { title: s.title.clone(), byline: Some(byline), info: vec![facts.join(" · ")], actions: Some(action_line), status, list }),
         actions,
         back: Some(back.to_owned()),
+        loading: false,
     }
 }
 

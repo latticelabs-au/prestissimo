@@ -32,7 +32,7 @@ impl Plugin for Echo {
 
     fn event(&mut self, event: Event) {
         match event {
-            Event::ModeOpened => self.host.show(Screen { header: Some("echo".into()), body: Body::Text(Vec::new()), actions: Vec::new(), back: None, tabs: Vec::new() }),
+            Event::ModeOpened => self.host.show(Screen { header: Some("echo".into()), body: Body::Text(Vec::new()), actions: Vec::new(), back: None, tabs: Vec::new(), loading: false }),
             Event::Action { key: '!', .. } => panic!("Echo was asked to panic"),
             _ => {}
         }
@@ -110,13 +110,14 @@ fn screens() -> Vec<Screen> {
     let actions = vec![Action { key: 'D', label: "download".into(), on_row: true }, Action { key: 'X', label: "sign out".into(), on_row: false }];
     let text = vec![Line { spans: vec![Span { text: "Hello".into(), tone: Tone::Accent }, Span { text: " there".into(), tone: Tone::Muted }] }];
     vec![
-        Screen { header: Some("me@abs".into()), body: Body::List(list()), actions: actions.clone(), back: None, tabs: Vec::new() },
+        Screen { header: Some("me@abs".into()), body: Body::List(list()), actions: actions.clone(), back: None, tabs: Vec::new(), loading: false },
         Screen {
             header: None,
             body: Body::Page(Page { title: "Dusk".into(), byline: Some("Frank Hammond".into()), info: vec!["21 h".into()], status: Some("Downloaded".into()), list: list(), ..Page::default() }),
             actions: actions.clone(),
             back: Some("library".into()),
             tabs: Vec::new(),
+            loading: false,
         },
         Screen {
             header: None,
@@ -124,9 +125,10 @@ fn screens() -> Vec<Screen> {
             actions: Vec::new(),
             back: None,
             tabs: vec![Tab { key: '1', label: "Home".into(), selected: true }, Tab { key: '2', label: "Library".into(), selected: false }],
+            loading: false,
         },
-        Screen { header: None, body: Body::Form(form()), actions: Vec::new(), back: Some("servers".into()), tabs: Vec::new() },
-        Screen { header: None, body: Body::Text(text), actions, back: None, tabs: Vec::new() },
+        Screen { header: None, body: Body::Form(form()), actions: Vec::new(), back: Some("servers".into()), tabs: Vec::new(), loading: false },
+        Screen { header: None, body: Body::Text(text), actions, back: None, tabs: Vec::new(), loading: false },
     ]
 }
 
@@ -294,7 +296,7 @@ fn a_newer_field_is_ignored_and_a_missing_optional_field_defaults() {
 
     // A screen from before it could go back.
     let screen: Screen = serde_json::from_str(r#"{"body":{"kind":"text","value":[]}}"#).unwrap();
-    assert_eq!(screen, Screen { header: None, body: Body::Text(Vec::new()), actions: Vec::new(), back: None, tabs: Vec::new() });
+    assert_eq!(screen, Screen { header: None, body: Body::Text(Vec::new()), actions: Vec::new(), back: None, tabs: Vec::new(), loading: false });
 
     // A screen, a list and a row from before tabs, shelves and tables.
     let old: Screen = serde_json::from_str(r#"{"body":{"kind":"list","value":{"id":"l","sections":[{"rows":[{"id":"a","text":"A"}]}]}}}"#).unwrap();
@@ -401,7 +403,7 @@ fn a_message_over_16_mib_is_refused() {
     let test_host = TestHost::new();
     let host = test_host.host();
     let huge = "x".repeat(MAX_MESSAGE + 1);
-    host.show(Screen { header: None, body: Body::Text(vec![Line { spans: vec![Span { text: huge, tone: Tone::Normal }] }]), actions: Vec::new(), back: None, tabs: Vec::new() });
+    host.show(Screen { header: None, body: Body::Text(vec![Line { spans: vec![Span { text: huge, tone: Tone::Normal }] }]), actions: Vec::new(), back: None, tabs: Vec::new(), loading: false });
 
     let calls = test_host.calls();
     assert!(!calls.iter().any(|c| matches!(c, HostCall::Show(_))), "the screen reached the host");
