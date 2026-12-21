@@ -327,6 +327,8 @@ pub struct AbsState {
     pub session_delay: Option<std::time::Duration>,
     /// How long a session's report (its sync) takes.
     pub sync_delay: Option<std::time::Duration>,
+    /// How many of the next answers for the personalized shelves fail with a 503.
+    pub personalized_fails: u32,
     /// How long every answer takes (a slow server, or a far one).
     pub delay: Option<std::time::Duration>,
     /// While set, nothing is answered (requests are still recorded).
@@ -432,6 +434,7 @@ impl FakeAbs {
             fresh_sessions: false,
             session_delay: None,
             sync_delay: None,
+            personalized_fails: 0,
             delay: None,
             hang: Arc::new(AtomicBool::new(false)),
             session_items: HashMap::new(),
@@ -633,6 +636,10 @@ fn route(state: &Mutex<AbsState>, req: &Request) -> Response {
                          "sortBy": req.query("sort"), "sortDesc": false, "mediaType": "book", "minified": req.query("minified").as_deref() == Some("1"),
                          "collapseseries": false, "include": "", "offset": page * limit }),
             )
+        }
+        ("GET", ["libraries", _, "personalized"]) if s.personalized_fails > 0 => {
+            s.personalized_fails -= 1;
+            Response::text(503, "Service Unavailable")
         }
         ("GET", ["libraries", _, "personalized"]) => Response::json(200, &s.shelves),
         ("GET", ["items", id]) => match s.books.get(*id) {

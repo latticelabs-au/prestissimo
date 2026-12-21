@@ -26,9 +26,11 @@ const BOOKS: usize = 5_000;
 const KEY: Duration = Duration::from_millis(16);
 /// What a key whose screen is small may take to bring it: waking the worker, and no more.
 const WAKE: Duration = Duration::from_millis(50);
-/// From tab 2 to the first library screen on the first read: five answers in a row (the
-/// libraries, the first page of books, and the rest four pages at a time) and a little over.
-const LIBRARY_BUDGET: Duration = Duration::from_millis(3_600);
+/// From the mode opening to the first library screen on the first read: the sign-in's own
+/// request before the libraries, the libraries, the first page of books, and the rest four pages
+/// at a time are six answers in a row (3.9 s). The margin is smaller than one answer, so one
+/// request added in series fails it.
+const LIBRARY_BUDGET: Duration = Duration::from_millis(4_400);
 
 fn big_library(abs: &FakeAbs) {
     with_books_to_play(abs);
@@ -103,6 +105,7 @@ fn no_key_waits_on_a_server_that_takes_650_ms_with_5000_books() {
 
     // Opening the mode shows something at once, and Home when its half is read, while the books
     // still come.
+    let opened_at = Instant::now();
     let took = key_to_screen(&test, &mut plugin, Event::ModeOpened, "the mode opening", |s| is_loading(s));
     println!("the mode opening: loading shown after {took:?}");
     assert!(took < WAKE, "{took:?}");
@@ -110,14 +113,13 @@ fn no_key_waits_on_a_server_that_takes_650_ms_with_5000_books() {
     wait_shown(&test, "Home", is_home);
     println!("Home after {:?} (the server takes {SLOW:?} per answer)", started.elapsed());
     // A tab whose books are not in yet says so at once.
-    let tab_at = Instant::now();
     let took = key_to_screen(&test, &mut plugin, tab('2'), "the Library while it loads", |s| is_loading(s));
     assert!(took < WAKE, "{took:?}");
     wait_shown(&test, "the library", is_library);
-    let library_after = tab_at.elapsed();
-    println!("the library after {:?}, from tab 2 (the server takes {SLOW:?} per answer, {BOOKS} books)", library_after);
-    // The libraries (one answer), the first page, then the other nine pages four at a time: five
-    // answers in a row, 3.25 s. The book pages start at once, with nothing asked before them.
+    let library_after = opened_at.elapsed();
+    println!("the library after {:?}, from the mode opening (the server takes {SLOW:?} per answer, {BOOKS} books)", library_after);
+    // Timed from the opening, where the read starts: the libraries, the first page, then the other
+    // nine pages four at a time. The book pages start at once, with nothing asked before them.
     assert!(library_after < LIBRARY_BUDGET, "{library_after:?}");
 
     // Every tab, again and again, with the server slow: each key's screen within a frame or two.
@@ -364,5 +366,75 @@ fn reopens_during_a_read_of_the_books_start_no_second_read() {
     std::thread::sleep(SLOW * 6);
     assert_eq!(page_reads(&abs), BOOKS.div_ceil(500), "the books were read once");
     assert_eq!(library_screens(&test), 1, "one library screen");
+    plugin.event(Event::Quit);
+}
+
+/// The authors' and series' names live in the server's own tables: renaming one does not move the
+/// book's `updatedAt`. The list read again must still show it, with `r` at once and on a reopen
+/// after ten minutes, in one new screen each.
+#[test]
+fn a_rename_that_leaves_updated_at_alone_is_shown_by_r_and_by_a_late_reopen() {
+    let abs = FakeAbs::start();
+    big_library(&abs);
+    abs.with(|s| s.delay = Some(SLOW));
+    let test = signed_in_slowly(&abs);
+    let (_place, _store) = answer_as_services(&test);
+    let (clock, moved) = hand_clock();
+    let mut plugin = plugin_with(&test, Config { clock, ..Config::standard() });
+    let _budget = budget_lock();
+
+    plugin.event(Event::ModeOpened);
+    plugin.event(tab('2'));
+    wait_shown(&test, "the library", is_library);
+    std::thread::sleep(SLOW * 3);
+
+    // An author renamed, `updatedAt` unmoved: `r` shows it at once, whatever the signature.
+    abs.with(|s| s.items[9]["media"]["metadata"]["authorName"] = json!("Renamed Author"));
+    let screens = library_screens(&test);
+    plugin.event(Event::Action { key: 'r', row: None });
+    assert!(test.wait_until(Duration::from_secs(10), |calls| calls.iter().filter(|c| matches!(c, HostCall::Show(s) if is_library(s))).count() > screens), "r showed nothing");
+    std::thread::sleep(SLOW * 8);
+    assert_eq!(library_screens(&test), screens + 1, "one screen for r");
+
+    // A series renamed, `updatedAt` unmoved: a reopen after ten minutes shows it, once.
+    abs.with(|s| s.items[11]["media"]["metadata"]["seriesName"] = json!("The Renamed Saga #1"));
+    let screens = library_screens(&test);
+    moved.store(11 * 60, Ordering::SeqCst);
+    plugin.event(Event::ModeClosed);
+    plugin.event(Event::ModeOpened);
+    assert!(test.wait_until(Duration::from_secs(10), |calls| calls.iter().filter(|c| matches!(c, HostCall::Show(s) if is_library(s))).count() > screens), "the reopen showed nothing");
+    std::thread::sleep(SLOW * 8);
+    assert_eq!(library_screens(&test), screens + 1, "one screen for the reopen");
+    plugin.event(Event::Quit);
+}
+
+/// A failing shelves request does not make the book read incomplete: every book was read, so a
+/// reopen within ten minutes reads no book page.
+#[test]
+fn a_failing_shelves_request_does_not_make_every_reopen_read_the_books() {
+    let abs = FakeAbs::start();
+    big_library(&abs);
+    abs.with(|s| {
+        s.delay = Some(SLOW);
+        s.personalized_fails = 1;
+    });
+    let test = signed_in_slowly(&abs);
+    let (_place, _store) = answer_as_services(&test);
+    let (clock, moved) = hand_clock();
+    let mut plugin = plugin_with(&test, Config { clock, ..Config::standard() });
+    let _budget = budget_lock();
+
+    plugin.event(Event::ModeOpened);
+    plugin.event(tab('2'));
+    wait_shown(&test, "the library", is_library);
+    std::thread::sleep(SLOW * 3);
+    assert_eq!(page_reads(&abs), BOOKS.div_ceil(500), "the first opening reads every book");
+    for i in 1..4 {
+        moved.store(i * 60, Ordering::SeqCst);
+        plugin.event(Event::ModeClosed);
+        plugin.event(Event::ModeOpened);
+        std::thread::sleep(SLOW * 3);
+    }
+    assert_eq!(page_reads(&abs), BOOKS.div_ceil(500), "no book page read again within ten minutes");
     plugin.event(Event::Quit);
 }

@@ -12,7 +12,9 @@
 //! ([`crate::Config::books_stale_after`]) and none is in flight. So an edit made elsewhere (in
 //! the server's web page, say) shows within ten minutes of a mode opening, or at once with `r`.
 //! The server has no cheap sign that a book was edited, so nothing asks for one. A re-read that
-//! finds the same list (by [`books_signature`]) builds nothing and sends no screen. Only the
+//! finds the same list (by [`books_signature`], which covers every field shown) builds nothing and
+//! sends no screen; `r` always rebuilds and sends them. A read counts as complete when every book
+//! was read, whatever became of the shelves and the places. Only the
 //! thread that reads the books owns the in-flight marker (a token set when it starts and cleared
 //! by its own `ReadDone`).
 //!
@@ -61,7 +63,7 @@ pub(crate) enum Work {
     Books { gen: u64, library: Box<Library>, sig: u64 },
     /// The thread that reads the books for the sign-in `gen` is done: `token` is the one it was
     /// started with, and the only thing that clears the in-flight marker. `complete` when it read
-    /// every book without a failure.
+    /// every book, whatever became of the shelves and the places.
     ReadDone { gen: u64, token: u64, complete: bool },
     /// A book, read for its page.
     BookLoaded { gen: u64, book: Box<Book> },
@@ -89,17 +91,34 @@ pub(crate) enum Work {
     RouteLost { gen: u64 },
 }
 
-/// A signature of a book list: each book's id, when the server last changed it, its title and
-/// its length, in order. Two reads of an unchanged library have the same one, so the orders and
-/// the groups are made again (and a screen sent) only when it differs.
+/// A signature of a book list: every field of each book that the plugin shows, sorts or groups
+/// by, in order. Two reads of an unchanged library have the same one, so a background read builds
+/// the orders and the groups again (and sends a screen) only when it differs. The server keeps
+/// author and series names in tables of their own, so a rename may leave a book's `updatedAt`
+/// alone: the names are part of the signature.
 pub(crate) fn books_signature(books: &[BookSummary]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     books.len().hash(&mut hasher);
     for book in books {
-        book.id.hash(&mut hasher);
-        book.updated_at_ms.hash(&mut hasher);
-        book.title.hash(&mut hasher);
-        book.duration.to_bits().hash(&mut hasher);
+        let BookSummary { id, library_id, title, subtitle, authors, narrators, series, duration, added_at_ms, updated_at_ms, has_cover, num_tracks, num_chapters, missing } = book;
+        id.hash(&mut hasher);
+        library_id.hash(&mut hasher);
+        title.hash(&mut hasher);
+        subtitle.hash(&mut hasher);
+        authors.hash(&mut hasher);
+        narrators.hash(&mut hasher);
+        series.len().hash(&mut hasher);
+        for position in series {
+            position.name.hash(&mut hasher);
+            position.sequence.hash(&mut hasher);
+        }
+        duration.to_bits().hash(&mut hasher);
+        added_at_ms.hash(&mut hasher);
+        updated_at_ms.hash(&mut hasher);
+        has_cover.hash(&mut hasher);
+        num_tracks.hash(&mut hasher);
+        num_chapters.hash(&mut hasher);
+        missing.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -384,7 +403,7 @@ impl Worker {
         } else if self.client.is_some() {
             self.look_again();
             let books = self.books_due();
-            self.load_library(books);
+            self.load_library(books, false);
         }
         if self.stale.get() {
             self.show();
@@ -470,7 +489,7 @@ impl Worker {
             self.view = View::Signed;
         }
         if self.mode_open {
-            self.load_library(true);
+            self.load_library(true, false);
         }
         self.show();
     }
@@ -551,7 +570,7 @@ impl Worker {
     /// already under way, which is as fresh as this one would be).
     fn reload(&mut self) {
         let books = !self.books_in_flight();
-        self.load_library(books);
+        self.load_library(books, true);
     }
 
     /// Whether a read of the books with the current sign-in is under way.
@@ -578,7 +597,11 @@ impl Worker {
     ///
     /// Only a thread that reads the books owns the in-flight marker: it is set here with a token
     /// and cleared only by that thread's own `ReadDone`.
-    fn load_library(&mut self, books: bool) {
+    ///
+    /// `force` (`r`: the user asked for fresh data) builds the Library and sends the screens after
+    /// the read whatever the signature says. A background read sends them only when the list
+    /// differs from the one held.
+    fn load_library(&mut self, books: bool, force: bool) {
         let Some(client) = self.client.clone() else { return };
         let (me, gen) = (self.me.clone(), self.client_gen);
         let token = if books {
@@ -588,8 +611,10 @@ impl Worker {
         } else {
             0
         };
-        let known = if self.library.is_some() { self.books_sig } else { None };
+        let known = if self.library.is_some() && !force { self.books_sig } else { None };
         spawn("audiobooks-library", move || {
+            // Whether every book was read, whatever became of the shelves and the places.
+            let read_all = std::cell::Cell::new(false);
             let read = || -> anyhow::Result<()> {
                 let libraries = client.libraries()?;
                 let library = libraries.first().ok_or_else(|| anyhow::anyhow!("The server has no book library."))?;
@@ -610,6 +635,7 @@ impl Worker {
                     };
                     if let Some(all) = all {
                         let list = all.join().map_err(|_| anyhow::anyhow!("Reading the books failed."))??;
+                        read_all.set(true);
                         let sig = books_signature(&list);
                         if known != Some(sig) {
                             let _ = me.send(Work::Books { gen, library: Box::new(Library::new(list)), sig });
@@ -618,13 +644,10 @@ impl Worker {
                     home_failed.map_or(Ok(()), Err)
                 })
             };
-            let complete = match read() {
-                Ok(()) => true,
-                Err(error) => {
-                    let _ = me.send(Work::Failed { gen, error });
-                    false
-                }
-            };
+            if let Err(error) = read() {
+                let _ = me.send(Work::Failed { gen, error });
+            }
+            let complete = read_all.get();
             if books {
                 let _ = me.send(Work::ReadDone { gen, token, complete });
             }
