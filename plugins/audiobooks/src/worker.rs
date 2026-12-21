@@ -13,7 +13,7 @@
 //! the server's web page, say) shows within ten minutes of a mode opening, or at once with `r`.
 //! The server has no cheap sign that a book was edited, so nothing asks for one. A re-read that
 //! finds the same list (by [`books_signature`], which covers every field shown) builds nothing and
-//! sends no screen; `r` always rebuilds and sends them. A read counts as complete when every book
+//! sends no screen, `r` included. A read counts as complete when every book
 //! was read, whatever became of the shelves and the places. Only the
 //! thread that reads the books owns the in-flight marker (a token set when it starts and cleared
 //! by its own `ReadDone`).
@@ -403,7 +403,7 @@ impl Worker {
         } else if self.client.is_some() {
             self.look_again();
             let books = self.books_due();
-            self.load_library(books, false);
+            self.load_library(books);
         }
         if self.stale.get() {
             self.show();
@@ -489,7 +489,7 @@ impl Worker {
             self.view = View::Signed;
         }
         if self.mode_open {
-            self.load_library(true, false);
+            self.load_library(true);
         }
         self.show();
     }
@@ -566,11 +566,12 @@ impl Worker {
 
     // ---- the books and a book's page (read on short threads) ----
 
-    /// `r`: the places, the shelves and every book, read again (unless a read of the books is
-    /// already under way, which is as fresh as this one would be).
+    /// `r`: the places, the shelves and every book, read again at once, and shown when the list
+    /// differs (unless a read of the books is already
+    /// under way, which is as fresh as this one would be).
     fn reload(&mut self) {
         let books = !self.books_in_flight();
-        self.load_library(books, true);
+        self.load_library(books);
     }
 
     /// Whether a read of the books with the current sign-in is under way.
@@ -598,10 +599,9 @@ impl Worker {
     /// Only a thread that reads the books owns the in-flight marker: it is set here with a token
     /// and cleared only by that thread's own `ReadDone`.
     ///
-    /// `force` (`r`: the user asked for fresh data) builds the Library and sends the screens after
-    /// the read whatever the signature says. A background read sends them only when the list
-    /// differs from the one held.
-    fn load_library(&mut self, books: bool, force: bool) {
+    /// Every read, `r` included, reads at once and builds the Library and sends the screens only
+    /// when the list differs from the one held.
+    fn load_library(&mut self, books: bool) {
         let Some(client) = self.client.clone() else { return };
         let (me, gen) = (self.me.clone(), self.client_gen);
         let token = if books {
@@ -611,7 +611,7 @@ impl Worker {
         } else {
             0
         };
-        let known = if self.library.is_some() && !force { self.books_sig } else { None };
+        let known = if self.library.is_some() { self.books_sig } else { None };
         spawn("audiobooks-library", move || {
             // Whether every book was read, whatever became of the shelves and the places.
             let read_all = std::cell::Cell::new(false);
