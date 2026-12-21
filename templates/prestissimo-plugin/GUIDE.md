@@ -366,7 +366,8 @@ the speed is already is no change. `Volume` is 0 while muted.
 The audio output is the player's too: Settings › Playback lists the active outputs, "System
 default" first, and the one chosen applies to every plugin's playback and to Apple Music at once,
 at the place they were. It is remembered, and when the output goes away the system default plays
-and the status line says so. A plugin has nothing to do for it.
+and the status line says so. The choice is kept, and plays again when the output is back. A
+plugin has nothing to do for it.
 After 10
 minutes paused, the service lets go of the audio device and opens it again on resume; the plugin
 hears nothing of it.

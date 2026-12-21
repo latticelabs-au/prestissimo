@@ -148,7 +148,7 @@ Account: signed in or not, your storefront, Sign in again, Sign out (asked first
 out). Playback: Autoplay, the warm-up at start, lyrics open at start, Hide explicit songs (left
 out of search, pages, Autoplay and stations), the audio output (the outputs Windows has, "System
 default" first: the one you pick plays Apple Music and every plugin's audio at once, is remembered,
-and when it goes away the system default plays and the status line says so), and Windows' sound
+and when it goes away the system default plays, the status line says so, and the choice plays again when the output is back), and Windows' sound
 settings. Library: when it last synced, how many songs, Sync now, and
 Auto sync every 1, 6 or 24 hours. AI assistants: Claude Code, Codex, Claude Desktop and claude.ai,
 connected or not; `Enter` connects or disconnects one (claude.ai is set up in a terminal: `Enter`

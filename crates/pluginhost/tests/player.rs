@@ -6,7 +6,7 @@
 //! `unpaced()` takes everything at once (so the book player never reports it playing). The WAV
 //! files are silence, written by each test.
 
-use prestissimo_bookplayer::{AudioOutput, Error, Format, NullOutput, Wake};
+use prestissimo_bookplayer::{AudioOutput, Error, ErrorKind, Format, NullOutput, Wake};
 use prestissimo_plugin::{ChapterSpec, PlayRequest, PlayerCommand, PlayerEvent, TrackSpec, TransportCommand};
 use prestissimo_pluginhost::{PlayerService, RELEASE_AFTER};
 use std::path::{Path, PathBuf};
@@ -540,5 +540,67 @@ fn a_chosen_output_is_opened_by_each_player_and_a_playing_book_moves_to_it() {
     player.command(0, PlayerCommand::Resume).unwrap();
     assert_eq!(asked.lock().unwrap().last().cloned(), Some(None), "back on the default");
     assert!(player.now().unwrap().1.playing);
+    player.command(0, PlayerCommand::Stop).unwrap();
+}
+
+/// An output that loses its device on its third write, then plays on (as the default one).
+struct Unplugged {
+    inner: NullOutput,
+    writes: u32,
+}
+
+impl AudioOutput for Unplugged {
+    fn open(&mut self, format: Format) -> Result<(), Error> {
+        self.inner.open(format)
+    }
+    fn writable(&mut self) -> Result<usize, Error> {
+        self.inner.writable()
+    }
+    fn queued(&mut self) -> Result<usize, Error> {
+        self.inner.queued()
+    }
+    fn write(&mut self, samples: &[f32]) -> Result<(), Error> {
+        self.writes += 1;
+        if self.writes == 3 {
+            return Err(Error::new(ErrorKind::Output, "The audio device was disconnected."));
+        }
+        self.inner.write(samples)
+    }
+    fn start(&mut self) -> Result<(), Error> {
+        self.inner.start()
+    }
+    fn stop(&mut self) -> Result<(), Error> {
+        self.inner.stop()
+    }
+    fn reset(&mut self) -> Result<(), Error> {
+        self.inner.reset()
+    }
+    fn wait(&mut self, wake: &Wake, timeout: Duration) {
+        self.inner.wait(wake, timeout)
+    }
+    fn close(&mut self) {
+        self.inner.close()
+    }
+}
+
+/// A book that moves to another output by itself is reported to the harness (through the change
+/// hook, then once through `take_output_fallback`), so it can look at the outputs and say so.
+#[test]
+fn a_book_that_moves_to_another_output_by_itself_is_reported_once() {
+    let dir = folder("fell_back");
+    let (tx, changes) = channel::<usize>();
+    let tx = Mutex::new(tx);
+    let output: Outputs = Arc::new(|_| Box::new(Unplugged { inner: NullOutput::paced(2.0), writes: 0 }) as Box<dyn AudioOutput>);
+    let player = PlayerService::new(output, |_, _| {}).changed_by(move |plugin| {
+        let _ = tx.lock().unwrap().send(plugin);
+    });
+    assert!(!player.take_output_fallback());
+    player.play(0, request(tracks(&dir, 1, 4), "Moved")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !player.take_output_fallback() {
+        assert!(Instant::now() < deadline, "never reported");
+        let _ = changes.recv_timeout(Duration::from_millis(100));
+    }
+    assert!(!player.take_output_fallback(), "asking clears it");
     player.command(0, PlayerCommand::Stop).unwrap();
 }

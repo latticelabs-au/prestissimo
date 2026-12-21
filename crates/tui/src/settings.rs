@@ -771,6 +771,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Item::Lyrics => flag(s.lyrics),
             Item::HideExplicit => flag(s.hide_explicit),
             Item::SoundOutput if self.player.no_output => text("No output is active: connect speakers or headphones", Tone::Warn),
+            Item::SoundOutput if self.output.is_absent() => {
+                text(&format!("{} is not available: playing on the system default", self.output.name()), Tone::Warn)
+            }
             Item::SoundOutput => text(self.output.name(), Tone::Plain),
             Item::Output(i) if self.output.is_chosen(i) => text("In use", Tone::Good),
             Item::LastSynced if self.sync_under_way() => text("Syncing now...", Tone::Muted),
@@ -951,14 +954,21 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// What Windows lists now ([`Outcome::Outputs`]). The chosen output being gone, everything
-    /// plays on the system default, which is remembered, and the status line says so.
+    /// plays on the system default meanwhile and the status line says so. The choice stays saved:
+    /// when a later listing has the output again, everything plays on it again.
     fn outputs_listed(&mut self, list: Result<Vec<OutputDevice>, String>) {
         // Not listed: nothing is known of the choice, which stands.
         let Ok(devices) = list else { return };
-        if let Listed::Gone(name) = self.output.listed(devices) {
-            self.save_output();
-            self.apply_output(true);
-            self.background_status(format!("{name} is not available: Prestissimo plays on the system default output."));
+        match self.output.listed(devices) {
+            Listed::Same => {}
+            Listed::Gone(name) => {
+                self.apply_output(true);
+                self.background_status(format!("{name} is not available: Prestissimo plays on the system default output."));
+            }
+            Listed::Back(name) => {
+                self.apply_output(true);
+                self.background_status(format!("{name} is available again: Prestissimo plays on it."));
+            }
         }
         self.rebuild_settings_rows();
     }
@@ -2794,7 +2804,7 @@ mod tests {
     }
 
     /// The choice outlives the run, and an output that is gone by the next one falls back to the
-    /// system default with a word, remembered as such.
+    /// system default with a word, and is used again when it is back.
     #[test]
     fn an_output_that_goes_away_falls_back_to_the_default_with_a_note() {
         let path = state_file("gone");
@@ -2810,13 +2820,30 @@ mod tests {
         app.settings_outcome(Outcome::Outputs(Ok(headphones()[..1].to_vec())));
         assert_eq!(app.status(), Some("Headphones (USB) is not available: Prestissimo plays on the system default output."));
         assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: None }]);
-        assert_eq!(crate::state::load_output(&path), None, "remembered as the default");
+        assert_eq!(crate::state::load_output(&path).map(|c| c.id), Some("{b}".to_string()), "the choice is kept");
         assert_eq!(app.settings_value(Item::Output(0)).0, "In use");
+        assert_eq!(app.settings_value(Item::SoundOutput).1, Tone::Warn, "shown as not available");
         // Said once.
         app.set_status("later");
         app.settings_outcome(Outcome::Outputs(Ok(headphones()[..1].to_vec())));
         assert_eq!(app.status(), Some("later"));
         assert!(app.engine_mut().take_sent().is_empty());
+
+        // Playing again looks at the outputs (not within the last 30 s), as one is missing.
+        asked.borrow_mut().clear();
+        app.send(Command::Resume);
+        assert!(asked.borrow().is_empty(), "asked a moment ago");
+        app.outputs_asked = Some(Instant::now() - OUTPUTS_FRESH);
+        app.send(Command::Resume);
+        assert_eq!(*asked.borrow(), [Request::Outputs]);
+        app.engine_mut().take_sent();
+
+        // Switched on a minute later: everything plays on it again, and the choice was never lost.
+        app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+        assert_eq!(app.status(), Some("Headphones (USB) is available again: Prestissimo plays on it."));
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: Some("{b}".into()) }]);
+        assert_eq!(app.settings_value(Item::Output(2)), ("In use".to_string(), Tone::Good));
+        assert_eq!(app.settings_value(Item::Output(0)).0, "");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

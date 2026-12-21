@@ -7,7 +7,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 use common::{budget_lock, longest_quiet_run, sine, write_wav, Scratch};
-use prestissimo_bookplayer::{Event, Format, NullOutput, Player, Track};
+use prestissimo_bookplayer::{AudioOutput, Error, ErrorKind, Event, Format, NullOutput, Player, Track, Wake};
 
 const RATE: u32 = 44_100;
 
@@ -431,5 +431,61 @@ fn ten_minute_book_at_triple_speed_beats_twenty_times_real_time() {
     assert!((frames - want).abs() / want < 0.02, "{frames} frames, want {want}");
     assert!((player.position() - 600.0).abs() < 0.5, "ended at {}", player.position());
     assert!(took < Duration::from_secs(30), "took {took:?}: under 20x real time");
+    player.close();
+}
+
+/// An output that loses its device on one write (headphones unplugged), then opens again fine.
+struct Unplugged {
+    inner: NullOutput,
+    writes: u32,
+}
+
+impl AudioOutput for Unplugged {
+    fn open(&mut self, format: Format) -> Result<(), Error> {
+        self.inner.open(format)
+    }
+    fn writable(&mut self) -> Result<usize, Error> {
+        self.inner.writable()
+    }
+    fn queued(&mut self) -> Result<usize, Error> {
+        self.inner.queued()
+    }
+    fn write(&mut self, samples: &[f32]) -> Result<(), Error> {
+        self.writes += 1;
+        if self.writes == 3 {
+            return Err(Error::new(ErrorKind::Output, "The audio device was disconnected."));
+        }
+        self.inner.write(samples)
+    }
+    fn start(&mut self) -> Result<(), Error> {
+        self.inner.start()
+    }
+    fn stop(&mut self) -> Result<(), Error> {
+        self.inner.stop()
+    }
+    fn reset(&mut self) -> Result<(), Error> {
+        self.inner.reset()
+    }
+    fn wait(&mut self, wake: &Wake, timeout: Duration) {
+        self.inner.wait(wake, timeout)
+    }
+    fn close(&mut self) {
+        self.inner.close()
+    }
+}
+
+#[test]
+fn moving_to_another_output_by_itself_is_reported() {
+    let _lock = budget_lock();
+    let dir = Scratch::new("fellback");
+    let tracks = book(&dir, &[(330.0, 3.0)]);
+    let (tx, rx) = channel();
+    let mut ev = Events::new(rx);
+    let out = Unplugged { inner: NullOutput::paced(4.0), writes: 0 };
+    let player = Player::start_with_output(tracks, 0.0, 1.0, 100, tx, Box::new(out)).unwrap();
+    ev.wait_for(Duration::from_secs(5), |e| *e == Event::OutputFellBack);
+    // It played on: no error, and the book is heard to its end.
+    ev.wait_for(Duration::from_secs(10), |e| *e == Event::Ended);
+    assert!(!ev.events().iter().any(|e| matches!(e, Event::Error { .. })), "{:?}", ev.events());
     player.close();
 }

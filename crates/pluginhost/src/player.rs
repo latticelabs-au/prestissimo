@@ -34,6 +34,7 @@ use prestissimo_bookplayer::{AudioOutput, Event as BookEvent, Player, Track, MAX
 use prestissimo_plugin::{ChapterSpec, PlaybackState, PlayRequest, PlayerCommand, PlayerEvent, TransportCommand};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -100,6 +101,8 @@ struct Shared {
     /// Told after each event the player shows, with the state locked, like `events`.
     changed: Option<ChangedFn>,
     release_after: Duration,
+    /// A player moved to another output on its own, and nobody has looked yet.
+    fell_back: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -431,6 +434,14 @@ impl Shared {
                 Some(PlayerEvent::Ended)
             }
             BookEvent::Error { message, fatal } => Some(PlayerEvent::Error { message, fatal }),
+            BookEvent::OutputFellBack => {
+                // Not a plugin's business: the harness is told, and looks at the outputs.
+                self.fell_back.store(true, Ordering::Release);
+                if let Some(changed) = &self.changed {
+                    changed(s.plugin);
+                }
+                None
+            }
         };
         if let Some(event) = out {
             let moving = matches!(event, PlayerEvent::Position { .. });
@@ -477,7 +488,7 @@ impl PlayerService {
     /// service's state locked, so a plugin never hears of a player after it was stopped: it must
     /// return at once and never call the service.
     pub fn new(output: OutputFactory, events: impl Fn(usize, PlayerEvent) + Send + Sync + 'static) -> PlayerService {
-        PlayerService { shared: Arc::new(Shared { output, events: Box::new(events), watch: None, changed: None, release_after: RELEASE_AFTER, state: Mutex::new(State::default()) }) }
+        PlayerService { shared: Arc::new(Shared { output, events: Box::new(events), watch: None, changed: None, release_after: RELEASE_AFTER, fell_back: AtomicBool::new(false), state: Mutex::new(State::default()) }) }
     }
 
     /// Tells `changed` which plugin's playback changed in a way the player shows (its state, its
@@ -722,6 +733,12 @@ impl PlayerService {
             self.say_change(plugin, changed);
             self.tell_now(&mut st);
         }
+    }
+
+    /// Whether a player moved to another output on its own (the one in use failed) since this was
+    /// last asked: the caller should look at which outputs there are. Asking clears it.
+    pub fn take_output_fallback(&self) -> bool {
+        self.shared.fell_back.swap(false, Ordering::AcqRel)
     }
 
     /// Plays on the endpoint with this id from now on, or on Windows' default output for None.

@@ -116,4 +116,7 @@ pub enum Event {
     /// problem stands: a good moment for [`Player::replace_source`]. `fatal: true` means playback
     /// stopped and [`Event::Paused`] follows; [`Player::resume`] tries again.
     Error { message: String, fatal: bool },
+    /// The output in use failed and playback went on from another one (the default device, as
+    /// headphones were unplugged). Nothing stopped: this is news for whoever chose the output.
+    OutputFellBack,
 }

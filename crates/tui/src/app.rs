@@ -2004,6 +2004,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // Apple Music is about to play: a plugin playing pauses first.
         if matches!(cmd, Command::Play { .. } | Command::Resume) {
             self.reclaim_audio();
+            // A chosen output that is missing may be back: look, off this thread (at most once in
+            // a while, and only while one is missing).
+            if self.output.is_absent() {
+                self.ask_outputs_soon();
+            }
         }
         match self.engine.send(cmd) {
             Ok(()) => true,
