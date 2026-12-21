@@ -412,6 +412,12 @@ pub struct App<C, E> {
     pub(crate) player: Player,
     /// The one volume and mute of every source (see [`crate::volume`]).
     pub(crate) volume: Volume,
+    /// The audio output every source plays on, and the outputs last found (see [`crate::output`]).
+    pub(crate) output: crate::output::Output,
+    /// The state file the output is kept in, once known ([`App::set_output_state`]).
+    output_state: Option<std::path::PathBuf>,
+    /// When the outputs were last asked for, so that playback does not ask often.
+    outputs_asked: Option<Instant>,
     pub(crate) show_lyrics: bool,
     pub(crate) lyrics: Option<Lyrics>,
     pub(crate) status: Option<String>,
@@ -522,6 +528,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             queue_cursor: Cursor::default(),
             player: Player::default(),
             volume,
+            output: crate::output::Output::default(),
+            output_state: None,
+            outputs_asked: None,
             show_lyrics: saved.lyrics,
             lyrics: None,
             status: None,
@@ -2455,7 +2464,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     self.station_ran_out();
                 }
             }
-            Event::NoOutputDevice => self.player.no_output = true,
+            Event::NoOutputDevice => {
+                self.player.no_output = true;
+                // An output that went away may be the one chosen: look at what there is now.
+                self.ask_outputs_soon();
+            }
             Event::Error { message, fatal: true, .. } => {
                 // No song can play (Apple refused the sign-in token, or PlayReady is missing),
                 // whichever song the engine found it out on. Playback stops where it is, the

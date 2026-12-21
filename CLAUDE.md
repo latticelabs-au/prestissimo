@@ -182,9 +182,16 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
 - The in-process mode interface, `crates/tui/src/inproc.rs` (`crate::inproc`, a crate of its own
   until plan 2): DLL plugins are adapted onto it, and the TUI's tests implement it for stand-ins
   (`Plugin` trait, `Mailbox` from a plugin's threads, transport `Command`s). The player's look
-  (colours and drawing helpers) is `crates/tui/src/look.rs`. The interface's module docs state
-  the rules: the player has modes (Apple Music's, then one per plugin, `0` to the next), each a
-  whole screen of its own under the player's top row; switching modes never changes what is
+  (colours and drawing helpers) is `crates/tui/src/look.rs`. What every mode shares is the
+  harness's, built once and showing the mode's own source: `source.rs` (`Source`: Apple Music
+  over the app's state, every plugin through the one `PluginSource` adapter; the one transport key
+  map), `playbar.rs` (the one play bar, drawn by `ui.rs`' footer with the status line),
+  `volume.rs` (the one volume and mute, applied to the engine and the player service) and
+  `output.rs` (the audio output, chosen in Settings and applied to the engine and the player
+  service; `Command::SetOutput` in the engine protocol). The interface's module docs state the
+  rules: the player has modes (Apple Music's, then one per plugin, `0` to the next), each its own
+  content area between the player's top row and its play bar (Settings and the keys list open over
+  it from every mode, and Ctrl+C asks first in every mode); switching modes never changes what is
   heard; one source plays at a time (a plugin that starts playing pauses Apple Music and every
   other plugin playing, and any Apple Music Play or Resume sent to the engine first pauses every
   plugin playing, in `App::send`); media keys, the media overlay and AI transport reach the source
@@ -276,6 +283,9 @@ kept a day) and `plugins\` (the plugins, with `.incoming\` for downloads under w
   relay or plugins. Live tests print counts and field presence only. Relay logs never hold message
   bodies, tool arguments or secrets, and no Debug form of a plugin type shows a secret, a form's
   values or an address's token.
+- The play bar, status line, volume and mute, audio output, playback keys and the harness's own
+  keys are the harness's: one shared implementation for every mode, showing the mode's own source.
+  A plugin draws only its content area.
 - The UI thread never calls into plugin code or waits on it. `prestissimo_protocol::control`
   changes land in the same commit as both ends; the plugin API's types change only by adding
   optional fields within an API version.

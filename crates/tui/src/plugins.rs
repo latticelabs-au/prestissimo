@@ -106,6 +106,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub fn set_plugin_host(&mut self, services: Arc<Services>) {
         // Books play at the player's one volume, from the first.
         services.player().set_volume(self.volume.effective());
+        // And on the output chosen.
+        if let Some(device) = self.output.device() {
+            if let Err(why) = services.player().set_output(Some(device.to_owned())) {
+                self.background_status(why);
+            }
+        }
         self.plugin_host = Some(PluginHost { services, told: None, told_built_in: HashMap::new(), service_holder: None });
     }
 

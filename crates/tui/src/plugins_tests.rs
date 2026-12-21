@@ -736,3 +736,34 @@ fn a_plugins_bar_shows_its_own_source_and_none_of_apple_musics_marks() {
     key(&mut app, KeyCode::Char('0'));
     assert!(footer(&app, 120)[1].contains("shuffle"), "Apple Music's own mark in Apple Music's mode");
 }
+
+/// The shared bar, status line and keys cost no more than a frame at the largest library: 1,000
+/// of each playback key in each mode over 50,000 songs, each with the frame drawn.
+#[test]
+fn the_shared_bar_and_keys_stay_within_a_frame_over_50000_songs() {
+    let (mut app, seen) = player_with(50_000, 1);
+    app.set_rows(50);
+    seen.lock().unwrap().chapters = true;
+    music(&mut app);
+    key(&mut app, KeyCode::Char('0'));
+    says(&mut app, &seen, "take");
+    let area = Rect::new(0, 0, 200, 60);
+    let mut buf = Buffer::empty(area);
+    let _budget = crate::budget_lock();
+    let mut worst = Duration::ZERO;
+    for mode in 0..2 {
+        for n in 0..1000 {
+            let code = [KeyCode::Char('+'), KeyCode::Char('-'), KeyCode::Char('m'), KeyCode::Char('m'), KeyCode::Char(' '), KeyCode::Char(' '), KeyCode::Right, KeyCode::Left][n % 8];
+            let t = Instant::now();
+            key(&mut app, code);
+            buf.reset();
+            crate::ui::draw(&mut buf, area, &app);
+            worst = worst.max(t.elapsed());
+        }
+        if mode == 0 {
+            key(&mut app, KeyCode::Char('0'));
+        }
+    }
+    eprintln!("worst shared key plus frame over 50,000 songs, both modes: {worst:?}");
+    assert!(worst < Duration::from_millis(16), "{worst:?}");
+}

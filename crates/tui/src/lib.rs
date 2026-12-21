@@ -23,6 +23,8 @@ pub mod login;
 pub mod look;
 pub mod media_keys;
 pub mod online;
+/// The audio output: the device Prestissimo plays on, for every source.
+pub mod output;
 /// The player's side of the plugin host: what DLL plugins ask of the player, through the inbox.
 pub mod plugin_bridge;
 /// `prestissimo plugin install, update, remove and list`.

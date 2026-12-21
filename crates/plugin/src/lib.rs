@@ -19,10 +19,12 @@
 //!   scrolling, typing and local search; the plugin hears only what matters (Enter on a row, an
 //!   action key, a submitted form, a remote search, going back).
 //! - A Pause, from [`Event::Transport`] or [`Event::Player`], is reflected at once.
-//! - While the player service plays for a plugin, the keys its screen does not use in its mode
-//!   are the player's for books: Space, Left and Right, `n` and `p`, `[` and `]` (speed), `+` and
-//!   `-` (volume). The plugin hears what they did through [`Event::Player`], speed and volume
-//!   included ([`PlayerEvent::Speed`], [`PlayerEvent::Volume`]).
+//! - The keys its screen does not use in its mode are the player's, the same in every mode: Space,
+//!   Left and Right, `n` and `p`, `[` and `]` (speed, while the player service plays for the
+//!   plugin), `+`, `-` and `m` (the player's one volume and mute), `,`, `?` and `q`. The plugin
+//!   hears what they did through [`Event::Player`], speed and volume included
+//!   ([`PlayerEvent::Speed`], [`PlayerEvent::Volume`]). The play bar and the status line are the
+//!   player's too: a plugin draws only its content area.
 //! - On [`Event::Quit`], finish quickly. Prestissimo waits at most 2 seconds, then exits anyway.
 //!   Note your place there: a plugin that was playing when a window took over from a headless
 //!   player hears [`Event::PlayOn`] in the window, right after [`Event::Started`]. Nothing else

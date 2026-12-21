@@ -410,6 +410,8 @@ pub struct PluginPlaces {
 /// Err when there is no plugins folder, with why. Otherwise each plugin that could not load, as
 /// its name and why.
 pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces, runs: Runs) -> Result<Vec<String>, String> {
+    // The audio output chosen applies to every player that plays, plugins or not.
+    app.set_output_state(places.state.clone());
     let Some(root) = places.folder.clone() else {
         app.set_plugin_status(Vec::new());
         return Err("Plugins are off: %LOCALAPPDATA% is not set to a full path.".into());

@@ -98,6 +98,8 @@ struct Player {
     logs: Arc<Mutex<Vec<(usize, String)>>>,
     services: Arc<Services>,
     status: Vec<(Found, LoadState)>,
+    /// The audio endpoint each player the service made was asked to open (None: the default).
+    outputs: Arc<Mutex<Vec<Option<String>>>>,
     _notifier: Notifier,
 }
 
@@ -122,7 +124,12 @@ fn player_with(plugins: &Path, off: &[String], built_in: Option<Box<dyn prestiss
     let sink = Arc::clone(&logs);
     // The player service plays to a silent output, in real time. The plugins' data folders are
     // beside the plugins folder, never in %APPDATA%.
-    let silent: prestissimo_pluginhost::OutputFactory = Arc::new(|_| Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>);
+    let outputs: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let asked = Arc::clone(&outputs);
+    let silent: prestissimo_pluginhost::OutputFactory = Arc::new(move |device| {
+        asked.lock().unwrap().push(device.map(str::to_owned));
+        Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>
+    });
     let data = plugins.parent().unwrap().join("data");
     let services = Arc::new(Services::with_output(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string())), silent).with_data_root(data));
     let taken: Vec<String> = app.plugin_ids().map(str::to_owned).collect();
@@ -134,7 +141,7 @@ fn player_with(plugins: &Path, off: &[String], built_in: Option<Box<dyn prestiss
     app.set_plugin_host(Arc::clone(&services));
     app.set_plugins_folder(plugins.to_path_buf());
     app.set_plugin_status(status.clone());
-    Player { app, wakes, logs, services, status, _notifier: notifier }
+    Player { app, wakes, logs, services, status, outputs, _notifier: notifier }
 }
 
 impl Player {
@@ -1625,4 +1632,38 @@ fn a_pass_takes_only_what_was_queued_as_it_started() {
         assert_eq!(heard(), pass, "pass {pass}");
         assert_eq!(p.wakes.try_iter().count(), 1, "pass {pass} left one waiting, with a wake");
     }
+}
+
+/// The output chosen in Settings reaches the player service: a book that starts plays on it, and
+/// one playing moves to a new choice at the same place, still playing.
+#[test]
+fn the_audio_output_chosen_reaches_the_player_service_and_moves_a_playing_book() {
+    let folder = Folder::new("output");
+    folder.plugin("fixture", true);
+    let book = folder.0.join("book.wav");
+    std::fs::write(&book, wav(120)).unwrap();
+    let mut p = player(&folder.plugins(), &[]);
+    let choice = |id: &str, name: &str| prestissimo_tui::output::Choice { id: id.into(), name: name.into() };
+    // Chosen before any book plays: the first player opens it.
+    prestissimo_tui::state::save_output(&folder.state(), Some(&choice("{a}", "Speakers"))).unwrap();
+    p.app.set_output_state(folder.state());
+    assert_eq!(p.app.engine_mut().take_sent().last(), Some(&Command::SetOutput { device: Some("{a}".into()) }), "Apple Music's engine too");
+    for (key, value) in [("track", json!(book.to_string_lossy())), ("title", json!("A Book")), ("length", json!(120.0))] {
+        assert_eq!(p.services.answer(0, HostCall::SetSetting { key: key.into(), value }), HostAnswer::Ok);
+    }
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    p.key(KeyCode::Char('p'));
+    p.until(Duration::from_secs(5), |p| p.services.player().now().is_some_and(|(_, now)| now.playing));
+    assert_eq!(p.outputs.lock().unwrap().last().cloned(), Some(Some("{a}".to_string())));
+    p.key(KeyCode::Right);
+    let at = p.services.player().position(0).unwrap();
+
+    // A new choice while it plays: it plays on, from the same place, on the new output.
+    prestissimo_tui::state::save_output(&folder.state(), Some(&choice("{b}", "Headphones"))).unwrap();
+    p.app.set_output_state(folder.state());
+    assert_eq!(p.outputs.lock().unwrap().last().cloned(), Some(Some("{b}".to_string())));
+    let now = p.services.player().now().unwrap().1;
+    assert!(now.playing && (now.position - at).abs() < 2.0, "{at} then {}", now.position);
+    p.services.player().command(0, prestissimo_plugin::PlayerCommand::Stop).unwrap();
 }

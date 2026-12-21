@@ -174,6 +174,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             section.extend([Row::Item(Item::BrowsePlugins), Row::Item(Item::PluginsFolder), Row::Item(Item::PluginsNote), Row::Gap]);
             rows.splice(at..at, section);
         }
+        // The outputs found, after "System default".
+        if let Some(at) = rows.iter().position(|r| *r == Row::Item(Item::Output(0))) {
+            let found = self.output.len() - 1;
+            rows.splice(at + 1..at + 1, (1..=found).map(|i| Row::Item(Item::Output(i))));
+        }
+        let s = &mut self.settings;
         s.rows = rows;
         let kept = old.and_then(|r| s.rows.iter().position(|x| *x == r)).filter(|&i| s.selectable_at(i));
         s.cursor.selected = kept.unwrap_or_else(|| s.first_selectable());

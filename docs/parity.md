@@ -140,7 +140,7 @@ the sidebar's playlists) or, with nothing selected, for the playing song.
 |---|---|
 | Sign in | have (Apple's own sign-in page; also Settings' Sign in again) |
 | Sign out | have (Settings' Sign out, asked first, also stops playback; or `prestissimo setup --sign-out`; both delete the saved token and the sign-in window's data. After Settings' Sign out, or a new sign-in, every background worker (search, pages, actions, Autoplay, lyrics, library sync) makes its Apple Music client afresh, so nothing goes on with the old account) |
-| Settings | have (`,` or the sidebar: Account, Playback with Hide explicit songs and Windows' per-app output, Library with Sync now and Auto sync, AI assistants connected and disconnected in place, Interface with the start screen, About with the update check; choices saved) |
+| Settings | have (`,` or the sidebar: Account, Playback with Hide explicit songs and the choice of audio output, Library with Sync now and Auto sync, AI assistants connected and disconnected in place, Interface with the start screen, About with the update check; choices saved) |
 | Help | have (Settings' Help opens the README in the browser; `?` lists every key from anywhere) |
 | Transfer Music, Open in Music | n/a (hand-offs to Apple's own apps) |
 
