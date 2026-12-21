@@ -129,6 +129,96 @@ pub fn progress(buf: &mut Buffer, r: Rect, shown: f64, total: f64, live: bool) {
     hline(buf, bx + filled, r.y, bw - filled, "─", dim);
 }
 
+// ---- shared by Apple Music's pages and the blocks a plugin publishes ----
+
+/// The style of a column heading: song lists and plugin tables draw theirs the same way.
+pub fn heading_style() -> Style {
+    Style::new().fg(DIM).add_modifier(Modifier::BOLD)
+}
+
+/// One tab, "key label", from `x` on row `y` with a space before it: in the accent colour,
+/// bold and underlined when selected. Returns where the next tab starts (`trail` spaces after
+/// this one). Apple Music's tabs and a plugin's draw here.
+#[allow(clippy::too_many_arguments)]
+pub fn tab(buf: &mut Buffer, x: u16, y: u16, right: u16, key: impl std::fmt::Display, label: &str, selected: bool, trail: u16) -> u16 {
+    let style = if selected { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { Style::new().fg(MUTED) };
+    let mut text = StackStr::new();
+    let _ = write!(text, "{key} {label}");
+    put(buf, x + 1, y, text.as_str(), right.saturating_sub(x + 1), style) + trail
+}
+
+/// A shelf's header on the first row of `r`: its title, a rule, and `count` ("3 of 12" on the
+/// shelf selected, the number of cards on the others) at the right.
+pub fn shelf_header(buf: &mut Buffer, r: Rect, title: &str, count: &str, selected: bool) {
+    let right = r.right().saturating_sub(1);
+    let title_style = if selected { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new().add_modifier(Modifier::BOLD) };
+    let x = put(buf, r.x + 2, r.y, title, right.saturating_sub(r.x + 2), title_style);
+    let count_x = put_right(buf, right, r.y, count, x + 2, Style::new().fg(MUTED));
+    if count_x > x + 3 {
+        hline(buf, x + 1, r.y, count_x - x - 2, "─", Style::new().fg(DIM));
+    }
+}
+
+/// What a card says.
+pub struct CardFace<'a> {
+    pub title: &'a str,
+    /// The line under the title.
+    pub second: &'a str,
+    /// The third line: a progress bar (0 to 1) and words after it. Drawn only where the caller
+    /// allows a third line.
+    pub third: Option<(Option<f32>, &'a str)>,
+    /// Drawn in the accent colour (the song playing).
+    pub lit: bool,
+}
+
+/// The cards `left..left + cards` of a shelf of `n`, on the rows of `r` under its header: each
+/// `card_w` cells wide (two of them the gap), the one at `on` selected, with `‹` and `›` where
+/// more are off either side. `lines` is how many rows a card takes (2, or 3 with a third line).
+#[allow(clippy::too_many_arguments)]
+pub fn shelf_cards<'a>(buf: &mut Buffer, r: Rect, card_w: usize, left: usize, cards: usize, n: usize, on: Option<usize>, lines: u16, face: impl Fn(usize) -> CardFace<'a>) {
+    if r.height < 2 {
+        return;
+    }
+    let text_w = (card_w - 2) as u16;
+    for (j, i) in (left..(left + cards).min(n)).enumerate() {
+        let cx = r.x + 2 + (j * card_w) as u16;
+        let card = face(i);
+        let selected = on == Some(i);
+        if selected {
+            buf.set_style(Rect::new(cx - 1, r.y + 1, text_w + 2, (r.height - 1).min(lines)), Style::new().bg(SELECTED_BG));
+        }
+        let name_style = if selected {
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else if card.lit {
+            Style::new().fg(ACCENT)
+        } else {
+            Style::new()
+        };
+        put(buf, cx, r.y + 1, card.title, text_w, name_style);
+        if r.height >= 3 {
+            put(buf, cx, r.y + 2, card.second, text_w, Style::new().fg(MUTED));
+        }
+        if let (true, Some((bar, words))) = (r.height >= 4 && lines >= 3, card.third) {
+            let mut x = cx;
+            if let Some(done) = bar {
+                const BAR: u16 = 6;
+                let filled = ((done.clamp(0.0, 1.0) * BAR as f32).round() as u16).min(BAR);
+                hline(buf, x, r.y + 3, filled, "━", Style::new().fg(ACCENT));
+                hline(buf, x + filled, r.y + 3, BAR - filled, "─", Style::new().fg(DIM));
+                x += BAR + 1;
+            }
+            put(buf, x, r.y + 3, words, (cx + text_w).saturating_sub(x), Style::new().fg(MUTED));
+        }
+    }
+    let marks = Style::new().fg(MUTED).add_modifier(Modifier::BOLD);
+    if left > 0 {
+        put(buf, r.x, r.y + 1, "‹", 1, marks);
+    }
+    if left + cards < n {
+        put(buf, r.x + 1 + (cards * card_w) as u16, r.y + 1, "›", 1, marks);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

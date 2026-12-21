@@ -13,11 +13,14 @@
 //! no timer, so an idle plugin costs no CPU. While a book plays, the player service's position
 //! events drive the reports.
 
-use crate::abs::{AbsError, Book, Client, Credentials, Progress};
+use crate::abs::{AbsError, Book, BookSummary, Client, Credentials, PersonalShelf, Progress};
 use crate::carry_over::{carry_over, CREDENTIALS};
 use crate::downloads::DownloadsView;
+use crate::lane::Lane;
+use crate::library::{Library, Sort};
+use crate::local::Found;
 use crate::playback::Playback;
-use crate::screens::{self, PagePlace, Shelf, SignIn};
+use crate::screens::{self, Ctx, PagePlace, SignIn, Tab};
 use crate::settings::{Settings, DEFAULT_SPEED, DEFAULT_VOLUME};
 use crate::{Config, Shared};
 use prestissimo_plugin::{DownloadJob, Event, Host, Screen};
@@ -39,12 +42,21 @@ pub(crate) enum Work {
     Adopt { gen: u64, client: Client, fresh: bool },
     /// A sign-in that failed, with what was typed (never the password) and why.
     SignInFailed { gen: u64, server: String, username: String, message: String },
-    /// The library, read with the sign-in `gen`.
-    Loaded { gen: u64, shelf: Shelf },
+    /// Home's shelves and the user's places, read with the sign-in `gen`.
+    Home { gen: u64, shelves: Vec<PersonalShelf>, places: HashMap<String, Progress> },
+    /// Every book, read with the sign-in `gen`, with its orders and groups already made.
+    Books { gen: u64, library: Box<Library> },
     /// A book, read for its page.
     BookLoaded { gen: u64, book: Box<Book> },
     /// A short thread's failure, to decide whether to sign in again.
     Failed { gen: u64, error: anyhow::Error },
+    /// A listening session opened (or not) on the net lane, for the play asked for under `token`.
+    SessionOpened { token: u64, result: Result<crate::abs::PlaybackSession, anyhow::Error>, at: Option<f64>, epoch: u64, asked_ms: u64, client: Arc<Client> },
+    /// A report to the server came to this, for the playback `generation`: the place sent and the
+    /// seconds listened it carried; `server_ms` is the server's clock for it, when asked.
+    Synced { generation: u64, place: f64, listened: f64, result: Result<(), anyhow::Error>, server_ms: Option<i64> },
+    /// The server's place read before a paused book plays on after a long pause.
+    ResumeChecked { generation: u64, elsewhere: Option<f64>, epoch: u64, asked_ms: u64 },
     /// The server's place and clock as a session opened, for the playback `generation`.
     Baseline { generation: u64, place: Option<Progress> },
     /// The server's place read after a long pause: where another app moved the book on to, if it
@@ -54,6 +66,10 @@ pub(crate) enum Work {
     DownloadReady { gen: u64, job: DownloadJob, lengths: Vec<(String, f64)> },
     /// A renewed token for a download refused as not signed in.
     DownloadRenewed { gen: u64, job: String, token: String },
+    /// What a check of the kept route, or a look for the local route, came to.
+    Route { gen: u64, found: Found },
+    /// A request over the local route failed and went over the public address.
+    RouteLost { gen: u64 },
 }
 
 /// The screen the mode shows.
@@ -62,9 +78,19 @@ enum View {
     /// Before the first time the mode opened, and while the kept sign-in is tried.
     Starting,
     SignIn,
-    Library,
+    /// Signed in: the tab, and the pages opened from it.
+    Signed,
+}
+
+/// A page opened from a tab: each pushes onto the stack, and Back pops.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Page {
     /// A book's page, by the book's id.
     Book(String),
+    /// A series' page, by its name.
+    Series(String),
+    /// An author's page, by their name.
+    Author(String),
 }
 
 /// A question the plugin asked and is waiting on.
@@ -87,7 +113,17 @@ pub(crate) struct Worker {
     pub(crate) client_gen: u64,
     view: View,
     form: SignIn,
-    shelf: Option<Shelf>,
+    /// The tab on screen, and the pages opened from it.
+    tab: Tab,
+    stack: Vec<Page>,
+    /// How the Library tab is sorted.
+    sort: Sort,
+    /// Home's shelves, once read.
+    pub(crate) home: Option<Vec<PersonalShelf>>,
+    /// Every book, once read, with its orders and groups.
+    pub(crate) library: Option<Library>,
+    /// The user's place in each book started, by book id.
+    pub(crate) places: HashMap<String, Progress>,
     /// The book of the page open, once read.
     book: Option<Box<Book>>,
     /// What the page last shown says of the place, when a book's page was shown last.
@@ -112,6 +148,17 @@ pub(crate) struct Worker {
     pub(crate) renewed: HashMap<String, Option<u64>>,
     /// When each job was last handed to the service, with the token it carries.
     pub(crate) handed: HashMap<String, Instant>,
+    /// Where everything that talks to the server about a book playing runs, in order, so the
+    /// worker never waits on it.
+    pub(crate) lane: Lane,
+    /// Raised for each play asked of the server: only the last one's session is played.
+    pub(crate) opening: u64,
+    /// A check or a look for the local route is under way.
+    pub(crate) looking: bool,
+    /// When the last one started.
+    pub(crate) last_look: Option<Instant>,
+    /// The https look found nothing: the plain http port is looked for once a cover is known.
+    pub(crate) plain_pending: bool,
 }
 
 /// Runs `work` on a short thread of its own.
@@ -149,7 +196,12 @@ impl Worker {
             client_gen: 0,
             view: View::Starting,
             form: SignIn::default(),
-            shelf: None,
+            tab: Tab::Home,
+            stack: Vec::new(),
+            sort: Sort::Title,
+            home: None,
+            library: None,
+            places: HashMap::new(),
             book: None,
             page_place: RefCell::new(None),
             question: None,
@@ -162,6 +214,11 @@ impl Worker {
             jobs: HashMap::new(),
             renewed: HashMap::new(),
             handed: HashMap::new(),
+            lane: Lane::start(),
+            opening: 0,
+            looking: false,
+            last_look: None,
+            plain_pending: false,
         }
     }
 
@@ -176,15 +233,22 @@ impl Worker {
                 Work::Event { event, epoch, at_ms } => self.event(event, epoch, at_ms),
                 Work::Adopt { gen, client, fresh } if gen == self.client_gen => self.adopt(client, fresh),
                 Work::SignInFailed { gen, server, username, message } if gen == self.client_gen => self.sign_in_failed(server, username, message),
-                Work::Loaded { gen, shelf } if gen == self.client_gen => self.loaded(shelf),
+                Work::Home { gen, shelves, places } if gen == self.client_gen => self.home_loaded(shelves, places),
+                Work::Books { gen, library } if gen == self.client_gen => self.books_loaded(*library),
                 Work::BookLoaded { gen, book } if gen == self.client_gen => self.book_loaded(book),
                 Work::Failed { gen, error } if gen == self.client_gen => self.failed(&error),
-                Work::Adopt { .. } | Work::SignInFailed { .. } | Work::Loaded { .. } | Work::BookLoaded { .. } | Work::Failed { .. } => {}
+                Work::Adopt { .. } | Work::SignInFailed { .. } | Work::Home { .. } | Work::Books { .. } | Work::BookLoaded { .. } | Work::Failed { .. } => {}
+                Work::SessionOpened { token, result, at, epoch, asked_ms, client } => self.session_opened(token, result, at, epoch, asked_ms, client),
+                Work::Synced { generation, place, listened, result, server_ms } => self.synced(generation, place, listened, result, server_ms),
+                Work::ResumeChecked { generation, elsewhere, epoch, asked_ms } => self.resume_checked(generation, elsewhere, epoch, asked_ms),
                 Work::Baseline { generation, place } => self.baseline(generation, place),
                 Work::Rechecked { generation, elsewhere } => self.rechecked(generation, elsewhere),
                 Work::DownloadReady { gen, job, lengths } if gen == self.client_gen => self.download_ready(job, lengths),
                 Work::DownloadRenewed { gen, job, token } if gen == self.client_gen => self.download_renewed(&job, &token),
                 Work::DownloadReady { .. } | Work::DownloadRenewed { .. } => {}
+                Work::Route { gen, found } if gen == self.client_gen => self.route_found(found),
+                Work::RouteLost { gen } if gen == self.client_gen => self.route_lost(),
+                Work::Route { .. } | Work::RouteLost { .. } => {}
             }
         }
     }
@@ -196,10 +260,14 @@ impl Worker {
             Event::ModeOpened => self.mode_opened(),
             Event::ModeClosed => self.mode_open = false,
             Event::Form { form, values } if form == screens::SIGN_IN => self.sign_in(values),
-            Event::Row { list, row } if list == screens::LIBRARY => {
-                let id = row.strip_prefix(screens::CONTINUING).unwrap_or(&row).to_owned();
-                self.open_book(id);
-            }
+            // A tab's key: its first page.
+            Event::Action { key, row: None } if self.view == View::Signed && Tab::from_key(key).is_some() => self.go_tab(Tab::from_key(key).unwrap_or_default()),
+            // Enter on a row: a book's page, or a series' or an author's.
+            Event::Row { list, row } if list == screens::SERIES => self.open(Page::Series(row)),
+            Event::Row { list, row } if list == screens::AUTHORS => self.open(Page::Author(row)),
+            Event::Row { list, row } if list == screens::LIBRARY || list == screens::DOWNLOADS || list == screens::SERIES_PAGE => self.open(Page::Book(row)),
+            // Enter on a card: the book's page.
+            Event::Card { card, .. } => self.open(Page::Book(card)),
             // Enter on a chapter: the book from the chapter's start.
             Event::Row { list, row } if list.starts_with(screens::BOOK_LIST) => {
                 let book = &list[screens::BOOK_LIST.len()..];
@@ -208,26 +276,27 @@ impl Worker {
                     self.play_intent(book, Some(start), epoch, at_ms);
                 }
             }
-            // P on a row of the library, or on a book's page.
+            // P on a row of a table or a card, or on a book's page.
             Event::Action { key: 'P', row } => {
-                let book = match (row, &self.view) {
-                    (Some(row), _) => Some(row.strip_prefix(screens::CONTINUING).unwrap_or(&row).to_owned()),
-                    (None, View::Book(id)) => Some(id.clone()),
-                    (None, _) => None,
-                };
+                let book = row.or_else(|| self.page_book().map(str::to_owned));
                 if let Some(book) = book {
                     self.play_intent(&book, None, epoch, at_ms);
                 }
             }
+            // s on the Library tab: the next sort.
+            Event::Action { key: 's', .. } if self.tab == Tab::Library && self.stack.is_empty() => {
+                self.sort = self.sort.next();
+                self.show();
+            }
             Event::Player(event) => self.player_event(event, at_ms),
-            // D and x on a book's page.
-            Event::Action { key: 'D', .. } => {
-                if let View::Book(id) = self.view.clone() {
+            // D and x on a book's page, or on a row of Downloads.
+            Event::Action { key: 'D', row } => {
+                if let Some(id) = row.or_else(|| self.page_book().map(str::to_owned)) {
                     self.download_key(&id);
                 }
             }
-            Event::Action { key: 'x', .. } => {
-                if let View::Book(id) = self.view.clone() {
+            Event::Action { key: 'x', row } => {
+                if let Some(id) = row.or_else(|| self.page_book().map(str::to_owned)) {
                     self.ask_remove(&id);
                 }
             }
@@ -259,6 +328,7 @@ impl Worker {
         if !self.restored {
             self.restore();
         } else if self.client.is_some() {
+            self.look_again();
             self.load_library();
         }
         self.show();
@@ -328,11 +398,19 @@ impl Worker {
         }
         let host = self.host.clone();
         client.on_renewed(move |credentials| host.set_secret(CREDENTIALS, Some(&credentials.to_json())));
-        self.client = Some(Arc::new(client));
         self.client_gen += 1;
+        let (me, gen) = (self.me.clone(), self.client_gen);
+        client.on_route_lost(move || {
+            let _ = me.send(Work::RouteLost { gen });
+        });
+        let client = Arc::new(client);
+        // Before anything reads the library: requests wait for the kept route's check.
+        self.looking = false;
+        self.settle_route(&client);
+        self.client = Some(client);
         self.form = SignIn::default();
         if matches!(self.view, View::Starting | View::SignIn) {
-            self.view = View::Library;
+            self.view = View::Signed;
         }
         if self.mode_open {
             self.load_library();
@@ -381,7 +459,10 @@ impl Worker {
 
     fn forget_library(&mut self) {
         self.question = None;
-        self.shelf = None;
+        self.home = None;
+        self.library = None;
+        self.places.clear();
+        self.stack.clear();
         self.book = None;
     }
 
@@ -403,43 +484,70 @@ impl Worker {
         }
     }
 
-    // ---- the library and a book's page (read on short threads) ----
+    // ---- the books and a book's page (read on short threads) ----
 
     fn reload(&mut self) {
         self.load_library();
     }
 
+    /// Reads Home's shelves and the user's places, and every book, on a thread of their own:
+    /// Home shows as soon as its half is in, the Library when the books are. The orders and the
+    /// groups are made on that thread, never on the worker.
     fn load_library(&mut self) {
         let Some(client) = self.client.clone() else { return };
         let (me, gen) = (self.me.clone(), self.client_gen);
         spawn("audiobooks-library", move || {
-            let loaded = (|| -> anyhow::Result<Shelf> {
+            let read = || -> anyhow::Result<()> {
                 let libraries = client.libraries()?;
                 let library = libraries.first().ok_or_else(|| anyhow::anyhow!("The server has no book library."))?;
-                let books = client.books(&library.id)?;
-                let continuing = client.continue_listening(&library.id, 30)?;
-                let places = client.places()?.into_iter().map(|p| (p.item_id.clone(), p)).collect();
-                Ok(Shelf::new(continuing, books, places))
-            })();
-            let _ = me.send(match loaded {
-                Ok(shelf) => Work::Loaded { gen, shelf },
-                Err(error) => Work::Failed { gen, error },
-            });
+                std::thread::scope(|scope| -> anyhow::Result<()> {
+                    let books = scope.spawn(|| client.books(&library.id));
+                    let shelves = scope.spawn(|| client.personalized(&library.id, 30));
+                    let places = client.places();
+                    let shelves = shelves.join().map_err(|_| anyhow::anyhow!("Reading the shelves failed."))??;
+                    let places = places?.into_iter().map(|p| (p.item_id.clone(), p)).collect();
+                    let _ = me.send(Work::Home { gen, shelves: screens::home_order(shelves), places });
+                    let books = books.join().map_err(|_| anyhow::anyhow!("Reading the books failed."))??;
+                    let _ = me.send(Work::Books { gen, library: Box::new(Library::new(books)) });
+                    Ok(())
+                })
+            };
+            if let Err(error) = read() {
+                let _ = me.send(Work::Failed { gen, error });
+            }
         });
     }
 
-    fn loaded(&mut self, shelf: Shelf) {
-        self.shelf = Some(shelf);
-        if self.view == View::Library {
-            self.show();
-        }
+    fn home_loaded(&mut self, shelves: Vec<PersonalShelf>, places: HashMap<String, Progress>) {
+        self.home = Some(shelves);
+        self.places = places;
+        self.show();
     }
 
-    fn open_book(&mut self, id: String) {
-        let Some(client) = self.client.clone() else { return };
-        self.view = View::Book(id.clone());
-        self.book = None;
+    fn books_loaded(&mut self, library: Library) {
+        self.library = Some(library);
         self.show();
+        // A cover is known now: the plain port can be looked for, when the https route is not.
+        self.look_plain();
+    }
+
+    /// Opens a page on top of the one shown, from what is known at once; a book's chapters are
+    /// read on a short thread and fill the page in.
+    fn open(&mut self, page: Page) {
+        if self.view != View::Signed {
+            return;
+        }
+        let book = if let Page::Book(id) = &page { Some(id.clone()) } else { None };
+        self.stack.push(page);
+        self.book = None;
+        if let Some(id) = book {
+            self.read_book(id);
+        }
+        self.show();
+    }
+
+    fn read_book(&mut self, id: String) {
+        let Some(client) = self.client.clone() else { return };
         let (me, gen) = (self.me.clone(), self.client_gen);
         spawn("audiobooks-book", move || {
             let _ = me.send(match client.book(&id) {
@@ -450,37 +558,107 @@ impl Worker {
     }
 
     fn book_loaded(&mut self, book: Box<Book>) {
-        if self.view == View::Book(book.summary.id.clone()) {
+        // The place just read is the freshest there is.
+        if let Some(place) = book.progress.clone() {
+            self.places.insert(book.summary.id.clone(), place);
+        }
+        if self.page_book() == Some(book.summary.id.as_str()) {
             self.book = Some(book);
             self.show();
         }
     }
 
+    /// A tab's first page.
+    fn go_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.stack.clear();
+        self.book = None;
+        self.show();
+    }
+
     fn back(&mut self) {
-        if matches!(self.view, View::Book(_)) {
-            self.view = View::Library;
+        if self.stack.pop().is_some() {
             self.book = None;
+            // Back on a book's page (a series' page opened it): its chapters again.
+            if let Some(Page::Book(id)) = self.stack.last().cloned() {
+                self.read_book(id);
+            }
             self.show();
         }
+    }
+
+    /// The id of the book whose page is on top.
+    pub(crate) fn page_book(&self) -> Option<&str> {
+        match self.stack.last() {
+            Some(Page::Book(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// A book by id: as read in full when its page has been read (the most exact), else as the
+    /// library or Home knows it.
+    fn summary_of(&self, id: &str) -> Option<BookSummary> {
+        self.book
+            .as_ref()
+            .filter(|b| b.summary.id == id)
+            .map(|b| b.summary.clone())
+            .or_else(|| self.library.as_ref().and_then(|l| l.book(id).cloned()))
+            .or_else(|| self.home.iter().flatten().flat_map(|s| &s.books).find(|b| b.id == id).cloned())
     }
 
     // ---- showing ----
 
     fn header(&self) -> Option<String> {
-        self.client.as_ref().map(|c| screens::header(&c.username(), c.server()))
+        self.client.as_ref().map(|c| screens::header(&c.username(), c.server(), c.local_route().is_some(), c.local_plain()))
+    }
+
+    /// Where Back leads from the page on top, named in the hint row.
+    fn back_label(&self) -> String {
+        match self.stack.len().checked_sub(2).and_then(|i| self.stack.get(i)) {
+            Some(Page::Book(_)) => "book".into(),
+            Some(Page::Series(_)) => "series".into(),
+            Some(Page::Author(_)) => "author".into(),
+            None => self.tab.title().to_lowercase(),
+        }
     }
 
     fn screen(&self) -> Screen {
         match &self.view {
             View::Starting => screens::text(None, "Signing in...", Vec::new(), None),
             View::SignIn => screens::sign_in(&self.form),
-            View::Library => match &self.shelf {
-                None => screens::library_loading(self.header()),
-                Some(shelf) => screens::library(&self.header().unwrap_or_default(), shelf, self.playing_book(), |id| self.downloads.here(id).mark()),
+            View::Signed => self.signed_screen(),
+        }
+    }
+
+    fn signed_screen(&self) -> Screen {
+        let header = self.header().unwrap_or_default();
+        let here = |id: &str| self.downloads.here(id);
+        let ctx = Ctx { header: &header, playing: self.playing_book(), places: &self.places, here: &here };
+        let loading = |tab: Tab| screens::loading(Some(header.clone()), tab, "Loading your books...");
+        match self.stack.last() {
+            Some(Page::Book(id)) => {
+                let back = self.back_label();
+                let book = self.book.as_deref().filter(|b| b.summary.id == *id);
+                match self.summary_of(id) {
+                    None => screens::text(Some(header.clone()), "Opening the book...", Vec::new(), Some(&back)),
+                    Some(summary) => screens::book_page(Some(header.clone()), &summary, book, self.places.get(id), self.playing_at(id), here(id), &back, self.tab),
+                }
+            }
+            Some(Page::Series(name)) => match &self.library {
+                Some(lib) => screens::series_page(&ctx, lib, name, &self.back_label()),
+                None => Screen { tabs: screens::tab_bar(Tab::Series), back: Some(self.back_label()), ..loading(Tab::Series) },
             },
-            View::Book(id) => match &self.book {
-                None => screens::text(self.header(), "Opening the book...", Vec::new(), Some("library")),
-                Some(book) => screens::book_page(self.header(), book, self.playing_at(id), self.downloads.here(id)),
+            Some(Page::Author(name)) => match &self.library {
+                Some(lib) => screens::author_page(&ctx, lib, name, &self.back_label()),
+                None => Screen { tabs: screens::tab_bar(Tab::Authors), back: Some(self.back_label()), ..loading(Tab::Authors) },
+            },
+            None => match (self.tab, &self.library, &self.home) {
+                (Tab::Home, _, Some(shelves)) => screens::home(&ctx, shelves),
+                (Tab::Library, Some(lib), _) => screens::library_table(&ctx, lib, self.sort),
+                (Tab::Series, Some(lib), _) => screens::series_table(&ctx, lib),
+                (Tab::Authors, Some(lib), _) => screens::authors_table(&ctx, lib),
+                (Tab::Downloads, lib, _) => screens::downloads_table(&ctx, &self.downloads.statuses(), lib.as_ref()),
+                (tab, ..) => loading(tab),
             },
         }
     }
@@ -494,14 +672,17 @@ impl Worker {
         }
     }
 
-    /// What the page of the book open says of the place now, once the book is read.
+    /// What the page of the book open says of the place now.
     fn place_on_page(&self) -> Option<PagePlace> {
-        let View::Book(id) = &self.view else { return None };
-        self.book.as_ref().map(|book| screens::page_place(book, self.playing_at(id)))
+        let id = self.page_book()?;
+        let summary = self.summary_of(id)?;
+        let book = self.book.as_deref().filter(|b| b.summary.id == id);
+        Some(screens::page_place(&summary, book, self.places.get(id), self.playing_at(id)))
     }
 
     /// The page of the book playing, while it is on screen, shown again when what it says of the
-    /// place changed (another chapter, another minute left): not for each place heard.
+    /// place changed (another chapter, another minute left): not for each place heard. Nothing
+    /// else is shown for a place heard: never a tab, and never the library.
     pub(crate) fn follow_page(&self) {
         let on_page = self.playing_book().is_some_and(|id| self.page_of(id));
         if on_page && self.place_on_page() != *self.page_place.borrow() {
@@ -511,17 +692,23 @@ impl Worker {
 
     /// Whether the page of book `id` is on screen.
     pub(crate) fn page_of(&self, id: &str) -> bool {
-        self.mode_open && matches!(&self.view, View::Book(open) if open == id)
+        self.mode_open && self.page_book() == Some(id)
     }
 
-    /// Whether the library is on screen.
-    pub(crate) fn on_library(&self) -> bool {
-        self.mode_open && self.view == View::Library
+    /// Whether a screen of books with their marks (a tab or a series' or an author's page) is on
+    /// screen.
+    pub(crate) fn on_books(&self) -> bool {
+        self.mode_open && self.view == View::Signed && self.page_book().is_none()
+    }
+
+    /// Whether the Downloads tab is on screen.
+    pub(crate) fn on_downloads(&self) -> bool {
+        self.mode_open && self.view == View::Signed && self.stack.is_empty() && self.tab == Tab::Downloads
     }
 
     /// Shows the page of the book held again, when it is on screen: its place line changed.
     pub(crate) fn show_page(&self) {
-        if matches!(&self.view, View::Book(id) if self.playing_book() == Some(id.as_str())) {
+        if self.page_book().is_some_and(|id| self.playing_book() == Some(id)) {
             self.show();
         }
     }

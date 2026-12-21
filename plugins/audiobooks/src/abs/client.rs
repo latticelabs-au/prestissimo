@@ -3,13 +3,16 @@
 use super::credentials::{Auth, Credentials};
 use super::error::AbsError;
 use super::models::*;
+use super::relay::Relay;
+use super::route::{Failed, Route};
 use super::util::{encode, jwt_expiry, jwt_times, normalize_server, now_secs};
 use super::wire;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::Instant;
 
 /// This crate's version, sent as the client version when a listening session starts.
 pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -56,7 +59,11 @@ pub struct Client {
 
 struct Inner {
     server: String,
-    http: ureq::Agent,
+    /// The way to the server: its public address, or the local route once found.
+    route: Arc<Route>,
+    /// Hands the player and download services the local route, while it is in use. Started at
+    /// the first URL made for them then.
+    relay: Mutex<Option<Relay>>,
     state: Mutex<State>,
     /// Held while renewing, so threads that find the token refused at the same time renew once.
     renewing: Mutex<()>,
@@ -139,24 +146,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        // A redirect is reported, not followed: the Authorization header would not go with it,
-        // and a moved server should be given its new address.
-        .max_redirects(0)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(60)))
-        .user_agent(format!("Prestissimo/{CLIENT_VERSION}"))
-        // Trust what Windows trusts, so a server with a certificate from a private CA the user
-        // installed works here as it does in a browser and in Media Foundation.
-        .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
-        .build()
-        .into()
+/// The path and query of the cover a plain local route is checked with.
+pub fn cover_path(item_id: &str) -> String {
+    format!("/api/items/{}/cover?format=jpeg&width=400", encode(item_id))
 }
 
+/// The largest cover read.
+const COVER_MAX: u64 = 8 * 1024 * 1024;
+
 /// What a failed connection means for the caller.
-fn transport_error(e: ureq::Error) -> AbsError {
+pub(crate) fn transport_error(e: ureq::Error) -> AbsError {
     use std::io::ErrorKind;
     // A certificate refusal in the TLS handshake arrives wrapped in an I/O error.
     if let ureq::Error::Io(io) = &e {
@@ -213,8 +212,16 @@ fn check(reply: &Reply) -> Result<(), AbsError> {
     }
 }
 
-/// One request, with no sign-in logic. Network failures are [`AbsError::Offline`].
-fn send(http: &ureq::Agent, method: Method, url: &str, headers: &[(&str, &str)], body: Option<&Value>) -> Result<Reply, AbsError> {
+/// One request over `route`, with no sign-in logic. Network failures are [`AbsError::Offline`].
+/// A redirect is reported, not followed: the Authorization header would not go with it, and a
+/// moved server should be given its new address. GETs are safe to send again over the public
+/// address when the local route failed on the way.
+fn send(route: &Route, method: Method, url: &str, headers: &[(&str, &str)], body: Option<&Value>) -> Result<Reply, AbsError> {
+    route.send(url, false, matches!(method, Method::Get), |http, url| send_with(http, method, url, headers, body))
+}
+
+/// One request with `http`.
+fn send_with(http: &ureq::Agent, method: Method, url: &str, headers: &[(&str, &str)], body: Option<&Value>) -> Result<Reply, Failed> {
     let sent = match method {
         Method::Get => {
             let mut req = http.get(url);
@@ -234,16 +241,16 @@ fn send(http: &ureq::Agent, method: Method, url: &str, headers: &[(&str, &str)],
             }
         }
     };
-    let mut resp = sent.map_err(transport_error)?;
+    let mut resp = sent.map_err(|e| Failed::connection(e, transport_error))?;
     let status = resp.status().as_u16();
     let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string);
     let body = match resp.body_mut().with_config().limit(MAX_ANSWER).read_to_string() {
         Ok(b) => b,
         Err(ureq::Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
-            return Err(AbsError::BadAnswer(format!("{} answered with something that is not text", method.name())))
+            return Err(Failed::answer(AbsError::BadAnswer(format!("{} answered with something that is not text", method.name()))))
         }
-        Err(e @ (ureq::Error::Io(_) | ureq::Error::Timeout(_))) => return Err(transport_error(e)),
-        Err(e) => return Err(AbsError::BadAnswer(format!("the answer could not be read ({e})"))),
+        Err(e @ (ureq::Error::Io(_) | ureq::Error::Timeout(_))) => return Err(Failed::connection(e, transport_error)),
+        Err(e) => return Err(Failed::answer(AbsError::BadAnswer(format!("the answer could not be read ({e})")))),
     };
     Ok(Reply { status, body, location })
 }
@@ -265,9 +272,9 @@ impl Client {
     /// wait a few minutes) and [`AbsError::BadAnswer`].
     pub fn sign_in(server: &str, username: &str, password: &str) -> anyhow::Result<Client> {
         let server = normalize_server(server)?;
-        let http = agent();
+        let route = Arc::new(Route::new(&server));
         let body = json!({ "username": username, "password": password });
-        let reply = send(&http, Method::Post, &format!("{server}/login"), &[("x-return-tokens", "true")], Some(&body))?;
+        let reply = send(&route, Method::Post, &format!("{server}/login"), &[("x-return-tokens", "true")], Some(&body))?;
         if reply.status == 401 {
             return Err(AbsError::LoginRefused.into());
         }
@@ -280,7 +287,7 @@ impl Client {
             _ => return Err(AbsError::BadAnswer("the sign-in answer holds no refresh token".into()).into()),
         };
         let username = tokens.username.unwrap_or_else(|| username.to_string());
-        Ok(Client::assemble(server, http, username, auth))
+        Ok(Client::assemble(server, route, username, auth))
     }
 
     /// Signs in with an API key made in the server's settings (blocking: it asks the server who
@@ -294,7 +301,8 @@ impl Client {
         if api_key.is_empty() {
             return Err(AbsError::LoginRefused.into());
         }
-        let client = Client::assemble(server, agent(), String::new(), AuthState::Key(api_key.to_string()));
+        let route = Arc::new(Route::new(&server));
+        let client = Client::assemble(server, route, String::new(), AuthState::Key(api_key.to_string()));
         let (username, _) = match client.me() {
             Err(AbsError::SignInNeeded) => return Err(AbsError::LoginRefused.into()),
             other => other?,
@@ -311,14 +319,16 @@ impl Client {
             Auth::RefreshToken(refresh) => AuthState::Session { access: None, refresh },
             Auth::ApiKey(key) => AuthState::Key(key),
         };
-        Ok(Client::assemble(server, agent(), credentials.username, auth))
+        let route = Arc::new(Route::new(&server));
+        Ok(Client::assemble(server, route, credentials.username, auth))
     }
 
-    fn assemble(server: String, http: ureq::Agent, username: String, auth: AuthState) -> Client {
+    fn assemble(server: String, route: Arc<Route>, username: String, auth: AuthState) -> Client {
         Client {
             inner: Arc::new(Inner {
                 server,
-                http,
+                route,
+                relay: Mutex::new(None),
                 state: Mutex::new(State { username, auth }),
                 renewing: Mutex::new(()),
                 on_renewed: Mutex::new(None),
@@ -358,6 +368,94 @@ impl Client {
         lock(&self.inner.state).username.clone()
     }
 
+    // -----------------------------------------------------------------------------------------
+    // The route
+    // -----------------------------------------------------------------------------------------
+
+    /// The server's host name, as in its address.
+    pub fn host(&self) -> &str {
+        self.inner.route.host()
+    }
+
+    /// Where the local route goes, while it is in use (see [`Client::use_local_route`]).
+    pub fn local_route(&self) -> Option<SocketAddr> {
+        self.inner.route.local()
+    }
+
+    /// From now on every request goes to `to`, the same server found on the local network, for
+    /// the server's own host name: TLS sends that name and checks the certificate for it, as
+    /// for the public address. Only for an address that passed that check without a token
+    /// (`/ping`): this sends the sign-in there. The player and download services get URLs on a
+    /// relay on this PC (see [`Client::session_track_url`] and [`Client::file_url`]).
+    pub fn use_local_route(&self, to: SocketAddr) {
+        self.inner.route.use_local(to);
+    }
+
+    /// Whether the local route in use is plain http.
+    pub fn local_plain(&self) -> bool {
+        self.inner.route.local_plain()
+    }
+
+    /// From now on every request goes to `to` over plain http (Audiobookshelf's own port): only
+    /// for an address a cover from which matched the public one byte for byte (see
+    /// `crate::local`), before any token went there.
+    pub fn use_local_plain_route(&self, to: SocketAddr) {
+        self.inner.route.use_local_plain(to);
+    }
+
+    /// A book's cover as bytes, over the route in use (blocking). Covers need no sign-in: no
+    /// token goes with the request. The same path and query as the local check asks for.
+    pub fn cover_bytes(&self, item_id: &str) -> anyhow::Result<Vec<u8>> {
+        let url = format!("{}{}", self.inner.server, cover_path(item_id));
+        let bytes = self.inner.route.send(&url, true, true, |http, url| {
+            let mut answer = http.get(url).call().map_err(|e| Failed::connection(e, transport_error))?;
+            if answer.status().as_u16() != 200 {
+                return Err(Failed::answer(AbsError::BadAnswer("the cover was not sent".into())));
+            }
+            answer.body_mut().with_config().limit(COVER_MAX).read_to_vec().map_err(|e| Failed::connection(e, transport_error))
+        })?;
+        Ok(bytes)
+    }
+
+    /// From now on every request goes to the public address.
+    pub fn use_public_route(&self) {
+        self.inner.route.use_public();
+    }
+
+    /// What to do when a request over the local route failed on the way and the client dropped
+    /// it: the request went again over the public address when that was safe. Called on the
+    /// request's thread; it must not call the server through this client.
+    pub fn on_route_lost(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.inner.route.on_lost(hook);
+    }
+
+    /// Requests wait until `deadline` or [`Client::release_requests`]: while the route kept
+    /// from an earlier run is checked, so they go the local way when it answers.
+    pub fn hold_requests_until(&self, deadline: Instant) {
+        self.inner.route.hold_until(deadline);
+    }
+
+    /// Requests held by [`Client::hold_requests_until`] go now.
+    pub fn release_requests(&self) {
+        self.inner.route.release();
+    }
+
+    /// `url`, a URL on the server, as the player and download services are to open it: through
+    /// the relay while the local route is in use (see `relay.rs`), otherwise as it is.
+    fn for_services(&self, url: String) -> String {
+        if self.inner.route.local().is_none() {
+            return url;
+        }
+        let mut relay = lock(&self.inner.relay);
+        if relay.is_none() {
+            *relay = Relay::start(Arc::clone(&self.inner.route), self.inner.server.clone()).ok();
+        }
+        match relay.as_ref() {
+            Some(relay) => relay.url(&url),
+            None => url,
+        }
+    }
+
     /// Signs out on the server (blocking): the refresh token stops working everywhere it was
     /// kept. With an API key there is nothing to do on the server. Forget the kept credentials
     /// too, whatever this returns.
@@ -367,7 +465,7 @@ impl Client {
             AuthState::Key(_) => return Ok(()),
         };
         let url = format!("{}/logout", self.inner.server);
-        let reply = send(&self.inner.http, Method::Post, &url, &[("x-refresh-token", &refresh)], None)?;
+        let reply = send(&self.inner.route, Method::Post, &url, &[("x-refresh-token", &refresh)], None)?;
         if reply.status != 401 {
             check(&reply)?;
         }
@@ -423,7 +521,7 @@ impl Client {
             }
         };
         let url = format!("{}/auth/refresh", self.inner.server);
-        let reply = send(&self.inner.http, Method::Post, &url, &[("x-refresh-token", &refresh)], None)?;
+        let reply = send(&self.inner.route, Method::Post, &url, &[("x-refresh-token", &refresh)], None)?;
         if matches!(reply.status, 401 | 403) {
             return Err(AbsError::SignInNeeded);
         }
@@ -453,7 +551,7 @@ impl Client {
     fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Reply, AbsError> {
         let url = format!("{}{path}", self.inner.server);
         let (token, _) = self.token(RENEW_BEFORE_CALL)?;
-        let reply = send(&self.inner.http, method, &url, &[("Authorization", &format!("Bearer {token}"))], body)?;
+        let reply = send(&self.inner.route, method, &url, &[("Authorization", &format!("Bearer {token}"))], body)?;
         if reply.status != 401 {
             return Ok(reply);
         }
@@ -462,7 +560,7 @@ impl Client {
         }
         self.renew(Some(&token))?;
         let (token, _) = self.token(0)?;
-        let reply = send(&self.inner.http, method, &url, &[("Authorization", &format!("Bearer {token}"))], body)?;
+        let reply = send(&self.inner.route, method, &url, &[("Authorization", &format!("Bearer {token}"))], body)?;
         if reply.status == 401 {
             return Err(AbsError::SignInNeeded);
         }
@@ -546,6 +644,14 @@ impl Client {
         Ok(wire::continue_listening(&self.call_ok(Method::Get, &path, None)?.body)?)
     }
 
+    /// The server's personalized shelves of books for a library, each with at most `limit` books
+    /// (blocking): Continue Listening, Continue Series, Recently Added, Listen Again and Discover,
+    /// as the server has them. One request, where `continue_listening` reads one shelf of it.
+    pub fn personalized(&self, library_id: &str, limit: u32) -> anyhow::Result<Vec<PersonalShelf>> {
+        let path = format!("/api/libraries/{}/personalized?limit={}", encode(library_id), limit.max(1));
+        Ok(wire::personalized(&self.call_ok(Method::Get, &path, None)?.body)?)
+    }
+
     /// One book in full: chapters, audio files, description and the user's place (blocking).
     pub fn book(&self, item_id: &str) -> anyhow::Result<Book> {
         let path = format!("/api/items/{}?expanded=1&include=progress", encode(item_id));
@@ -559,7 +665,7 @@ impl Client {
         if let Some(w) = width {
             url.push_str(&format!("&width={w}"));
         }
-        url
+        self.for_services(url)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -619,7 +725,7 @@ impl Client {
             format!("{}/{path}", self.inner.server)
         };
         let sep = if base.contains('?') { '&' } else { '?' };
-        Ok(StreamUrl { url: format!("{base}{sep}token={}", encode(&token)), expires_at })
+        Ok(StreamUrl { url: self.for_services(format!("{base}{sep}token={}", encode(&token))), expires_at })
     }
 
     /// The access token, for a download's `Authorization: Bearer` header. Blocking only when the
@@ -641,18 +747,19 @@ impl Client {
     }
 
     /// The address of one of a book's audio files, by its inode number (`ino`):
-    /// `<server>/api/items/<item>/file/<ino>`. It carries no token: a download sends
-    /// [`Client::access_token`] in its header. No network.
+    /// `<server>/api/items/<item>/file/<ino>`, or the relay's for it while the local route is in
+    /// use. It carries no token: a download sends [`Client::access_token`] in its header. No
+    /// network.
     pub fn file_url(&self, item_id: &str, ino: &str) -> String {
-        format!("{}/api/items/{}/file/{}", self.inner.server, encode(item_id), encode(ino))
+        self.for_services(format!("{}/api/items/{}/file/{}", self.inner.server, encode(item_id), encode(ino)))
     }
 
     /// A URL for one track that needs no token at all: `/public/session/<session id>/track/<index>`,
-    /// which Audiobookshelf serves while the session is open (the session id is the key). It
-    /// works until the session is closed or the server restarts, with no expiry in between.
-    /// No network.
+    /// which Audiobookshelf serves while the session is open (the session id is the key), or the
+    /// relay's for it while the local route is in use. It works until the session is closed or
+    /// the server restarts, with no expiry in between. No network.
     pub fn session_track_url(&self, session_id: &str, track_index: u32) -> String {
-        format!("{}/public/session/{}/track/{track_index}", self.inner.server, encode(session_id))
+        self.for_services(format!("{}/public/session/{}/track/{track_index}", self.inner.server, encode(session_id)))
     }
 
     /// Reports listening in an open session (blocking): moves the user's place to

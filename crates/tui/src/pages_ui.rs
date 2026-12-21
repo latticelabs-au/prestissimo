@@ -8,10 +8,11 @@
 //!
 //! A child module of crate::ui (declared there), so it draws with that module's helpers.
 
-use super::{centered, hline, put, put_right, scrollbar, showing, song_headings, song_rows, width, Current, ACCENT, ACTIONS, DIM, MUTED, SELECTED_BG, WARN};
+use super::{centered, put, put_right, scrollbar, showing, song_headings, song_rows, width, Current, ACCENT, ACTIONS, DIM, MUTED, SELECTED_BG, WARN};
 use crate::app::pages::{cards_fit, shelf_left, Block, Load, PageView, CARD_W, NOT_CONNECTED};
 use crate::app::{App, Cursor, PlayState};
 use crate::catalog::Catalog;
+use crate::look;
 use crate::engine::EngineLink;
 use crate::sidebar::Entry;
 use prestissimo_apple::browse::Item;
@@ -145,14 +146,8 @@ fn shelf<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, page: &PageView, 
     }
     let n = sh.items.len();
     let pos = page.shelf_pos.get(s).copied().unwrap_or_default();
-    let right = r.right().saturating_sub(1);
-    let title_style = if selected { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::new().add_modifier(Modifier::BOLD) };
-    let x = put(buf, r.x + 2, r.y, &sh.title, right.saturating_sub(r.x + 2), title_style);
     let count = if selected { format!("{} of {n}", pos.item.min(n.saturating_sub(1)) + 1) } else { n.to_string() };
-    let count_x = put_right(buf, right, r.y, &count, x + 2, Style::new().fg(MUTED));
-    if count_x > x + 3 {
-        hline(buf, x + 1, r.y, count_x - x - 2, "─", Style::new().fg(DIM));
-    }
+    look::shelf_header(buf, r, &sh.title, &count, selected);
     if r.height < 2 || n == 0 {
         return;
     }
@@ -160,35 +155,12 @@ fn shelf<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, page: &PageView, 
     let left = shelf_left(pos, n, cards);
     let current = app.queue.current().and_then(|s| s.catalog_id.as_deref());
     let active = app.player.state != PlayState::Stopped;
-    let text_w = (CARD_W - 2) as u16;
-    for (j, i) in (left..(left + cards).min(n)).enumerate() {
-        let cx = r.x + 2 + (j * CARD_W) as u16;
+    look::shelf_cards(buf, r, CARD_W, left, cards, n, selected.then_some(pos.item), 2, |i| {
         let item = &sh.items[i];
-        let on = selected && i == pos.item;
-        if on {
-            buf.set_style(Rect::new(cx - 1, r.y + 1, text_w + 2, (r.height - 1).min(2)), Style::new().bg(SELECTED_BG));
-        }
-        let playing = active && matches!(item, Item::Song(song) if song.catalog_id.is_some() && song.catalog_id.as_deref() == current);
-        let (name, second) = item_lines(item);
-        let name_style = if on {
-            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
-        } else if playing {
-            Style::new().fg(ACCENT)
-        } else {
-            Style::new()
-        };
-        put(buf, cx, r.y + 1, name, text_w, name_style);
-        if r.height >= 3 {
-            put(buf, cx, r.y + 2, second, text_w, Style::new().fg(MUTED));
-        }
-    }
-    let marks = Style::new().fg(MUTED).add_modifier(Modifier::BOLD);
-    if left > 0 {
-        put(buf, r.x, r.y + 1, "‹", 1, marks);
-    }
-    if left + cards < n {
-        put(buf, r.x + 1 + (cards * CARD_W) as u16, r.y + 1, "›", 1, marks);
-    }
+        let (title, second) = item_lines(item);
+        let lit = active && matches!(item, Item::Song(song) if song.catalog_id.is_some() && song.catalog_id.as_deref() == current);
+        look::CardFace { title, second, third: None, lit }
+    });
 }
 
 fn tracks<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, page: &PageView, selected: bool, app: &App<C, E>) {

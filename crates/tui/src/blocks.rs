@@ -11,6 +11,12 @@
 //!
 //! - Up, Down, PageUp, PageDown, Home and End move the cursor (and `j`, `k`, `g` and `G` unless
 //!   the screen has an action on them). The cursor steps over section headings.
+//! - Tabs ([`Screen::tabs`]) are drawn in a row at the top: a tab's key sends
+//!   `Event::Action { key, row: None }` (not in a form, nor while a search box is open).
+//! - Shelves of cards move as Apple Music's pages do: Up and Down between shelves, Left and Right
+//!   within one, PageUp, PageDown, Home and End between shelves, Enter sends [`Event::Card`], and
+//!   an action on a row is sent with the id of the card under the cursor.
+//! - A list with columns is a table: a header row, and each row's cells aligned under it.
 //! - `/` opens the search box of a list that searches. A local search keeps the rows in which
 //!   every word of the query appears, case and accents aside (folded as the library folds). A
 //!   remote one sends each change of the query, and the plugin publishes the results in a list
@@ -33,7 +39,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use prestissimo_library::fold;
-use prestissimo_plugin::{Body, Event, List, Screen, Search};
+use prestissimo_plugin::{Body, Event, List, Screen, Search, Shelves};
 use std::cell::Cell;
 
 #[cfg(test)]
@@ -86,6 +92,24 @@ pub(super) struct ListState {
     pub(super) mark_width: u16,
 }
 
+/// The cursor on a screen of shelves: the shelf and, in each shelf, the card.
+#[derive(Default)]
+pub(super) struct ShelvesState {
+    id: Option<String>,
+    /// The shelf the cursor is on.
+    pub(super) sel: usize,
+    /// In each shelf, the card the cursor is on.
+    pub(super) item: Vec<usize>,
+    /// In each shelf, its first card drawn last time.
+    pub(super) left: Vec<Cell<usize>>,
+    /// The first shelf drawn last time.
+    pub(super) top: Cell<usize>,
+    /// The shelves that fit on screen last time, for PageUp and PageDown.
+    pub(super) fit: Cell<usize>,
+    /// The rows of a card: 2, or 3 when some card has a progress or a detail line.
+    pub(super) lines: u16,
+}
+
 /// The form of the screen, as typed into.
 #[derive(Default)]
 pub(super) struct FormState {
@@ -103,6 +127,7 @@ pub(super) struct FormState {
 pub struct BlockView {
     pub(super) screen: Screen,
     pub(super) list: ListState,
+    pub(super) shelves: ShelvesState,
     pub(super) form: FormState,
     /// The open question: its id and its text.
     pub(super) question: Option<(String, String)>,
@@ -121,14 +146,14 @@ pub(super) fn list_of(screen: &Screen) -> Option<&List> {
     match &screen.body {
         Body::List(list) => Some(list),
         Body::Page(page) => Some(&page.list),
-        Body::Form(_) | Body::Text(_) => None,
+        Body::Form(_) | Body::Text(_) | Body::Shelves(_) => None,
     }
 }
 
 impl BlockView {
     /// An empty screen, until the plugin publishes one.
     pub fn new() -> BlockView {
-        BlockView { screen: Screen::default(), list: ListState::default(), form: FormState::default(), question: None, next_mode: "Apple Music".into() }
+        BlockView { screen: Screen::default(), list: ListState::default(), shelves: ShelvesState::default(), form: FormState::default(), question: None, next_mode: "Apple Music".into() }
     }
 
     /// The title of the mode `0` moves to, named in the hints. Apple Music until told otherwise;
@@ -146,11 +171,21 @@ impl BlockView {
 
     /// The id of the row under the cursor.
     pub fn selected_row(&self) -> Option<&str> {
+        if let Body::Shelves(shelves) = &self.screen.body {
+            return self.selected_card(shelves).map(|(_, card)| card);
+        }
         let list = list_of(&self.screen)?;
         match self.list.shown.get(self.list.cursor)? {
             Entry::Row(s, r) => Some(list.sections[*s].rows[*r].id.as_str()),
             Entry::Heading(_) => None,
         }
+    }
+
+    /// The ids of the shelf and the card under the cursor.
+    fn selected_card<'a>(&self, shelves: &'a Shelves) -> Option<(&'a str, &'a str)> {
+        let shelf = shelves.shelves.get(self.shelves.sel)?;
+        let card = shelf.cards.get(*self.shelves.item.get(self.shelves.sel)?)?;
+        Some((shelf.id.as_str(), card.id.as_str()))
     }
 
     /// The search box's query, while it is open.
@@ -172,7 +207,16 @@ impl BlockView {
         let old_list = list_of(&self.screen).map(|l| l.id.clone());
         let old_row = self.selected_row().map(str::to_owned);
         let was_text = matches!(self.screen.body, Body::Text(_));
+        let old_shelves = match &self.screen.body {
+            Body::Shelves(old) => Some((old.id.clone(), self.selected_card(old).map(|(s, _)| s.to_owned()), old.shelves.iter().enumerate().map(|(i, s)| (s.id.clone(), self.shelves.item.get(i).and_then(|&c| s.cards.get(c)).map(|c| c.id.clone()))).collect::<Vec<_>>())),
+            _ => None,
+        };
         self.screen = screen;
+        if let Body::Shelves(new) = &self.screen.body {
+            shelves_set(&mut self.shelves, new, old_shelves);
+        } else {
+            self.shelves = ShelvesState::default();
+        }
 
         match list_of(&self.screen) {
             Some(list) => {
@@ -253,12 +297,25 @@ impl BlockView {
             let (id, _) = self.question.take().unwrap_or_default();
             return KeyOutcome::Send(Event::Answer { id, yes: matches!(key.code, KeyCode::Char('y' | 'Y')) });
         }
+        if let Some(outcome) = self.tab_key(key.code, repeat) {
+            return outcome;
+        }
         match self.screen.body {
+            Body::Shelves(_) => self.shelves_key(key.code, repeat),
             Body::Form(_) => self.form_key(key.code, repeat),
             Body::Text(_) => self.text_key(key.code, repeat),
             Body::List(_) | Body::Page(_) if self.list.query.is_some() => self.search_key(key.code, repeat),
             Body::List(_) | Body::Page(_) => self.list_key(key.code, repeat),
         }
+    }
+
+    /// A tab's key: sent as an action with no row, except in a form and while a search box is open.
+    fn tab_key(&self, code: KeyCode, repeat: bool) -> Option<KeyOutcome> {
+        let KeyCode::Char(c) = code else { return None };
+        if matches!(self.screen.body, Body::Form(_)) || self.list.query.is_some() || !self.screen.tabs.iter().any(|t| t.key == c) {
+            return None;
+        }
+        Some(if repeat { KeyOutcome::Handled } else { KeyOutcome::Send(Event::Action { key: c, row: None }) })
     }
 
     /// The action on `c`, sent with the row under the cursor when it is on a row.
@@ -293,6 +350,58 @@ impl BlockView {
             (Some(list), Some(row)) if !repeat => KeyOutcome::Send(Event::Row { list: list.id.clone(), row: row.to_owned() }),
             _ => KeyOutcome::Handled,
         }
+    }
+
+    /// Keys on shelves: Up and Down between shelves, Left and Right within one, as Apple Music's
+    /// pages.
+    fn shelves_key(&mut self, code: KeyCode, repeat: bool) -> KeyOutcome {
+        let Body::Shelves(shelves) = &self.screen.body else { return KeyOutcome::Ignored };
+        match code {
+            KeyCode::Enter => {
+                return match (self.selected_card(shelves), repeat) {
+                    (Some((shelf, card)), false) => KeyOutcome::Send(Event::Card { shelves: shelves.id.clone(), shelf: shelf.to_owned(), card: card.to_owned() }),
+                    _ => KeyOutcome::Handled,
+                };
+            }
+            KeyCode::Esc | KeyCode::Backspace => return self.back(repeat),
+            KeyCode::Char(c) => {
+                if let Some(outcome) = self.action(c, repeat) {
+                    return outcome;
+                }
+            }
+            _ => {}
+        }
+        let state = &mut self.shelves;
+        let has = |i: usize| shelves.shelves.get(i).is_some_and(|s| !s.cards.is_empty());
+        let last = shelves.shelves.len().saturating_sub(1);
+        // The nearest shelf with cards from `from` in the direction of `by`, else none.
+        let toward = |from: usize, by: isize| -> Option<usize> {
+            let mut i = from as isize + by;
+            while i >= 0 && i as usize <= last {
+                if has(i as usize) {
+                    return Some(i as usize);
+                }
+                i += by.signum();
+            }
+            None
+        };
+        let page = state.fit.get().max(1) as isize;
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => state.sel = toward(state.sel, -1).unwrap_or(state.sel),
+            KeyCode::Down | KeyCode::Char('j') => state.sel = toward(state.sel, 1).unwrap_or(state.sel),
+            KeyCode::PageUp => state.sel = toward(state.sel, -page).or_else(|| (0..=last).find(|&i| has(i))).unwrap_or(state.sel),
+            KeyCode::PageDown => state.sel = toward(state.sel, page).or_else(|| (0..=last).rev().find(|&i| has(i))).unwrap_or(state.sel),
+            KeyCode::Home => state.sel = (0..=last).find(|&i| has(i)).unwrap_or(state.sel),
+            KeyCode::End => state.sel = (0..=last).rev().find(|&i| has(i)).unwrap_or(state.sel),
+            KeyCode::Left | KeyCode::Right => {
+                let n = shelves.shelves.get(state.sel).map_or(0, |s| s.cards.len());
+                if let (Some(item), true) = (state.item.get_mut(state.sel), n > 0) {
+                    *item = if code == KeyCode::Left { item.saturating_sub(1) } else { (*item + 1).min(n - 1) };
+                }
+            }
+            _ => return KeyOutcome::Ignored,
+        }
+        KeyOutcome::Handled
     }
 
     fn list_key(&mut self, code: KeyCode, repeat: bool) -> KeyOutcome {
@@ -495,7 +604,7 @@ fn refilter(list: &List, state: &mut ListState) {
         }
         return;
     }
-    let folded = state.folded.get_or_insert_with(|| list.sections.iter().map(|s| s.rows.iter().map(|r| fold(r.search.as_deref().unwrap_or(&r.text))).collect()).collect());
+    let folded = state.folded.get_or_insert_with(|| list.sections.iter().map(|s| s.rows.iter().map(|r| fold(&searched(r))).collect()).collect());
     for (s, section) in list.sections.iter().enumerate() {
         let start = state.shown.len();
         if section.title.is_some() {
@@ -510,6 +619,16 @@ fn refilter(list: &List, state: &mut ListState) {
     }
 }
 
+/// What a local search matches in a row: its `search` text, else the cells of a table row (so a
+/// table row needs no search text), else its text.
+fn searched(row: &prestissimo_plugin::Row) -> std::borrow::Cow<'_, str> {
+    match (&row.search, row.cells.is_empty()) {
+        (Some(search), _) => search.as_str().into(),
+        (None, false) => row.cells.join(" ").into(),
+        (None, true) => row.text.as_str().into(),
+    }
+}
+
 /// The entry of the row with this id, among those shown.
 fn find(list: &List, state: &ListState, id: &str) -> Option<usize> {
     state.shown.iter().position(|e| matches!(*e, Entry::Row(s, r) if list.sections[s].rows[r].id == id))
@@ -521,4 +640,31 @@ fn first_row(state: &ListState) -> usize {
 
 fn last_row(state: &ListState) -> usize {
     state.shown.iter().rposition(|e| matches!(e, Entry::Row(..))).unwrap_or(0)
+}
+
+/// The cursor after new shelves came: on the shelf and the cards it was on, when they are still
+/// there, in the same shelves (the same id) only.
+fn shelves_set(state: &mut ShelvesState, new: &Shelves, old: Option<(String, Option<String>, Vec<(String, Option<String>)>)>) {
+    let same = old.as_ref().is_some_and(|(id, _, _)| *id == new.id);
+    let kept = |shelf: &prestissimo_plugin::Shelf| -> usize {
+        old.iter()
+            .filter(|_| same)
+            .flat_map(|(_, _, shelves)| shelves)
+            .find(|(id, _)| *id == shelf.id)
+            .and_then(|(_, card)| card.as_ref())
+            .and_then(|card| shelf.cards.iter().position(|c| c.id == *card))
+            .unwrap_or(0)
+    };
+    state.item = new.shelves.iter().map(kept).collect();
+    let on = old.as_ref().filter(|_| same).and_then(|(_, shelf, _)| shelf.as_ref()).and_then(|id| new.shelves.iter().position(|s| s.id == *id && !s.cards.is_empty()));
+    state.sel = on.or_else(|| new.shelves.iter().position(|s| !s.cards.is_empty())).unwrap_or(0);
+    let rows = if new.shelves.iter().flat_map(|s| &s.cards).any(|c| c.progress.is_some() || c.detail.is_some()) { 3 } else { 2 };
+    state.lines = rows;
+    if !same || state.left.len() != new.shelves.len() {
+        state.left = new.shelves.iter().map(|_| Cell::new(0)).collect();
+    }
+    if !same {
+        state.top.set(0);
+    }
+    state.id = Some(new.id.clone());
 }

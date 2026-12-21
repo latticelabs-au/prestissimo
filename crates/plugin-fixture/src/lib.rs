@@ -100,7 +100,7 @@ impl Fixture {
         let rows = (1..=rows).map(|i| Row { id: format!("r{i}"), text: format!("Row {i}"), ..Row::default() }).collect();
         Screen {
             header: Some(header),
-            body: Body::List(List { id: "rows".into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None }),
+            body: Body::List(List { id: "rows".into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, ..List::default() }),
             actions: vec![
                 Action { key: 'p', label: "play".into(), on_row: false },
                 Action { key: 'w', label: "watch".into(), on_row: false },
@@ -109,6 +109,7 @@ impl Fixture {
                 Action { key: 'A', label: "act".into(), on_row: false },
             ],
             back: None,
+            ..Screen::default()
         }
     }
 

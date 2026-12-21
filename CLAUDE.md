@@ -39,6 +39,8 @@ Ignored tests, run by hand only:
 - `plugins/audiobooks/tests/live.rs`: a real Audiobookshelf server, through the plugin. Needs
   `PRESTISSIMO_ABS_SERVER`, `_USER`, `_PASSWORD` and `_BOOK` (a book nobody is listening to: it
   refuses one in progress); run with `--test live '--' --ignored --nocapture --test-threads=1`.
+  Its `live_finds_the_local_route` needs only `PRESTISSIMO_ABS_SERVER`, and passes only on a
+  network where the server also answers (at home).
 - PlayReady tests in `crates/media/src/win/playready.rs` and `crates/engine/src/drm.rs`, the WebView2
   sign-in window (`crates/tui/src/login.rs`), the media overlay (`crates/tui/src/media_keys.rs`).
 
@@ -234,6 +236,18 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   always reports; a paused one writes only when the server's place is ours; a newer place set
   elsewhere wins. `carry_over.rs` carries the old compiled-in plugin's sign-in and settings over
   once. Tests use the Audiobookshelf fake (`tests/support`) and the SDK's `TestHost`.
+  The local route (`local.rs`): for an https server whose name resolves to public addresses, it
+  probes port 443 on the other hosts of this PC's private /24s (150 ms each, 64 at once, 1.5 s in
+  all) and takes the first that answers `/ping` with `{"success": true}` over a connection pinned
+  to it with TLS checked for the server's own name (`abs/route.rs`, `Pinned`); no token goes
+  anywhere before that. Failing that, once the books are read, plain http on port 13378 of the
+  same hosts, used only after a book's cover from it equals the public one byte for byte
+  (`find_plain`, `Route::use_local_plain`, no token before). It is kept in the setting `local_route` and checked with one `/ping` at
+  start. A request over it that fails on the way goes the public way at once (`abs/route.rs`),
+  and the plugin looks again after a failure or as its mode opens, at most every 5 minutes, never
+  on a timer. The player and download services get URLs on a loopback relay (`abs/relay.rs`,
+  `127.0.0.1`, a random 128-bit key in the path) that sends each request on over the route.
+  Tests give the plugin a `Network` of their own (`tests/local_route.rs`).
 - `prestissimo-bookplayer` (`crates/bookplayer`): Media Foundation decoding, a Sonic port for
   pitch-kept speed, WASAPI output, under the player service; `examples/probe.rs` opens any path or
   URL and times it.

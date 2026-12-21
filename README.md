@@ -170,13 +170,37 @@ the session the server hands back, readable only by your Windows account). If yo
 with the Audiobooks that came with earlier versions, that sign-in carries over by itself the
 first time, with your speed and volume, and you are not asked again.
 
-The screen lists Continue Listening, then every book (`/` searches titles, authors, narrators and
-series as you type). `Enter` opens a book's page with its chapters, `P` plays a book from your
-place, and `Enter` on a chapter plays from there. `r` loads the library again and `X` signs out
-(asked first). `Esc` goes back from a book's page. While a book plays: `Space` pauses, `Left` /
-`Right` go back 15 s and forward 30 s, `n` / `p` move by chapter, `[` / `]` change the speed
-(0.5x to 3.0x, the voice keeps its pitch), and `+` / `-` / `m` are Prestissimo's one volume and
-mute, the same as for Apple Music.
+At home, Audiobooks finds your server on the local network by itself, as Plex does, with nothing
+to set up and no DNS to change. When the server's address is an https name that points to the
+internet (a server behind Cloudflare, say), it looks for the same server among the other devices
+on your network, and makes sure it is yours by its certificate before it sends it your sign-in.
+From then on everything goes straight there, books playing and downloading included: a request
+takes milliseconds instead of a trip out to the internet and back. When the server has no
+certificate for that, it tries plain http on Audiobookshelf's own port 13378 on the same network,
+but only after a book cover from there matches the one from the public address, byte for byte:
+your sign-in is never sent before that. The line at the top then ends with "local network" (or
+"local network, http"). Away from home, or when the server stops answering there, it goes the usual
+way at once, with no error, and looks again later.
+
+Audiobooks has five tabs, like Apple Music's, on keys `1` to `5`. Home has the server's own
+shelves (Continue Listening with a progress line and the time left, Continue Series, Recently
+Added, Listen Again, Discover): Left and Right move along a shelf, Up and Down between shelves.
+Library is a table of every book (title, author, series, length and time left, or "finished"):
+`s` goes through the sorts (title, author, series, recently added, length) and `/` searches titles,
+authors and series as you type. Series and Authors list theirs, and `Enter` opens a series' page
+(its books in order, numbered) or an author's (a shelf for each series, then the other books).
+Downloads lists the books on this PC, downloading or stopped, with sizes and progress.
+
+`Enter` on a book opens its page: who wrote and read it, its series and year, its length, chapters
+and time left, and its chapters with the place marked. `P` plays a book from your place (a book
+you finished starts again), `Enter` on a chapter plays from there, and `D` downloads it. `r`
+loads the books again and `X` signs out (asked first). `Esc` goes back from a page. While a book
+plays: `Space` pauses, `Left` / `Right` go back 15 s and forward 30 s, `n` / `p` move by chapter,
+`[` / `]` change the speed (0.5x to 3.0x, the voice keeps its pitch), and `+` / `-` / `m` are
+Prestissimo's one volume and mute, the same as for Apple Music.
+
+No key waits for the server: a page opens at once with what is known and fills in, and a book's
+session opens in the background. Nothing is sent again for each second of a book playing.
 
 Switching modes never changes what you hear: a book plays on while you look through Apple Music.
 One plays at a time: playing a book pauses Apple Music, and playing anything from Apple Music

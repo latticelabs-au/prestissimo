@@ -11,6 +11,12 @@
 //!   [`crate::Config::recheck_after`] or more first reads the server's place, holding reports
 //!   until it knows, and moves there when another app moved the book on.
 //!
+//! Nothing here waits on the server: opening a session, each report, the read of the server's
+//! place before playing on after a long pause and the close all run on the plugin's net lane
+//! ([`crate::lane`]), in order, and what they find comes back to the worker as
+//! [`crate::worker::Work`]. So a key (another tab, a page, Space) is answered at once while the
+//! server takes its time.
+//!
 //! Reports take the place from the player service (`Host::position`). The plugin stops its own
 //! book before it plays another, and drops the player's events until the `Stopped` of each stop
 //! has come: until then they are the stopped book's. A stop the service refused while the
@@ -18,9 +24,11 @@
 //! `Stopped` is on its way.
 
 use crate::abs::{AbsError, Client, ListeningReport, PlaybackSession, Progress};
+use crate::library::FINISH_MARGIN;
 use crate::places::Ours;
 use crate::settings::clamp_speed;
 use crate::worker::{spawn, Work, Worker};
+use std::sync::Arc;
 use prestissimo_plugin::serde_json::{json, Value};
 use prestissimo_plugin::{ChapterSpec, PlayRequest, PlayerCommand, PlayerEvent, TrackSpec};
 use std::sync::atomic::Ordering;
@@ -70,6 +78,9 @@ pub(crate) struct Playback {
     pub(crate) local: bool,
     /// Playing on after a long pause: the server's place is being read, and reports wait.
     rechecking: bool,
+    /// `P` on the paused book after a long pause: the server's place is being read before it
+    /// plays on.
+    checking: bool,
     /// The place the last report sent: a place moved from it (a skip while paused) is a move.
     sent: f64,
     /// Tells what short threads bring back for this playback from what they bring for another.
@@ -146,14 +157,6 @@ fn request(session: &PlaybackSession, tracks: Vec<TrackSpec>, at: f64, speed: f6
     }
 }
 
-/// What a sync came to.
-enum Synced {
-    Done,
-    /// The server no longer has the session.
-    Lost,
-    Failed(anyhow::Error),
-}
-
 impl Worker {
     /// The book that holds the player service, by id.
     pub(crate) fn playing_book(&self) -> Option<&str> {
@@ -189,32 +192,59 @@ impl Worker {
     }
 
     /// Plays a book from `at`, or from the server's place: the book held stops first (its place
-    /// reported by the rules), then a session opens, then the player service plays it. A play
-    /// overtaken while its session opened never starts, and its session closes without a report.
+    /// reported by the rules), then a session opens on the net lane, and the player service plays
+    /// it when it has opened ([`Worker::session_opened`]). A play overtaken while its session
+    /// opened never starts, and its session closes without a report.
     pub(crate) fn play(&mut self, book: &str, at: Option<f64>, epoch: u64, asked_ms: u64) {
         self.finish_playback(false, false);
         let Some(client) = self.client.clone() else {
             self.host.notice("Sign in first.");
             return self.show();
         };
-        let session = match client.play(book, &self.settings.device_id) {
+        self.opening += 1;
+        let (token, me, device, book) = (self.opening, self.me.clone(), self.settings.device_id.clone(), book.to_owned());
+        self.lane.run(move || {
+            let result = client.play(&book, &device);
+            if let Err(gone) = me.send(Work::SessionOpened { token, result, at, epoch, asked_ms, client: Arc::clone(&client) }) {
+                // The worker has quit: a session nobody will play is closed.
+                if let Work::SessionOpened { result: Ok(session), .. } = gone.0 {
+                    let _ = client.close_without_report(&session.id);
+                }
+            }
+        });
+    }
+
+    /// The session a play asked for opened, or failed.
+    pub(crate) fn session_opened(&mut self, token: u64, result: Result<PlaybackSession, anyhow::Error>, at: Option<f64>, epoch: u64, asked_ms: u64, client: Arc<Client>) {
+        let current = token == self.opening && self.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client));
+        let session = match result {
             Ok(session) => session,
             Err(e) => {
-                self.failed(&e);
-                return self.show();
+                if current {
+                    self.failed(&e);
+                    self.show();
+                }
+                return;
             }
         };
-        if self.overtaken(epoch, asked_ms) {
-            let _ = client.close_without_report(&session.id);
+        if !current || self.overtaken(epoch, asked_ms) {
+            let id = session.id;
+            self.lane.run(move || {
+                let _ = client.close_without_report(&id);
+            });
             return;
         }
-        let finished = session.duration > 0.0 && session.current_time >= session.duration - 1.0;
+        let book = session.item_id.clone();
+        let finished = session.duration > 0.0 && session.current_time >= session.duration - FINISH_MARGIN;
         let start = at.unwrap_or(if finished { 0.0 } else { session.current_time }).clamp(0.0, session.duration.max(0.0));
         // From this PC for a book downloaded whole; otherwise the session's own addresses, which
         // need no token while it is open.
         let (tracks, local) = self.tracks_for(&session, |index| client.session_track_url(&session.id, index));
         if let Err(message) = self.host.play(request(&session, tracks, start, self.settings.speed, self.settings.volume)) {
-            let _ = client.close_without_report(&session.id);
+            let id = session.id;
+            self.lane.run(move || {
+                let _ = client.close_without_report(&id);
+            });
             self.host.notice(&message);
             return self.show();
         }
@@ -236,13 +266,14 @@ impl Worker {
             lost: false,
             local,
             rechecking: false,
+            checking: false,
             sent: session_start,
             generation: self.generation,
         });
         // The server's own place and clock as the session opened (a finished book's session opens
         // at 0 while its place stays at the end): the baseline for "moved on elsewhere".
-        let (me, generation, item) = (self.me.clone(), self.generation, book.to_owned());
-        spawn("audiobooks-baseline", move || {
+        let (me, generation, item) = (self.me.clone(), self.generation, book);
+        self.lane.run(move || {
             let _ = me.send(Work::Baseline { generation, place: client.place(&item).ok().flatten() });
         });
         self.show();
@@ -255,22 +286,50 @@ impl Worker {
     }
 
     /// `P` on the book held, paused: after a long pause the server's place may have moved on
-    /// elsewhere (Prologue on the phone), and then it plays from there.
+    /// elsewhere (Prologue on the phone), so it is read first, on the net lane, and then it plays
+    /// from there ([`Worker::resume_checked`]). After a short pause it plays on at once.
     fn resume(&mut self, epoch: u64, asked_ms: u64) {
-        let place = self.host.position();
         let recheck_after = self.config.recheck_after;
+        let place = self.host.position();
         let client = self.client.clone();
+        let Some(p) = self.playback.as_mut() else { return };
+        if p.checking {
+            return;
+        }
+        if let (true, Some(client)) = (p.paused_at.is_some_and(|t| t.elapsed() >= recheck_after), client) {
+            p.checking = true;
+            p.rechecking = true;
+            let here = place.unwrap_or(p.position);
+            let (me, generation, item, ours) = (self.me.clone(), p.generation, p.session.item_id.clone(), p.ours.clone());
+            self.lane.run(move || {
+                let elsewhere = moved_elsewhere(&client, &item, &ours, here);
+                let _ = me.send(Work::ResumeChecked { generation, elsewhere, epoch, asked_ms });
+            });
+            return;
+        }
+        self.resume_at(None, epoch, asked_ms);
+    }
+
+    /// The server's place, read before playing on: moved on elsewhere, the book plays from there.
+    pub(crate) fn resume_checked(&mut self, generation: u64, elsewhere: Option<f64>, epoch: u64, asked_ms: u64) {
+        let Some(p) = self.playback.as_mut().filter(|p| p.generation == generation) else { return };
+        p.checking = false;
+        p.rechecking = false;
+        self.resume_at(elsewhere, epoch, asked_ms);
+    }
+
+    /// Plays the paused book on, from where another app moved it (`elsewhere`) or where it is.
+    fn resume_at(&mut self, elsewhere: Option<f64>, epoch: u64, asked_ms: u64) {
+        let place = self.host.position();
         let Some(p) = self.playback.as_mut() else { return };
         let here = place.unwrap_or(p.position);
         let mut target = here;
-        if p.paused_at.is_some_and(|t| t.elapsed() >= recheck_after) {
-            if let Some(elsewhere) = client.as_ref().and_then(|c| moved_elsewhere(c, &p.session.item_id, &p.ours, target)) {
-                target = elsewhere;
-                p.dirty = false;
-                // Adopted: from here on the server holding this place means nothing new.
-                p.ours.adopted(elsewhere);
-                p.sent = elsewhere;
-            }
+        if let Some(elsewhere) = elsewhere {
+            target = elsewhere;
+            p.dirty = false;
+            // Adopted: from here on the server holding this place means nothing new.
+            p.ours.adopted(elsewhere);
+            p.sent = elsewhere;
         }
         if !p.lost {
             if (target - here).abs() > 0.5 {
@@ -286,7 +345,7 @@ impl Worker {
                 p.dirty = true;
                 // Moved while paused (a skip): reported now it plays on.
                 if p.moved_since_sent() {
-                    self.report();
+                    self.report(false);
                 }
                 return self.show_page();
             }
@@ -349,7 +408,7 @@ impl Worker {
                 } else if paused && p.moved_since_sent() {
                     // Moved while paused (a skip, a media key, an AI client): reported now it
                     // plays on.
-                    self.report();
+                    self.report(false);
                 }
                 self.show_page();
             }
@@ -362,9 +421,7 @@ impl Worker {
                 p.state = State::Paused;
                 p.playing_since = None;
                 p.paused_at = Some(Instant::now());
-                if self.report() {
-                    self.note_server_time();
-                }
+                self.report(true);
                 self.show_page();
             }
             PlayerEvent::Position { at } => {
@@ -372,7 +429,7 @@ impl Worker {
                 // reported at once; playing on, each report interval.
                 let jumped = p.heard(at, at_ms, speed);
                 if p.surely_playing() && (jumped || p.last_report.elapsed() >= report_every) {
-                    self.report();
+                    self.report(false);
                 }
                 self.follow_page();
             }
@@ -431,63 +488,83 @@ impl Worker {
                 p.ours.adopted(to);
                 p.dirty = false;
             }
-            None if p.state == State::Paused && p.dirty => {
-                if self.report() {
-                    self.note_server_time();
-                }
-            }
+            None if p.state == State::Paused && p.dirty => self.report(true),
             None => {}
         }
     }
 
-    /// Reports the place to the server (the listening session's sync); true when it got there.
-    /// Never while the server's place is being read after a long pause.
-    pub(crate) fn report(&mut self) -> bool {
+    /// Reports the place to the server (the listening session's sync), on the net lane: what it
+    /// came to returns as [`Worker::synced`]. With `note_time`, the server's clock for the place
+    /// is read after it, for the newer-place check. Never while the server's place is being read
+    /// after a long pause.
+    pub(crate) fn report(&mut self, note_time: bool) {
         if self.playback.as_ref().is_none_or(|p| p.rechecking) {
-            return false;
+            return;
         }
         let place = self.host.position();
         let client = self.client.clone();
-        let Some(p) = self.playback.as_mut() else { return false };
+        let Some(p) = self.playback.as_mut() else { return };
         let report = p.report_now(place);
         p.last_report = Instant::now();
-        let Some(client) = client else { return false };
-        // Sent: even if the answer is lost, this place on the server is ours.
+        let Some(client) = client else { return };
+        // Sent: even if the answer is lost, this place on the server is ours. The listened time
+        // goes with it and comes back if it fails.
         p.ours.sent(report.current_time);
         p.sent = report.current_time;
-        let synced = match client.sync(&p.session.id, &report) {
-            Ok(()) => Synced::Done,
-            Err(e) if AbsError::of(&e).and_then(AbsError::status) == Some(404) => Synced::Lost,
-            Err(e) => Synced::Failed(e),
-        };
-        match synced {
-            Synced::Done => {
-                // Listened time is only forgotten once the server has it.
-                p.listened = 0.0;
-                p.dirty = false;
-                // The server holds exactly this now: older places of ours are history.
-                p.ours.acknowledged(report.current_time);
-                true
+        p.listened = 0.0;
+        p.dirty = false;
+        let (me, session, item, generation) = (self.me.clone(), p.session.id.clone(), p.session.item_id.clone(), p.generation);
+        self.lane.run(move || {
+            let result = client.sync(&session, &report);
+            let server_ms = if note_time && result.is_ok() { client.place(&item).ok().flatten().map(|p| p.last_update_ms) } else { None };
+            let _ = me.send(Work::Synced { generation, place: report.current_time, listened: report.time_listened, result, server_ms });
+        });
+    }
+
+    /// A report came back.
+    pub(crate) fn synced(&mut self, generation: u64, place: f64, listened: f64, result: Result<(), anyhow::Error>, server_ms: Option<i64>) {
+        let Some(p) = self.playback.as_mut().filter(|p| p.generation == generation) else { return };
+        match result {
+            Ok(()) => {
+                // The server holds exactly this now, unless a later report went out since.
+                if (p.sent - place).abs() < f64::EPSILON {
+                    p.ours.acknowledged(place);
+                }
+                if let Some(ms) = server_ms {
+                    p.ours.server_time(ms);
+                }
+                let (book, duration) = (p.session.item_id.clone(), p.session.duration);
+                self.note_place(&book, place, duration, false);
             }
-            Synced::Lost => {
-                p.lost = true;
+            Err(e) => {
+                p.listened += listened;
                 p.dirty = true;
-                false
-            }
-            Synced::Failed(e) => {
-                p.dirty = true;
-                self.failed(&e);
-                false
+                if AbsError::of(&e).and_then(AbsError::status) == Some(404) {
+                    p.lost = true;
+                } else {
+                    self.failed(&e);
+                }
             }
         }
     }
 
-    /// The server's own time for the place just reported, for the newer-place check.
-    fn note_server_time(&mut self) {
-        let (Some(p), Some(client)) = (self.playback.as_mut(), self.client.as_ref()) else { return };
-        if let Ok(Some(place)) = client.place(&p.session.item_id) {
-            p.ours.server_time(place.last_update_ms);
-        }
+    /// Notes the place of a book as the user's, so a screen that shows it says the same as the
+    /// server does. Nothing is shown for it: a screen reads it when it is next built.
+    pub(crate) fn note_place(&mut self, book: &str, at: f64, duration: f64, finished: bool) {
+        let entry = self.places.entry(book.to_owned()).or_insert_with(|| Progress {
+            item_id: book.to_owned(),
+            current_time: 0.0,
+            duration: 0.0,
+            progress: 0.0,
+            is_finished: false,
+            finished_at_ms: None,
+            started_at_ms: None,
+            last_update_ms: 0,
+            hidden_from_continue_listening: false,
+        });
+        entry.current_time = at;
+        entry.duration = entry.duration.max(duration);
+        entry.is_finished = finished;
     }
 
     /// Ends the listening session: the book stopped in the player service (unless the service
@@ -511,20 +588,25 @@ impl Worker {
         if finished {
             report.current_time = p.session.duration;
         }
+        self.note_place(&p.session.item_id.clone(), report.current_time, p.session.duration, finished);
         let Some(client) = self.client.clone() else { return };
         let playing = p.surely_playing();
-        let mut moved = p.dirty || finished || playing;
-        if moved && !finished && !playing && moved_elsewhere(&client, &p.session.item_id, &p.ours, report.current_time).is_some() {
-            // Paused here with a move never reported, and moved on elsewhere since: the newer
-            // place wins.
-            moved = false;
-        }
-        let closed = if moved { client.close(&p.session.id, &report) } else { client.close_without_report(&p.session.id) };
-        if let Err(e) = closed {
-            if AbsError::of(&e).and_then(AbsError::status) != Some(404) {
-                self.failed(&e);
+        let moved = p.dirty || finished || playing;
+        let (me, gen, id, item, ours) = (self.me.clone(), self.client_gen, p.session.id.clone(), p.session.item_id.clone(), p.ours.clone());
+        self.lane.run(move || {
+            let mut moved = moved;
+            if moved && !finished && !playing && moved_elsewhere(&client, &item, &ours, report.current_time).is_some() {
+                // Paused here with a move never reported, and moved on elsewhere since: the newer
+                // place wins.
+                moved = false;
             }
-        }
+            let closed = if moved { client.close(&id, &report) } else { client.close_without_report(&id) };
+            if let Err(error) = closed {
+                if AbsError::of(&error).and_then(AbsError::status) != Some(404) {
+                    let _ = me.send(Work::Failed { gen, error });
+                }
+            }
+        });
     }
 
     /// Quitting (or handing over to a window): the place goes to the server on a short thread,

@@ -112,7 +112,7 @@ impl Plugin for Hello {
     fn event(&mut self, event: Event) {
         if event == Event::ModeOpened {
             let line = Line { spans: vec![Span { text: "Hello from a plugin".into(), tone: Tone::Accent }] };
-            self.host.show(Screen { header: None, body: Body::Text(vec![line]), actions: Vec::new(), back: None });
+            self.host.show(Screen { body: Body::Text(vec![line]), ..Screen::default() });
         }
     }
 }
@@ -143,7 +143,8 @@ A busy or stuck plugin only holds itself up.
 | `ModeOpened` | Its mode came on screen (only for a plugin whose manifest has `mode = true`). Publish a screen with `Host::show`. |
 | `ModeClosed` | Another mode came on screen. What the plugin plays plays on. |
 | `Row { list, row }` | Enter on a row of a list. |
-| `Action { key, row }` | One of its action keys, with the row under the cursor when the action is `on_row`. |
+| `Card { shelves, shelf, card }` | Enter on a card of a shelf: the ids of the shelves, the shelf and the card. |
+| `Action { key, row }` | One of its action keys, with the row (or card) under the cursor when the action is `on_row`, or a tab's key, with no row. |
 | `Form { form, values }` | A form was submitted: each field's id and value. |
 | `Search { list, query }` | The query in a list that searches remotely, after each change. |
 | `Answer { id, yes }` | The answer to `Host::ask`. |
@@ -220,7 +221,8 @@ searching a loaded list as the user types, and the question. The plugin hears on
 ```rust
 pub struct Screen {
     pub header: Option<String>,  // a line above the body, for example the account
-    pub body: Body,              // List, Page, Form or Text
+    pub tabs: Vec<Tab>,          // a row of tabs under the top row, like Apple Music's
+    pub body: Body,              // List, Shelves, Page, Form or Text
     pub actions: Vec<Action>,    // single keys in the status line's hints
     pub back: Option<String>,    // where going back leads, shown as `Esc <back>`
 }
@@ -238,6 +240,25 @@ pub struct Screen {
     every word of the query appears, case and accents aside) or `Search::Remote` (Prestissimo
     sends each query as `Event::Search`, and the plugin publishes the results in a list with the
     same id).
+  - **Tables.** With `List::columns` (`Column { title, width, align }`, `width` `Width::Fill` or
+    `Width::Fixed(cells)`, `align` `Align::Left` or `Align::Right`), a list is a table: a header
+    row is drawn, as in Apple Music's song lists, and each `Row::cells` (one per column) is
+    aligned under its column. Fill columns share what the fixed ones leave. A row with no cells
+    shows its `text` in the first column and its `detail` in the last. Search, the cursor and
+    scrolling work as in any list.
+- **`Body::Shelves(Shelves)`**: `Shelves { id, shelves }`, with `Shelf { id, title, cards }` and
+  `Card { id, title, subtitle, detail, progress, mark }`. They are drawn as Apple Music's pages
+  are: each shelf is its title with a rule and "n of N", then its cards in a row with `‹` and `›`
+  where more are off either side. A card is its title (after its `mark`), its `subtitle`, and a
+  third line when it has a `progress` (0 to 1: a bar, drawn before the words) or a `detail`.
+  Up and Down move between shelves, Left and Right within one, PageUp, PageDown, Home and End
+  between shelves, and Enter sends `Event::Card { shelves, shelf, card }`. An action with
+  `on_row` is sent with the id of the card under the cursor. While each new screen has shelves
+  with the same `id`, the cursor stays on its shelf and card.
+- **`Screen::tabs`**: `Tab { key, label, selected }`, drawn in a row under the top row as Apple
+  Music draws `1 Home  2 New`, the selected one in the accent colour and underlined. A tab's key
+  sends `Event::Action { key, row: None }`, on every body but a form, and not while a search box
+  is open.
 - **`Body::Page(Page)`**: `Page { title, byline, info, status, list }`. A title, a byline, a few
   info lines and a status line, then a list (a book's chapters).
 - **`Body::Form(Form)`**: `Form { id, title, fields, submit, message, busy }`, with
@@ -259,7 +280,7 @@ Keys, as Prestissimo handles them:
 - Up, Down, PageUp, PageDown, Home and End move the cursor, and so do `j`, `k`, `g` and `G` unless
   the screen has an action on them. The cursor steps over section headings.
 - `/` opens the search box of a list that searches. Esc closes it, the cursor kept on its row.
-- Enter on a row sends `Event::Row`. An action's key sends `Event::Action`, on a list, a page or
+- Enter on a row sends `Event::Row`, and on a card `Event::Card`. An action's key sends `Event::Action`, on a list, a page or
   text with no search box open.
 - In a form, typing goes into the focused field; Tab and Down go to the next field, Shift+Tab and
   Up to the one before; Enter sends `Event::Form` with every field's value. A secret field's

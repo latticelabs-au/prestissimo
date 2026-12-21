@@ -149,6 +149,11 @@ impl HttpServer {
         self.requests.lock().unwrap().clone()
     }
 
+    /// Its address, `127.0.0.1:<port>`.
+    pub fn addr(&self) -> std::net::SocketAddr {
+        std::net::SocketAddr::from(([127, 0, 0, 1], self.port))
+    }
+
     /// Requests to a path (without the query).
     pub fn requests_to(&self, path: &str) -> Vec<Request> {
         self.requests().into_iter().filter(|r| r.path() == path).collect()
@@ -322,6 +327,8 @@ pub struct AbsState {
     pub session_delay: Option<std::time::Duration>,
     /// How long a session's report (its sync) takes.
     pub sync_delay: Option<std::time::Duration>,
+    /// How long every answer takes (a slow server, or a far one).
+    pub delay: Option<std::time::Duration>,
     /// While set, nothing is answered (requests are still recorded).
     pub hang: Arc<AtomicBool>,
     /// Each open session's book.
@@ -425,6 +432,7 @@ impl FakeAbs {
             fresh_sessions: false,
             session_delay: None,
             sync_delay: None,
+            delay: None,
             hang: Arc::new(AtomicBool::new(false)),
             session_items: HashMap::new(),
             clock_ms: 0,
@@ -437,6 +445,13 @@ impl FakeAbs {
 
     pub fn url(&self) -> &str {
         &self.http.base
+    }
+
+    /// The same server, answering at another address too: as a home server answers on the local
+    /// network as well as through the internet. Its requests are recorded apart.
+    pub fn also_listen(&self) -> HttpServer {
+        let s = self.state.clone();
+        HttpServer::start(move |req| route(&s, req))
     }
 
     pub fn with<R>(&self, f: impl FnOnce(&mut AbsState) -> R) -> R {
@@ -529,7 +544,7 @@ fn route(state: &Mutex<AbsState>, req: &Request) -> Response {
         let s = state.lock().unwrap();
         let opens = m == "POST" && path.starts_with("/api/items/") && path.ends_with("/play");
         let syncs = m == "POST" && path.starts_with("/api/session/") && path.ends_with("/sync");
-        (s.hang.clone(), s.session_delay.filter(|_| opens).or(s.sync_delay.filter(|_| syncs)))
+        (s.hang.clone(), s.session_delay.filter(|_| opens).or(s.sync_delay.filter(|_| syncs)).or(s.delay))
     };
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     while hang.load(Ordering::SeqCst) && std::time::Instant::now() < until {
@@ -567,6 +582,10 @@ fn route(state: &Mutex<AbsState>, req: &Request) -> Response {
             s.refresh.remove(t);
         }
         return Response::json(200, &json!({ "redirect_url": null }));
+    }
+    // As the real server answers it, with no sign-in.
+    if m == "GET" && path == "/ping" {
+        return Response::json(200, &json!({ "success": true }));
     }
     if path.starts_with("/public/session/") {
         let parts: Vec<&str> = path.split('/').collect();
@@ -711,6 +730,22 @@ pub fn list_item(i: usize) -> Value {
             "size": 500_000_000u64, "ebookFormat": null
         },
         "numFiles": 3, "size": 500_000_000u64
+    })
+}
+
+/// A minified list item with little in it, for a library of thousands: book `i` is by author
+/// `i % authors`, and every `per_series` books are a series, numbered in turn.
+pub fn light_item(i: usize, authors: usize, per_series: usize) -> Value {
+    json!({
+        "id": format!("li-{i:05}"), "libraryId": "lib-books", "addedAt": 1_700_000_000_000i64 + i as i64 * 1000, "updatedAt": 1_700_000_500_000i64,
+        "isMissing": false, "isInvalid": false, "mediaType": "book",
+        "media": {
+            "metadata": {
+                "title": format!("Book {i}"), "authorName": format!("Author {}", i % authors),
+                "narratorName": "Reader One", "seriesName": format!("Series {} #{}", i / per_series, i % per_series + 1)
+            },
+            "coverPath": "/c.jpg", "numTracks": 2, "numAudioFiles": 2, "numChapters": 12, "duration": 36_000.0 + i as f64
+        }
     })
 }
 

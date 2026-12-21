@@ -52,6 +52,7 @@ impl Bridge for Probe {
 fn kind(screen: &Screen) -> &'static str {
     match screen.body {
         Body::List(_) => "list",
+        Body::Shelves(_) => "shelves",
         Body::Page(_) => "page",
         Body::Form(_) => "form",
         Body::Text(_) => "text",

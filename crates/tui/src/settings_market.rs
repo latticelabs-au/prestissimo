@@ -71,7 +71,7 @@ fn rows(fetched: &Fetched, entries: &[PluginEntry], working: &[String]) -> Vec<R
                     None => (!p.author.is_empty()).then(|| p.author.clone()),
                 }
             };
-            Row { id: p.id.clone(), text: p.name.clone(), detail, mark: None, dim: false, search: Some(format!("{} {} {} {}", p.name, p.id, p.author, p.description)) }
+            Row { id: p.id.clone(), text: p.name.clone(), detail, mark: None, dim: false, search: Some(format!("{} {} {} {}", p.name, p.id, p.author, p.description)), ..Row::default() }
         })
         .collect()
 }
@@ -111,7 +111,7 @@ fn screen(page: &MarketPage, entries: &[PluginEntry], working: &[String], cursor
             Some(why) => text(&[(why, Tone::Warn), ("", Tone::Normal), ("Esc goes back; Browse plugins tries again.", Tone::Muted)]),
             None => text(&[("Fetching the list of plugins...", Tone::Muted)]),
         };
-        return Screen { header: None, body, actions: Vec::new(), back: back("plugins") };
+        return Screen { header: None, body, actions: Vec::new(), back: back("plugins"), ..Screen::default() };
     };
     if let Some(entry) = page.detail.as_deref().and_then(|id| fetched.index.get(id)) {
         return details(entry, installed(entries, &entry.id), working.iter().any(|w| *w == entry.id));
@@ -124,10 +124,10 @@ fn screen(page: &MarketPage, entries: &[PluginEntry], working: &[String], cursor
         count(n)
     };
     if n == 0 {
-        return Screen { header: Some(header), body: text(&[("No plugins are listed yet.", Tone::Muted)]), actions: Vec::new(), back: back("plugins") };
+        return Screen { header: Some(header), body: text(&[("No plugins are listed yet.", Tone::Muted)]), actions: Vec::new(), back: back("plugins"), ..Screen::default() };
     }
-    let list = List { id: LIST.into(), sections: vec![Section { title: None, rows: rows(fetched, entries, working) }], search: Search::Local, cursor };
-    Screen { header: Some(header), body: Body::List(list), actions: actions(true), back: back("plugins") }
+    let list = List { id: LIST.into(), sections: vec![Section { title: None, rows: rows(fetched, entries, working) }], search: Search::Local, cursor, ..List::default() };
+    Screen { header: Some(header), body: Body::List(list), actions: actions(true), back: back("plugins"), ..Screen::default() }
 }
 
 /// A plugin's details: its description, author, repository, its version and the one installed,
@@ -154,7 +154,7 @@ fn details(p: &IndexEntry, installed: Option<&PluginEntry>, working: bool) -> Sc
         status: working.then(|| "Working...".to_owned()),
         list: List { id: DETAILS.into(), ..List::default() },
     };
-    Screen { header: None, body: Body::Page(page), actions: actions(false), back: Some("marketplace".into()) }
+    Screen { header: None, body: Body::Page(page), actions: actions(false), back: Some("marketplace".into()), ..Screen::default() }
 }
 
 impl<C: Catalog, E: EngineLink> App<C, E> {

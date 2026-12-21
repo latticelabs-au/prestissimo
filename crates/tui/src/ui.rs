@@ -253,14 +253,7 @@ fn tabs<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
         x = brand(buf, r);
     }
     for (i, v) in View::ALL.iter().enumerate() {
-        let style = if *v == app.view {
-            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-        } else {
-            Style::new().fg(MUTED)
-        };
-        let mut label = StackStr::new();
-        let _ = write!(label, "{} {}", i + 1, v.title());
-        x = put(buf, x + 1, r.y, label.as_str(), r.right().saturating_sub(x + 1), style) + trail;
+        x = crate::look::tab(buf, x, r.y, r.right(), i + 1, v.title(), *v == app.view, trail);
     }
     mode_label(buf, x, r.right(), r.y, app);
 }
@@ -421,7 +414,7 @@ fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>
 }
 
 fn song_headings(buf: &mut Buffer, r: Rect) {
-    let style = Style::new().fg(DIM).add_modifier(Modifier::BOLD);
+    let style = crate::look::heading_style();
     let c = song_cols(r.x, r.width);
     put(buf, c.title.0, r.y, "Title", c.title.1, style);
     put(buf, c.artist.0, r.y, "Artist", c.artist.1, style);

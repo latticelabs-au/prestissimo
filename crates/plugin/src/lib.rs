@@ -52,7 +52,7 @@
 //!     fn event(&mut self, event: Event) {
 //!         if event == Event::ModeOpened {
 //!             let line = Line { spans: vec![Span { text: "Hello from a plugin".into(), tone: Tone::Accent }] };
-//!             self.host.show(Screen { header: None, body: Body::Text(vec![line]), actions: Vec::new(), back: None });
+//!             self.host.show(Screen { body: Body::Text(vec![line]), ..Screen::default() });
 //!         }
 //!     }
 //! }

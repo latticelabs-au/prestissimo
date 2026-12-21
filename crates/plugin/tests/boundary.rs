@@ -32,7 +32,7 @@ impl Plugin for Echo {
 
     fn event(&mut self, event: Event) {
         match event {
-            Event::ModeOpened => self.host.show(Screen { header: Some("echo".into()), body: Body::Text(Vec::new()), actions: Vec::new(), back: None }),
+            Event::ModeOpened => self.host.show(Screen { header: Some("echo".into()), body: Body::Text(Vec::new()), actions: Vec::new(), back: None, tabs: Vec::new() }),
             Event::Action { key: '!', .. } => panic!("Echo was asked to panic"),
             _ => {}
         }
@@ -50,7 +50,7 @@ fn round_trips<T: Serialize + DeserializeOwned + PartialEq + Debug>(values: &[T]
 }
 
 fn row(id: &str, text: &str) -> Row {
-    Row { id: id.into(), text: text.into(), detail: Some("4 h".into()), mark: Some("▶".into()), dim: true, search: Some("folded".into()) }
+    Row { id: id.into(), text: text.into(), detail: Some("4 h".into()), mark: Some("▶".into()), dim: true, search: Some("folded".into()), cells: Vec::new() }
 }
 
 fn list() -> List {
@@ -59,6 +59,18 @@ fn list() -> List {
         sections: vec![Section { title: Some("Continue Listening".into()), rows: vec![row("b1", "Dusk")] }, Section { title: None, rows: vec![row("b2", "Emma")] }],
         search: Search::Local,
         cursor: Some("b2".into()),
+        columns: vec![Column { title: "Title".into(), width: Width::Fill, align: Align::Left }, Column { title: "Length".into(), width: Width::Fixed(10), align: Align::Right }],
+    }
+}
+
+fn shelves() -> Shelves {
+    Shelves {
+        id: "home".into(),
+        shelves: vec![Shelf {
+            id: "continue".into(),
+            title: "Continue Listening".into(),
+            cards: vec![Card { id: "b1".into(), title: "Dusk".into(), subtitle: "Frank Hammond".into(), detail: Some("2 h left".into()), progress: Some(0.25), mark: Some("▶".into()) }],
+        }],
     }
 }
 
@@ -98,15 +110,23 @@ fn screens() -> Vec<Screen> {
     let actions = vec![Action { key: 'D', label: "download".into(), on_row: true }, Action { key: 'X', label: "sign out".into(), on_row: false }];
     let text = vec![Line { spans: vec![Span { text: "Hello".into(), tone: Tone::Accent }, Span { text: " there".into(), tone: Tone::Muted }] }];
     vec![
-        Screen { header: Some("me@abs".into()), body: Body::List(list()), actions: actions.clone(), back: None },
+        Screen { header: Some("me@abs".into()), body: Body::List(list()), actions: actions.clone(), back: None, tabs: Vec::new() },
         Screen {
             header: None,
             body: Body::Page(Page { title: "Dusk".into(), byline: Some("Frank Hammond".into()), info: vec!["21 h".into()], status: Some("Downloaded".into()), list: list() }),
             actions: actions.clone(),
             back: Some("library".into()),
+            tabs: Vec::new(),
         },
-        Screen { header: None, body: Body::Form(form()), actions: Vec::new(), back: Some("servers".into()) },
-        Screen { header: None, body: Body::Text(text), actions, back: None },
+        Screen {
+            header: None,
+            body: Body::Shelves(shelves()),
+            actions: Vec::new(),
+            back: None,
+            tabs: vec![Tab { key: '1', label: "Home".into(), selected: true }, Tab { key: '2', label: "Library".into(), selected: false }],
+        },
+        Screen { header: None, body: Body::Form(form()), actions: Vec::new(), back: Some("servers".into()), tabs: Vec::new() },
+        Screen { header: None, body: Body::Text(text), actions, back: None, tabs: Vec::new() },
     ]
 }
 
@@ -142,6 +162,7 @@ fn every_type_round_trips_as_json() {
         Event::ModeOpened,
         Event::ModeClosed,
         Event::Row { list: "books".into(), row: "b1".into() },
+        Event::Card { shelves: "home".into(), shelf: "continue".into(), card: "b1".into() },
         Event::Action { key: 'D', row: Some("b1".into()) },
         Event::Action { key: 'X', row: None },
         Event::Form { form: "sign-in".into(), values: values.clone() },
@@ -266,14 +287,20 @@ fn every_type_round_trips_as_json() {
 #[test]
 fn a_newer_field_is_ignored_and_a_missing_optional_field_defaults() {
     let newer: Row = serde_json::from_str(r#"{"id":"b1","text":"Dusk","detail":"4 h","mark":"▶","dim":true,"search":"dusk","badge":"x"}"#).unwrap();
-    assert_eq!(newer, Row { id: "b1".into(), text: "Dusk".into(), detail: Some("4 h".into()), mark: Some("▶".into()), dim: true, search: Some("dusk".into()) });
+    assert_eq!(newer, Row { id: "b1".into(), text: "Dusk".into(), detail: Some("4 h".into()), mark: Some("▶".into()), dim: true, search: Some("dusk".into()), cells: Vec::new() });
 
     let older: Row = serde_json::from_str(r#"{"id":"b1","text":"Dusk"}"#).unwrap();
-    assert_eq!(older, Row { id: "b1".into(), text: "Dusk".into(), detail: None, mark: None, dim: false, search: None });
+    assert_eq!(older, Row { id: "b1".into(), text: "Dusk".into(), detail: None, mark: None, dim: false, search: None, cells: Vec::new() });
 
     // A screen from before it could go back.
     let screen: Screen = serde_json::from_str(r#"{"body":{"kind":"text","value":[]}}"#).unwrap();
-    assert_eq!(screen, Screen { header: None, body: Body::Text(Vec::new()), actions: Vec::new(), back: None });
+    assert_eq!(screen, Screen { header: None, body: Body::Text(Vec::new()), actions: Vec::new(), back: None, tabs: Vec::new() });
+
+    // A screen, a list and a row from before tabs, shelves and tables.
+    let old: Screen = serde_json::from_str(r#"{"body":{"kind":"list","value":{"id":"l","sections":[{"rows":[{"id":"a","text":"A"}]}]}}}"#).unwrap();
+    assert!(old.tabs.is_empty());
+    let Body::List(list) = old.body else { unreachable!() };
+    assert!(list.columns.is_empty() && list.sections[0].rows[0].cells.is_empty());
 
     // What plays, from before it had a speed: it plays at 1x.
     let playing: Playing = serde_json::from_str(r#"{"source":"apple-music","title":"Song","state":{"kind":"playing"}}"#).unwrap();
@@ -374,7 +401,7 @@ fn a_message_over_16_mib_is_refused() {
     let test_host = TestHost::new();
     let host = test_host.host();
     let huge = "x".repeat(MAX_MESSAGE + 1);
-    host.show(Screen { header: None, body: Body::Text(vec![Line { spans: vec![Span { text: huge, tone: Tone::Normal }] }]), actions: Vec::new(), back: None });
+    host.show(Screen { header: None, body: Body::Text(vec![Line { spans: vec![Span { text: huge, tone: Tone::Normal }] }]), actions: Vec::new(), back: None, tabs: Vec::new() });
 
     let calls = test_host.calls();
     assert!(!calls.iter().any(|c| matches!(c, HostCall::Show(_))), "the screen reached the host");

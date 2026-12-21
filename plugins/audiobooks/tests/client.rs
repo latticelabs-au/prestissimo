@@ -426,6 +426,27 @@ fn continue_listening_is_the_continue_listening_shelf() {
 }
 
 #[test]
+fn the_personalized_shelves_are_the_books_shelves_in_the_servers_order() {
+    let abs = FakeAbs::start();
+    abs.with(|s| {
+        s.shelves = json!([
+            { "id": "recently-added", "label": "Recently Added", "type": "book", "entities": [list_item(9)], "total": 1 },
+            { "id": "continue-listening", "label": "Continue Listening", "type": "book", "entities": [list_item(3), list_item(1)], "total": 2 },
+            { "id": "recent-series", "label": "Recent Series", "type": "series", "entities": [{ "id": "se-1", "name": "S", "books": [] }], "total": 1 },
+            { "id": "listen-again", "label": "Listen Again", "type": "book", "entities": [], "total": 0 },
+            { "id": "discover", "label": "Discover", "type": "book", "entities": null }
+        ])
+    });
+    let client = signed_in(&abs);
+    let shelves = client.personalized("lib-books", 30).unwrap();
+    assert_eq!(shelves.iter().map(|s| (s.id.as_str(), s.label.as_str(), s.books.iter().map(|b| b.id.as_str()).collect::<Vec<_>>())).collect::<Vec<_>>(), [
+        ("recently-added", "Recently Added", vec!["li-00009"]),
+        ("continue-listening", "Continue Listening", vec!["li-00003", "li-00001"])
+    ], "series and empty shelves are left out");
+    assert_eq!(abs.requests_to("/api/libraries/lib-books/personalized")[0].query("limit").as_deref(), Some("30"));
+}
+
+#[test]
 fn one_book_in_full_has_its_chapters_files_and_place() {
     let abs = FakeAbs::start();
     abs.with(|s| s.books.insert("li-00001".into(), expanded_book("li-00001")));

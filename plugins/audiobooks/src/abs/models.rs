@@ -58,6 +58,17 @@ impl BookSummary {
     }
 }
 
+/// One of the server's personalized shelves of books ("Continue Listening", "Recently Added").
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PersonalShelf {
+    /// The server's id for it: `continue-listening`, `continue-series`, `recently-added`,
+    /// `listen-again`, `discover` and the like.
+    pub id: String,
+    /// Its title as the server words it.
+    pub label: String,
+    pub books: Vec<BookSummary>,
+}
+
 /// One page of a library's books.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BooksPage {

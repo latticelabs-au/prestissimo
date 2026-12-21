@@ -1,0 +1,187 @@
+//! No key waits on the network (#10), with the plugin's real code against a fake server that
+//! takes 650 ms to answer anything, and a library of 5,000 books: every key's screen comes within
+//! a frame or two of the key, a book's page opens at once from what is known and fills in, a
+//! play (its session opens on the server) holds up no other key, and a position tick sends
+//! nothing at all.
+
+mod kit;
+mod support;
+
+use audiobooks::Config;
+use kit::*;
+use prestissimo_plugin::testkit::TestHost;
+use prestissimo_plugin::{Event, HostCall, PlayerEvent, Plugin, Screen};
+use serde_json::json;
+use std::time::{Duration, Instant};
+use support::*;
+
+/// What the server takes to answer, as a far one does.
+const SLOW: Duration = Duration::from_millis(650);
+const BOOKS: usize = 5_000;
+/// What a key may take to bring its screen: a frame is 16 ms, and the Library's 5,000 rows are
+/// built and written within it (tests/screens.rs); the rest is waking the worker.
+const KEY: Duration = Duration::from_millis(50);
+
+fn big_library(abs: &FakeAbs) {
+    with_books_to_play(abs);
+    abs.with(|s| {
+        s.items = (0..BOOKS).map(|i| light_item(i, 400, 8)).collect();
+        s.shelves = json!([
+            { "id": "continue-listening", "label": "Continue Listening", "type": "book", "entities": (0..20).map(|i| light_item(i, 400, 8)).collect::<Vec<_>>(), "total": 20 },
+            { "id": "recently-added", "label": "Recently Added", "type": "book", "entities": (4_970..5_000).map(|i| light_item(i, 400, 8)).collect::<Vec<_>>(), "total": 30 },
+        ]);
+        // 300 books started; places saved by other apps, with no length of their own.
+        let mut places: Vec<_> = (0..300).map(|i| progress_entry(&format!("li-{i:05}"), 600.0 + i as f64, false, None)).collect();
+        for p in &mut places {
+            p["duration"] = 0.into();
+        }
+        s.progress = places;
+        s.books.insert("li-00005".into(), expanded_book("li-00005"));
+    });
+}
+
+/// How many calls have been made (without copying them: the log holds 5,000-row screens).
+fn count(test: &TestHost) -> usize {
+    let n = std::cell::Cell::new(0);
+    test.wait_until(Duration::ZERO, |calls| {
+        n.set(calls.len());
+        true
+    });
+    n.get()
+}
+
+/// How many screens have been shown.
+fn shows(test: &TestHost) -> usize {
+    let n = std::cell::Cell::new(0);
+    test.wait_until(Duration::ZERO, |calls| {
+        n.set(calls.iter().filter(|c| matches!(c, HostCall::Show(_))).count());
+        true
+    });
+    n.get()
+}
+
+/// Sends `event`, and waits for the first screen after it that meets `is`: how long that took.
+fn key_to_screen(test: &TestHost, plugin: &mut audiobooks::Audiobooks, event: Event, what: &str, is: impl Fn(&Screen) -> bool) -> Duration {
+    let before = count(test);
+    let started = Instant::now();
+    plugin.event(event);
+    assert!(test.wait_until(Duration::from_secs(10), |calls| calls[before..].iter().any(|c| matches!(c, HostCall::Show(s) if is(s)))), "no screen for {what}");
+    started.elapsed()
+}
+
+fn tab(key: char) -> Event {
+    Event::Action { key, row: None }
+}
+
+#[test]
+fn no_key_waits_on_a_server_that_takes_650_ms_with_5000_books() {
+    let abs = FakeAbs::start();
+    big_library(&abs);
+    abs.with(|s| s.delay = Some(SLOW));
+    let test = signed_in_slowly(&abs);
+    let (place, _store) = answer_as_services(&test);
+    let mut plugin = plugin_with(&test, Config::standard());
+    let _budget = budget_lock();
+
+    // Opening the mode shows something at once, and Home when its half is read, while the books
+    // still come.
+    let took = key_to_screen(&test, &mut plugin, Event::ModeOpened, "the mode opening", |s| text_of(s).contains("Loading your books..."));
+    println!("the mode opening: loading shown after {took:?}");
+    assert!(took < KEY, "{took:?}");
+    let started = Instant::now();
+    wait_shown(&test, "Home", is_home);
+    println!("Home after {:?} (the server takes {SLOW:?} per answer)", started.elapsed());
+    // A tab whose books are not in yet says so at once.
+    let took = key_to_screen(&test, &mut plugin, tab('2'), "the Library while it loads", |s| text_of(s).contains("Loading your books..."));
+    assert!(took < KEY, "{took:?}");
+    wait_shown(&test, "the library", is_library);
+    println!("the library after {:?}", started.elapsed());
+
+    // Every tab, again and again, with the server slow: each key's screen within a frame or two.
+    let mut worst = Duration::ZERO;
+    for round in 0..4 {
+        for (key, what, is) in [
+            ('3', "Series", (|s: &Screen| matches!(&s.body, prestissimo_plugin::Body::List(l) if l.id == "series")) as fn(&Screen) -> bool),
+            ('4', "Authors", |s| matches!(&s.body, prestissimo_plugin::Body::List(l) if l.id == "authors")),
+            ('5', "Downloads", |s| matches!(&s.body, prestissimo_plugin::Body::List(l) if l.id == "downloads")),
+            ('1', "Home", is_home),
+            ('2', "Library", is_library),
+        ] {
+            let took = key_to_screen(&test, &mut plugin, tab(key), what, is);
+            if round > 0 {
+                worst = worst.max(took);
+            }
+        }
+    }
+    println!("worst of 15 tab keys with the server at 650 ms and 5,000 books: {worst:?} (budget {KEY:?})");
+    assert!(worst < KEY, "{worst:?}");
+
+    // Sorting the 5,000 rows again, five times round.
+    let mut worst = Duration::ZERO;
+    for _ in 0..10 {
+        let took = key_to_screen(&test, &mut plugin, Event::Action { key: 's', row: None }, "the sort", is_library);
+        worst = worst.max(took);
+    }
+    println!("worst of 10 sort keys over 5,000 books: {worst:?} (budget {KEY:?})");
+    assert!(worst < KEY, "{worst:?}");
+    let sorted = last_shown(&test).unwrap();
+    assert!(sorted.actions.iter().any(|a| a.label == "sort: title"), "ten sorts of five come round: {:?}", sorted.actions);
+
+    // A book's page opens at once from what the library knows, and fills in when read.
+    let opened = Instant::now();
+    let took = key_to_screen(&test, &mut plugin, Event::Row { list: "library".into(), row: "li-00005".into() }, "the page", |s| page_of(s).is_some_and(|p| p.title == "Book 5"));
+    println!("a book's page opened after {took:?}");
+    assert!(took < KEY, "{took:?}");
+    wait_shown(&test, "the chapters", |s| page_of(s).is_some_and(|p| p.title == "The Lost Way" && !p.list.sections[0].rows.is_empty()));
+    assert!(opened.elapsed() > Duration::from_millis(600), "the chapters waited for the server: {:?}", opened.elapsed());
+
+    // A play opens its session on the server (650 ms, then more), and holds up no other key.
+    let before = plays(&test).len();
+    plugin.event(Event::Action { key: 'P', row: None });
+    let took = key_to_screen(&test, &mut plugin, tab('3'), "a tab while the session opens", |s| matches!(&s.body, prestissimo_plugin::Body::List(l) if l.id == "series"));
+    println!("a tab pressed while the session opens: {took:?}");
+    assert!(took < KEY, "{took:?}");
+    assert_eq!(plays(&test).len(), before, "the session had not opened yet");
+    assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Play(_))).count() > before), "it never played");
+    *place.lock().unwrap() = Some(1200.0);
+    plugin.event(Event::Player(PlayerEvent::Playing { at: 1200.0 }));
+
+    // A pause reports on the server (650 ms); keys go on.
+    plugin.event(Event::Player(PlayerEvent::Paused { at: 1210.0 }));
+    let took = key_to_screen(&test, &mut plugin, tab('2'), "a tab while the report goes", is_library);
+    assert!(took < KEY, "{took:?}");
+    plugin.event(Event::Player(PlayerEvent::Playing { at: 1210.0 }));
+
+    // Nothing is sent for a position tick, on any tab and on the library: not the whole library,
+    // not a screen at all.
+    for key in ['2', '3', '1'] {
+        key_to_screen(&test, &mut plugin, tab(key), "a tab", |_| true);
+        std::thread::sleep(Duration::from_millis(50));
+        let before_ticks = shows(&test);
+        let started = Instant::now();
+        for i in 0..400 {
+            *place.lock().unwrap() = Some(1210.0 + i as f64 * 0.25);
+            plugin.event(Event::Player(PlayerEvent::Position { at: 1210.0 + i as f64 * 0.25 }));
+        }
+        let handed = started.elapsed();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(shows(&test), before_ticks, "a position tick sent a screen on tab {key}");
+        assert!(handed < Duration::from_millis(20), "400 ticks handed over in {handed:?}");
+    }
+    println!("400 position ticks on three tabs sent no screen");
+
+    // And Quit is still quick with the server slow.
+    let started = Instant::now();
+    plugin.event(Event::Quit);
+    let took = started.elapsed();
+    println!("Quit with the server at 650 ms: {took:?} (limit 1.8 s)");
+    assert!(took < Duration::from_millis(1_900), "{took:?}");
+}
+
+/// A test host signed in to the fake: the sign-in is made before the fake is slow.
+fn signed_in_slowly(abs: &FakeAbs) -> TestHost {
+    let delay = abs.with(|s| s.delay.take());
+    let test = signed_in(abs);
+    abs.with(|s| s.delay = delay);
+    test
+}

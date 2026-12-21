@@ -1,17 +1,23 @@
 //! Audiobooks from an Audiobookshelf server, in step with Prologue: a plugin for Prestissimo.
 //!
-//! Its mode lists the books on the server (Continue Listening first), and a book's page its
+//! Its mode has five tabs (Home, Library, Series, Authors and Downloads) and a book's page with its
 //! chapters. Books play through Prestissimo's player service, with the place kept on the server as
 //! Audiobookshelf's own listening sessions, so the Prologue app on a phone (or any other
-//! Audiobookshelf app) carries on where Prestissimo stopped, and the other way round.
+//! Audiobookshelf app) carries on where Prestissimo stopped, and the other way round. At home it
+//! finds the server on the local network by itself and goes there for everything ([`local`]).
 //!
 //! `Plugin::event` hands each event to the plugin's worker thread (`worker.rs`) and returns: the
-//! worker owns all state, and network calls run on short threads of their own. Only `Quit` waits,
-//! for at most [`Config::quit_limit`].
+//! worker owns all state, and network calls run on short threads of their own, or on the net lane
+//! (`lane.rs`) for a book playing. No key waits on the server. What is read is sorted and grouped
+//! once ([`library`]), never for a key or a frame. Only `Quit` waits, for at most
+//! [`Config::quit_limit`].
 
 pub mod abs;
 pub mod carry_over;
 pub mod downloads;
+mod lane;
+pub mod library;
+pub mod local;
 mod places;
 mod playback;
 pub mod screens;
@@ -43,12 +49,20 @@ pub struct Config {
     /// to the download service may have waited in the service's queue until that token ran out:
     /// it is renewed again rather than counted as a refused sign-in.
     pub renew_again_after: Duration,
+    /// How the server is looked for on the local network (see [`local`]).
+    pub local: local::LocalSearch,
 }
 
 impl Config {
-    /// 15 s, 60 s, 1.8 s and 60 s.
+    /// 15 s, 60 s, 1.8 s and 60 s, and the local route's standard look.
     pub fn standard() -> Config {
-        Config { report_every: Duration::from_secs(15), recheck_after: Duration::from_secs(60), quit_limit: Duration::from_millis(1_800), renew_again_after: Duration::from_secs(60) }
+        Config {
+            report_every: Duration::from_secs(15),
+            recheck_after: Duration::from_secs(60),
+            quit_limit: Duration::from_millis(1_800),
+            renew_again_after: Duration::from_secs(60),
+            local: local::LocalSearch::standard(),
+        }
     }
 }
 

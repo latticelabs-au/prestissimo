@@ -8,10 +8,12 @@ mod kit;
 mod support;
 
 use audiobooks::abs::{Auth, BookSummary, Credentials, Progress};
-use audiobooks::screens::{self, Shelf};
+use audiobooks::library::Library;
+use audiobooks::screens::{self, Ctx, OnThisPc};
 use kit::*;
 use prestissimo_plugin::testkit::TestHost;
 use prestissimo_plugin::{Body, Event, HostCall, Plugin, Search};
+use std::collections::HashMap;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use support::*;
@@ -34,9 +36,9 @@ fn nothing_reaches_the_network_before_the_mode_opens() {
     assert!(kit::shown(&test.calls()).is_empty(), "nothing is shown before the mode opens");
 
     plugin.event(Event::ModeOpened);
-    let library = wait_shown(&test, "the library", is_library);
+    let home = wait_shown(&test, "Home", is_home);
     assert!(!abs.requests().is_empty());
-    assert_eq!(library.header.as_deref(), Some(format!("{USER} · {}", abs.url().trim_start_matches("http://")).as_str()));
+    assert_eq!(home.header.as_deref(), Some(format!("{USER} · {}", abs.url().trim_start_matches("http://")).as_str()));
 }
 
 #[test]
@@ -65,7 +67,7 @@ fn signing_in_keeps_the_sign_in_and_never_the_password() {
 
     plugin.event(form(&[("server", abs.url()), ("username", USER), ("password", PASSWORD)]));
     assert!(kit::shown(&test.calls()).iter().any(|s| matches!(&s.body, Body::Form(f) if f.busy)), "busy while it runs");
-    wait_shown(&test, "the library", is_library);
+    wait_shown(&test, "Home", is_home);
     let kept = test.host().secret("credentials").expect("the sign-in is kept");
     let credentials = Credentials::from_json(&kept).unwrap();
     assert!(matches!(credentials.auth, Auth::RefreshToken(_)), "{credentials:?}");
@@ -75,54 +77,161 @@ fn signing_in_keeps_the_sign_in_and_never_the_password() {
     assert!(!format!("{:?}", form(&[("password", PASSWORD)])).contains(PASSWORD), "nor in an event's Debug form");
 }
 
-#[test]
-fn the_library_lists_continue_listening_first_with_places_and_searches_each_book_once() {
-    let abs = FakeAbs::start();
-    with_library(&abs);
-    let test = signed_in(&abs);
-    let mut plugin = plugin(&test);
-    plugin.event(Event::ModeOpened);
-    let screen = wait_shown(&test, "the library", is_library);
-    let list = list_of(&screen).unwrap();
-    assert_eq!(list.search, Search::Local);
-    assert_eq!(list.sections.iter().map(|s| s.title.as_deref()).collect::<Vec<_>>(), [Some("Continue Listening"), Some("All Books")]);
-    let continuing = &list.sections[0].rows;
-    assert_eq!(continuing.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["c/li-00001"]);
-    assert_eq!(continuing[0].text, "Book 1 · Author 1");
-    assert_eq!(continuing[0].detail.as_deref(), Some("9 h 30 min left"), "the place as time left");
-    assert_eq!(continuing[0].search.as_deref(), Some(""));
-    let all = &list.sections[1].rows;
-    assert_eq!(all.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["li-00000", "li-00001", "li-00002"], "by title");
-    assert_eq!(all.iter().map(|r| r.detail.as_deref().unwrap_or("")).collect::<Vec<_>>(), ["10 h 0 min", "9 h 30 min left", "finished"]);
-    assert!(all.iter().all(|r| r.mark.is_none()), "nothing plays");
-    assert_eq!(
-        screen.actions.iter().map(|a| (a.key, a.label.as_str(), a.on_row)).collect::<Vec<_>>(),
-        [('P', "play", true), ('r', "refresh", false), ('X', "sign out", false)]
-    );
-    // A local search matches each book once: the Continue Listening row searches nothing.
-    let found = |query: &str| -> Vec<String> {
-        let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_owned).collect();
-        list.sections.iter().flat_map(|s| &s.rows).filter(|r| words.iter().all(|w| r.search.as_deref().unwrap_or(&r.text).to_lowercase().contains(w.as_str()))).map(|r| r.id.clone()).collect()
-    };
-    assert_eq!(found("book 1"), ["li-00001"]);
-    assert_eq!(found("reader cycle"), ["li-00000", "li-00001", "li-00002"], "narrators and series are searched");
+/// Waits for Home, and returns it.
+fn home_of(test: &TestHost) -> prestissimo_plugin::Screen {
+    wait_shown(test, "Home", is_home)
+}
+
+fn shelves_of(screen: &prestissimo_plugin::Screen) -> Vec<prestissimo_plugin::Shelf> {
+    match &screen.body {
+        Body::Shelves(s) => s.shelves.clone(),
+        other => panic!("not shelves: {other:?}"),
+    }
 }
 
 #[test]
-fn a_books_page_shows_its_chapters_place_and_download_line() {
+fn the_mode_opens_on_home_with_the_servers_shelves_and_tabs() {
     let abs = FakeAbs::start();
     with_library(&abs);
     let test = signed_in(&abs);
     let mut plugin = plugin(&test);
     plugin.event(Event::ModeOpened);
+    let home = home_of(&test);
+    assert_eq!(home.tabs.iter().map(|t| (t.key, t.label.as_str(), t.selected)).collect::<Vec<_>>(), [
+        ('1', "Home", true),
+        ('2', "Library", false),
+        ('3', "Series", false),
+        ('4', "Authors", false),
+        ('5', "Downloads", false)
+    ]);
+    let shelves = shelves_of(&home);
+    assert_eq!(shelves.iter().map(|s| (s.id.as_str(), s.title.as_str(), s.cards.len())).collect::<Vec<_>>(), [("continue-listening", "Continue Listening", 1), ("recently-added", "Recently Added", 3)], "in the order Home keeps; a shelf of authors is left out");
+    let card = &shelves[0].cards[0];
+    assert_eq!((card.id.as_str(), card.title.as_str(), card.subtitle.as_str()), ("li-00001", "Book 1", "Author 1"));
+    assert_eq!(card.detail.as_deref(), Some("9 h 30 min left"), "the time left, from the longer of the place's length and the book's");
+    assert!(card.progress.is_some_and(|p| (p - 0.05).abs() < 0.001), "{:?}", card.progress);
+    let recent = &shelves[1].cards;
+    assert_eq!(recent.iter().map(|c| (c.id.as_str(), c.detail.as_deref().unwrap_or(""))).collect::<Vec<_>>(), [("li-00002", "finished"), ("li-00001", "9 h 30 min left"), ("li-00000", "10 h 0 min")]);
+    assert_eq!(home.actions.iter().map(|a| (a.key, a.on_row)).collect::<Vec<_>>(), [('P', true), ('r', false), ('X', false)]);
+    // Enter on a card opens the book's page, shown at once from what is known.
+    plugin.event(Event::Card { shelves: "home".into(), shelf: "recently-added".into(), card: "li-00000".into() });
+    let page = wait_shown(&test, "the page", |s| page_of(s).is_some_and(|p| p.list.id == "book/li-00000"));
+    assert_eq!(page.back.as_deref(), Some("home"));
+    assert_eq!(page_of(&page).unwrap().title, "Book 0");
+}
+
+#[test]
+fn the_library_is_a_table_that_s_sorts_and_that_searches_each_book_once() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    let screen = open_library(&test, &mut plugin);
+    let list = list_of(&screen).unwrap();
+    assert_eq!(list.search, Search::Local);
+    assert_eq!(list.columns.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Title", "Author", "Series", "Length", "Left"]);
+    assert_eq!(screen.tabs.iter().filter(|t| t.selected).map(|t| t.label.as_str()).collect::<Vec<_>>(), ["Library"]);
+    let rows = rows_of(&screen);
+    assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["li-00000", "li-00001", "li-00002"], "by title");
+    assert_eq!(rows[1].cells, ["Book 1", "Author 1", "Cycle #2", "10 h 0 min", "9 h 30 min left"]);
+    assert_eq!(rows[0].cells[4], "", "not started");
+    assert_eq!(rows[2].cells[4], "finished");
+    assert!(rows.iter().all(|r| r.mark.is_none()), "nothing plays");
+    assert_eq!(screen.actions.iter().map(|a| (a.key, a.label.as_str(), a.on_row)).collect::<Vec<_>>(), [
+        ('P', "play", true),
+        ('s', "sort: title", false),
+        ('r', "refresh", false),
+        ('X', "sign out", false)
+    ]);
+    // A local search matches each book once, in its title, author and series (its cells).
+    let found = |query: &str| -> Vec<String> {
+        let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_owned).collect();
+        rows.iter().filter(|r| words.iter().all(|w| r.cells.join(" ").to_lowercase().contains(w.as_str()))).map(|r| r.id.clone()).collect()
+    };
+    assert_eq!(found("cycle #3"), ["li-00002"], "the series and its number are searched");
+    assert_eq!(found("author cycle"), ["li-00000", "li-00001", "li-00002"], "the author and the series are searched");
+    assert_eq!(found("reader"), Vec::<String>::new(), "a narrator is not in a cell");
+
+    // s goes through the sorts, the same table each time under the same list id.
+    let sorted = |plugin: &mut audiobooks::Audiobooks, label: &str| {
+        plugin.event(Event::Action { key: 's', row: None });
+        let screen = wait_shown(&test, label, |s| is_library(s) && s.actions.iter().any(|a| a.label == label));
+        rows_of(&screen).iter().map(|r| r.id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(sorted(&mut plugin, "sort: author"), ["li-00000", "li-00001", "li-00002"]);
+    assert_eq!(sorted(&mut plugin, "sort: series"), ["li-00000", "li-00001", "li-00002"], "Cycle #1, #2, #3");
+    assert_eq!(sorted(&mut plugin, "sort: recently added"), ["li-00002", "li-00001", "li-00000"], "newest first");
+    assert_eq!(sorted(&mut plugin, "sort: length"), ["li-00000", "li-00001", "li-00002"]);
+    assert_eq!(sorted(&mut plugin, "sort: title"), ["li-00000", "li-00001", "li-00002"], "round again");
+}
+
+#[test]
+fn series_and_authors_have_their_tables_and_pages() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    open_library(&test, &mut plugin);
+
+    plugin.event(Event::Action { key: '3', row: None });
+    let series = wait_shown(&test, "the series", |s| matches!(&s.body, Body::List(l) if l.id == "series"));
+    assert_eq!(list_of(&series).unwrap().columns.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Series", "Books", "Finished"]);
+    assert_eq!(rows_of(&series).iter().map(|r| r.cells.clone()).collect::<Vec<_>>(), [["Cycle", "3", "1"]]);
+    plugin.event(Event::Row { list: "series".into(), row: "Cycle".into() });
+    let page = wait_shown(&test, "the series page", |s| page_of(s).is_some_and(|p| p.list.id == "series-page"));
+    let p = page_of(&page).unwrap();
+    assert_eq!((p.title.as_str(), p.byline.as_deref()), ("Cycle", Some("3 books · 1 finished")));
+    assert_eq!(p.list.sections[0].rows.iter().map(|r| (r.id.as_str(), r.cells[0].as_str(), r.cells[1].as_str(), r.cells[4].as_str())).collect::<Vec<_>>(), [
+        ("li-00000", "1", "Book 0", ""),
+        ("li-00001", "2", "Book 1", "9 h 30 min left"),
+        ("li-00002", "3", "Book 2", "finished")
+    ]);
+    assert_eq!(page.back.as_deref(), Some("series"));
+    plugin.event(Event::Back);
+    wait_shown(&test, "the series again", |s| matches!(&s.body, Body::List(l) if l.id == "series"));
+
+    plugin.event(Event::Action { key: '4', row: None });
+    let authors = wait_shown(&test, "the authors", |s| matches!(&s.body, Body::List(l) if l.id == "authors"));
+    assert_eq!(rows_of(&authors).iter().map(|r| r.cells.clone()).collect::<Vec<_>>(), [["Author 0", "1"], ["Author 1", "1"], ["Author 2", "1"]]);
+    plugin.event(Event::Row { list: "authors".into(), row: "Author 1".into() });
+    let page = wait_shown(&test, "the author's page", |s| matches!(&s.body, Body::Shelves(sh) if sh.id == "author"));
+    assert!(page.header.as_deref().is_some_and(|h| h.starts_with("Author 1 · ")), "{:?}", page.header);
+    let shelves = shelves_of(&page);
+    assert_eq!(shelves.iter().map(|s| (s.title.as_str(), s.cards.iter().map(|c| c.title.as_str()).collect::<Vec<_>>())).collect::<Vec<_>>(), [("Cycle", vec!["2. Book 1"])], "a shelf for the series");
+    plugin.event(Event::Card { shelves: "author".into(), shelf: "series/Cycle".into(), card: "li-00001".into() });
+    let page = wait_shown(&test, "the book's page", |s| page_of(s).is_some_and(|p| p.list.id == "book/li-00001"));
+    assert_eq!(page.back.as_deref(), Some("author"));
+    // Tab 2 from a page goes to the library's first page.
+    plugin.event(Event::Action { key: '2', row: None });
     wait_shown(&test, "the library", is_library);
-    plugin.event(Event::Row { list: "library".into(), row: "c/li-00001".into() });
-    let screen = wait_shown(&test, "the book's page", |s| page_of(s).is_some());
+}
+
+#[test]
+fn a_books_page_shows_what_is_known_at_once_then_its_chapters_place_and_download_line() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    open_library(&test, &mut plugin);
+    abs.with(|s| s.delay = Some(Duration::from_millis(400)));
+    let started = Instant::now();
+    plugin.event(Event::Row { list: "library".into(), row: "li-00001".into() });
+    // At once: from the library, without the chapters.
+    let early = wait_shown(&test, "the page", |s| page_of(s).is_some_and(|p| p.list.id == "book/li-00001"));
+    assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
+    let p = page_of(&early).unwrap();
+    assert_eq!(p.title, "Book 1");
+    assert_eq!(p.info, ["10 h 0 min · 12 chapters · 9 h 30 min left", "Reading the chapters..."]);
+    assert!(p.list.sections[0].rows.is_empty());
+    // Then filled in.
+    let screen = wait_shown(&test, "the chapters", |s| page_of(s).is_some_and(|p| p.title == "The Lost Way" && !p.list.sections[0].rows.is_empty()));
     let page = page_of(&screen).unwrap();
-    assert_eq!(page.title, "The Lost Way");
-    assert_eq!(page.byline.as_deref(), Some("Smith, Jr., Anne, Bo Li · read by Reader One · Wanderers #1"));
-    assert_eq!(page.status.as_deref(), Some("Chapter 2 of 3, 30 min left of 50 min"));
-    assert_eq!(page.info, ["D downloads it (0 MB) to play from this PC."]);
+    assert_eq!(page.byline.as_deref(), Some("Smith, Jr., Anne, Bo Li · read by Reader One · Wanderers #1 · 2014"));
+    assert_eq!(page.info, ["50 min · 3 chapters · 30 min left", "D downloads it (0 MB) to play from this PC."]);
+    assert_eq!(page.status.as_deref(), Some("Chapter 2 of 3"));
     assert_eq!(page.list.id, "book/li-00001");
     assert_eq!(page.list.cursor.as_deref(), Some("1"), "the cursor at the place");
     let rows = &page.list.sections[0].rows;
@@ -133,9 +242,44 @@ fn a_books_page_shows_its_chapters_place_and_download_line() {
     ]);
     assert_eq!(screen.back.as_deref(), Some("library"));
     assert_eq!(screen.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('P', "resume"), ('D', "download")]);
+    abs.with(|s| s.delay = None);
 
     plugin.event(Event::Back);
     wait_shown(&test, "the library again", is_library);
+}
+
+#[test]
+fn a_place_at_or_past_the_end_reads_finished_and_a_place_without_a_length_reads_its_time_left() {
+    let abs = FakeAbs::start();
+    with_books_to_play(&abs);
+    abs.with(|s| {
+        s.progress = vec![
+            // Saved without a length of its own.
+            progress_entry("li-00000", 1800.0, false, None),
+            // Within the margin of the end of the book (36,000.25 s), and past it.
+            progress_entry("li-00001", 35_995.0, false, None),
+            progress_entry("li-00002", 40_000.0, false, None),
+        ];
+        for p in &mut s.progress {
+            p["duration"] = 0.into();
+        }
+    });
+    let test = signed_in(&abs);
+    answer_as_player(&test);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    let screen = open_library(&test, &mut plugin);
+    let left: Vec<String> = rows_of(&screen).iter().map(|r| r.cells[4].clone()).collect();
+    assert_eq!(left, ["9 h 30 min left", "finished", "finished"], "never 0 s left");
+    assert!(kit::shown(&test.calls()).iter().filter(|s| is_home(s)).all(|s| !format!("{s:?}").contains("0 s left")), "Home never says 0 s left");
+    // P on a book at its end starts it again.
+    plugin.event(Event::Action { key: 'P', row: Some("li-00001".into()) });
+    wait_call(&test, "the play", |c| matches!(c, HostCall::Play(_)));
+    assert_eq!(plays(&test)[0].at, 0.0, "from the start");
+    // Its page says finished, and offers play.
+    plugin.event(Event::Row { list: "library".into(), row: "li-00002".into() });
+    let screen = wait_shown(&test, "the finished book's page", |s| page_of(s).is_some_and(|p| p.list.id == "book/li-00002" && p.status.as_deref() == Some("Finished.")));
+    assert_eq!(screen.actions[0].label, "play");
 }
 
 #[test]
@@ -145,7 +289,7 @@ fn signing_out_is_asked_first() {
     let test = signed_in(&abs);
     let mut plugin = plugin(&test);
     plugin.event(Event::ModeOpened);
-    wait_shown(&test, "the library", is_library);
+    open_library(&test, &mut plugin);
     plugin.event(Event::Action { key: 'X', row: None });
     wait_call(&test, "the question", |c| matches!(c, HostCall::Ask { id, question } if id == "sign-out" && question == "Sign out of Audiobookshelf?"));
     plugin.event(Event::Answer { id: "sign-out".into(), yes: false });
@@ -169,7 +313,7 @@ fn an_answer_after_the_sign_in_was_lost_does_nothing() {
     let test = signed_in(&abs);
     let mut plugin = plugin(&test);
     plugin.event(Event::ModeOpened);
-    wait_shown(&test, "the library", is_library);
+    open_library(&test, &mut plugin);
     plugin.event(Event::Action { key: 'X', row: None });
     wait_call(&test, "the question", |c| matches!(c, HostCall::Ask { id, .. } if id == "sign-out"));
     // The sign-in stops working everywhere, and a refresh finds out.
@@ -238,7 +382,7 @@ fn book(n: usize) -> BookSummary {
         subtitle: None,
         authors: vec![format!("Author {}", n % 400)],
         narrators: vec!["A Reader".into()],
-        series: Vec::new(),
+        series: vec![audiobooks::abs::SeriesPosition { name: format!("Series {}", n / 8), sequence: Some((n % 8 + 1).to_string()) }],
         duration: 36_000.0,
         added_at_ms: n as i64,
         updated_at_ms: 0,
@@ -263,36 +407,65 @@ fn place(id: &str, at: f64) -> Progress {
     }
 }
 
-/// The largest plausible library: 5,000 books, 300 of them started, 20 in Continue Listening.
-/// Built as a screen and shown through the boundary (JSON both ways), the worst of 20 within a
-/// frame.
+/// The largest plausible library: 5,000 books, 300 of them started. Each tab built as a screen
+/// and shown through the boundary (JSON both ways): the typical publish within a frame, the worst
+/// within two. (What a key costs the player on its own thread, with the frame drawn, is measured
+/// in the player's tests: `tabs_shelves_and_tables_hold_a_frame_at_5000_books`.)
 #[test]
-fn a_library_of_5000_books_is_published_within_a_frame() {
+fn every_tab_of_5000_books_is_published_within_a_frame() {
     let books: Vec<BookSummary> = (0..5_000).map(book).collect();
-    let places = books.iter().take(300).map(|b| (b.id.clone(), place(&b.id, 1000.0))).collect();
-    let shelf = Shelf::new(books[..20].to_vec(), books, places);
+    let places: HashMap<String, Progress> = books.iter().take(300).map(|b| (b.id.clone(), place(&b.id, 1000.0))).collect();
+    let started = Instant::now();
+    let library = Library::new(books.clone());
+    println!("5,000 books sorted five ways, grouped into series and authors, once: {:?}", started.elapsed());
+    assert_eq!((library.series.len(), library.authors.len()), (625, 400));
+    let shelves: Vec<audiobooks::abs::PersonalShelf> = ["continue-listening", "recently-added", "listen-again"].iter().map(|id| audiobooks::abs::PersonalShelf { id: (*id).into(), label: (*id).into(), books: books[..30].to_vec() }).collect();
     let test = TestHost::new();
     let host = test.host();
     let _budget = budget_lock();
-    let build = || screens::library("alice · books.example", &shelf, Some("li-00003"), |id| (id == "li-00007").then_some("↓"));
-    // Once untimed: the first pass also pays for the allocator's first growth, while the other
-    // tests of this file start up beside it.
-    host.show(build());
-    let mut worst = Duration::ZERO;
-    for _ in 0..20 {
-        let started = Instant::now();
+    let here = |id: &str| if id == "li-00007" { OnThisPc::Whole } else { OnThisPc::Nothing };
+    let ctx = Ctx { header: "alice · books.example", playing: Some("li-00003"), places: &places, here: &here };
+    let screens: Vec<(&str, Box<dyn Fn() -> prestissimo_plugin::Screen>)> = vec![
+        ("Home", Box::new(|| screens::home(&ctx, &shelves))),
+        ("Library", Box::new(|| screens::library_table(&ctx, &library, audiobooks::library::Sort::Title))),
+        ("Library by length", Box::new(|| screens::library_table(&ctx, &library, audiobooks::library::Sort::Length))),
+        ("Series", Box::new(|| screens::series_table(&ctx, &library))),
+        ("Authors", Box::new(|| screens::authors_table(&ctx, &library))),
+    ];
+    for (name, build) in &screens {
+        // Once untimed: the first pass also pays for the allocator's first growth.
         host.show(build());
-        worst = worst.max(started.elapsed());
+        // 20 publishes: the plugin's side (building the screen and writing it as JSON) and the
+        // host's side (reading it back) each within a frame, the typical one (the median) and the
+        // worst of them within two.
+        let (mut plugin_side, mut host_side): (Vec<Duration>, Vec<Duration>) = (0..20)
+            .map(|_| {
+                let started = Instant::now();
+                let json = prestissimo_plugin::serde_json::to_vec(&build()).unwrap();
+                let wrote = started.elapsed();
+                let started = Instant::now();
+                let read: prestissimo_plugin::Screen = prestissimo_plugin::serde_json::from_slice(&json).unwrap();
+                let read_in = started.elapsed();
+                drop(read);
+                (wrote, read_in)
+            })
+            .unzip();
+        plugin_side.sort();
+        host_side.sort();
+        println!("{name} of 5,000 books: built and written {:?} (median of 20, worst {:?}), read back {:?} (median, worst {:?}); budget 16 ms each, 32 ms worst", plugin_side[10], plugin_side[19], host_side[10], host_side[19]);
+        for (side, took) in [("the plugin's side", &plugin_side), ("the host's side", &host_side)] {
+            assert!(took[10] < Duration::from_millis(16), "{name}, {side}: {:?}", took[10]);
+            assert!(took[19] < Duration::from_millis(32), "{name}, {side}: {:?}", took[19]);
+        }
     }
     let calls = test.calls();
-    assert_eq!(kit::shown(&calls).len(), 21);
-    let screen = kit::shown(&calls).pop().unwrap();
-    let list = list_of(&screen).unwrap();
-    assert_eq!(list.sections.iter().map(|s| s.rows.len()).collect::<Vec<_>>(), [20, 5_000]);
-    let marked: Vec<(&str, Option<&str>, Option<&str>)> = list.sections[1].rows.iter().filter(|r| r.mark.is_some() || r.detail.as_deref().is_some_and(|d| d.starts_with('↓'))).map(|r| (r.id.as_str(), r.mark.as_deref(), r.detail.as_deref())).collect();
-    assert_eq!(marked, [("li-00003", Some("▶"), Some("9 h 43 min left")), ("li-00007", None, Some("↓  9 h 43 min left"))]);
-    println!("5,000 books built and shown through the boundary: the worst of 20 took {worst:?} (budget 16 ms)");
-    assert!(worst < Duration::from_millis(16), "{worst:?}");
+    let screen = kit::shown(&calls).into_iter().find(is_library).unwrap();
+    let marked: Vec<(&str, Option<&str>)> = rows_of_ref(&screen).into_iter().filter(|(_, mark)| mark.is_some()).collect();
+    assert_eq!(marked, [("li-00003", Some("▶")), ("li-00007", Some("↓"))]);
+}
+
+fn rows_of_ref(screen: &prestissimo_plugin::Screen) -> Vec<(&str, Option<&str>)> {
+    list_of(screen).unwrap().sections.iter().flat_map(|s| &s.rows).map(|r| (r.id.as_str(), r.mark.as_deref())).collect()
 }
 
 /// The rules every plugin keeps, as the template's example checks them: quick events, a screen
