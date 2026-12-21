@@ -152,6 +152,19 @@ try {
     $download = New-TestFolder 'download'
     Assert-Equal (Join-Path $checkout 'target\release') (Get-PrestissimoSourceDir $checkout) 'a source checkout installs target\release'
     Assert-Equal $download (Get-PrestissimoSourceDir $download) 'a download installs the programs next to the script'
+    $localDir = Join-Path $checkout 'target\release'
+    $remoteDir = Join-Path $checkout 'target\x86_64-pc-windows-msvc\release'
+    New-Item -ItemType Directory -Force -Path $localDir, $remoteDir | Out-Null
+    New-FakePrograms $localDir 'local'
+    New-FakePrograms $remoteDir 'remote'
+    (Get-Item -LiteralPath (Join-Path $localDir 'prestissimo.exe')).LastWriteTimeUtc = [datetime]'2026-01-01T00:00:00Z'
+    (Get-Item -LiteralPath (Join-Path $remoteDir 'prestissimo.exe')).LastWriteTimeUtc = [datetime]'2026-01-02T00:00:00Z'
+    Assert-Equal $remoteDir (Get-PrestissimoSourceDir $checkout) 'a newer remote build is the one installed'
+    (Get-Item -LiteralPath (Join-Path $localDir 'prestissimo.exe')).LastWriteTimeUtc = [datetime]'2026-01-03T00:00:00Z'
+    Assert-Equal $localDir (Get-PrestissimoSourceDir $checkout) 'a newer local build is the one installed'
+    Remove-Item -LiteralPath (Join-Path $localDir 'prestissimo-relay.exe')
+    Assert-Equal $remoteDir (Get-PrestissimoSourceDir $checkout) 'a folder missing a program is not used'
+    Remove-Item -LiteralPath $localDir, $remoteDir -Recurse -Force
 
     # -- copying the programs -------------------------------------------------------------
     $source = New-TestFolder 'source'

@@ -2,22 +2,602 @@
 # build never competes with a game or saturates the PC. Set CARGO_BUILD_JOBS to override.
 # Usage: .\build.ps1 <cargo args...>   e.g. .\build.ps1 test --release -p prestissimo-library
 # (Plain $args on purpose: a param() block would make PowerShell swallow -p as -PipelineVariable.)
-$cargoArgs = if ($args.Count) { $args } else { @('build', '--release') }
-$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
-$bin = Join-Path $cargoHome 'bin'
-if (Test-Path -LiteralPath (Join-Path $bin 'cargo.exe')) {
-    # rustup's toolchain first: another rustc earlier on PATH (a GNU toolchain from a package
-    # manager, say) cannot build this.
-    $env:RUSTC = Join-Path $bin 'rustc.exe'
-    $env:PATH = "$bin;$env:PATH"
-    $cargo = Join-Path $bin 'cargo.exe'
-} else {
-    $cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
-    if (-not $cargo) { Write-Error 'Rust is not installed: get it from https://rustup.rs (the MSVC toolchain).'; exit 1 }
+#
+# Remote mode: with PRESTISSIMO_BUILD_HOST set (an ssh destination, such as user@build-box), `build`
+# and `test` run on that Linux machine instead. The tree is copied there (tracked and untracked
+# files that git does not ignore) to the same path minus the drive letter, built in place with
+# cargo-xwin for x86_64-pc-windows-msvc, and the programs and DLLs come back to
+# target\x86_64-pc-windows-msvc\<profile>. `test` then runs the test programs here, at
+# below-normal priority. Needs only what Windows ships: ssh.exe and tar.exe. docs: CLAUDE.md.
+#
+# Works in Windows PowerShell 5.1. The functions are pure where they can be: tests\build.tests.ps1
+# dot-sources this file (its main part does not run then) and checks them with no network.
+
+$script:BuildTriple = 'x86_64-pc-windows-msvc'
+$script:BuildMinFreeGB = 10
+$script:BuildSyncList = '.prestissimo-sync-list'
+
+# -- pure helpers ---------------------------------------------------------------------------
+
+# The build machine's path for a Windows path: no drive letter, forward slashes. Windows reads
+# such a path as the same folder on the current drive, which is what the test programs' baked-in
+# paths need. Refuses a path with fewer than 3 folders below the drive (a mirror is never a
+# whole home folder or a drive) and any '.' or '..' part.
+function ConvertTo-BuildMirrorPath {
+    param([string]$Path)
+    if ($Path -notmatch '^[A-Za-z]:[\\/]') { throw "Remote build needs a path on a drive, not '$Path'." }
+    $parts = @($Path.Substring(3) -split '[\\/]+' | Where-Object { $_ -ne '' })
+    if ($parts.Count -lt 3) { throw "Remote build refuses '$Path': a mirrored path needs at least 3 folders below the drive." }
+    foreach ($part in $parts) {
+        if ($part -eq '.' -or $part -eq '..' -or $part -match '[\x00-\x1f]') { throw "Remote build refuses '$Path': it has an unsafe part." }
+    }
+    return '/' + ($parts -join '/')
 }
-if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = [string][Math]::Max(1, [Math]::Floor([Environment]::ProcessorCount / 2)) }
-$p = Start-Process -FilePath $cargo -ArgumentList $cargoArgs -NoNewWindow -PassThru -WorkingDirectory $PSScriptRoot
-$null = $p.Handle   # keeps ExitCode readable after exit
-try { $p.PriorityClass = 'BelowNormal' } catch {}
-$p.WaitForExit()
-exit $p.ExitCode
+
+# The local path of a build machine path under the mirror (the reverse of the above).
+function ConvertFrom-BuildMirrorPath {
+    param([string]$Remote, [string]$Mirror, [string]$Root)
+    if ($Remote -eq $Mirror) { return $Root }
+    if (-not $Remote.StartsWith($Mirror + '/')) { throw "'$Remote' is not under $Mirror." }
+    $rest = $Remote.Substring($Mirror.Length + 1)
+    if ($rest -match '(^|/)\.\.(/|$)') { throw "'$Remote' has a '..' part." }
+    return (Join-Path $Root $rest.Replace('/', '\'))
+}
+
+# One word for a POSIX shell.
+function ConvertTo-BashQuote {
+    param([string]$Text)
+    return "'" + $Text.Replace("'", "'\''") + "'"
+}
+
+# One argument of a Windows command line (the CommandLineToArgvW rules).
+function ConvertTo-WinArg {
+    param([string]$Text)
+    if ($Text -eq '') { return '""' }
+    if ($Text -notmatch '[\s"]') { return $Text }
+    $t = [regex]::Replace($Text, '(\\*)"', '$1$1\"')
+    $t = [regex]::Replace($t, '(\\+)$', '$1$1')
+    return '"' + $t + '"'
+}
+
+# The remote command that runs a bash script with arguments: bash -c '<script>' prs 'a' 'b'.
+function Get-BuildRemoteCommand {
+    param([string]$Script, [string[]]$Arguments)
+    $words = @('bash', '-c', (ConvertTo-BashQuote $Script), 'prs')
+    foreach ($a in $Arguments) { $words += (ConvertTo-BashQuote $a) }
+    return ($words -join ' ')
+}
+
+# A host name or user@host for ssh. Never starts with '-', so it cannot be taken for an option.
+function Test-BuildHostName {
+    param([string]$Name)
+    return ($Name -match '^[A-Za-z0-9_][A-Za-z0-9_.@:\-\[\]]*$')
+}
+
+# Cargo flags that take the next argument as their value.
+$script:BuildValueFlags = @('-p', '--package', '--exclude', '--test', '--bin', '--example', '--bench', '--features', '-F',
+    '--target', '--profile', '-j', '--jobs', '--manifest-path', '--target-dir', '--message-format', '--color', '--config',
+    '-Z', '--lockfile-path', '--artifact-dir', '--build-dir')
+
+# Splits `build.ps1` arguments the way cargo reads them. Before a '--': cargo's flags (BuildArgs)
+# and, for `test`, the test name filters (Filters). After it: the test programs' arguments.
+function Split-BuildArguments {
+    param([string[]]$CargoArgs)
+    $build = New-Object System.Collections.Generic.List[string]
+    $filters = New-Object System.Collections.Generic.List[string]
+    $prog = New-Object System.Collections.Generic.List[string]
+    $noFailFast = $false
+    $noRun = $false
+    $sub = ''
+    if ($CargoArgs.Count -gt 0) { $sub = $CargoArgs[0] }
+    $afterDash = $false
+    $i = 1
+    while ($i -lt $CargoArgs.Count) {
+        $a = $CargoArgs[$i]
+        if ($afterDash) { $prog.Add($a) }
+        elseif ($a -eq '--') { $afterDash = $true }
+        elseif ($a -eq '--no-run') { $noRun = $true }
+        elseif ($a.StartsWith('-')) {
+            if ($a -eq '--no-fail-fast') { $noFailFast = $true }
+            $build.Add($a)
+            if ($script:BuildValueFlags -contains $a -and $i + 1 -lt $CargoArgs.Count) {
+                $i++
+                $build.Add($CargoArgs[$i])
+            }
+        }
+        elseif ($sub -eq 'test') { $filters.Add($a) }
+        else { $build.Add($a) }
+        $i++
+    }
+    return [pscustomobject]@{
+        Subcommand = $sub
+        BuildArgs  = $build.ToArray()
+        Filters    = $filters.ToArray()
+        ProgramArgs = $prog.ToArray()
+        NoFailFast = $noFailFast
+        NoRun      = $noRun
+    }
+}
+
+# The package name and version in a cargo package id (both the current and the old format).
+function ConvertFrom-CargoPackageId {
+    param([string]$Id)
+    if ($Id -match '#(?:([^@#]+)@)?([^@#]+)$') {
+        $name = $Matches[1]
+        $version = $Matches[2]
+        if (-not $name) {
+            $beforeHash = $Id.Substring(0, $Id.LastIndexOf('#')).TrimEnd('/')
+            $name = $beforeHash.Substring($beforeHash.LastIndexOf('/') + 1)
+        }
+        return [pscustomobject]@{ Name = $name; Version = $version }
+    }
+    if ($Id -match '^(\S+) (\S+) \(') { return [pscustomobject]@{ Name = $Matches[1]; Version = $Matches[2] } }
+    throw "Cannot read the package id '$Id'."
+}
+
+# The CARGO_PKG_* variables cargo sets for a package's programs, from `cargo metadata`.
+function Get-BuildPackageEnvironment {
+    param($Package, [string]$ManifestDir)
+    function Field($o, $n) {
+        if ($o.PSObject.Properties.Name -contains $n -and $null -ne $o.$n) { return [string]$o.$n }
+        return ''
+    }
+    $version = Field $Package 'version'
+    $core = $version
+    $pre = ''
+    $plus = $core.IndexOf('+')
+    if ($plus -ge 0) { $core = $core.Substring(0, $plus) }
+    $dash = $core.IndexOf('-')
+    if ($dash -ge 0) { $pre = $core.Substring($dash + 1); $core = $core.Substring(0, $dash) }
+    $nums = @($core.Split('.'))
+    while ($nums.Count -lt 3) { $nums += '0' }
+    $authors = ''
+    if ($Package.PSObject.Properties.Name -contains 'authors' -and $Package.authors) { $authors = (@($Package.authors) -join ':') }
+    return [ordered]@{
+        CARGO_MANIFEST_DIR = $ManifestDir
+        CARGO_PKG_NAME = (Field $Package 'name')
+        CARGO_PKG_VERSION = $version
+        CARGO_PKG_VERSION_MAJOR = $nums[0]
+        CARGO_PKG_VERSION_MINOR = $nums[1]
+        CARGO_PKG_VERSION_PATCH = $nums[2]
+        CARGO_PKG_VERSION_PRE = $pre
+        CARGO_PKG_AUTHORS = $authors
+        CARGO_PKG_DESCRIPTION = (Field $Package 'description')
+        CARGO_PKG_HOMEPAGE = (Field $Package 'homepage')
+        CARGO_PKG_REPOSITORY = (Field $Package 'repository')
+        CARGO_PKG_LICENSE = (Field $Package 'license')
+        CARGO_PKG_LICENSE_FILE = (Field $Package 'license_file')
+        CARGO_PKG_RUST_VERSION = (Field $Package 'rust_version')
+        CARGO_PKG_README = (Field $Package 'readme')
+    }
+}
+
+# What the build machine's cargo reported (one JSON message a line, the artifact and
+# build-script ones): the test programs to run, and the files and folders to bring back (the
+# programs, the DLLs, the build scripts' out folders), as paths relative to the mirror.
+function Read-BuildArtifacts {
+    param([string[]]$Lines, [string]$Mirror)
+    $programs = New-Object System.Collections.Generic.List[object]
+    $bring = New-Object System.Collections.Generic.List[string]
+    $bins = @{}
+    $prefix = $Mirror + '/'
+    function Relative($p) {
+        if (-not $p.StartsWith($prefix) -or $p -match '(^|/)\.\.(/|$)') { return $null }
+        return $p.Substring($prefix.Length)
+    }
+    foreach ($line in $Lines) {
+        if ($line -notmatch '^\s*\{') { continue }
+        $m = $line | ConvertFrom-Json
+        if ($m.reason -eq 'build-script-executed') {
+            $rel = Relative ([string]$m.out_dir)
+            if ($rel) { $bring.Add($rel) }
+            continue
+        }
+        if ($m.reason -ne 'compiler-artifact') { continue }
+        $kinds = @($m.target.kind)
+        if ($kinds -contains 'custom-build' -or $kinds -contains 'proc-macro') { continue }
+        $files = New-Object System.Collections.Generic.List[string]
+        if ($m.executable) { $files.Add([string]$m.executable) }
+        foreach ($f in @($m.filenames)) { if ($f) { $files.Add([string]$f) } }
+        foreach ($f in $files) {
+            if ($f -match '(?i)\.(exe|dll)$') {
+                $rel = Relative $f
+                if ($rel) { $bring.Add($rel) }
+            }
+        }
+        if ($m.executable -and $m.profile.test) {
+            $class = 3
+            if ($kinds -contains 'test') { $class = 2 }
+            elseif ($kinds -contains 'bin') { $class = 1 }
+            elseif ($kinds -contains 'lib' -or $kinds -contains 'rlib' -or $kinds -contains 'cdylib') { $class = 0 }
+            $programs.Add([pscustomobject]@{
+                Package      = (ConvertFrom-CargoPackageId $m.package_id).Name
+                ManifestPath = [string]$m.manifest_path
+                TargetName   = [string]$m.target.name
+                Kinds        = $kinds
+                Class        = $class
+                SrcPath      = [string]$m.target.src_path
+                Executable   = [string]$m.executable
+            })
+        }
+        elseif ($m.executable -and $kinds -contains 'bin') {
+            $bins[[string]$m.manifest_path + '|' + [string]$m.target.name] = [string]$m.executable
+        }
+    }
+    $sorted = @($programs | Sort-Object -Property @{ Expression = 'Package' }, @{ Expression = 'Class' }, @{ Expression = 'TargetName' } -Unique)
+    $unique = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($b in $bring) { if (-not $seen.ContainsKey($b)) { $seen[$b] = $true; $unique.Add($b) } }
+    return [pscustomobject]@{ Programs = $sorted; Bring = $unique.ToArray(); Bins = $bins }
+}
+
+# From the build machine's `size mtime path` lines: the paths whose local copy under Root is
+# missing or differs in size or modification time (to the second). Only those are copied back.
+function Get-BuildStaleFiles {
+    param([string[]]$StatLines, [string]$Root)
+    $stale = New-Object System.Collections.Generic.List[string]
+    $prefix = $Root.TrimEnd('\') + '\'
+    foreach ($line in $StatLines) {
+        $parts = $line.Split(' ', 3)
+        if ($parts.Count -ne 3) { continue }
+        $size = 0L
+        $mtime = 0L
+        if (-not [int64]::TryParse($parts[0], [ref]$size) -or -not [int64]::TryParse($parts[1], [ref]$mtime)) { continue }
+        $rel = $parts[2]
+        $info = [System.IO.FileInfo]::new($prefix + $rel.Replace('/', '\'))
+        if (-not $info.Exists -or $info.Length -ne $size -or ([DateTimeOffset]$info.LastWriteTimeUtc).ToUnixTimeSeconds() -ne $mtime) {
+            $stale.Add($rel)
+        }
+    }
+    return $stale.ToArray()
+}
+
+# The files to copy: tracked and untracked, not ignored, that exist. Names stay plain ASCII on
+# purpose (tar.exe and the build machine then agree on them).
+function Get-BuildSyncFiles {
+    param([string]$Root)
+    $tmp = [IO.Path]::GetTempFileName()
+    try {
+        $code = Invoke-BuildNative -File 'git' -Arguments @('-C', $Root, 'ls-files', '-co', '--exclude-standard', '-z') -StdoutFile $tmp
+        if ($code -ne 0) { throw "git ls-files failed (exit code $code)." }
+        $bytes = [IO.File]::ReadAllBytes($tmp)
+    }
+    finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    foreach ($b in $bytes) {
+        if ($b -gt 126 -or ($b -lt 32 -and $b -ne 0)) { throw 'Remote build copies only files with plain ASCII names. Rename the one with other characters in its name.' }
+    }
+    $names = [Text.Encoding]::ASCII.GetString($bytes).Split([char]0) | Where-Object { $_ -ne '' } | Sort-Object -Unique -CaseSensitive
+    $files = New-Object System.Collections.Generic.List[string]
+    foreach ($n in $names) {
+        if (Test-Path -LiteralPath (Join-Path $Root $n.Replace('/', '\')) -PathType Leaf) { $files.Add($n) }
+    }
+    return $files.ToArray()
+}
+
+# -- running programs -----------------------------------------------------------------------
+
+# Runs a program to the end with the arguments quoted properly; its input and output may be files
+# (binary safe). Its error output goes to this window. Returns the exit code.
+function Invoke-BuildNative {
+    param([string]$File, [string[]]$Arguments, [string]$StdinFile, [string]$StdoutFile)
+    $text = (@($Arguments | ForEach-Object { ConvertTo-WinArg $_ })) -join ' '
+    $splat = @{ FilePath = $File; ArgumentList = $text; NoNewWindow = $true; Wait = $true; PassThru = $true }
+    if ($StdinFile) { $splat.RedirectStandardInput = $StdinFile }
+    if ($StdoutFile) { $splat.RedirectStandardOutput = $StdoutFile }
+    $p = Start-Process @splat
+    return $p.ExitCode
+}
+
+function Invoke-BuildSsh {
+    param([string]$HostName, [string]$RemoteCommand, [string]$StdinFile, [string]$StdoutFile)
+    $opts = @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30')
+    if (-not $StdinFile) { $opts += '-n' }
+    return (Invoke-BuildNative -File 'ssh.exe' -Arguments ($opts + @($HostName, $RemoteCommand)) -StdinFile $StdinFile -StdoutFile $StdoutFile)
+}
+
+# -- the scripts that run on the build machine ------------------------------------------------
+
+# Unpacks the tree from stdin into the mirror. Arguments: mirror path, free GB needed. Files
+# this tool copied before and that are gone now are deleted (only those, one by one: nothing
+# else in the folder, and never the target folder, is touched).
+$script:BuildSyncScript = @'
+set -eu
+m=$1
+need=$2
+case $m in /*) ;; *) echo "mirror path is not absolute: $m" >&2; exit 2;; esac
+case $m in *..*) echo "mirror path has a '..': $m" >&2; exit 2;; esac
+n=$(printf '%s' "$m" | awk -F/ '{c=0; for (i = 1; i <= NF; i++) if ($i != "") c++; print c}')
+if [ "$n" -lt 3 ]; then echo "refusing a mirror path with fewer than 3 components: $m" >&2; exit 2; fi
+mkdir -p -- "$m"
+cd -- "$m"
+avail=$(df -Pk . | awk 'NR==2 {print $4}')
+if [ "$avail" -lt $((need * 1048576)) ]; then
+  echo "The build machine has only $((avail / 1048576)) GB free; a build needs at least $need GB. Free some space there, then run again." >&2
+  exit 90
+fi
+prev=$(mktemp)
+trap 'rm -f "$prev" "$prev.old" "$prev.new"' EXIT
+if [ -f .prestissimo-sync-list ]; then cp .prestissimo-sync-list "$prev"; fi
+tar -xf - --no-same-owner
+if [ -s "$prev" ]; then
+  LC_ALL=C sort "$prev" > "$prev.old"
+  LC_ALL=C sort .prestissimo-sync-list > "$prev.new"
+  LC_ALL=C comm -23 "$prev.old" "$prev.new" | while IFS= read -r f; do
+    case $f in ''|/*|*..*) continue;; esac
+    rm -f -- "$f"
+    rmdir -p --ignore-fail-on-non-empty -- "$(dirname -- "$f")" 2>/dev/null || true
+  done
+fi
+'@
+
+# Builds in place. Arguments: mirror path, toolchain, 1 to also print `cargo metadata`, then the
+# cargo arguments. Prints the artifact lines (the rest of cargo's output goes to stderr).
+$script:BuildRunScript = @'
+set -u
+export PATH="$HOME/.cargo/bin:$PATH"
+export RUSTUP_TOOLCHAIN=$2
+export XWIN_ACCEPT_LICENSE=1
+m=$1
+meta=$3
+shift 3
+cd -- "$m" || exit 2
+t=x86_64-pc-windows-msvc
+if ! rustup target list --toolchain "$RUSTUP_TOOLCHAIN" --installed 2>/dev/null | grep -qx "$t"; then
+  rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$t" >&2 || exit 3
+fi
+mkdir -p target
+cargo xwin "$@" --target "$t" --message-format json-render-diagnostics > target/prestissimo-build.json
+rc=$?
+if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+grep -E '"executable":"|\.dll"|"reason":"build-script-executed"' target/prestissimo-build.json || true
+if [ "$meta" = 1 ]; then
+  echo PRS-METADATA
+  cargo metadata --format-version 1 --no-deps --offline
+fi
+'@
+
+# Lists the files (stdin, one path a line, relative to the mirror; a folder means every file in
+# it) as `size mtime path`.
+$script:BuildStatScript = @'
+set -eu
+cd -- "$1"
+xargs -d '\n' sh -c 'find "$@" -type f -exec stat -c "%s %Y %n" {} + || true' prs
+'@
+
+# Packs the files (stdin, one path a line) to stdout.
+$script:BuildPackScript = @'
+set -eu
+cd -- "$1"
+tar --hard-dereference -cf - -T -
+'@
+
+# -- the remote build ---------------------------------------------------------------------------
+
+function Get-BuildToolchain {
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $rustc = Join-Path $cargoHome 'bin\rustc.exe'
+    if (-not (Test-Path -LiteralPath $rustc)) {
+        $found = Get-Command rustc -ErrorAction SilentlyContinue
+        if (-not $found) { throw 'Rust is not installed here: get it from https://rustup.rs (the MSVC toolchain). The build machine builds with the same version.' }
+        $rustc = $found.Source
+    }
+    $text = (& $rustc --version) -join ' '
+    if ($text -notmatch '^rustc (\d+\.\d+\.\d+) ') { throw "Remote build needs a released Rust version here, not '$text'." }
+    return $Matches[1]
+}
+
+function Write-BuildStep {
+    param([string]$Text)
+    Write-Host "[remote] $Text"
+}
+
+function Invoke-BuildRemote {
+    param([string]$HostName, [string[]]$CargoArgs)
+    $root = $PSScriptRoot
+    if (-not (Test-BuildHostName $HostName)) { throw 'PRESTISSIMO_BUILD_HOST must be an ssh host name or user@host.' }
+    $parsed = Split-BuildArguments $CargoArgs
+    if ($parsed.Subcommand -ne 'build' -and $parsed.Subcommand -ne 'test') {
+        throw "Remote build runs 'build' and 'test' only (got '$($parsed.Subcommand)'). Unset PRESTISSIMO_BUILD_HOST to run it here."
+    }
+    $mirror = ConvertTo-BuildMirrorPath $root
+    $toolchain = Get-BuildToolchain
+    $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
+    if (-not (Test-Path -LiteralPath $tar)) { throw 'Windows tar.exe was not found (Windows 10 1803 or later has it).' }
+    if (-not (Get-Command ssh.exe -ErrorAction SilentlyContinue)) { throw 'ssh.exe was not found: add the Windows OpenSSH client (Settings, Optional features).' }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'git was not found on PATH.' }
+    $work = Join-Path ([IO.Path]::GetTempPath()) ('prestissimo-remote-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $work | Out-Null
+    $times = [ordered]@{}
+    try {
+        # 1. Copy the tree.
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $files = Get-BuildSyncFiles $root
+        $listFile = Join-Path $work 'files.txt'
+        [IO.File]::WriteAllText($listFile, (($files -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+        $markerDir = Join-Path $work 'marker'
+        New-Item -ItemType Directory -Path $markerDir | Out-Null
+        Copy-Item -LiteralPath $listFile -Destination (Join-Path $markerDir $script:BuildSyncList)
+        $archive = Join-Path $work 'tree.tar'
+        $code = Invoke-BuildNative -File $tar -Arguments @('-cf', $archive, '-C', $root, '-T', $listFile)
+        if ($code -ne 0) { throw "tar.exe could not pack the tree (exit code $code)." }
+        $code = Invoke-BuildNative -File $tar -Arguments @('-rf', $archive, '-C', $markerDir, $script:BuildSyncList)
+        if ($code -ne 0) { throw "tar.exe could not pack the tree (exit code $code)." }
+        $remote = Get-BuildRemoteCommand $script:BuildSyncScript @($mirror, [string]$script:BuildMinFreeGB)
+        $code = Invoke-BuildSsh -HostName $HostName -RemoteCommand $remote -StdinFile $archive
+        if ($code -ne 0) { throw "Copying the tree to the build machine failed (exit code $code)." }
+        $times['sync'] = $watch.Elapsed.TotalSeconds
+        Write-BuildStep ("copied $($files.Count) files ({0:N1} s)" -f $times['sync'])
+
+        # 2. Build there.
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $cargo = @($parsed.Subcommand)
+        if ($parsed.Subcommand -eq 'test') { $cargo += '--no-run' }
+        $cargo += $parsed.BuildArgs
+        $wantMeta = '0'
+        if ($parsed.Subcommand -eq 'test' -and -not $parsed.NoRun) { $wantMeta = '1' }
+        $remote = Get-BuildRemoteCommand $script:BuildRunScript (@($mirror, $toolchain, $wantMeta) + $cargo)
+        $out = Join-Path $work 'build.out'
+        $code = Invoke-BuildSsh -HostName $HostName -RemoteCommand $remote -StdoutFile $out
+        if ($code -ne 0) { Write-Host "The build failed (exit code $code)."; return $code }
+        $times['build'] = $watch.Elapsed.TotalSeconds
+        Write-BuildStep ("built ({0:N1} s)" -f $times['build'])
+        $lines = [IO.File]::ReadAllLines($out, [Text.Encoding]::UTF8)
+        $metaAt = [Array]::IndexOf($lines, 'PRS-METADATA')
+        $artifactLines = $lines
+        $metadata = $null
+        if ($metaAt -ge 0) {
+            $artifactLines = $lines[0..($metaAt - 1)]
+            $metadata = $lines[$metaAt + 1] | ConvertFrom-Json
+        }
+        $found = Read-BuildArtifacts -Lines $artifactLines -Mirror $mirror
+
+        # 3. Bring the programs, the DLLs and the build scripts' out folders back.
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $copied = 0
+        if ($found.Bring.Count -gt 0) {
+            $wantFile = Join-Path $work 'want.txt'
+            [IO.File]::WriteAllText($wantFile, (($found.Bring -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+            $statFile = Join-Path $work 'stat.txt'
+            $code = Invoke-BuildSsh -HostName $HostName -RemoteCommand (Get-BuildRemoteCommand $script:BuildStatScript @($mirror)) -StdinFile $wantFile -StdoutFile $statFile
+            if ($code -ne 0) { throw "Listing the build's files failed (exit code $code)." }
+            $stale = @(Get-BuildStaleFiles -StatLines ([IO.File]::ReadAllLines($statFile)) -Root $root)
+            if ($stale.Count -gt 0) {
+                $staleFile = Join-Path $work 'stale.txt'
+                [IO.File]::WriteAllText($staleFile, (($stale -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+                $back = Join-Path $work 'back.tar'
+                $code = Invoke-BuildSsh -HostName $HostName -RemoteCommand (Get-BuildRemoteCommand $script:BuildPackScript @($mirror)) -StdinFile $staleFile -StdoutFile $back
+                if ($code -ne 0) { throw "Copying the build back failed (exit code $code)." }
+                $code = Invoke-BuildNative -File $tar -Arguments @('-xf', $back, '-C', $root)
+                if ($code -ne 0) { throw "tar.exe could not unpack the build (exit code $code)." }
+                $copied = $stale.Count
+            }
+            foreach ($rel in $found.Bring) {
+                if ($rel -match '(?i)\.(exe|dll)$' -and -not (Test-Path -LiteralPath (Join-Path $root $rel.Replace('/', '\')) -PathType Leaf)) {
+                    throw "$rel did not come back from the build machine."
+                }
+            }
+        }
+        $times['back'] = $watch.Elapsed.TotalSeconds
+        Write-BuildStep ("copied back $copied files ({0:N1} s)" -f $times['back'])
+        New-Item -ItemType Directory -Force -Path (Join-Path $root 'target\tmp') | Out-Null
+        if ($parsed.Subcommand -eq 'build' -or $parsed.NoRun) {
+            Write-BuildStep ("done: programs are in target\$($script:BuildTriple)\ (sync {0:N1} s, build {1:N1} s, copy back {2:N1} s)" -f $times['sync'], $times['build'], $times['back'])
+            return 0
+        }
+
+        # 4. Run the test programs here.
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $result = Invoke-BuildPrograms -Found $found -Metadata $metadata -Mirror $mirror -Root $root -Filters $parsed.Filters -ProgramArgs $parsed.ProgramArgs -NoFailFast $parsed.NoFailFast
+        $times['run'] = $watch.Elapsed.TotalSeconds
+        Write-BuildStep ("times: sync {0:N1} s, build {1:N1} s, copy back {2:N1} s, run {3:N1} s" -f $times['sync'], $times['build'], $times['back'], $times['run'])
+        return $result
+    }
+    finally { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# Runs each test program this build made, as cargo would: in its package's folder, with the
+# package's CARGO_* variables, at below-normal priority, with the filter and the arguments after
+# '--'. Gives every program's result line at the end. Returns 0 only when every program passed.
+function Invoke-BuildPrograms {
+    param($Found, $Metadata, [string]$Mirror, [string]$Root, [string[]]$Filters, [string[]]$ProgramArgs, [bool]$NoFailFast)
+    $byManifest = @{}
+    if ($Metadata) { foreach ($p in $Metadata.packages) { $byManifest[[string]$p.manifest_path] = $p } }
+    $argText = (@($Filters) + @($ProgramArgs) | ForEach-Object { ConvertTo-WinArg $_ }) -join ' '
+    $summary = New-Object System.Collections.Generic.List[string]
+    $passed = 0; $failed = 0; $ignored = 0
+    $allOk = $true
+    foreach ($prog in $Found.Programs) {
+        $exe = ConvertFrom-BuildMirrorPath -Remote $prog.Executable -Mirror $Mirror -Root $Root
+        $manifestDir = ConvertFrom-BuildMirrorPath -Remote ($prog.ManifestPath.Substring(0, $prog.ManifestPath.LastIndexOf('/'))) -Mirror $Mirror -Root $Root
+        $what = if ($prog.Kinds -contains 'test') { "tests\$($prog.TargetName)" } else { "unittests $($prog.TargetName)" }
+        $label = "$($prog.Package) $what"
+        Write-Host ''
+        Write-Host "     Running $what ($($prog.Package))"
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $exe
+        $psi.Arguments = $argText
+        $psi.WorkingDirectory = $manifestDir
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $pkg = $byManifest[$prog.ManifestPath]
+        if ($pkg) {
+            $vars = Get-BuildPackageEnvironment -Package $pkg -ManifestDir $manifestDir
+        }
+        else {
+            $vars = [ordered]@{ CARGO_MANIFEST_DIR = $manifestDir; CARGO_PKG_NAME = $prog.Package }
+        }
+        $vars['CARGO_CRATE_NAME'] = $prog.TargetName.Replace('-', '_')
+        $vars['CARGO_TARGET_TMPDIR'] = (Join-Path $Root 'target\tmp')
+        foreach ($k in $Found.Bins.Keys) {
+            if ($k.StartsWith($prog.ManifestPath + '|')) {
+                $binName = $k.Substring($prog.ManifestPath.Length + 1)
+                $vars["CARGO_BIN_EXE_$binName"] = ConvertFrom-BuildMirrorPath -Remote $Found.Bins[$k] -Mirror $Mirror -Root $Root
+            }
+        }
+        foreach ($k in $vars.Keys) { $psi.EnvironmentVariables[$k] = [string]$vars[$k] }
+        $resultLine = ''
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        try { $proc.PriorityClass = 'BelowNormal' } catch {}
+        while ($null -ne ($line = $proc.StandardOutput.ReadLine())) {
+            Write-Host $line
+            if ($line -match '^test result: ') { $resultLine = $line }
+        }
+        $proc.WaitForExit()
+        $exit = $proc.ExitCode
+        if ($resultLine -match '(\d+) passed; (\d+) failed; (\d+) ignored') {
+            $passed += [int]$Matches[1]; $failed += [int]$Matches[2]; $ignored += [int]$Matches[3]
+        }
+        if ($resultLine -eq '') { $resultLine = "no result line (exit code $exit)" }
+        if ($exit -ne 0) { $resultLine = "FAILED, exit code ${exit}: $resultLine" }
+        $summary.Add("$label : $resultLine")
+        if ($exit -ne 0) {
+            $allOk = $false
+            if (-not $NoFailFast) { Write-Host "error: test failed, to continue after a failure pass --no-fail-fast"; break }
+        }
+    }
+    Write-Host ''
+    Write-Host 'Results by program:'
+    foreach ($s in $summary) { Write-Host "  $s" }
+    Write-Host ("Totals: {0} passed; {1} failed; {2} ignored; {3} programs" -f $passed, $failed, $ignored, $summary.Count)
+    Write-Host 'Doc tests are not run in remote mode.'
+    if ($allOk) { return 0 }
+    return 1
+}
+
+# -- the way it has always been: cargo on this PC ----------------------------------------------
+
+function Invoke-BuildLocal {
+    param([string[]]$CargoArgs)
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $bin = Join-Path $cargoHome 'bin'
+    if (Test-Path -LiteralPath (Join-Path $bin 'cargo.exe')) {
+        # rustup's toolchain first: another rustc earlier on PATH (a GNU toolchain from a package
+        # manager, say) cannot build this.
+        $env:RUSTC = Join-Path $bin 'rustc.exe'
+        $env:PATH = "$bin;$env:PATH"
+        $cargo = Join-Path $bin 'cargo.exe'
+    } else {
+        $cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
+        if (-not $cargo) { Write-Error 'Rust is not installed: get it from https://rustup.rs (the MSVC toolchain).'; return 1 }
+    }
+    if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = [string][Math]::Max(1, [Math]::Floor([Environment]::ProcessorCount / 2)) }
+    $p = Start-Process -FilePath $cargo -ArgumentList $CargoArgs -NoNewWindow -PassThru -WorkingDirectory $PSScriptRoot
+    $null = $p.Handle   # keeps ExitCode readable after exit
+    try { $p.PriorityClass = 'BelowNormal' } catch {}
+    $p.WaitForExit()
+    return $p.ExitCode
+}
+
+# Main part: skipped when the tests dot-source this file.
+if ($MyInvocation.InvocationName -ne '.') {
+    $cargoArgs = if ($args.Count) { [string[]]$args } else { @('build', '--release') }
+    if ($env:PRESTISSIMO_BUILD_HOST) {
+        try { $exitCode = Invoke-BuildRemote -HostName $env:PRESTISSIMO_BUILD_HOST -CargoArgs $cargoArgs }
+        catch { Write-Host "error: $($_.Exception.Message)"; $exitCode = 1 }
+    }
+    else {
+        $exitCode = Invoke-BuildLocal -CargoArgs $cargoArgs
+    }
+    exit ([int]($exitCode | Select-Object -Last 1))
+}
