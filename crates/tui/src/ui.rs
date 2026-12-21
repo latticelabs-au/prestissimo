@@ -884,6 +884,8 @@ fn lyrics<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, 
     let current = synced.then(|| l.lines.partition_point(|x| x.start_ms.unwrap_or(0) <= now_ms).checked_sub(1)).flatten();
     let (rows, w) = (body.height as usize, body.width as usize);
     let first = match current {
+        // Unsynced lyrics the user scrolled: where they left them (until the next song).
+        None if !synced && app.lyrics_scrolled().is_some() => app.lyrics_scrolled().unwrap_or(0).min(l.lines.len() - 1),
         // The current line a third of the way down: step back over the lines above it while the
         // rows they take (wrapped) fit in that third.
         Some(c) => {
@@ -917,6 +919,7 @@ fn lyrics<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, 
         }
         None => 0,
     };
+    app.note_lyrics_first(first);
     let mut row = 0;
     for (i, line) in l.lines.iter().enumerate().skip(first) {
         let style = if Some(i) == current {

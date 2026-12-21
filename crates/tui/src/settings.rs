@@ -297,6 +297,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("r", "repeat: off, all, one"),
     ("o", "Autoplay on or off"),
     ("l", "lyrics"),
+    ("Shift+Up  Shift+Down", "scroll unsynced lyrics (Shift+PageUp  Shift+PageDown: a page)"),
     (".", "actions for what is under the cursor, or the playing song"),
     (",", "Settings (Alt+, while typing)"),
     ("?", "these keys (Alt+? while typing)"),

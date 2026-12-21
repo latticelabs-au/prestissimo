@@ -470,6 +470,83 @@ fn synced_lyrics_show_their_first_line_through_the_intro() {
     }
 }
 
+fn shift(app: &mut TestApp, code: KeyCode) {
+    app.handle_key(KeyEvent::new(code, KeyModifiers::SHIFT));
+    app.prepare();
+}
+
+/// The first lyric line number on screen in the pane ("number 12" gives 12): its rows joined, so a
+/// line that wrapped between "number" and its digits still reads.
+fn first_lyric(lines: &[String]) -> Option<usize> {
+    let w = lines.first().map_or(0, |l| l.chars().count());
+    let pane: Vec<String> = lines[3..lines.len() - 5].iter().map(|l| l.chars().skip(w * 3 / 5 + 1).collect::<String>().trim().to_owned()).collect();
+    let text = pane.join(" ");
+    let at = text.find("number ")? + "number ".len();
+    text[at..].split(' ').next()?.parse().ok()
+}
+
+/// Shift+Up, Shift+Down, Shift+PageUp and Shift+PageDown scroll unsynced lyrics (#23): a line or a
+/// page at a time, kept while the song plays on, and the pane follows the next song again. They
+/// are the plain arrows when the pane is closed or its lyrics are synced.
+#[test]
+fn shift_with_the_arrows_scrolls_unsynced_lyrics_until_the_next_song() {
+    for (w, h) in [(80u16, 24u16), (120, 40)] {
+        let mut app = app_at(FakeCatalog::demo(300), View::Songs, false, w, h);
+        with_lyrics(&mut app, unsynced(60), 0.0, 200.0);
+        assert_eq!(first_lyric(&screen(&draw(&app, w, h))), Some(0), "{w}: the pane starts at the first line");
+        for _ in 0..5 {
+            shift(&mut app, KeyCode::Down);
+        }
+        assert_eq!(first_lyric(&screen(&draw(&app, w, h))), Some(5), "{w}: five lines down");
+        shift(&mut app, KeyCode::Up);
+        assert_eq!(first_lyric(&screen(&draw(&app, w, h))), Some(4), "{w}");
+        let before = first_lyric(&screen(&draw(&app, w, h))).unwrap();
+        shift(&mut app, KeyCode::PageDown);
+        let paged = first_lyric(&screen(&draw(&app, w, h))).unwrap();
+        assert!(paged >= before + (h as usize - 8).min(10), "{w}: a page down: {before} to {paged}");
+        shift(&mut app, KeyCode::PageUp);
+        assert_eq!(first_lyric(&screen(&draw(&app, w, h))), Some(before), "{w}: and back");
+        // Never past either end.
+        for _ in 0..80 {
+            shift(&mut app, KeyCode::Up);
+        }
+        assert_eq!(first_lyric(&screen(&draw(&app, w, h))), Some(0), "{w}");
+        for _ in 0..80 {
+            shift(&mut app, KeyCode::Down);
+        }
+        let last = screen(&draw(&app, w, h));
+        assert_eq!(first_lyric(&last), Some(59), "{w}: the last line stays in view: {last:#?}");
+        shift(&mut app, KeyCode::Up);
+        shift(&mut app, KeyCode::Up);
+        // The song plays on: the pane stays where it was left.
+        let id = app.queue().current().and_then(|s| s.catalog_id.clone()).unwrap();
+        app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id, position: 20.0, duration: 200.0, first_audio_ms: None });
+        assert_eq!(first_lyric(&screen(&draw(&app, w, h))), Some(57), "{w}: kept while the song plays");
+        // The next song's lyrics follow it again, from the top.
+        press(&mut app, KeyCode::Char('n'));
+        let next = app.lyrics_wanted().expect("the next song's lyrics are asked for").to_string();
+        app.set_lyrics(next.clone(), unsynced(60));
+        app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: next, position: 0.0, duration: 200.0, first_audio_ms: None });
+        assert_eq!(first_lyric(&screen(&draw(&app, w, h))), Some(0), "{w}: the next song starts at its first line");
+    }
+}
+
+#[test]
+fn shift_with_the_arrows_is_a_plain_arrow_without_unsynced_lyrics_on_screen() {
+    let (w, h) = (120u16, 40u16);
+    let mut app = app_at(FakeCatalog::demo(300), View::Songs, false, w, h);
+    press(&mut app, KeyCode::Enter);
+    let before = selected_lines(&draw(&app, w, h));
+    shift(&mut app, KeyCode::Down);
+    assert_ne!(selected_lines(&draw(&app, w, h)), before, "the pane is closed: the list moves");
+    // Synced lyrics follow the song and take no scrolling.
+    let synced: Vec<_> = (0..40).map(|i| prestissimo_apple::LyricLine { start_ms: Some(i * 1000), end_ms: None, text: format!("A synced lyric line number {i}") }).collect();
+    with_lyrics(&mut app, synced, 0.0, 100.0);
+    let before = selected_lines(&draw(&app, w, h));
+    shift(&mut app, KeyCode::Down);
+    assert_ne!(selected_lines(&draw(&app, w, h)), before, "synced lyrics: the list moves");
+}
+
 #[test]
 fn at_the_end_of_the_song_unsynced_lyrics_show_their_last_line_even_when_lines_wrap() {
     for (w, h) in [(80u16, 24u16), (120, 40)] {

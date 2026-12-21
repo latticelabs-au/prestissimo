@@ -266,6 +266,21 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// that no Ctrl or Alt makes it something else.
     pub(crate) fn playback_key(&mut self, key: KeyEvent) -> bool {
         let caps = self.mode_caps();
+        // Shift+Up and Shift+Down scroll unsynced lyrics a line, Shift+PageUp and Shift+PageDown a
+        // page, while the pane shows them (otherwise the key is someone else's).
+        if key.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) {
+            let page = self.rows.max(1) as isize;
+            let by = match key.code {
+                KeyCode::Up => -1,
+                KeyCode::Down => 1,
+                KeyCode::PageUp => -page,
+                KeyCode::PageDown => page,
+                _ => 0,
+            };
+            if by != 0 {
+                return self.scroll_lyrics(by);
+            }
+        }
         let op = match key.code {
             // A held Space is one press, not a flicker of pause and play.
             KeyCode::Char(' ') if key.kind == KeyEventKind::Repeat => return true,

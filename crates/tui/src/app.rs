@@ -349,6 +349,13 @@ pub struct Player {
     halted: bool,
 }
 
+/// The first line of the lyrics of song `id` the user scrolled the pane to.
+#[derive(Clone, Debug)]
+struct LyricsScroll {
+    id: String,
+    first: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct Lyrics {
     pub catalog_id: String,
@@ -423,6 +430,11 @@ pub struct App<C, E> {
     outputs_asked: Option<Instant>,
     pub(crate) show_lyrics: bool,
     pub(crate) lyrics: Option<Lyrics>,
+    /// Where the user scrolled unsynced lyrics to, for one song: the pane follows the song again
+    /// on a new one (see [`App::scroll_lyrics`]).
+    lyrics_scroll: Option<LyricsScroll>,
+    /// The first line the pane last drew, where a scroll starts from. Set while drawing.
+    lyrics_drawn_first: std::cell::Cell<usize>,
     pub(crate) status: Option<String>,
     /// The status line holds a fatal engine error: background messages (a library sync, a
     /// media-key problem) do not replace it; the user's next key, media key or command does.
@@ -536,6 +548,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             outputs_asked: None,
             show_lyrics: saved.lyrics,
             lyrics: None,
+            lyrics_scroll: None,
+            lyrics_drawn_first: std::cell::Cell::new(0),
             status: None,
             status_sticky: false,
             rows: 20,
@@ -1363,6 +1377,37 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.dirty = true;
     }
 
+    /// Scrolls the lyrics pane by `by` lines (a page is the pane's rows), when it shows unsynced
+    /// lyrics of the song playing: they follow the song until the user scrolls, and follow it
+    /// again on the next song. False when there is nothing to scroll (the pane is closed, the lyrics
+    /// are synced or missing, or a plugin's mode is on screen), so the key is left to others.
+    pub(crate) fn scroll_lyrics(&mut self, by: isize) -> bool {
+        if self.plugin.is_some() || !self.show_lyrics || self.settings_shown() {
+            return false;
+        }
+        let Some(l) = self.current_lyrics().filter(|l| l.lines.first().is_some_and(|x| x.start_ms.is_none())) else { return false };
+        let (id, len) = (l.catalog_id.clone(), l.lines.len());
+        let base = match &self.lyrics_scroll {
+            Some(s) if s.id == id => s.first,
+            _ => self.lyrics_drawn_first.get(),
+        };
+        let first = (base as isize + by).clamp(0, len as isize - 1) as usize;
+        self.lyrics_scroll = Some(LyricsScroll { id, first });
+        self.dirty = true;
+        true
+    }
+
+    /// Where the user scrolled the lyrics of the song playing to, if they did.
+    pub(crate) fn lyrics_scrolled(&self) -> Option<usize> {
+        let id = self.current_id()?;
+        self.lyrics_scroll.as_ref().filter(|s| s.id == id).map(|s| s.first)
+    }
+
+    /// The first lyric line the pane drew (what a scroll starts from).
+    pub(crate) fn note_lyrics_first(&self, first: usize) {
+        self.lyrics_drawn_first.set(first);
+    }
+
     pub fn current_lyrics(&self) -> Option<&Lyrics> {
         let id = self.current_id()?;
         self.lyrics.as_ref().filter(|l| l.catalog_id == id)
@@ -1537,6 +1582,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // never plays a result of the previous query.
         if self.search.dirty {
             self.run_search();
+        }
+        // Shift with an arrow or a page key scrolls unsynced lyrics: the shared key map has it
+        // (see [`source`]), ahead of the views, which take those keys as plain arrows.
+        if key.modifiers.contains(KeyModifiers::SHIFT) && matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown) && self.playback_key(key) {
+            return;
         }
         // The sidebar (b, Tab, and its keys while it has the focus) and the page shown (moving
         // along shelves, Enter, Esc back): see [`pages`].
@@ -2035,6 +2085,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         p.last_error = None;
         if fresh {
             p.retried = false;
+            // A new song's lyrics follow it from the top, wherever the last ones were scrolled.
+            self.lyrics_scroll = None;
         }
         // A Play while halted is the user's (the app makes no restart or advance of its own then,
         // and the halted song's reports are stale): the app may act on its own again.

@@ -86,7 +86,8 @@ Prestissimo starts on Home (Settings can change that). `1` Home, `2` New, `3` Ra
 Artists, `8` Playlists, `9` Queue, `0` the next mode, such as a plugin's (`Alt` plus a digit also works while typing a search), `/` search,
 `Enter` play (from the search box it also leaves the box), `Esc` back, `Space` pause, `n` / `p`
 next and previous, `Left` / `Right` seek 5 s, `+` / `-` volume, `m` mute, `a` add to queue, `A` play
-next, `s` shuffle the queue, `r` repeat, `o` Autoplay, `l` lyrics, `,` Settings, `?` every key, `q`
+next, `s` shuffle the queue, `r` repeat, `o` Autoplay, `l` lyrics (`Shift+Up` / `Shift+Down` scroll unsynced lyrics a line, `Shift+PageUp` / `Shift+PageDown` a page,
+until the next song), `,` Settings, `?` every key, `q`
 quit (`Alt+,` and `Alt+?` also while typing a search). `Ctrl+C` asks first: it shows "Press Ctrl+C
 again to quit", and a second one within 2 seconds quits (any other key cancels). The play bar, the
 status line, the volume and mute, the playback keys, `,`, `?`, `q` and `Ctrl+C` are the same in
