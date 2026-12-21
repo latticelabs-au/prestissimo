@@ -122,6 +122,40 @@ pub fn put_right(buf: &mut Buffer, right: u16, y: u16, s: &str, min_x: u16, styl
     x
 }
 
+/// The title row of every view, Apple Music's and a plugin's alike: where it is as a breadcrumb
+/// (the last part bold, the ones before it muted; a long one keeps the first part and the last
+/// two, the rest an ellipsis), then its `count` in muted ("5,000 books"), and at the right edge a
+/// `note` in muted (what is going on: "Updating...", "Loading...", an account). Both run from `x`
+/// to `right` (exclusive); the note keeps at most half of that.
+pub fn title_row(buf: &mut Buffer, x: u16, right: u16, y: u16, crumbs: &[&str], count: &str, note: &str) {
+    let heading = Style::new().add_modifier(Modifier::BOLD);
+    let muted = Style::new().fg(MUTED);
+    let note_w = (width(note) as u16).min(right.saturating_sub(x) / 2);
+    let end = if note_w == 0 { right } else { right.saturating_sub(note_w + 2).max(x) };
+    let room = |at: u16| end.saturating_sub(at);
+    let n = crumbs.len();
+    let mut at = x;
+    for (i, name) in crumbs.iter().enumerate() {
+        if n > 3 && i > 0 && i < n - 2 {
+            if i == 1 {
+                at = put(buf, at, y, " › …", room(at), muted);
+            }
+            continue;
+        }
+        if i > 0 {
+            at = put(buf, at, y, " › ", room(at), muted);
+        }
+        at = put(buf, at, y, name, room(at), if i + 1 == n { heading } else { muted });
+    }
+    if !count.is_empty() {
+        at = put(buf, at, y, "  ", room(at), muted);
+        put(buf, at, y, count, room(at), muted);
+    }
+    if note_w > 0 {
+        put_right(buf, right, y, note, right - note_w, muted);
+    }
+}
+
 /// A row of `w` cells of `symbol` from `x`.
 #[inline]
 pub fn hline(buf: &mut Buffer, x: u16, y: u16, w: u16, symbol: &str, style: Style) {

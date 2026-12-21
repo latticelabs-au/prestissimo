@@ -9,7 +9,7 @@
 //! A child module of crate::ui (declared there), so it draws with that module's helpers.
 
 use super::{
-    centered, hline, put, put_right, scrollbar, showing, thousands, width, Current, Kind, StackStr, ACCENT, ACTIONS, DIM, MUTED, SELECTED_BG, WARN,
+    centered, hline, put, scrollbar, showing, thousands, width, Current, Kind, StackStr, ACCENT, ACTIONS, DIM, MUTED, SELECTED_BG, WARN,
 };
 use crate::app::pages::{cards_fit, shelf_left, Block, Load, PageView, CARD_W, NOT_CONNECTED};
 use crate::app::{App, Cursor, PlayState};
@@ -40,40 +40,20 @@ pub fn item_lines(item: &Item) -> (&str, &str) {
 /// The title row: where the page is ("Home", "Songs › Artist › Album"), and on the right how its
 /// loading goes.
 pub(crate) fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>, page: &PageView) {
-    let heading = Style::new().add_modifier(Modifier::BOLD);
-    let muted = Style::new().fg(MUTED);
     // While the page loads, the body says so (once); the title row only says an update is on.
     let note = if page.refreshing { "Updating..." } else { "" };
-    let right = r.right().saturating_sub(1);
-    let note_w = width(note) as u16;
-    let end = right.saturating_sub(note_w + 2).max(r.x + 1);
-    let room = |x: u16| end.saturating_sub(x);
     let stack = &app.pages.stack;
-    let mut x = r.x + 1;
-    if stack.is_empty() {
-        x = put(buf, x, r.y, app.view.title(), room(x), heading);
-    } else {
-        x = put(buf, x, r.y, app.view.title(), room(x), muted);
-        // The last two pages, the ones before them as an ellipsis.
-        let skip = stack.len().saturating_sub(2);
-        if skip > 0 {
-            x = put(buf, x, r.y, " › …", room(x), muted);
-        }
-        for (i, p) in stack.iter().enumerate().skip(skip) {
-            x = put(buf, x, r.y, " › ", room(x), muted);
-            let name = if p.title().trim().is_empty() { "…" } else { p.title() };
-            x = put(buf, x, r.y, name, room(x), if i + 1 == stack.len() { heading } else { muted });
-        }
-    }
-    put_right(buf, right, r.y, note, r.x + 1, muted);
+    let mut crumbs: Vec<&str> = Vec::with_capacity(stack.len() + 1);
+    crumbs.push(app.view.title());
+    crumbs.extend(stack.iter().map(|p| if p.title().trim().is_empty() { "…" } else { p.title() }));
     // A long library list says how many it has, as the other library views do.
+    let mut count = StackStr::new();
     if stack.is_empty() && page.load == Load::Ready {
         if let Some((noun, n)) = list_count(page) {
-            let mut s = StackStr::new();
-            let _ = write!(s, "  {} {noun}", thousands(n).as_str());
-            put(buf, x, r.y, s.as_str(), room(x), muted);
+            let _ = write!(count, "{} {noun}", thousands(n).as_str());
         }
     }
+    look::title_row(buf, r.x + 1, r.right().saturating_sub(1), r.y, &crumbs, count.as_str(), note);
 }
 
 /// What a library list page counts, and how many: its only list block's rows.

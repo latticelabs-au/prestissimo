@@ -793,7 +793,8 @@ fn republishing_thousands_of_shelves_keeps_the_cursor_within_a_frame() {
     assert!(took < Duration::from_millis(16), "{took:?}");
 }
 
-/// The title row is Apple Music's: the title bold, its count muted, the account dim at the right.
+/// The title row is Apple Music's (one function): the title bold, its count muted, the account
+/// muted at the right.
 #[test]
 fn the_header_is_a_title_row_with_a_count_and_the_account_at_the_right() {
     let mut view = BlockView::new();
@@ -806,7 +807,25 @@ fn the_header_is_a_title_row_with_a_count_and_the_account_at_the_right() {
     let at = |needle: &str| row.find(needle).map(|b| row[..b].chars().count() as u16).unwrap();
     assert!(buf[(at("Library"), 0)].modifier.contains(ratatui::style::Modifier::BOLD), "the title is bold");
     assert_eq!(buf[(at("5,000"), 0)].fg, crate::look::MUTED);
-    assert_eq!(buf[(at("alice"), 0)].fg, crate::look::DIM);
+    assert_eq!(buf[(at("alice"), 0)].fg, crate::look::MUTED);
+}
+
+/// A breadcrumb in a plugin's title row is drawn as Apple Music's: the parts before the last
+/// muted, the last bold, and a state at the right edge.
+#[test]
+fn a_breadcrumb_in_the_header_mutes_its_prefix_and_a_state_sits_at_the_right() {
+    let mut view = BlockView::new();
+    let mut screen = list_screen(list("books", vec![Section { title: None, rows: rows(&["b1"]) }], Search::Local, None));
+    screen.header = Some("Series › Dusk  3 books\tLoading... · alice".into());
+    view.set(screen);
+    let buf = drawn(&view, 80, 8);
+    let row = line(&buf, 0);
+    let at = |needle: &str| row.find(needle).map(|b| row[..b].chars().count() as u16).unwrap();
+    let bold = |x: u16| buf[(x, 0)].modifier.contains(ratatui::style::Modifier::BOLD);
+    assert!(!bold(at("Series")) && buf[(at("Series"), 0)].fg == crate::look::MUTED, "the prefix is muted: {row:?}");
+    assert!(bold(at("Dusk")), "the last part is bold: {row:?}");
+    assert_eq!(buf[(at("3 books"), 0)].fg, crate::look::MUTED);
+    assert!(row.trim_end().ends_with("Loading... · alice"), "the state is at the right: {row:?}");
 }
 
 /// The largest plausible library, as tabs, shelves and tables carry it: every key within a

@@ -199,12 +199,12 @@ pub fn text(header: Option<String>, text: &str, actions: Vec<Action>, back: Opti
 }
 
 /// A tab's screen with its tabs, while its books load.
-/// `account` is the header's account and route; the title row says "Loading..." where the count
-/// goes, as Apple Music's does.
+/// `account` is the header's account and route; the title row says "Loading..." at the right,
+/// before the account, as Apple Music's says its notes.
 pub fn loading(account: &str, tab: Tab) -> Screen {
     Screen {
         tabs: tab_bar(tab),
-        header: Some(title_row(tab.title(), "Loading...", account)),
+        header: Some(title_row(tab.title(), "", &if account.is_empty() { "Loading...".to_owned() } else { format!("Loading... · {account}") })),
         body: Body::Text(Vec::new()),
         actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
         ..Screen::default()

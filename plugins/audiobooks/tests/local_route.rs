@@ -96,8 +96,9 @@ fn impostor() -> HttpServer {
 }
 
 fn header(screen: &Screen) -> String {
-    // The account and route are what follows the tab, at the right of the title row.
-    screen.header.as_deref().and_then(|h| h.split_once('\t')).map(|(_, account)| account.to_owned()).unwrap_or_default()
+    // The account and route are what follows the tab, at the right of the title row, after the
+    // "Loading..." a tab says while its books come.
+    screen.header.as_deref().and_then(|h| h.split_once('\t')).map(|(_, right)| right.strip_prefix("Loading... · ").unwrap_or(right).to_owned()).unwrap_or_default()
 }
 
 fn says_local(screen: &Screen) -> bool {

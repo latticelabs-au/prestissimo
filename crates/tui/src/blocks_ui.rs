@@ -52,21 +52,21 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView) {
     }
 }
 
-/// The title row, drawn as Apple Music draws its own: the view's title in bold, then its count or
-/// state in muted ("Library  5,000 books"). The header holds both, two spaces apart; a tab then
-/// puts the rest at the right edge, dim (the account and route).
+/// The title row, drawn by the one function Apple Music's views use ([`look::title_row`]). The
+/// header holds the title as a breadcrumb ("Series › Name", the last part bold), then its count
+/// or state ("Library  5,000 books"), two spaces apart; a tab then puts the rest at the right
+/// edge (what is going on, the account and route).
 fn title_row(buf: &mut Buffer, x: u16, y: u16, w: u16, header: &str) {
-    let (left, right) = header.split_once('\t').unwrap_or((header, ""));
+    let (left, note) = header.split_once('\t').unwrap_or((header, ""));
     let (title, count) = left.split_once("  ").map_or((left, ""), |(t, c)| (t, c));
-    let right_w = if right.is_empty() { 0 } else { (width(right) as u16 + 2).min(w / 2) };
-    let room = w.saturating_sub(right_w);
-    let end = put(buf, x, y, title, room, Style::new().add_modifier(Modifier::BOLD));
-    if !count.is_empty() {
-        put(buf, end, y, &format!("  {count}"), (x + room).saturating_sub(end), Style::new().fg(MUTED));
+    let mut crumbs = [""; 8];
+    let mut n = 0;
+    for part in title.split(" › ") {
+        // A breadcrumb of more than eight parts keeps its last one in the final place.
+        crumbs[n.min(7)] = part;
+        n = (n + 1).min(8);
     }
-    if right_w > 0 {
-        put_right(buf, x + w, y, right, x + room, Style::new().fg(DIM));
-    }
+    look::title_row(buf, x, x + w, y, &crumbs[..n], count, note);
 }
 
 /// The screen's own key hints for the status line: its actions, `/ search`, `Esc` and where it
