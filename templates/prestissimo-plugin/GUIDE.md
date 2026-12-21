@@ -318,7 +318,7 @@ notices too), then the key hints: the screen's own (its actions, `/ search` on a
 searches, `Esc` with where it goes back to, and `0` with the next mode; on a form `Tab`, `Enter`
 with the submit label, `Esc` and `Alt+0`, and with a search box open, the search's own keys),
 then the player's, which fit by importance: `space pause`, `n/p chapter` (or `next/prev`),
-`←/→ skip`, `[/] speed`, `+/- volume`, `m mute` and `q quit`. A hint whose key the screen has an
+`←/→ seek` (`←/→ move` where the screen's body takes the arrows, on a shelf), `[/] speed`, `+/- volume`, `m mute` and `q quit`. A hint whose key the screen has an
 action on is left out, and with a form or a search box open there are none of the player's.
 
 A question waits in the mode until the user answers it; while another mode is on screen, a notice

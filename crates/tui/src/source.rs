@@ -21,6 +21,7 @@ use super::{App, PlayState, SEEK_STEP};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::inproc::{Command, Plugin};
+use crate::look::width;
 use crate::queue::Repeat;
 use crate::volume;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
@@ -310,56 +311,115 @@ pub const VOLUME_HINT: &str = "+/- volume";
 pub const MUTE_HINT: &str = "m mute";
 pub const QUIT_HINT: &str = "q quit";
 
-/// The player's key hints in a plugin's mode, each with its rank (the highest rank is dropped
-/// first when the line does not fit; the ranks and the words are the ones Apple Music's help bar
-/// has, so a key reads the same in every mode, playing or not). `taken` says a key is the
-/// screen's own (an action on it), so its hint is the screen's, not the player's. `on_shelf`:
-/// the screen's body takes the arrows to move along a shelf, which the hint says.
-pub fn mode_hints(caps: Caps, on_shelf: bool, taken: impl Fn(char) -> bool) -> Vec<(&'static str, u8)> {
+/// One key hint in the status line: its words, its rank (the highest rank is dropped first when
+/// the line does not fit, the later of equal ranks first) and its place (`at`: hints are shown in
+/// the order of their places).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hint {
+    pub text: Cow<'static, str>,
+    pub rank: u8,
+    pub at: u16,
+}
+
+impl Hint {
+    /// A screen's own hint (Apple Music's keys, a plugin's keys) at place `at`.
+    pub fn new(text: impl Into<Cow<'static, str>>, rank: u8, at: u16) -> Hint {
+        Hint { text: text.into(), rank, at }
+    }
+}
+
+/// The places of the shared hints. A screen puts its own hints between them by number: Apple
+/// Music's actions sit between the volume and the mute hints, a plugin's keys come first.
+pub mod at {
+    pub const SPACE: u16 = 100;
+    pub const NEXT_PREVIOUS: u16 = 200;
+    pub const SEEK: u16 = 300;
+    pub const SPEED: u16 = 350;
+    pub const VOLUME: u16 = 400;
+    pub const MUTE: u16 = 600;
+    pub const QUIT: u16 = 900;
+}
+
+/// The hints of the transport and harness keys, the same in every mode (playing or not), each with
+/// its rank, in the one list every mode draws from: the words and ranks are typed here and
+/// nowhere else. `taken` says a key is the screen's own (an action on it), so its hint is the
+/// screen's, not the player's. `on_shelf`: the screen's body takes the arrows to move along a
+/// shelf, which the hint says.
+pub fn shared_hints(caps: Caps, on_shelf: bool, taken: impl Fn(char) -> bool) -> Vec<Hint> {
     let mut hints = Vec::with_capacity(8);
     if !taken(' ') {
-        hints.push((SPACE_HINT, 1));
+        hints.push(Hint::new(SPACE_HINT, 1, at::SPACE));
     }
     if !taken('n') && !taken('p') {
-        hints.push((if caps.chapters { NEXT_PREVIOUS_CHAPTER_HINT } else { NEXT_PREVIOUS_HINT }, 3));
+        hints.push(Hint::new(if caps.chapters { NEXT_PREVIOUS_CHAPTER_HINT } else { NEXT_PREVIOUS_HINT }, 3, at::NEXT_PREVIOUS));
     }
-    hints.push((if on_shelf { MOVE_HINT } else { SEEK_HINT }, 6));
+    hints.push(Hint::new(if on_shelf { MOVE_HINT } else { SEEK_HINT }, 6, at::SEEK));
     if caps.speed && !taken('[') && !taken(']') {
-        hints.push((SPEED_HINT, 6));
+        hints.push(Hint::new(SPEED_HINT, 6, at::SPEED));
     }
     if !taken('+') && !taken('-') {
-        hints.push((VOLUME_HINT, 5));
+        hints.push(Hint::new(VOLUME_HINT, 5, at::VOLUME));
     }
     if !taken('m') {
-        hints.push((MUTE_HINT, 8));
+        hints.push(Hint::new(MUTE_HINT, 8, at::MUTE));
     }
     if !taken('q') {
-        hints.push((QUIT_HINT, 3));
+        hints.push(Hint::new(QUIT_HINT, 3, at::QUIT));
     }
     hints
+}
+
+/// The status line's hints for a line `max` cells wide, in every mode: `hints` (the screen's own
+/// and [`shared_hints`]) in the order of their places, two spaces apart, the highest rank
+/// dropped first (the later of equal ranks first) until they fit. The last one left stays.
+pub fn fit_hints(mut hints: Vec<Hint>, max: usize) -> String {
+    const GAP: usize = 2;
+    hints.retain(|h| !h.text.is_empty());
+    hints.sort_by_key(|h| h.at);
+    let mut total = hints.iter().map(|h| width(&h.text)).sum::<usize>() + GAP * hints.len().saturating_sub(1);
+    while hints.len() > 1 && total > max {
+        let Some(k) = (0..hints.len()).max_by_key(|&k| (hints[k].rank, k)) else { break };
+        let gone = hints.remove(k);
+        total -= width(&gone.text) + GAP;
+    }
+    let mut line = String::with_capacity(total);
+    for (n, h) in hints.iter().enumerate() {
+        if n > 0 {
+            line.push_str("  ");
+        }
+        line.push_str(&h.text);
+    }
+    line
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The words of the shared hints, in order.
+    fn words(caps: Caps, on_shelf: bool, taken: impl Fn(char) -> bool) -> Vec<&'static str> {
+        shared_hints(caps, on_shelf, taken).into_iter().map(|h| match h.text {
+            Cow::Borrowed(text) => text,
+            Cow::Owned(_) => unreachable!("the shared hints are fixed words"),
+        }).collect()
+    }
+
     #[test]
     fn a_plugin_without_chapters_or_a_speed_gets_the_music_hints() {
-        let hints = mode_hints(Caps::default(), false, |_| false);
-        let texts: Vec<&str> = hints.iter().map(|h| h.0).collect();
+        let texts = words(Caps::default(), false, |_| false);
         assert_eq!(texts, [SPACE_HINT, NEXT_PREVIOUS_HINT, SEEK_HINT, VOLUME_HINT, MUTE_HINT, QUIT_HINT]);
-        let shelf: Vec<&str> = mode_hints(Caps::default(), true, |_| false).iter().map(|h| h.0).collect();
+        let shelf = words(Caps::default(), true, |_| false);
         assert!(shelf.contains(&MOVE_HINT) && !shelf.contains(&SEEK_HINT), "{shelf:?}");
     }
 
     #[test]
     fn a_book_names_chapters_and_the_speed_and_a_screen_action_keeps_its_key() {
         let book = Caps { speed: true, chapters: true };
-        let texts: Vec<&str> = mode_hints(book, true, |_| false).iter().map(|h| h.0).collect();
+        let texts = words(book, true, |_| false);
         assert!(texts.contains(&NEXT_PREVIOUS_CHAPTER_HINT) && texts.contains(&SPEED_HINT), "{texts:?}");
-        let texts: Vec<&str> = mode_hints(book, true, |c| c == ' ' || c == 'n').iter().map(|h| h.0).collect();
+        let texts = words(book, true, |c| c == ' ' || c == 'n');
         assert!(!texts.contains(&SPACE_HINT) && !texts.iter().any(|t| t.starts_with("n/p")), "{texts:?}");
-        let all: Vec<&str> = mode_hints(book, false, |_| false).iter().map(|h| h.0).collect();
+        let all = words(book, false, |_| false);
         assert!(all.contains(&VOLUME_HINT) && all.contains(&MUTE_HINT) && all.contains(&SPACE_HINT), "playing or not, the keys work: {all:?}");
     }
 }

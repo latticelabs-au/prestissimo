@@ -823,35 +823,26 @@ fn autoplay_header(buf: &mut Buffer, r: Rect, c: &SongCols, autoplay_on: bool) {
     }
 }
 
-/// The key hints in the help bar, in the order shown, each with its rank: when the line does not
-/// fit, the highest rank goes first (the later of equal ranks first). `P` and `S` only while an
-/// album or playlist is open.
-const HINTS: [(&str, u8, bool); 20] = [
-    ("/ search", 1, false),
-    ("enter play", 0, false),
-    ("P play all", 2, true),
-    ("S shuffle all", 2, true),
-    (source::SPACE_HINT, 1, false),
-    (source::NEXT_PREVIOUS_HINT, 3, false),
-    (source::SEEK_HINT, 6, false),
-    (source::VOLUME_HINT, 5, false),
-    ("a add", 4, false),
-    ("A next", 6, false),
-    ("s shuffle queue", 4, false),
-    ("r repeat", 7, false),
-    ("o autoplay", 8, false),
-    ("l lyrics", 7, false),
-    (". more", 4, false),
-    (source::MUTE_HINT, 8, false),
-    ("1-9 views", 9, false),
-    ("tab sidebar", 9, false),
-    ("b sidebar", 9, false),
-    (source::QUIT_HINT, 3, false),
+/// Apple Music's own key hints in the help bar, each with its rank and its place among the shared
+/// hints ([`source::shared_hints`]: space, next, seek, volume, mute and quit are those, typed once
+/// in `source.rs`): when the line does not fit, the highest rank goes first (the later of equal
+/// ranks first). `P` and `S` only while an album or playlist is open.
+const OWN_HINTS: [(&str, u8, u16, bool); 14] = [
+    ("/ search", 1, 0, false),
+    ("enter play", 0, 10, false),
+    ("P play all", 2, 20, true),
+    ("S shuffle all", 2, 30, true),
+    ("a add", 4, source::at::VOLUME + 10, false),
+    ("A next", 6, source::at::VOLUME + 20, false),
+    ("s shuffle queue", 4, source::at::VOLUME + 30, false),
+    ("r repeat", 7, source::at::VOLUME + 40, false),
+    ("o autoplay", 8, source::at::VOLUME + 50, false),
+    ("l lyrics", 7, source::at::VOLUME + 60, false),
+    (". more", 4, source::at::VOLUME + 70, false),
+    ("1-9 views", 9, source::at::MUTE + 10, false),
+    ("tab sidebar", 9, source::at::MUTE + 20, false),
+    ("b sidebar", 9, source::at::MUTE + 30, false),
 ];
-
-/// The seek hint's place in [`HINTS`]; on a shelf the arrows move along it instead, and the hint
-/// says so (as wide, so the same hints fit).
-const SEEK_HINT_AT: usize = 6;
 
 /// The help bar's text for a line `max` cells wide: the hints that fit, lowest-value ones dropped
 /// first, two spaces apart.
@@ -861,23 +852,8 @@ pub fn hint_line(list_open: bool, max: usize) -> String {
 
 /// [`hint_line`], and `on_shelf` when a page's shelf is selected (the arrows move along it).
 pub fn hint_line_with(list_open: bool, on_shelf: bool, max: usize) -> String {
-    const GAP: usize = 2;
-    let mut shown: Vec<usize> = (0..HINTS.len()).filter(|&i| list_open || !HINTS[i].2).collect();
-    let total = |shown: &[usize]| shown.iter().map(|&i| width(HINTS[i].0)).sum::<usize>() + GAP * shown.len().saturating_sub(1);
-    while shown.len() > 1 && total(&shown) > max {
-        // The highest rank; among equals, the one furthest right.
-        if let Some(k) = (0..shown.len()).max_by_key(|&k| (HINTS[shown[k]].1, k)) {
-            shown.remove(k);
-        }
-    }
-    let mut line = String::with_capacity(200);
-    for (n, &i) in shown.iter().enumerate() {
-        if n > 0 {
-            line.push_str("  ");
-        }
-        line.push_str(if on_shelf && i == SEEK_HINT_AT { source::MOVE_HINT } else { HINTS[i].0 });
-    }
-    line
+    let own = OWN_HINTS.iter().filter(|h| list_open || !h.3).map(|h| source::Hint::new(h.0, h.1, h.2));
+    source::fit_hints(own.chain(source::shared_hints(source::Caps::default(), on_shelf, |_| false)).collect(), max)
 }
 
 // ---- lyrics ----
@@ -1016,30 +992,6 @@ fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>)
     status_line(buf, Rect::new(r.x, r.y + 3, r.width, 1), app, view.as_ref().is_some_and(|v| v.state == PlayState::Loading));
 }
 
-/// Fits `own` (the screen's key hints) and then the player's `hints` (each with its rank) into
-/// `max` cells: the highest rank goes first when they do not fit, the later of equal ranks first.
-/// The screen's own hints are never dropped.
-fn fit_hints(own: &str, mut hints: Vec<(&'static str, u8)>, max: usize) -> String {
-    const GAP: usize = 2;
-    let total = |hints: &[(&str, u8)]| {
-        let items = hints.len() + usize::from(!own.is_empty());
-        width(own) + hints.iter().map(|h| width(h.0)).sum::<usize>() + GAP * items.saturating_sub(1)
-    };
-    while !hints.is_empty() && total(&hints) > max {
-        if let Some(k) = (0..hints.len()).max_by_key(|&k| (hints[k].1, k)) {
-            hints.remove(k);
-        }
-    }
-    let mut line = String::from(own);
-    for h in &hints {
-        if !line.is_empty() {
-            line.push_str("  ");
-        }
-        line.push_str(h.0);
-    }
-    line
-}
-
 /// The status line: a question a plugin asks, a warning, the last message, or the key hints.
 /// Apple Music's and every plugin's go through it, so a message shows in every mode.
 fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>, loading: bool) {
@@ -1063,8 +1015,9 @@ fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C
     } else if app.settings_open() {
         put(buf, r.x + 1, r.y, crate::app::settings::HINT, room, dim);
     } else if let Some(plugin) = app.open_plugin_screen() {
-        let transport = if plugin.typing() { Vec::new() } else { source::mode_hints(app.mode_caps(), plugin.arrows_move(), |c| plugin.uses_key(c)) };
-        put(buf, r.x + 1, r.y, &fit_hints(&plugin.hints(), transport, room as usize), room, dim);
+        let own = source::Hint::new(plugin.hints(), 0, 0);
+        let shared = if plugin.typing() { Vec::new() } else { source::shared_hints(app.mode_caps(), plugin.arrows_move(), |c| plugin.uses_key(c)) };
+        put(buf, r.x + 1, r.y, &source::fit_hints(std::iter::once(own).chain(shared).collect(), room as usize), room, dim);
     } else {
         put(buf, r.x + 1, r.y, &hint_line_with(app.list_open(), app.page_on_shelf(), room as usize), room, dim);
     }
@@ -1073,6 +1026,34 @@ fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One list of the transport and harness hints, one fitting function: Apple Music's help bar
+    /// and a plugin's keep and drop the shared hints by the same ranks, at any width.
+    #[test]
+    fn both_modes_fit_the_shared_hints_the_same_way() {
+        let shared = source::shared_hints(source::Caps::default(), false, |_| false);
+        for max in [200, 80, 60, 40] {
+            let music = hint_line(false, max);
+            let own = source::Hint::new("j/k move  enter open", 0, 0);
+            let plugin = source::fit_hints(std::iter::once(own).chain(shared.iter().cloned()).collect(), max);
+            for (mode, line) in [("music", &music), ("plugin", &plugin)] {
+                assert!(width(line) <= max.max(width(line.split("  ").next().unwrap_or(""))), "{mode} at {max}: {line}");
+                let rank_of = |kept: bool| shared.iter().filter(move |h| line.contains(&*h.text) == kept).map(|h| h.rank);
+                if let (Some(kept), Some(dropped)) = (rank_of(true).max(), rank_of(false).min()) {
+                    assert!(kept <= dropped, "{mode} at {max} kept a rank {kept} hint and dropped a rank {dropped} one: {line}");
+                }
+            }
+            if max == 200 {
+                let order = |line: &str| shared.iter().map(|h| line.find(&*h.text).unwrap_or(usize::MAX)).collect::<Vec<_>>();
+                for line in [&music, &plugin] {
+                    assert!(shared.iter().all(|h| line.contains(&*h.text)), "{line}");
+                    let at = order(line);
+                    assert!(at.windows(2).all(|w| w[0] < w[1]), "the shared hints come in one order: {line}");
+                }
+            }
+        }
+        assert!(hint_line(false, 80).contains(source::SPACE_HINT));
+    }
 
     #[test]
     fn clock_and_thousands_format_on_the_stack() {
