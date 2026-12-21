@@ -100,6 +100,12 @@ pub trait Plugin: Send {
         None
     }
 
+    /// Whether its body takes Left and Right to move along a shelf of cards, so the status line
+    /// says "move" for them (as Apple Music's shelves do) and not "seek".
+    fn arrows_move(&self) -> bool {
+        false
+    }
+
     /// Whether a key types text now (a form, a search box): the player's own keys, Space
     /// included, are text then, and it adds no key hints.
     fn typing(&self) -> bool {

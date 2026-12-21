@@ -182,6 +182,10 @@ impl Plugin for DllPlugin {
         self.view.question()
     }
 
+    fn arrows_move(&self) -> bool {
+        matches!(&self.view.screen().body, Body::Shelves(s) if s.shelves.iter().any(|shelf| !shelf.cards.is_empty()))
+    }
+
     fn typing(&self) -> bool {
         matches!(self.view.screen().body, Body::Form(_)) || self.view.query().is_some()
     }

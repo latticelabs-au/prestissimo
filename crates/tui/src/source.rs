@@ -303,35 +303,35 @@ pub const SPACE_HINT: &str = "space pause";
 pub const NEXT_PREVIOUS_HINT: &str = "n/p next/prev";
 pub const NEXT_PREVIOUS_CHAPTER_HINT: &str = "n/p chapter";
 pub const SEEK_HINT: &str = "←/→ seek";
-pub const SKIP_HINT: &str = "←/→ skip";
+/// The arrows on a shelf (or any body that takes them) move along it instead.
+pub const MOVE_HINT: &str = "←/→ move";
 pub const SPEED_HINT: &str = "[/] speed";
 pub const VOLUME_HINT: &str = "+/- volume";
 pub const MUTE_HINT: &str = "m mute";
 pub const QUIT_HINT: &str = "q quit";
 
 /// The player's key hints in a plugin's mode, each with its rank (the highest rank is dropped
-/// first when the line does not fit; the ranks are Apple Music's). `taken` says a key is the
-/// screen's own (an action on it), so its hint is the screen's, not the player's. With nothing
-/// playing there are no transport hints, only quit.
-pub fn mode_hints(caps: Caps, playing: bool, taken: impl Fn(char) -> bool) -> Vec<(&'static str, u8)> {
+/// first when the line does not fit; the ranks and the words are the ones Apple Music's help bar
+/// has, so a key reads the same in every mode, playing or not). `taken` says a key is the
+/// screen's own (an action on it), so its hint is the screen's, not the player's. `on_shelf`:
+/// the screen's body takes the arrows to move along a shelf, which the hint says.
+pub fn mode_hints(caps: Caps, on_shelf: bool, taken: impl Fn(char) -> bool) -> Vec<(&'static str, u8)> {
     let mut hints = Vec::with_capacity(8);
-    if playing {
-        if !taken(' ') {
-            hints.push((SPACE_HINT, 1));
-        }
-        if !taken('n') && !taken('p') {
-            hints.push((if caps.chapters { NEXT_PREVIOUS_CHAPTER_HINT } else { NEXT_PREVIOUS_HINT }, 3));
-        }
-        hints.push((SKIP_HINT, 6));
-        if caps.speed && !taken('[') && !taken(']') {
-            hints.push((SPEED_HINT, 6));
-        }
-        if !taken('+') && !taken('-') {
-            hints.push((VOLUME_HINT, 5));
-        }
-        if !taken('m') {
-            hints.push((MUTE_HINT, 8));
-        }
+    if !taken(' ') {
+        hints.push((SPACE_HINT, 1));
+    }
+    if !taken('n') && !taken('p') {
+        hints.push((if caps.chapters { NEXT_PREVIOUS_CHAPTER_HINT } else { NEXT_PREVIOUS_HINT }, 3));
+    }
+    hints.push((if on_shelf { MOVE_HINT } else { SEEK_HINT }, 6));
+    if caps.speed && !taken('[') && !taken(']') {
+        hints.push((SPEED_HINT, 6));
+    }
+    if !taken('+') && !taken('-') {
+        hints.push((VOLUME_HINT, 5));
+    }
+    if !taken('m') {
+        hints.push((MUTE_HINT, 8));
     }
     if !taken('q') {
         hints.push((QUIT_HINT, 3));
@@ -345,9 +345,11 @@ mod tests {
 
     #[test]
     fn a_plugin_without_chapters_or_a_speed_gets_the_music_hints() {
-        let hints = mode_hints(Caps::default(), true, |_| false);
+        let hints = mode_hints(Caps::default(), false, |_| false);
         let texts: Vec<&str> = hints.iter().map(|h| h.0).collect();
-        assert_eq!(texts, [SPACE_HINT, NEXT_PREVIOUS_HINT, SKIP_HINT, VOLUME_HINT, MUTE_HINT, QUIT_HINT]);
+        assert_eq!(texts, [SPACE_HINT, NEXT_PREVIOUS_HINT, SEEK_HINT, VOLUME_HINT, MUTE_HINT, QUIT_HINT]);
+        let shelf: Vec<&str> = mode_hints(Caps::default(), true, |_| false).iter().map(|h| h.0).collect();
+        assert!(shelf.contains(&MOVE_HINT) && !shelf.contains(&SEEK_HINT), "{shelf:?}");
     }
 
     #[test]
@@ -357,7 +359,7 @@ mod tests {
         assert!(texts.contains(&NEXT_PREVIOUS_CHAPTER_HINT) && texts.contains(&SPEED_HINT), "{texts:?}");
         let texts: Vec<&str> = mode_hints(book, true, |c| c == ' ' || c == 'n').iter().map(|h| h.0).collect();
         assert!(!texts.contains(&SPACE_HINT) && !texts.iter().any(|t| t.starts_with("n/p")), "{texts:?}");
-        let idle: Vec<&str> = mode_hints(book, false, |_| false).iter().map(|h| h.0).collect();
-        assert_eq!(idle, [QUIT_HINT], "nothing plays: no transport hints");
+        let all: Vec<&str> = mode_hints(book, false, |_| false).iter().map(|h| h.0).collect();
+        assert!(all.contains(&VOLUME_HINT) && all.contains(&MUTE_HINT) && all.contains(&SPACE_HINT), "playing or not, the keys work: {all:?}");
     }
 }

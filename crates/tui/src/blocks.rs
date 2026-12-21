@@ -646,14 +646,19 @@ fn last_row(state: &ListState) -> usize {
 /// there, in the same shelves (the same id) only.
 fn shelves_set(state: &mut ShelvesState, new: &Shelves, old: Option<(String, Option<String>, Vec<(String, Option<String>)>)>) {
     let same = old.as_ref().is_some_and(|(id, _, _)| *id == new.id);
+    // The old shelves by id, once, so each new shelf finds its old card in one step (the first
+    // shelf with an id wins, as it always did).
+    let mut cards: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    if same {
+        for (id, card) in old.iter().flat_map(|(_, _, shelves)| shelves) {
+            cards.entry(id.as_str()).or_insert_with(|| card.as_deref().unwrap_or(""));
+        }
+    }
     let kept = |shelf: &prestissimo_plugin::Shelf| -> usize {
-        old.iter()
-            .filter(|_| same)
-            .flat_map(|(_, _, shelves)| shelves)
-            .find(|(id, _)| *id == shelf.id)
-            .and_then(|(_, card)| card.as_ref())
-            .and_then(|card| shelf.cards.iter().position(|c| c.id == *card))
-            .unwrap_or(0)
+        match cards.get(shelf.id.as_str()) {
+            Some(card) if !card.is_empty() => shelf.cards.iter().position(|c| c.id == *card).unwrap_or(0),
+            _ => 0,
+        }
     };
     state.item = new.shelves.iter().map(kept).collect();
     let on = old.as_ref().filter(|_| same).and_then(|(_, shelf, _)| shelf.as_ref()).and_then(|id| new.shelves.iter().position(|s| s.id == *id && !s.cards.is_empty()));

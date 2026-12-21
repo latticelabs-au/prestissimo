@@ -15,7 +15,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 use std::fmt::Write as _;
 // The player's look, shared with plugins (and so with the child modules here).
-use crate::look::{clock, hline, put, put_right, width, StackStr, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use crate::look::{clock, hline, scrollbar, put, put_right, width, StackStr, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
 
 /// The actions menu's boxes and the Favourite hearts (PARITY ACTIONS track): a child module, so
 /// it draws with the helpers here.
@@ -333,7 +333,7 @@ struct SongCols {
     time_right: u16,
 }
 
-const MARK_W: u16 = 3;
+use crate::look::MARK_W;
 const TIME_W: u16 = 8;
 
 fn song_cols(x: u16, w: u16) -> SongCols {
@@ -420,20 +420,6 @@ fn song_headings(buf: &mut Buffer, r: Rect) {
     put(buf, c.artist.0, r.y, "Artist", c.artist.1, style);
     put(buf, c.album.0, r.y, "Album", c.album.1, style);
     put_right(buf, c.time_right, r.y, "Time", r.x, style);
-}
-
-fn scrollbar(buf: &mut Buffer, r: Rect, len: usize, top: usize) {
-    let h = r.height as usize;
-    if len <= h || h == 0 {
-        return;
-    }
-    let x = r.right() - 1;
-    let thumb = (h * h / len).max(1);
-    let start = (top * (h - thumb)) / (len - h).max(1);
-    for i in 0..h {
-        let (sym, color) = if i >= start && i < start + thumb { ("┃", MUTED) } else { ("│", DIM) };
-        buf[(x, r.y + i as u16)].set_symbol(sym).set_style(Style::new().fg(color));
-    }
 }
 
 fn song_rows<'a>(
@@ -663,7 +649,6 @@ const HINTS: [(&str, u8, bool); 20] = [
 /// The seek hint's place in [`HINTS`]; on a shelf the arrows move along it instead, and the hint
 /// says so (as wide, so the same hints fit).
 const SEEK_HINT_AT: usize = 6;
-const MOVE_HINT: &str = "←/→ move";
 
 /// The help bar's text for a line `max` cells wide: the hints that fit, lowest-value ones dropped
 /// first, two spaces apart.
@@ -687,7 +672,7 @@ pub fn hint_line_with(list_open: bool, on_shelf: bool, max: usize) -> String {
         if n > 0 {
             line.push_str("  ");
         }
-        line.push_str(if on_shelf && i == SEEK_HINT_AT { MOVE_HINT } else { HINTS[i].0 });
+        line.push_str(if on_shelf && i == SEEK_HINT_AT { source::MOVE_HINT } else { HINTS[i].0 });
     }
     line
 }
@@ -781,12 +766,12 @@ fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C
         put(buf, r.x + 1, r.y, "Loading…", room, muted);
     } else if let Some(view) = app.plugin_page_view() {
         // A plugin's settings page, or the marketplace: its own keys.
-        put(buf, r.x + 1, r.y, &blocks_ui::hints(view), room, muted);
+        put(buf, r.x + 1, r.y, &blocks_ui::hints(view), room, dim);
     } else if app.settings_open() {
         put(buf, r.x + 1, r.y, crate::app::settings::HINT, room, dim);
     } else if let Some(plugin) = app.open_plugin_screen() {
-        let transport = if plugin.typing() { Vec::new() } else { source::mode_hints(app.mode_caps(), app.mode_view().is_some(), |c| plugin.uses_key(c)) };
-        put(buf, r.x + 1, r.y, &fit_hints(&plugin.hints(), transport, room as usize), room, muted);
+        let transport = if plugin.typing() { Vec::new() } else { source::mode_hints(app.mode_caps(), plugin.arrows_move(), |c| plugin.uses_key(c)) };
+        put(buf, r.x + 1, r.y, &fit_hints(&plugin.hints(), transport, room as usize), room, dim);
     } else {
         put(buf, r.x + 1, r.y, &hint_line_with(app.list_open(), app.page_on_shelf(), room as usize), room, dim);
     }

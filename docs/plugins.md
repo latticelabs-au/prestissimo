@@ -220,7 +220,7 @@ searching a loaded list as the user types, and the question. The plugin hears on
 
 ```rust
 pub struct Screen {
-    pub header: Option<String>,  // a line above the body, for example the account
+    pub header: Option<String>,  // the title row: "Library  5,000 books", a tab, then the account
     pub tabs: Vec<Tab>,          // a row of tabs under the top row, like Apple Music's
     pub body: Body,              // List, Shelves, Page, Form or Text
     pub actions: Vec<Action>,    // single keys in the status line's hints
@@ -228,6 +228,11 @@ pub struct Screen {
 }
 ```
 
+- **The title row.** `header` is drawn as Apple Music draws "Songs  2,000 songs": the text up to
+  the first two spaces is the view's title (bold), the rest is its count or state (muted, and
+  "Loading..." while it loads). A tab character in it puts what follows at the right edge, dim:
+  the account or route. A list draws a scrollbar when its rows do not all fit, and a row whose
+  `mark` is `▶` is lit as Apple Music lights its playing song.
 - **`Body::List(List)`**: rows in sections. `List { id, sections, search, cursor }`. Each
   `Section { title, rows }` has an optional heading ("Continue Listening"). Each
   `Row { id, text, detail, mark, dim, search }` has an id sent back in events, a right-hand
@@ -259,8 +264,10 @@ pub struct Screen {
   Music draws `1 Home  2 New`, the selected one in the accent colour and underlined. A tab's key
   sends `Event::Action { key, row: None }`, on every body but a form, and not while a search box
   is open.
-- **`Body::Page(Page)`**: `Page { title, byline, info, status, list }`. A title, a byline, a few
-  info lines and a status line, then a list (a book's chapters).
+- **`Body::Page(Page)`**: `Page { title, byline, info, actions, status, list }`. A title, a byline,
+  a few info lines, an optional `actions` line (drawn in the accent colour as Apple Music draws an
+  album's "▶ Play (P)   ⤮ Shuffle (S)"; the keys are the screen's `actions`) and a status line,
+  then a list (a book's chapters, as a table).
 - **`Body::Form(Form)`**: `Form { id, title, fields, submit, message, busy }`, with
   `Field { id, label, value, secret }`. A secret field draws as dots, and its Debug form never
   shows its value. `message` is a line under the fields (why a sign-in failed), and `busy` shows

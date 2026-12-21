@@ -153,6 +153,7 @@ fn details(p: &IndexEntry, installed: Option<&PluginEntry>, working: bool) -> Sc
         info,
         status: working.then(|| "Working...".to_owned()),
         list: List { id: DETAILS.into(), ..List::default() },
+        ..Page::default()
     };
     Screen { header: None, body: Body::Page(page), actions: actions(false), back: Some("marketplace".into()), ..Screen::default() }
 }

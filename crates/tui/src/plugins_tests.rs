@@ -18,6 +18,8 @@ struct Seen {
     playing: bool,
     speed: f64,
     chapters: bool,
+    /// Its body is shelves: the arrows move along one.
+    shelf: bool,
     question: Option<String>,
     keys: Vec<KeyCode>,
     handles: Vec<KeyCode>,
@@ -116,6 +118,9 @@ impl Plugin for Fake {
     }
     fn has_chapters(&self) -> bool {
         self.0.lock().unwrap().chapters
+    }
+    fn arrows_move(&self) -> bool {
+        self.0.lock().unwrap().shelf
     }
     fn wants_tick(&self) -> bool {
         let s = self.0.lock().unwrap();
@@ -601,6 +606,37 @@ fn both_modes_with_something_playing_draw_the_same_bar_and_status_rows() {
     assert!(footer(&app, 120)[3].contains("The update check said something"));
     key(&mut app, KeyCode::Char('0'));
     assert!(!footer(&app, 120)[3].contains("said something"));
+}
+
+/// The transport keys read the same in every mode, playing or not: one wording for Left and
+/// Right, volume and mute kept with nothing playing, and "move" for the arrows on a shelf.
+#[test]
+fn the_transport_hints_read_the_same_in_both_modes_playing_or_not() {
+    let (mut app, seen) = player();
+    let apple = footer(&app, 220)[3].clone();
+    key(&mut app, KeyCode::Char('0'));
+    let plugin = footer(&app, 220)[3].clone();
+    for hint in ["space pause", "n/p next/prev", "←/→ seek", "+/- volume", "m mute", "q quit"] {
+        assert!(apple.contains(hint), "Apple Music: {hint}: {apple}");
+        assert!(plugin.contains(hint), "the plugin, nothing playing: {hint}: {plugin}");
+    }
+    assert!(!plugin.contains("skip"), "{plugin}");
+    // On a shelf the arrows move along it, in the plugin's mode as in Apple Music's.
+    seen.lock().unwrap().shelf = true;
+    let shelf = footer(&app, 220)[3].clone();
+    assert!(shelf.contains("←/→ move") && !shelf.contains("seek"), "{shelf}");
+    // The hint row has one style and one gap, whichever mode draws it.
+    let hint_colour = |app: &Player| -> ratatui::style::Color {
+        let area = Rect::new(0, 0, 220, 20);
+        let mut buf = Buffer::empty(area);
+        crate::ui::draw(&mut buf, area, app);
+        let at = (0..220).find(|&x| buf[(x, 19)].symbol() != " ").unwrap_or(0);
+        buf[(at, 19)].fg
+    };
+    let plugin_style = hint_colour(&app);
+    key(&mut app, KeyCode::Char('0'));
+    let apple_style = hint_colour(&app);
+    assert_eq!(plugin_style, apple_style, "the hint row is drawn in one colour in every mode");
 }
 
 /// A plugin's notice and its question go through the player's status line.

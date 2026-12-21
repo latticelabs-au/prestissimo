@@ -1483,13 +1483,13 @@ fn the_hints_name_the_mode_that_0_moves_to() {
     p.until_shown("Row 3", Duration::from_secs(2));
     // From the first mode, 0 moves to the next plugin with a mode, not Apple Music.
     assert!(p.screen()[0].contains("0 Stand-in c"), "{}", p.screen()[0]);
-    assert!(p.hints().contains("/ search   0 Stand-in c") && !p.hints().contains("Apple Music"), "{}", p.hints());
+    assert!(p.hints().contains("/ search  0 Stand-in c") && !p.hints().contains("Apple Music"), "{}", p.hints());
     // The last mode leads back to Apple Music, even before its screen comes.
     p.key(KeyCode::Char('0'));
     assert_eq!(p.app.open_plugin_screen().map(|s| s.title()), Some("Stand-in c"));
     assert!(p.hints().contains("0 Apple Music"), "{}", p.hints());
     p.until_shown("Row 3", Duration::from_secs(2));
-    assert!(p.hints().contains("/ search   0 Apple Music"), "{}", p.hints());
+    assert!(p.hints().contains("/ search  0 Apple Music"), "{}", p.hints());
 }
 
 #[test]

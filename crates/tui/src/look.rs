@@ -19,8 +19,30 @@ pub const SELECTED_BG: Color = Color::Rgb(46, 46, 58);
 /// Warnings and failures.
 pub const WARN: Color = Color::Yellow;
 
+/// Where a row's text starts, right of its mark: Apple Music's song lists and a plugin's lists
+/// and tables alike.
+pub const MARK_W: u16 = 3;
+/// The mark of the row playing, which lights the row.
+pub const PLAYING_MARK: &str = "▶";
+
 /// Where the length goes on the progress bar of a live broadcast.
 pub const LIVE: &str = "LIVE";
+
+/// The scrollbar down the right edge of the rows in `r`: `len` rows, the first shown is `top`.
+/// Apple Music's lists and a plugin's share it. Nothing when every row fits.
+pub fn scrollbar(buf: &mut Buffer, r: Rect, len: usize, top: usize) {
+    let h = r.height as usize;
+    if len <= h || h == 0 {
+        return;
+    }
+    let x = r.right() - 1;
+    let thumb = (h * h / len).max(1);
+    let start = (top * (h - thumb)) / (len - h).max(1);
+    for i in 0..h {
+        let (sym, color) = if i >= start && i < start + thumb { ("┃", MUTED) } else { ("│", DIM) };
+        buf[(x, r.y + i as u16)].set_symbol(sym).set_style(Style::new().fg(color));
+    }
+}
 
 /// A short string formatted on the stack.
 pub struct StackStr {

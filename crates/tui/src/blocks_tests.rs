@@ -211,7 +211,7 @@ fn the_cursor_stays_on_its_row_when_a_new_screen_arrives() {
     // A page's list keeps its cursor the same way.
     let page = |ids: &[&str]| Screen {
         header: None,
-        body: Body::Page(Page { title: "The Way of Kites".into(), byline: Some("Brandon Marlow".into()), info: vec!["45 h".into()], status: None, list: list("chapters", section(ids), Search::Off, None) }),
+        body: Body::Page(Page { title: "The Way of Kites".into(), byline: Some("Brandon Marlow".into()), info: vec!["45 h".into()], status: None, list: list("chapters", section(ids), Search::Off, None), ..Page::default() }),
         actions: Vec::new(),
         back: None,
         tabs: Vec::new(),
@@ -347,7 +347,7 @@ fn actions_send_their_key_and_row_and_appear_in_the_hints() {
 
     let buf = drawn(&view, 120, 10);
     let hints = screen_hints(&view);
-    assert!(hints.contains("D download   r refresh   X sign out   / search   0 Apple Music"), "{hints}");
+    assert!(hints.contains("D download  r refresh  X sign out  / search  0 Apple Music"), "{hints}");
     assert!(line(&buf, 0).contains("me · audiobooks.example.com"), "{}", line(&buf, 0));
     assert!(line(&buf, 1).starts_with("──"), "{}", line(&buf, 1));
 }
@@ -377,7 +377,7 @@ fn every_body_draws_in_the_smallest_area() {
         Section { title: Some("All Books".into()), rows: vec![Row { dim: true, mark: Some("↓".into()), ..row("b2", "Mistfall") }, row("b3", "Evenfall")] },
     ];
     let books = list("books", sections, Search::Local, None);
-    let page = Page { title: "The Way of Kites".into(), byline: Some("Brandon Marlow".into()), info: vec!["45 h 37 min".into(), "Read by Michael Carver".into()], status: Some("Chapter 3 of 80".into()), list: books.clone() };
+    let page = Page { title: "The Way of Kites".into(), byline: Some("Brandon Marlow".into()), info: vec!["45 h 37 min".into(), "Read by Michael Carver".into()], status: Some("Chapter 3 of 80".into()), list: books.clone(), ..Page::default() };
     let lines = vec![Line { spans: vec![Span { text: "Signed in as ".into(), tone: Tone::Muted }, Span { text: "me".into(), tone: Tone::Bold }] }; 12];
     let bodies = [Body::List(books), Body::Page(page), sign_in(false, Some("Wrong password.")).body, Body::Text(lines)];
     let (w, h) = crate::inproc::MIN_AREA;
@@ -473,20 +473,20 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(view.key(held(KeyCode::Esc)), KeyOutcome::Handled, "a held Esc goes back once");
     let hints = screen_hints(&view);
-    assert!(hints.contains("Enter Sign in   Esc servers   Alt+0 Apple Music"), "{hints}");
+    assert!(hints.contains("Enter Sign in  Esc servers  Alt+0 Apple Music"), "{hints}");
     // A busy form goes back too: the plugin decides what that stops.
     view.set(back(sign_in(true, None), "servers"));
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
 
     // A book's page: Esc and Backspace go back to the library.
     let chapters = list("chapters", vec![Section { title: None, rows: rows(&["c1", "c2"]) }], Search::Off, None);
-    let page = Screen { header: None, body: Body::Page(Page { title: "Dusk".into(), byline: None, info: Vec::new(), status: None, list: chapters }), actions: Vec::new(), back: None, tabs: Vec::new() };
+    let page = Screen { header: None, body: Body::Page(Page { title: "Dusk".into(), byline: None, info: Vec::new(), status: None, list: chapters, ..Page::default() }), actions: Vec::new(), back: None, tabs: Vec::new() };
     view.set(back(page, "library"));
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
     assert_eq!(view.key(held(KeyCode::Backspace)), KeyOutcome::Handled);
     let hints = screen_hints(&view);
-    assert!(hints.contains("Esc library   0 Apple Music"), "{hints}");
+    assert!(hints.contains("Esc library  0 Apple Music"), "{hints}");
 
     // A list that searches: in the box, Esc closes it and Backspace deletes; then both go back.
     view.set(back(list_screen(list("books", vec![Section { title: None, rows: rows(&["b1", "b2"]) }], Search::Local, None)), "servers"));
@@ -500,7 +500,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
     let hints = screen_hints(&view);
-    assert!(hints.contains("/ search   Esc servers   0 Apple Music"), "{hints}");
+    assert!(hints.contains("/ search  Esc servers  0 Apple Music"), "{hints}");
 
     // Text goes back the same way.
     view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: Some("library".into()), tabs: Vec::new() });
@@ -523,16 +523,16 @@ fn the_hints_name_the_mode_that_0_moves_to() {
     let mut view = BlockView::new();
     view.set(list_screen(list("books", vec![Section { title: None, rows: rows(&["b1"]) }], Search::Local, None)));
     let hints = screen_hints;
-    assert!(hints(&view).contains("/ search   0 Apple Music"), "{}", hints(&view));
+    assert!(hints(&view).contains("/ search  0 Apple Music"), "{}", hints(&view));
 
     view.set_next_mode("Stand-in b");
-    assert!(hints(&view).contains("/ search   0 Stand-in b"), "{}", hints(&view));
+    assert!(hints(&view).contains("/ search  0 Stand-in b"), "{}", hints(&view));
     assert!(!hints(&view).contains("Apple Music"), "{}", hints(&view));
     // In the search box and in a form, typing takes 0, so it is Alt+0 there.
     key(&mut view, KeyCode::Char('/'));
-    assert!(hints(&view).contains("Esc clear   Alt+0 Stand-in b"), "{}", hints(&view));
+    assert!(hints(&view).contains("Esc clear  Alt+0 Stand-in b"), "{}", hints(&view));
     view.set(sign_in(false, None));
-    assert!(hints(&view).contains("Enter Sign in   Alt+0 Stand-in b"), "{}", hints(&view));
+    assert!(hints(&view).contains("Enter Sign in  Alt+0 Stand-in b"), "{}", hints(&view));
 }
 
 // ---- tabs, shelves and tables ----
@@ -715,6 +715,100 @@ fn a_table_has_a_header_row_and_cells_aligned_in_their_columns() {
     assert_eq!(shown(&view), ["b1"]);
 }
 
+/// Audiobooks' Library is the one 5,000-row table, and its rows carry cells only (no `text`, no
+/// `search`): a search joins and folds each row's cells. Typing within a frame, the frame drawn,
+/// and the list drawn as Apple Music's lists are: a scrollbar at the right edge, the selection
+/// band across the row, no extra cursor mark, and the playing row lit.
+#[test]
+fn a_table_of_cells_only_searches_within_a_frame_and_is_drawn_as_the_players_lists() {
+    let columns = vec![
+        Column { title: "Title".into(), width: Width::Fill, align: Align::Left },
+        Column { title: "Author".into(), width: Width::Fill, align: Align::Left },
+        Column { title: "Length".into(), width: Width::Fixed(11), align: Align::Right },
+    ];
+    let rows: Vec<Row> = (0..5_000)
+        .map(|n| Row { id: format!("b{n}"), mark: (n == 1).then(|| "▶".to_owned()), cells: vec![format!("Book {n:04}"), format!("Author {}", n % 400), "10 h 3 min".into()], ..Row::default() })
+        .collect();
+    let mut view = BlockView::new();
+    view.set(list_screen(List { columns, ..list("library", vec![Section { title: None, rows }], Search::Local, None) }));
+    let area = Rect::new(0, 0, 200, 60);
+    let mut buf = Buffer::empty(area);
+    let _budget = crate::budget_lock();
+    let mut frame = |view: &mut BlockView, code: KeyCode| {
+        let started = Instant::now();
+        view.key(press(code));
+        buf.reset();
+        draw(&mut buf, area, view);
+        started.elapsed()
+    };
+    // The look first, before a search narrows the list.
+    key(&mut view, KeyCode::Down);
+    let first = drawn(&view, 200, 60);
+    let on_screen = text(&first);
+    assert!(!on_screen.contains('›'), "no cursor mark of the plugins' own");
+    assert!(on_screen.contains('┃') && on_screen.contains('│'), "a scrollbar, as in Apple Music's lists");
+    let right = (0..60u16).map(|y| first[(198, y)].symbol().to_owned()).collect::<Vec<_>>();
+    assert!(right.iter().any(|s| s == "┃"), "the thumb is at the right edge: {right:?}");
+    let cursor_row = (3..60u16).find(|&y| first[(10, y)].bg == crate::look::SELECTED_BG).expect("a selected row");
+    assert!((1..199u16).all(|x| first[(x, cursor_row)].bg == crate::look::SELECTED_BG), "the band spans the row, as Apple Music's");
+    let playing = (3..60u16).find(|&y| line(&first, y).contains("Book 0001")).expect("the playing book is on screen");
+    let at = line(&first, playing).find("Book 0001").unwrap() as u16;
+    let lit = &first[(at, playing)];
+    assert_eq!((lit.fg, lit.modifier.contains(ratatui::style::Modifier::BOLD)), (crate::look::ACCENT, true), "the playing row is lit");
+    key(&mut view, KeyCode::Up);
+
+    let mut worst = frame(&mut view, KeyCode::Char('/'));
+    for c in "author 12".chars() {
+        worst = worst.max(frame(&mut view, KeyCode::Char(c)));
+    }
+    let found = shown(&view).len();
+    assert!(found > 0 && found < 5_000, "{found}");
+    for _ in 0.."author 12".len() {
+        worst = worst.max(frame(&mut view, KeyCode::Backspace));
+    }
+    assert_eq!(shown(&view).len(), 5_000);
+    println!("worst search keystroke over 5,000 rows of cells only, with a frame: {:.3} ms", worst.as_secs_f64() * 1000.0);
+    assert!(worst < Duration::from_millis(16), "{worst:?}");
+}
+
+/// A prolific author's page is one shelf per series, thousands of them: setting it again keeps the
+/// cursor on its shelf and card, and costs a number of steps in proportion to the shelves.
+#[test]
+fn republishing_thousands_of_shelves_keeps_the_cursor_within_a_frame() {
+    let page = |n: usize| shelves_screen((0..n).map(|s| shelf(&format!("series/{s}"), (0..3).map(|i| card(&format!("c{s}-{i}"), &format!("Book {i}"))).collect())).collect());
+    let mut view = BlockView::new();
+    view.set(page(5_000));
+    for _ in 0..3 {
+        key(&mut view, KeyCode::Down);
+    }
+    key(&mut view, KeyCode::Right);
+    let before = (view.shelves.sel, view.shelves.item[view.shelves.sel]);
+    let _budget = crate::budget_lock();
+    let next = page(5_000);
+    let started = Instant::now();
+    view.set(next);
+    let took = started.elapsed();
+    println!("5,000 shelves set again: {:.3} ms", took.as_secs_f64() * 1000.0);
+    assert_eq!((view.shelves.sel, view.shelves.item[view.shelves.sel]), before, "the cursor stays on its shelf and card");
+    assert!(took < Duration::from_millis(16), "{took:?}");
+}
+
+/// The title row is Apple Music's: the title bold, its count muted, the account dim at the right.
+#[test]
+fn the_header_is_a_title_row_with_a_count_and_the_account_at_the_right() {
+    let mut view = BlockView::new();
+    let mut screen = list_screen(list("books", vec![Section { title: None, rows: rows(&["b1"]) }], Search::Local, None));
+    screen.header = Some("Library  5,000 books\talice · host".into());
+    view.set(screen);
+    let buf = drawn(&view, 80, 8);
+    let row = line(&buf, 0);
+    assert!(row.contains("Library  5,000 books") && row.trim_end().ends_with("alice · host"), "{row:?}");
+    let at = |needle: &str| row.find(needle).map(|b| row[..b].chars().count() as u16).unwrap();
+    assert!(buf[(at("Library"), 0)].modifier.contains(ratatui::style::Modifier::BOLD), "the title is bold");
+    assert_eq!(buf[(at("5,000"), 0)].fg, crate::look::MUTED);
+    assert_eq!(buf[(at("alice"), 0)].fg, crate::look::DIM);
+}
+
 /// The largest plausible library, as tabs, shelves and tables carry it: every key within a
 /// frame, with the frame drawn, at 5,000 books.
 #[test]
@@ -744,10 +838,11 @@ fn tabs_shelves_and_tables_hold_a_frame_at_5000_books() {
     let mut view = BlockView::new();
     let _budget = crate::budget_lock();
     // A tab key, and the screen it brings (5,000 rows made once by the plugin) set and drawn.
-    let mut tab_switch = |view: &mut BlockView, tab: char, screen: Screen| {
+    let mut tab_switch = |view: &mut BlockView, tab: char, screen: &Screen| {
         let started = Instant::now();
         assert_eq!(view.key(press(KeyCode::Char(tab))), KeyOutcome::Send(Event::Action { key: tab, row: None }));
-        view.set(screen);
+        // The clone stands for the screen's arrival, and is timed with it.
+        view.set(screen.clone());
         buf.reset();
         draw(&mut buf, area, view);
         started.elapsed()
@@ -756,10 +851,10 @@ fn tabs_shelves_and_tables_hold_a_frame_at_5000_books() {
     let mut worst = Duration::ZERO;
     for i in 0..40 {
         let (tab, screen) = match i % 4 {
-            0 => ('2', library_a.clone()),
-            1 => ('1', home_a.clone()),
-            2 => ('2', library_b.clone()),
-            _ => ('1', home_a.clone()),
+            0 => ('2', &library_a),
+            1 => ('1', &home_a),
+            2 => ('2', &library_b),
+            _ => ('1', &home_a),
         };
         let took = tab_switch(&mut view, tab, screen);
         println!("tab {i}: {:.3} ms", took.as_secs_f64() * 1000.0);

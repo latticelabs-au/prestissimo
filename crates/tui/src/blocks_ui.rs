@@ -35,9 +35,8 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView) {
     };
     let x = area.x + 1;
     let w = area.width - 2;
-    let muted = Style::new().fg(MUTED);
     if let Some(header) = &view.screen.header {
-        put(buf, x, area.y, header, w, muted);
+        title_row(buf, x, area.y, w, header);
     }
     if area.height < 3 {
         return;
@@ -53,48 +52,64 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView) {
     }
 }
 
+/// The title row, drawn as Apple Music draws its own: the view's title in bold, then its count or
+/// state in muted ("Library  5,000 books"). The header holds both, two spaces apart; a tab then
+/// puts the rest at the right edge, dim (the account and route).
+fn title_row(buf: &mut Buffer, x: u16, y: u16, w: u16, header: &str) {
+    let (left, right) = header.split_once('\t').unwrap_or((header, ""));
+    let (title, count) = left.split_once("  ").map_or((left, ""), |(t, c)| (t, c));
+    let right_w = if right.is_empty() { 0 } else { (width(right) as u16 + 2).min(w / 2) };
+    let room = w.saturating_sub(right_w);
+    let end = put(buf, x, y, title, room, Style::new().add_modifier(Modifier::BOLD));
+    if !count.is_empty() {
+        put(buf, end, y, &format!("  {count}"), (x + room).saturating_sub(end), Style::new().fg(MUTED));
+    }
+    if right_w > 0 {
+        put_right(buf, x + w, y, right, x + room, Style::new().fg(DIM));
+    }
+}
+
 /// The screen's own key hints for the status line: its actions, `/ search`, `Esc` and where it
 /// goes back to, and `0` with the next mode's title. In a form or a search box, the keys of that.
 /// Empty while a question is open (the status line shows the question then).
 pub fn hints(view: &BlockView) -> String {
-    let mut line = String::new();
     if view.question.is_some() {
-        return line;
+        return String::new();
     }
+    // Two spaces between hints, as the player's own hints are joined.
+    let mut parts: Vec<String> = Vec::new();
     let next = &view.next_mode;
     match &view.screen.body {
         Body::Form(form) => {
-            let _ = write!(line, "Tab next field   Enter {}   ", form.submit);
+            parts.push("Tab next field".into());
+            parts.push(format!("Enter {}", form.submit));
             if let Some(back) = &view.screen.back {
-                let _ = write!(line, "Esc {back}   ");
+                parts.push(format!("Esc {back}"));
             }
             if !next.is_empty() {
-                let _ = write!(line, "Alt+0 {next}");
+                parts.push(format!("Alt+0 {next}"));
             }
         }
         _ if view.list.query.is_some() => {
-            let _ = write!(line, "type to search   ↑/↓ choose   Enter open   Esc clear");
+            parts.extend(["type to search", "↑/↓ choose", "Enter open", "Esc clear"].map(str::to_owned));
             if !next.is_empty() {
-                let _ = write!(line, "   Alt+0 {next}");
+                parts.push(format!("Alt+0 {next}"));
             }
         }
         _ => {
-            for action in &view.screen.actions {
-                let _ = write!(line, "{} {}   ", action.key, action.label);
-            }
+            parts.extend(view.screen.actions.iter().map(|a| format!("{} {}", a.key, a.label)));
             if list_of(&view.screen).is_some_and(|l| l.search != Search::Off) {
-                line.push_str("/ search   ");
+                parts.push("/ search".into());
             }
             if let Some(back) = &view.screen.back {
-                let _ = write!(line, "Esc {back}   ");
+                parts.push(format!("Esc {back}"));
             }
             if !next.is_empty() {
-                let _ = write!(line, "0 {next}");
+                parts.push(format!("0 {next}"));
             }
         }
     }
-    line.truncate(line.trim_end().len());
-    line
+    parts.join("  ")
 }
 
 /// A list in `r`: the search box on its first row while open, then the rows from the first one
@@ -119,9 +134,11 @@ fn list_rows(buf: &mut Buffer, r: Rect, view: &BlockView, list: &List) {
     if r.height == 0 {
         return;
     }
-    let columns = layout(&list.columns, r.width.saturating_sub(2 + if state.mark_width > 0 { state.mark_width + 1 } else { 0 }));
+    // Where text starts, as in Apple Music's song lists; the last cell is the scrollbar's.
+    let base = look::MARK_W + if state.mark_width > 0 { state.mark_width + 1 } else { 0 };
+    let columns = layout(&list.columns, r.width.saturating_sub(base + 1));
     if let Some(columns) = &columns {
-        let start = r.x + 2 + if state.mark_width > 0 { state.mark_width + 1 } else { 0 };
+        let start = r.x + base;
         for (column, &(offset, w)) in list.columns.iter().zip(columns) {
             cell(buf, start + offset, r.y, w, &column.title, column.align, look::heading_style());
         }
@@ -163,14 +180,21 @@ fn list_rows(buf: &mut Buffer, r: Rect, view: &BlockView, list: &List) {
                 let row = &list.sections[s].rows[i];
                 let line = Rect::new(r.x, y, r.width, 1);
                 if top + n == cursor {
-                    buf.set_style(Rect::new(r.x.saturating_sub(1), y, r.width + 2, 1), Style::new().bg(SELECTED_BG));
-                    put(buf, r.x, y, "›", 1, Style::new().fg(ACCENT));
+                    buf.set_style(Rect::new(r.x, y, r.width, 1), Style::new().bg(SELECTED_BG));
                 }
-                let text_style = if row.dim { Style::new().fg(DIM) } else { Style::new() };
-                let mut x = line.x + 2;
+                // The row playing is lit as Apple Music lights its playing song.
+                let lit = row.mark.as_deref() == Some(look::PLAYING_MARK);
+                let (text_style, side_style) = if row.dim {
+                    (Style::new().fg(DIM), Style::new().fg(DIM))
+                } else if lit {
+                    (Style::new().fg(ACCENT).add_modifier(Modifier::BOLD), Style::new().fg(ACCENT))
+                } else {
+                    (Style::new(), Style::new().fg(MUTED))
+                };
+                let mut x = line.x + look::MARK_W;
                 if mark_w > 0 {
                     if let Some(mark) = &row.mark {
-                        put(buf, x, y, mark, mark_w.min(line.right().saturating_sub(x)), Style::new().fg(ACCENT));
+                        put(buf, line.x + 1, y, mark, mark_w.min(line.right().saturating_sub(line.x + 1)), Style::new().fg(ACCENT));
                     }
                     x += mark_w + 1;
                 }
@@ -184,19 +208,20 @@ fn list_rows(buf: &mut Buffer, r: Rect, view: &BlockView, list: &List) {
                             None if row.cells.is_empty() && c == last => row.detail.as_deref().unwrap_or(""),
                             None => "",
                         };
-                        let style = if c == 0 || row.dim { text_style } else { Style::new().fg(if row.dim { DIM } else { MUTED }) };
+                        let style = if c == 0 { text_style } else { side_style };
                         cell(buf, x + offset, y, w, text, column.align, style);
                     }
                     continue;
                 }
                 let right = match &row.detail {
-                    Some(detail) => put_right(buf, line.right(), y, detail, x + 4, Style::new().fg(if row.dim { DIM } else { MUTED })),
-                    None => line.right(),
+                    Some(detail) => put_right(buf, line.right().saturating_sub(1), y, detail, x + 4, side_style),
+                    None => line.right().saturating_sub(1),
                 };
                 put(buf, x, y, &row.text, right.saturating_sub(x + 1), text_style);
             }
         }
     }
+    look::scrollbar(buf, r, len, top);
 }
 
 /// The offset and width of each column of a table in `room` cells: fixed columns keep theirs,
@@ -317,6 +342,10 @@ fn page_body(buf: &mut Buffer, r: Rect, view: &BlockView, page: &Page) {
     }
     for info in &page.info {
         line(buf, info, Style::new().fg(MUTED));
+    }
+    if let Some(actions) = &page.actions {
+        // As Apple Music's album page draws "▶ Play (P)   ⤮ Shuffle (S)".
+        line(buf, actions, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
     }
     if let Some(status) = &page.status {
         line(buf, status, Style::new().fg(ACCENT));

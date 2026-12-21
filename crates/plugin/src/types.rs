@@ -110,7 +110,9 @@ pub struct Screen {
     /// a search box is open).
     #[serde(default)]
     pub tabs: Vec<Tab>,
-    /// A line above the body, for example the account.
+    /// The title row, as Apple Music's ("Songs  2,000 songs"): the view's title up to the first two
+    /// spaces (bold), then its count or state (muted). A tab character puts the rest at the right
+    /// edge, dim (the account or route).
     #[serde(default)]
     pub header: Option<String>,
     pub body: Body,
@@ -286,7 +288,8 @@ pub struct Row {
     /// Shown on the right.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// A short mark before the text (▶, ↓).
+    /// A short mark before the text (↓, ▶). The mark `▶` lights the row, as Apple Music lights
+    /// its playing song.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -309,6 +312,10 @@ pub struct Page {
     pub byline: Option<String>,
     #[serde(default)]
     pub info: Vec<String>,
+    /// The page's actions, drawn as Apple Music draws an album's "▶ Play (P)   ⤮ Shuffle (S)",
+    /// in the accent colour under the info. Optional (API 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
     pub list: List,

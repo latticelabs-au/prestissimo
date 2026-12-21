@@ -113,7 +113,7 @@ fn screens() -> Vec<Screen> {
         Screen { header: Some("me@abs".into()), body: Body::List(list()), actions: actions.clone(), back: None, tabs: Vec::new() },
         Screen {
             header: None,
-            body: Body::Page(Page { title: "Dusk".into(), byline: Some("Frank Hammond".into()), info: vec!["21 h".into()], status: Some("Downloaded".into()), list: list() }),
+            body: Body::Page(Page { title: "Dusk".into(), byline: Some("Frank Hammond".into()), info: vec!["21 h".into()], status: Some("Downloaded".into()), list: list(), ..Page::default() }),
             actions: actions.clone(),
             back: Some("library".into()),
             tabs: Vec::new(),
