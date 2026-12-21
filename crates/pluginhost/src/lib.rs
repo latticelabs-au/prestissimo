@@ -32,7 +32,7 @@ pub use loader::{discover, load, Found, LoadError, PluginDll};
 pub use manifest::{check_id, Manifest};
 pub use player::{NowState, OutputFactory, PlayerService, RELEASE_AFTER, RESTART_WITHIN};
 /// The audio outputs the player service plays to: [`NullOutput`] is a silent one, for tests.
-pub use prestissimo_bookplayer::{devices as output_devices, AudioOutput, Device as OutputDevice, NullOutput};
+pub use prestissimo_bookplayer::{devices as output_devices, AudioOutput, Device as OutputDevice, Error, ErrorKind, Format, NullOutput, Wake};
 pub use runner::{RunState, Runner};
 pub use storage::Storage;
 pub use watch::{changed, now_ms, WatchHub, APPLE_MUSIC, SEEK_SLACK};

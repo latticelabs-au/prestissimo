@@ -438,6 +438,8 @@ fn ten_minute_book_at_triple_speed_beats_twenty_times_real_time() {
 struct Unplugged {
     inner: NullOutput,
     writes: u32,
+    /// Where it lands when opened again after the failure.
+    on_default: bool,
 }
 
 impl AudioOutput for Unplugged {
@@ -472,6 +474,9 @@ impl AudioOutput for Unplugged {
     fn close(&mut self) {
         self.inner.close()
     }
+    fn on_default(&self) -> bool {
+        self.on_default
+    }
 }
 
 #[test]
@@ -481,11 +486,27 @@ fn moving_to_another_output_by_itself_is_reported() {
     let tracks = book(&dir, &[(330.0, 3.0)]);
     let (tx, rx) = channel();
     let mut ev = Events::new(rx);
-    let out = Unplugged { inner: NullOutput::paced(4.0), writes: 0 };
+    let out = Unplugged { inner: NullOutput::paced(4.0), writes: 0, on_default: true };
     let player = Player::start_with_output(tracks, 0.0, 1.0, 100, tx, Box::new(out)).unwrap();
-    ev.wait_for(Duration::from_secs(5), |e| *e == Event::OutputFellBack);
+    ev.wait_for(Duration::from_secs(5), |e| *e == Event::OutputFellBack { on_default: true });
     // It played on: no error, and the book is heard to its end.
     ev.wait_for(Duration::from_secs(10), |e| *e == Event::Ended);
     assert!(!ev.events().iter().any(|e| matches!(e, Event::Error { .. })), "{:?}", ev.events());
+    player.close();
+}
+
+/// A stream that failed while its device is still there opens again on that device: the event
+/// says it did not move to the default output.
+#[test]
+fn reopening_on_the_chosen_device_says_it_is_not_on_the_default() {
+    let _lock = budget_lock();
+    let dir = Scratch::new("fellback-same");
+    let tracks = book(&dir, &[(330.0, 3.0)]);
+    let (tx, rx) = channel();
+    let mut ev = Events::new(rx);
+    let out = Unplugged { inner: NullOutput::paced(4.0), writes: 0, on_default: false };
+    let player = Player::start_with_output(tracks, 0.0, 1.0, 100, tx, Box::new(out)).unwrap();
+    ev.wait_for(Duration::from_secs(5), |e| matches!(e, Event::OutputFellBack { .. }));
+    assert!(ev.events().contains(&Event::OutputFellBack { on_default: false }), "{:?}", ev.events());
     player.close();
 }

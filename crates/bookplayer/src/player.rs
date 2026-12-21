@@ -1183,7 +1183,7 @@ impl RenderThread {
             if let Some(format) = self.format {
                 if self.out.open(format).is_ok() {
                     // What was queued in the old stream is gone; count it as heard.
-                    self.emit(Event::OutputFellBack);
+                    self.emit(Event::OutputFellBack { on_default: self.out.on_default() });
                     return;
                 }
             }

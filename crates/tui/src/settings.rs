@@ -956,12 +956,24 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// What Windows lists now ([`Outcome::Outputs`]). The chosen output being gone, everything
     /// plays on the system default meanwhile and the status line says so. The choice stays saved:
-    /// when a later listing has the output again, everything plays on it again.
+    /// when a later listing has the output again, everything plays on it again. A book that fell
+    /// to the default by itself while the chosen output is listed (it came back before this
+    /// listing was read) is moved back to the chosen output.
     fn outputs_listed(&mut self, list: Result<Vec<OutputDevice>, String>) {
         // Not listed: nothing is known of the choice, which stands.
         let Ok(devices) = list else { return };
+        let fell_back = std::mem::take(&mut self.output_fallback);
         match self.output.listed(devices) {
-            Listed::Same => {}
+            Listed::Same => {
+                if fell_back && self.output.device().is_some() {
+                    if let Some(host) = &self.plugin_host {
+                        match host.services.player().return_to_chosen_output() {
+                            Ok(()) => self.background_status(format!("{} is available again: Prestissimo plays on it.", self.output.name())),
+                            Err(why) => self.background_status(why),
+                        }
+                    }
+                }
+            }
             Listed::Gone(name) => {
                 self.apply_output(true);
                 self.background_status(format!("{name} is not available: Prestissimo plays on the system default output."));

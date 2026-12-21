@@ -428,6 +428,9 @@ pub struct App<C, E> {
     output_state: Option<std::path::PathBuf>,
     /// When the outputs were last asked for, so that playback does not ask often.
     outputs_asked: Option<Instant>,
+    /// A book moved to the system default output by itself, and the outputs asked for in answer
+    /// have not come yet: that listing says whether the chosen one is there again.
+    output_fallback: bool,
     pub(crate) show_lyrics: bool,
     pub(crate) lyrics: Option<Lyrics>,
     /// Where the user scrolled unsynced lyrics to, for one song: the pane follows the song again
@@ -547,6 +550,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             output: crate::output::Output::default(),
             output_state: None,
             outputs_asked: None,
+            output_fallback: false,
             show_lyrics: saved.lyrics,
             lyrics: None,
             lyrics_scroll: None,

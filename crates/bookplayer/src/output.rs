@@ -45,6 +45,12 @@ pub trait AudioOutput: Send {
 
     /// Releases the device. `open` may be called again afterwards.
     fn close(&mut self);
+
+    /// Whether the latest `open` landed on the system default output rather than on the device
+    /// chosen for this output. An output with no choice to make is always on it.
+    fn on_default(&self) -> bool {
+        true
+    }
 }
 
 impl<T: AudioOutput + ?Sized> AudioOutput for Box<T> {
@@ -74,6 +80,9 @@ impl<T: AudioOutput + ?Sized> AudioOutput for Box<T> {
     }
     fn close(&mut self) {
         (**self).close()
+    }
+    fn on_default(&self) -> bool {
+        (**self).on_default()
     }
 }
 

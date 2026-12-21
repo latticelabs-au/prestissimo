@@ -547,10 +547,16 @@ fn a_chosen_output_is_opened_by_each_player_and_a_playing_book_moves_to_it() {
 struct Unplugged {
     inner: NullOutput,
     writes: u32,
+    /// Where it lands when opened again after the failure: on the default output, or on the
+    /// chosen device (which is still there).
+    on_default: bool,
+    /// How many times it was opened.
+    opens: Arc<AtomicUsize>,
 }
 
 impl AudioOutput for Unplugged {
     fn open(&mut self, format: Format) -> Result<(), Error> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
         self.inner.open(format)
     }
     fn writable(&mut self) -> Result<usize, Error> {
@@ -581,6 +587,9 @@ impl AudioOutput for Unplugged {
     fn close(&mut self) {
         self.inner.close()
     }
+    fn on_default(&self) -> bool {
+        self.on_default
+    }
 }
 
 /// A book that moves to another output by itself is reported to the harness (through the change
@@ -590,7 +599,7 @@ fn a_book_that_moves_to_another_output_by_itself_is_reported_once() {
     let dir = folder("fell_back");
     let (tx, changes) = channel::<usize>();
     let tx = Mutex::new(tx);
-    let output: Outputs = Arc::new(|_| Box::new(Unplugged { inner: NullOutput::paced(2.0), writes: 0 }) as Box<dyn AudioOutput>);
+    let output: Outputs = Arc::new(|_| Box::new(Unplugged { inner: NullOutput::paced(2.0), writes: 0, on_default: true, opens: Arc::default() }) as Box<dyn AudioOutput>);
     let player = PlayerService::new(output, |_, _| {}).changed_by(move |plugin| {
         let _ = tx.lock().unwrap().send(plugin);
     });
@@ -614,7 +623,7 @@ fn a_book_that_fell_back_by_itself_is_not_restarted_when_the_default_is_chosen()
     let counted = Arc::clone(&opened);
     let output: Outputs = Arc::new(move |_| {
         counted.fetch_add(1, Ordering::SeqCst);
-        Box::new(Unplugged { inner: NullOutput::paced(2.0), writes: 0 }) as Box<dyn AudioOutput>
+        Box::new(Unplugged { inner: NullOutput::paced(2.0), writes: 0, on_default: true, opens: Arc::default() }) as Box<dyn AudioOutput>
     });
     let player = PlayerService::new(output, |_, _| {});
     player.set_output(Some("{headphones}".into())).unwrap();
@@ -627,5 +636,75 @@ fn a_book_that_fell_back_by_itself_is_not_restarted_when_the_default_is_chosen()
     let n = opened.load(Ordering::SeqCst);
     player.set_output(None).unwrap();
     assert_eq!(opened.load(Ordering::SeqCst), n, "the player was started again");
+    player.command(0, PlayerCommand::Stop).unwrap();
+}
+
+/// Waits until the service has opened `n` outputs.
+fn wait_opened(opened: &AtomicUsize, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while opened.load(Ordering::SeqCst) < n {
+        assert!(Instant::now() < deadline, "only {} outputs opened", opened.load(Ordering::SeqCst));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A stream that failed and opened the chosen device again is where it was: nothing is reported,
+/// and choosing the default afterwards moves the book to it.
+#[test]
+fn a_book_reopened_on_the_chosen_device_is_not_marked_as_on_the_default() {
+    let dir = folder("reopened_same");
+    let opened = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&opened);
+    let reopens = Arc::new(AtomicUsize::new(0));
+    let heard = Arc::clone(&reopens);
+    let output: Outputs = Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Box::new(Unplugged { inner: NullOutput::paced(2.0), writes: 0, on_default: false, opens: Arc::clone(&heard) }) as Box<dyn AudioOutput>
+    });
+    let player = PlayerService::new(output, |_, _| {});
+    player.set_output(Some("{headphones}".into())).unwrap();
+    player.play(0, request(tracks(&dir, 1, 4), "Same")).unwrap();
+    // The third write failed and the device opened again (a second open of the same output):
+    // nothing says it moved.
+    wait_opened(&reopens, 2);
+    assert!(!player.take_output_fallback(), "it did not move to the default");
+    let n = opened.load(Ordering::SeqCst);
+    player.set_output(None).unwrap();
+    wait_opened(&opened, n + 1);
+    player.command(0, PlayerCommand::Stop).unwrap();
+}
+
+/// A book that really fell to the default, with the chosen device listed again, goes back to it:
+/// the service opens the chosen device, once.
+#[test]
+fn a_book_on_the_default_goes_back_to_the_chosen_device_when_it_is_listed_again() {
+    let dir = folder("back_to_chosen");
+    let asked: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let seen = Arc::clone(&asked);
+    let output: Outputs = Arc::new(move |device| {
+        seen.lock().unwrap().push(device.map(str::to_owned));
+        // Only the first player fails, as an unplugged device does.
+        let writes = if seen.lock().unwrap().len() == 1 { 0 } else { 1_000 };
+        Box::new(Unplugged { inner: NullOutput::paced(2.0), writes, on_default: true, opens: Arc::default() }) as Box<dyn AudioOutput>
+    });
+    let player = PlayerService::new(output, |_, _| {});
+    // Nothing plays yet: nothing to move.
+    player.return_to_chosen_output().unwrap();
+    player.set_output(Some("{headphones}".into())).unwrap();
+    player.play(0, request(tracks(&dir, 1, 4), "Moved")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !player.take_output_fallback() {
+        assert!(Instant::now() < deadline, "never reported");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let before = asked.lock().unwrap().len();
+    player.return_to_chosen_output().unwrap();
+    assert_eq!(asked.lock().unwrap().len(), before + 1, "a player started again");
+    assert_eq!(asked.lock().unwrap().last().cloned(), Some(Some("{headphones}".to_string())), "on the chosen device");
+    // Now it is on the chosen device: asking again changes nothing.
+    player.return_to_chosen_output().unwrap();
+    assert_eq!(asked.lock().unwrap().len(), before + 1, "no second restart");
+    let now = player.now().unwrap().1;
+    assert!(now.playing, "still playing");
     player.command(0, PlayerCommand::Stop).unwrap();
 }

@@ -496,6 +496,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // A book that moved to another output by itself: look at what Windows lists now, so the
         // one shared "gone" path adds the note and updates Settings.
         if self.plugin_host.as_ref().is_some_and(|h| h.services.player().take_output_fallback()) {
+            self.output_fallback = true;
             self.ask_outputs();
         } else if self.output.is_absent() {
             // A chosen output that is missing may be back by the time a book plays or resumes.

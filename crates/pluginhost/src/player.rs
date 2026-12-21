@@ -437,12 +437,16 @@ impl Shared {
                 Some(PlayerEvent::Ended)
             }
             BookEvent::Error { message, fatal } => Some(PlayerEvent::Error { message, fatal }),
-            BookEvent::OutputFellBack => {
-                // Not a plugin's business: the harness is told, and looks at the outputs.
-                s.fell_back = true;
-                self.fell_back.store(true, Ordering::Release);
-                if let Some(changed) = &self.changed {
-                    changed(s.plugin);
+            BookEvent::OutputFellBack { on_default } => {
+                // Not a plugin's business. Only a player that really moved to the system default
+                // is on it: one that opened the chosen device again is where it was.
+                s.fell_back = on_default;
+                if on_default {
+                    // The harness is told, and looks at the outputs.
+                    self.fell_back.store(true, Ordering::Release);
+                    if let Some(changed) = &self.changed {
+                        changed(s.plugin);
+                    }
                 }
                 None
             }
@@ -741,8 +745,9 @@ impl PlayerService {
         }
     }
 
-    /// Whether a player moved to another output on its own (the one in use failed) since this was
-    /// last asked: the caller should look at which outputs there are. Asking clears it.
+    /// Whether a player moved to the system default output on its own (the one in use failed and
+    /// its device was gone) since this was last asked: the caller should look at which outputs
+    /// there are. Asking clears it.
     pub fn take_output_fallback(&self) -> bool {
         self.shared.fell_back.swap(false, Ordering::AcqRel)
     }
@@ -757,13 +762,30 @@ impl PlayerService {
         }
         let to_default = device.is_none();
         st.device = device;
-        let next = st.generation + 1;
-        let Some(s) = st.session.as_mut() else { return Ok(()) };
         // A player that fell back to the default by itself is there already: the choice is
         // noted and nothing starts again.
-        if to_default && s.fell_back {
+        if to_default && st.session.as_ref().is_some_and(|s| s.fell_back) {
             return Ok(());
         }
+        self.restart_session(&mut st)
+    }
+
+    /// The chosen device is listed again while a book plays on the default output because it
+    /// fell back there by itself: the book moves back to the chosen device, at the same place.
+    /// Nothing happens when no device is chosen or the book is not on the default.
+    pub fn return_to_chosen_output(&self) -> Result<(), String> {
+        let mut st = self.shared.lock();
+        if st.device.is_none() || !st.session.as_ref().is_some_and(|s| s.fell_back) {
+            return Ok(());
+        }
+        self.restart_session(&mut st)
+    }
+
+    /// Starts the session's player again on the output now chosen, at the same place. Called with
+    /// the state locked.
+    fn restart_session(&self, st: &mut State) -> Result<(), String> {
+        let next = st.generation + 1;
+        let Some(s) = st.session.as_mut() else { return Ok(()) };
         let Some(player) = s.player.take() else { return Ok(()) };
         let was_playing = !player.is_paused();
         s.position = player.position();
@@ -775,7 +797,7 @@ impl PlayerService {
         player.pause();
         close_later(player);
         if was_playing {
-            let started = self.start(&st, tracks, position, speed, next);
+            let started = self.start(st, tracks, position, speed, next);
             let Some(s) = st.session.as_mut() else { return Ok(()) };
             match started {
                 Ok(player) => {

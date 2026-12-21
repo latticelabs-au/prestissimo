@@ -21,6 +21,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Color;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -100,7 +101,58 @@ struct Player {
     status: Vec<(Found, LoadState)>,
     /// The audio endpoint each player the service made was asked to open (None: the default).
     outputs: Arc<Mutex<Vec<Option<String>>>>,
+    /// Set, it makes the next player the service opens an output that loses its device on its
+    /// third write and plays on from the default output.
+    unplug: Arc<AtomicBool>,
+    /// How many times such an output was opened (the second is the fall back).
+    unplugged_opens: Arc<AtomicUsize>,
     _notifier: Notifier,
+}
+
+/// A silent output that, when armed, fails on its third write and is opened again on the
+/// default output, as a book does when its headphones are unplugged.
+struct Unplugging {
+    inner: NullOutput,
+    writes: u32,
+    armed: bool,
+    opens: Arc<AtomicUsize>,
+}
+
+impl AudioOutput for Unplugging {
+    fn open(&mut self, format: prestissimo_pluginhost::Format) -> Result<(), prestissimo_pluginhost::Error> {
+        if self.armed {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.open(format)
+    }
+    fn writable(&mut self) -> Result<usize, prestissimo_pluginhost::Error> {
+        self.inner.writable()
+    }
+    fn queued(&mut self) -> Result<usize, prestissimo_pluginhost::Error> {
+        self.inner.queued()
+    }
+    fn write(&mut self, samples: &[f32]) -> Result<(), prestissimo_pluginhost::Error> {
+        self.writes += 1;
+        if self.armed && self.writes == 3 {
+            return Err(prestissimo_pluginhost::Error::new(prestissimo_pluginhost::ErrorKind::Output, "The audio device was disconnected."));
+        }
+        self.inner.write(samples)
+    }
+    fn start(&mut self) -> Result<(), prestissimo_pluginhost::Error> {
+        self.inner.start()
+    }
+    fn stop(&mut self) -> Result<(), prestissimo_pluginhost::Error> {
+        self.inner.stop()
+    }
+    fn reset(&mut self) -> Result<(), prestissimo_pluginhost::Error> {
+        self.inner.reset()
+    }
+    fn wait(&mut self, wake: &prestissimo_pluginhost::Wake, timeout: Duration) {
+        self.inner.wait(wake, timeout)
+    }
+    fn close(&mut self) {
+        self.inner.close()
+    }
 }
 
 fn player(plugins: &Path, off: &[String]) -> Player {
@@ -126,9 +178,13 @@ fn player_with(plugins: &Path, off: &[String], built_in: Option<Box<dyn prestiss
     // beside the plugins folder, never in %APPDATA%.
     let outputs: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
     let asked = Arc::clone(&outputs);
+    let unplug: Arc<AtomicBool> = Arc::default();
+    let unplugged_opens: Arc<AtomicUsize> = Arc::default();
+    let (arm, opens) = (Arc::clone(&unplug), Arc::clone(&unplugged_opens));
     let silent: prestissimo_pluginhost::OutputFactory = Arc::new(move |device| {
         asked.lock().unwrap().push(device.map(str::to_owned));
-        Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>
+        let armed = arm.swap(false, Ordering::SeqCst);
+        Box::new(Unplugging { inner: NullOutput::paced(1.0), writes: 0, armed, opens: Arc::clone(&opens) }) as Box<dyn AudioOutput>
     });
     let data = plugins.parent().unwrap().join("data");
     let services = Arc::new(Services::with_output(Arc::new(TuiBridge::new(notifier.clone())), move |plugin, line: &str| sink.lock().unwrap().push((plugin, line.to_string())), silent).with_data_root(data));
@@ -141,7 +197,7 @@ fn player_with(plugins: &Path, off: &[String], built_in: Option<Box<dyn prestiss
     app.set_plugin_host(Arc::clone(&services));
     app.set_plugins_folder(plugins.to_path_buf());
     app.set_plugin_status(status.clone());
-    Player { app, wakes, logs, services, status, outputs, _notifier: notifier }
+    Player { app, wakes, logs, services, status, outputs, unplug, unplugged_opens, _notifier: notifier }
 }
 
 impl Player {
@@ -1665,5 +1721,58 @@ fn the_audio_output_chosen_reaches_the_player_service_and_moves_a_playing_book()
     assert_eq!(p.outputs.lock().unwrap().last().cloned(), Some(Some("{b}".to_string())));
     let now = p.services.player().now().unwrap().1;
     assert!(now.playing && (now.position - at).abs() < 2.0, "{at} then {}", now.position);
+    p.services.player().command(0, prestissimo_plugin::PlayerCommand::Stop).unwrap();
+}
+
+/// A book whose headphones were unplugged plays on from the default output. When the listing the
+/// player then asks Windows for has the headphones again (they came back first), the book goes
+/// back to them, once, at its place and still playing.
+#[test]
+fn a_book_that_fell_to_the_default_goes_back_when_the_chosen_output_is_listed_again() {
+    let folder = Folder::new("output_back");
+    folder.plugin("fixture", true);
+    let book = folder.0.join("book.wav");
+    std::fs::write(&book, wav(120)).unwrap();
+    let mut p = player(&folder.plugins(), &[]);
+    let choice = prestissimo_tui::output::Choice { id: "{a}".into(), name: "Headphones".into() };
+    prestissimo_tui::state::save_output(&folder.state(), Some(&choice)).unwrap();
+    p.app.set_output_state(folder.state());
+    for (key, value) in [("track", json!(book.to_string_lossy())), ("title", json!("A Book")), ("length", json!(120.0))] {
+        assert_eq!(p.services.answer(0, HostCall::SetSetting { key: key.into(), value }), HostAnswer::Ok);
+    }
+    p.unplug.store(true, Ordering::SeqCst);
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    p.key(KeyCode::Char('p'));
+    // The output failed and opened again: the harness hears of it through the inbox.
+    p.until(Duration::from_secs(10), |p| p.unplugged_opens.load(Ordering::SeqCst) >= 2);
+    let settle = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < settle {
+        p.app.poll_inbox();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let before = p.outputs.lock().unwrap().len();
+
+    // The listing has the headphones: the book moves back to them.
+    let listing = || {
+        vec![
+            prestissimo_tui::output::OutputDevice { id: "{s}".into(), name: "Speakers".into(), default: true },
+            prestissimo_tui::output::OutputDevice { id: "{a}".into(), name: "Headphones".into(), default: false },
+        ]
+    };
+    p._notifier.send(prestissimo_tui::Update::Settings(prestissimo_tui::settings::Outcome::Outputs(Ok(listing()))));
+    p.until(Duration::from_secs(2), |p| p.outputs.lock().unwrap().len() > before);
+    assert_eq!(p.outputs.lock().unwrap().len(), before + 1);
+    assert_eq!(p.outputs.lock().unwrap().last().cloned(), Some(Some("{a}".to_string())), "on the chosen output again");
+    assert!(p.services.player().now().is_some_and(|(_, now)| now.playing), "still playing");
+
+    // Said once: the next listing starts nothing.
+    p._notifier.send(prestissimo_tui::Update::Settings(prestissimo_tui::settings::Outcome::Outputs(Ok(listing()))));
+    let settle = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < settle {
+        p.app.poll_inbox();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(p.outputs.lock().unwrap().len(), before + 1);
     p.services.player().command(0, prestissimo_plugin::PlayerCommand::Stop).unwrap();
 }

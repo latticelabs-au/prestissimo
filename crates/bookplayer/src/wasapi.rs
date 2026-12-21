@@ -54,6 +54,8 @@ pub struct WasapiOutput {
     mmcss: Option<HANDLE>,
     /// The endpoint chosen in Settings, by its id; None plays on Windows' default output.
     device: Option<String>,
+    /// The latest open landed on Windows' default output, not on the chosen endpoint.
+    on_default: bool,
 }
 
 // SAFETY: the WASAPI objects are created and used in the multithreaded apartment by the render
@@ -69,7 +71,7 @@ impl WasapiOutput {
     /// for None. An endpoint that is gone plays on the default output instead: the player says
     /// so (it finds out by listing the devices, never here).
     pub fn with_device(device: Option<String>) -> WasapiOutput {
-        WasapiOutput { stream: None, mmcss: None, device }
+        WasapiOutput { stream: None, mmcss: None, device, on_default: true }
     }
 
     fn stream(&mut self) -> Result<&mut Stream, Error> {
@@ -146,6 +148,7 @@ impl AudioOutput for WasapiOutput {
                 // One that was unplugged is still known to Windows, but is not active.
                 (device.GetState().ok()? == DEVICE_STATE_ACTIVE).then_some(device)
             });
+            self.on_default = chosen.is_none();
             let device = match chosen {
                 Some(device) => device,
                 None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole).map_err(failed)?,
@@ -244,6 +247,10 @@ impl AudioOutput for WasapiOutput {
             // SAFETY: reverting the registration made by open on this same thread.
             let _ = unsafe { AvRevertMmThreadCharacteristics(h) };
         }
+    }
+
+    fn on_default(&self) -> bool {
+        self.on_default
     }
 }
 
