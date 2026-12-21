@@ -30,6 +30,12 @@ pub enum Command {
     Seek { position: f64 },
     /// 0.0..=1.0
     SetVolume { volume: f64 },
+    /// Play on this audio endpoint (Windows' endpoint id) from the next song's start, or on the
+    /// default output for None. It is kept for the engine's life, and a process that starts later
+    /// is told it first. The player starts the song playing again on the new output, from its
+    /// place, so a change is heard at once. An endpoint that cannot be opened plays on the default
+    /// output instead.
+    SetOutput { device: Option<String> },
     /// Stop playback; the engine stays up for its idle grace period.
     Stop,
     /// Warm these songs (stream lookup, license, first audio bytes) so playing them is instant.
@@ -101,6 +107,12 @@ mod tests {
         assert!(decode::<Command>(r#"{"cmd":"explode"}"#).is_err());
         let w = Command::Warm { catalog_id: "7".into() };
         assert_eq!(encode(&w), r#"{"cmd":"warm","catalog_id":"7"}"#);
+        let o = Command::SetOutput { device: Some("{0.0.0.00000000}.{abc}".into()) };
+        assert_eq!(encode(&o), r#"{"cmd":"set_output","device":"{0.0.0.00000000}.{abc}"}"#);
+        assert_eq!(decode::<Command>(&encode(&o)).unwrap(), o);
+        let default = Command::SetOutput { device: None };
+        assert_eq!(encode(&default), r#"{"cmd":"set_output","device":null}"#);
+        assert_eq!(decode::<Command>(&encode(&default)).unwrap(), default);
         let d = Event::Warmed { catalog_id: "7".into(), ms: 3100 };
         assert_eq!(decode::<Event>(&encode(&d)).unwrap(), d);
     }

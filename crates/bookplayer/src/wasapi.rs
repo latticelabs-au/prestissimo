@@ -52,6 +52,8 @@ impl Drop for Stream {
 pub struct WasapiOutput {
     stream: Option<Stream>,
     mmcss: Option<HANDLE>,
+    /// The endpoint chosen in Settings, by its id; None plays on Windows' default output.
+    device: Option<String>,
 }
 
 // SAFETY: the WASAPI objects are created and used in the multithreaded apartment by the render
@@ -60,7 +62,14 @@ unsafe impl Send for WasapiOutput {}
 
 impl WasapiOutput {
     pub fn new() -> WasapiOutput {
-        WasapiOutput { stream: None, mmcss: None }
+        WasapiOutput::with_device(None)
+    }
+
+    /// An output on the endpoint with this id (see [`devices`]), or on Windows' default output
+    /// for None. An endpoint that is gone plays on the default output instead: the player says
+    /// so (it finds out by listing the devices, never here).
+    pub fn with_device(device: Option<String>) -> WasapiOutput {
+        WasapiOutput { stream: None, mmcss: None, device }
     }
 
     fn stream(&mut self) -> Result<&mut Stream, Error> {
@@ -131,7 +140,16 @@ impl AudioOutput for WasapiOutput {
         // copies it.
         unsafe {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(failed)?;
-            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).map_err(failed)?;
+            let chosen = self.device.as_deref().and_then(|id| {
+                let id: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+                let device = enumerator.GetDevice(windows::core::PCWSTR(id.as_ptr())).ok()?;
+                // One that was unplugged is still known to Windows, but is not active.
+                (device.GetState().ok()? == DEVICE_STATE_ACTIVE).then_some(device)
+            });
+            let device = match chosen {
+                Some(device) => device,
+                None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole).map_err(failed)?,
+            };
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(failed)?;
             let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
@@ -232,5 +250,48 @@ impl AudioOutput for WasapiOutput {
 impl Drop for WasapiOutput {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// One active audio output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    /// The endpoint id, which [`WasapiOutput::with_device`] opens.
+    pub id: String,
+    /// What Windows calls it ("Speakers (Realtek Audio)").
+    pub name: String,
+    /// Whether it is Windows' default output now.
+    pub default: bool,
+}
+
+/// The active outputs, in Windows' order. Asks Windows, so never on the UI thread.
+pub fn devices() -> Result<Vec<Device>, Error> {
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::System::Com::STGM_READ;
+    ensure_com();
+    let failed = |e: windows::core::Error| output_error(&e, "The audio outputs could not be listed.");
+    // SAFETY: COM enumeration of the audio endpoints; strings are copied out before the call
+    // returns.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(failed)?;
+        // No default (nothing is plugged in) is no output at all, not an error.
+        let default_id = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| d.GetId().ok()).and_then(|id| id.to_string().ok());
+        let all = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).map_err(failed)?;
+        let mut out = Vec::new();
+        for i in 0..all.GetCount().map_err(failed)? {
+            let device = all.Item(i).map_err(failed)?;
+            let id = device.GetId().map_err(failed)?.to_string().map_err(|_| Error::new(ErrorKind::Output, "An audio output has an unreadable id."))?;
+            let name = device
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|props| props.GetValue(&PKEY_Device_FriendlyName))
+                .ok()
+                .and_then(|v| PropVariantToStringAlloc(&v).ok())
+                .and_then(|p| p.to_string().ok())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "Audio output".to_owned());
+            out.push(Device { default: default_id.as_deref() == Some(id.as_str()), id, name });
+        }
+        Ok(out)
     }
 }

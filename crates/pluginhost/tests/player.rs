@@ -93,7 +93,7 @@ impl Heard {
     }
 }
 
-type Outputs = Arc<dyn Fn() -> Box<dyn AudioOutput> + Send + Sync>;
+type Outputs = Arc<dyn Fn(Option<&str>) -> Box<dyn AudioOutput> + Send + Sync>;
 
 fn service(output: Outputs) -> (PlayerService, Heard) {
     let (tx, rx) = channel();
@@ -105,11 +105,11 @@ fn service(output: Outputs) -> (PlayerService, Heard) {
 }
 
 fn paced() -> Outputs {
-    Arc::new(|| Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>)
+    Arc::new(|_| Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>)
 }
 
 fn unpaced() -> Outputs {
-    Arc::new(|| Box::new(NullOutput::unpaced()) as Box<dyn AudioOutput>)
+    Arc::new(|_| Box::new(NullOutput::unpaced()) as Box<dyn AudioOutput>)
 }
 
 /// Held by the tests that measure time, so none of them shares the CPU with another.
@@ -146,11 +146,12 @@ fn play_pause_resume_seek_speed_and_volume_send_their_events() {
     let PlayerEvent::Position { at } = heard.until(0, Duration::from_secs(2), |e| matches!(e, PlayerEvent::Position { at } if *at >= 4.9)) else { unreachable!() };
     assert!(near(at, 5.0, 1.0), "{at}");
 
-    // Speed and volume are in the state as soon as the command returns (their events are below).
+    // The speed is in the state as soon as the command returns (its event is below). The volume
+    // is the player's: a plugin's own command sets nothing.
     player.command(0, PlayerCommand::Speed(1.5)).unwrap();
     player.command(0, PlayerCommand::Volume(40)).unwrap();
     let (_, now) = player.now().unwrap();
-    assert_eq!((now.speed, now.volume), (1.5, 40));
+    assert_eq!((now.speed, now.volume), (1.5, 100));
     player.command(0, PlayerCommand::Speed(9.0)).unwrap();
     assert_eq!(player.now().unwrap().1.speed, 3.0, "the fastest speed");
 
@@ -165,8 +166,8 @@ fn play_pause_resume_seek_speed_and_volume_send_their_events() {
     assert!(player.command(0, PlayerCommand::Resume).is_err(), "nothing to resume");
 }
 
-/// The plugin hears each change of speed or volume once, clamped, whether it asked for it or the
-/// transport made it (a key in its mode, a media key, an AI client).
+/// The plugin hears each change of speed once, clamped, whether it asked for it or the transport
+/// made it, and each change of the player's volume once, whoever changed it.
 #[test]
 fn speed_and_volume_changes_send_their_events_whoever_made_them() {
     let dir = folder("speed_volume_events");
@@ -177,16 +178,17 @@ fn speed_and_volume_changes_send_their_events_whoever_made_them() {
     heard.until(0, Duration::from_secs(2), |e| matches!(e, PlayerEvent::Paused { .. }));
 
     player.command(0, PlayerCommand::Speed(1.5)).unwrap();
-    player.transport(TransportCommand::Volume(40)).unwrap();
-    // No change: nothing to tell.
+    player.set_volume(40);
+    // No change: nothing to tell. The plugin's own volume commands set nothing.
     player.command(0, PlayerCommand::Speed(1.5)).unwrap();
-    player.transport(TransportCommand::Volume(40)).unwrap();
-    player.command(0, PlayerCommand::Volume(40)).unwrap();
+    player.set_volume(40);
+    player.command(0, PlayerCommand::Volume(90)).unwrap();
+    player.transport(TransportCommand::Volume(90)).unwrap();
     // Past the fastest: told as the fastest.
     player.command(0, PlayerCommand::Speed(9.0)).unwrap();
     player.command(0, PlayerCommand::Speed(3.0)).unwrap();
-    player.command(0, PlayerCommand::Volume(100)).unwrap();
-    player.command(0, PlayerCommand::Volume(250)).unwrap();
+    player.set_volume(100);
+    player.set_volume(250);
     let told: Vec<PlayerEvent> = heard.for_a_while(Duration::from_millis(300)).into_iter().map(|(_, e)| e).filter(|e| matches!(e, PlayerEvent::Speed { .. } | PlayerEvent::Volume { .. })).collect();
     assert_eq!(
         told,
@@ -275,7 +277,10 @@ fn chapters_follow_the_usual_rules_for_next_previous_back_and_forward() {
     assert!(!player.now().unwrap().1.playing);
     transport(TransportCommand::Play);
     assert!(player.now().unwrap().1.playing);
+    // The transport's volume sets nothing: the volume is the player's.
     transport(TransportCommand::Volume(25));
+    assert_eq!(player.now().unwrap().1.volume, 100);
+    player.set_volume(25);
     assert_eq!(player.now().unwrap().1.volume, 25);
     player.command(0, PlayerCommand::Stop).unwrap();
     assert!(player.transport(TransportCommand::Play).is_err(), "nothing plays");
@@ -345,7 +350,7 @@ fn a_paused_book_closes_its_stream_after_ten_minutes_and_plays_on() {
     let (made, closes) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let output: Outputs = {
         let (made, closes) = (Arc::clone(&made), Arc::clone(&closes));
-        Arc::new(move || {
+        Arc::new(move |_| {
             made.fetch_add(1, Ordering::SeqCst);
             Box::new(Counted { inner: NullOutput::paced(1.0), closes: Arc::clone(&closes) }) as Box<dyn AudioOutput>
         })
@@ -480,5 +485,60 @@ fn a_track_without_a_length_plays_from_its_start_and_a_skip_never_starts_it_agai
     assert!(near(after, at, 0.05), "a seek it cannot make leaves the place: {after} against {at}");
     player.transport(TransportCommand::Previous).unwrap();
     assert!(near(player.position(0).unwrap(), 0.0, 0.01), "back to the start still works: {:?}", player.position(0));
+    player.command(0, PlayerCommand::Stop).unwrap();
+}
+
+/// The volume is one for every source: set before a book starts, it starts at it, and a request's
+/// own volume is ignored.
+#[test]
+fn the_players_volume_applies_to_every_book_and_a_requests_own_is_ignored() {
+    let dir = folder("master_volume");
+    let (player, _heard) = service(paced());
+    player.set_volume(30);
+    let mut req = request(tracks(&dir, 1, 10), "A Book");
+    req.volume = 90;
+    player.play(0, req).unwrap();
+    assert_eq!(player.now().unwrap().1.volume, 30);
+    player.set_volume(0);
+    assert_eq!(player.now().unwrap().1.volume, 0, "mute is volume 0");
+    player.set_volume(55);
+    // Another plugin's book plays at it too.
+    player.play(1, request(tracks(&dir, 1, 10), "Another")).unwrap();
+    assert_eq!(player.now().unwrap().1.volume, 55);
+    player.command(1, PlayerCommand::Stop).unwrap();
+}
+
+/// The output chosen is the one every new player opens, and a book playing moves to it at once,
+/// at the same place.
+#[test]
+fn a_chosen_output_is_opened_by_each_player_and_a_playing_book_moves_to_it() {
+    let dir = folder("output_choice");
+    let asked: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let output: Outputs = {
+        let asked = Arc::clone(&asked);
+        Arc::new(move |device| {
+            asked.lock().unwrap().push(device.map(str::to_owned));
+            Box::new(NullOutput::paced(1.0)) as Box<dyn AudioOutput>
+        })
+    };
+    let (player, _heard) = service(output);
+    player.play(0, request(tracks(&dir, 1, 20), "A Book")).unwrap();
+    player.command(0, PlayerCommand::Seek(8.0)).unwrap();
+    assert_eq!(asked.lock().unwrap().clone(), [None], "the default first");
+    player.set_output(Some("{endpoint-1}".into())).unwrap();
+    assert_eq!(asked.lock().unwrap().last().cloned(), Some(Some("{endpoint-1}".to_string())), "a new player on the chosen output");
+    assert!(player.now().unwrap().1.playing, "it plays on");
+    assert!(player.position(0).unwrap() >= 7.0, "from the same place: {:?}", player.position(0));
+    // The same output again is no change.
+    let n = asked.lock().unwrap().len();
+    player.set_output(Some("{endpoint-1}".into())).unwrap();
+    assert_eq!(asked.lock().unwrap().len(), n);
+    // A paused book opens the output when it resumes.
+    player.command(0, PlayerCommand::Pause).unwrap();
+    player.set_output(None).unwrap();
+    assert_eq!(asked.lock().unwrap().len(), n, "nothing opens while paused");
+    player.command(0, PlayerCommand::Resume).unwrap();
+    assert_eq!(asked.lock().unwrap().last().cloned(), Some(None), "back on the default");
+    assert!(player.now().unwrap().1.playing);
     player.command(0, PlayerCommand::Stop).unwrap();
 }

@@ -687,6 +687,7 @@ pub fn protected_engine(
     events: Sender<(u32, usize, u32)>,
     extension: Option<&IMFMediaEngineExtension>,
     opm_window: Option<isize>,
+    endpoint: Option<&str>,
 ) -> Result<IMFMediaEngineEx> {
     use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
     use windows::Win32::Graphics::Direct3D11::*;
@@ -719,7 +720,7 @@ pub fn protected_engine(
         }
         .into();
         let mut attrs = None;
-        MFCreateAttributes(&mut attrs, 4)?;
+        MFCreateAttributes(&mut attrs, 5)?;
         let attrs = attrs.ok_or_else(|| windows::core::Error::from(MF_E_NOT_AVAILABLE))?;
         attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
         attrs.SetUINT32(
@@ -732,6 +733,11 @@ pub fn protected_engine(
         }
         if let Some(w) = opm_window {
             attrs.SetUINT64(&MF_MEDIA_ENGINE_OPM_HWND, w as u64)?;
+        }
+        // The audio endpoint the engine's renderer opens, by id; without one, Windows' default.
+        let endpoint: Option<Vec<u16>> = endpoint.map(|id| id.encode_utf16().chain(Some(0)).collect());
+        if let Some(id) = &endpoint {
+            attrs.SetString(&MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID, windows::core::PCWSTR(id.as_ptr()))?;
         }
         let class: IMFMediaEngineClassFactory =
             CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -963,7 +969,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let engine = protected_engine(&cdm, tx, Some(&extension), Some(hwnd.0 as isize))
+            let engine = protected_engine(&cdm, tx, Some(&extension), Some(hwnd.0 as isize), None)
                 .expect("engine");
             let dcomp: IDCompositionDevice = DCompositionCreateDevice(None).unwrap();
             let target = dcomp.CreateTargetForHwnd(hwnd, true).unwrap();
