@@ -35,7 +35,8 @@
 //!   and Up to the one before; Enter sends every field's value. A secret field's value is dropped
 //!   from the screen once sent, and the next screen with the form brings back the plugin's value
 //!   for it (as dots), unless something new was typed there meanwhile.
-//! - With a question open, `y` answers yes and any other key no.
+//! - With a question open, the player's one question key (`question::verdict`) has decided
+//!   already and sends `y` for yes or Esc for no; this view only turns that into the answer.
 //! - Ctrl or Alt alone are the player's (Alt+0 moves to the next mode); both together are AltGr
 //!   typing a plain character.
 //!
@@ -407,12 +408,10 @@ impl BlockView {
         }
         let repeat = key.kind == KeyEventKind::Repeat;
         if self.question.is_some() {
-            // A key held down from before the question came answers nothing.
-            if repeat {
-                return KeyOutcome::Handled;
-            }
+            // Which keys answer, and how a held key or a Ctrl key is treated, is the one rule in
+            // `question::verdict`: the key here is its reply, `y` or Esc.
             let (id, _) = self.question.take().unwrap_or_default();
-            return KeyOutcome::Send(Event::Answer { id, yes: matches!(key.code, KeyCode::Char('y' | 'Y')) });
+            return KeyOutcome::Send(Event::Answer { id, yes: key.code == KeyCode::Char('y') });
         }
         if let Some(outcome) = self.tab_key(key.code, repeat) {
             return outcome;

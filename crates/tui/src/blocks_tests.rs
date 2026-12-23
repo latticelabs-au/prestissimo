@@ -362,13 +362,12 @@ fn a_question_takes_the_next_key() {
     // The question is the status line's, and the screen's own hints give way to it.
     assert_eq!(view.question(), Some("Remove this book's download?"));
     assert_eq!(screen_hints(&view), "");
-    // Any key but y says no, even the player's q.
-    assert_eq!(key(&mut view, KeyCode::Char('q')), KeyOutcome::Send(Event::Answer { id: "remove".into(), yes: false }));
+    // The player's one question key (`question::verdict`) sends Esc for no and y for yes, and
+    // decides which keys count, held ones included; the view only turns the reply into an answer.
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Answer { id: "remove".into(), yes: false }));
     assert!(screen_hints(&view).contains("0 Apple Music"), "the question is gone");
 
     view.ask("remove".into(), "Remove this book's download?".into());
-    // A key held down from before says nothing.
-    assert_eq!(view.key(KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat)), KeyOutcome::Handled);
     assert_eq!(key(&mut view, KeyCode::Char('y')), KeyOutcome::Send(Event::Answer { id: "remove".into(), yes: true }));
 }
 
