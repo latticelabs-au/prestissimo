@@ -155,6 +155,11 @@ pub struct Ctx<'a> {
     pub held: Option<HeldBook<'a>>,
     pub places: &'a HashMap<String, Progress>,
     pub here: &'a dyn Fn(&str) -> OnThisPc,
+    /// What lasts of a failed read, said in every title row until a read works: "server not
+    /// reached" or "address wrong".
+    pub note: Option<&'a str>,
+    /// Why each download that failed did, in a few words, by job.
+    pub failed: &'a HashMap<String, String>,
 }
 
 /// The user's place in book `id` now: the server's `place`, unless the book is held here, when it
@@ -201,7 +206,11 @@ pub fn counted(n: usize, one: &str, many: &str) -> String {
 impl Ctx<'_> {
     /// The title row of a view with its count.
     fn title(&self, title: &str, count: &str) -> Option<String> {
-        Some(title_row(title, count, self.header))
+        Some(match self.note {
+            None => title_row(title, count, self.header),
+            Some(note) if count.is_empty() => title_row(title, note, self.header),
+            Some(note) => title_row(title, &format!("{count} · {note}"), self.header),
+        })
     }
 
     /// `▶` or `‖` for the book held, else what of it is on this PC.
@@ -267,12 +276,12 @@ pub fn loading(account: &str, tab: Tab) -> Screen {
 
 /// What a tab or a book's page says when it could not be read: the reason (as the worker's
 /// `plain` makes it), then how to try again. The tabs, the title row and the hints stay. One
-/// look for every failure.
-pub fn failed(account: &str, tab: Option<Tab>, message: &str, back: Option<&str>) -> Screen {
+/// look for every failure. `note` is what lasts of it, in the title row.
+pub fn failed(account: &str, tab: Option<Tab>, note: Option<&str>, message: &str, back: Option<&str>) -> Screen {
     Screen {
         tabs: tab.map(tab_bar).unwrap_or_default(),
         header: Some(match tab {
-            Some(tab) => title_row(tab.title(), "", account),
+            Some(tab) => title_row(tab.title(), note.unwrap_or(""), account),
             None => account.to_owned(),
         }),
         body: Body::Text(vec![line(message, Tone::Warn), line("r tries again", Tone::Muted)]),
@@ -522,17 +531,20 @@ pub fn downloads_table(ctx: &Ctx, jobs: &[prestissimo_plugin::DownloadStatus], l
                 Some(b) => (b.title.clone(), b.authors.join(", ")),
                 None => (j.job.clone(), String::new()),
             };
-            let state = match j.state {
-                DownloadState::Whole => "downloaded".to_owned(),
-                DownloadState::Active if j.waiting => format!("{}% waiting", percent(j.done, j.total)),
-                DownloadState::Active => format!("{}%", percent(j.done, j.total)),
-                DownloadState::Waiting => "waiting".to_owned(),
-                DownloadState::Partial => format!("stopped {}%", percent(j.done, j.total)),
+            let state = match (j.state, ctx.failed.get(&j.job)) {
+                (DownloadState::Partial, Some(why)) => format!("failed: {why}"),
+                (DownloadState::Whole, _) => "downloaded".to_owned(),
+                (DownloadState::Active, _) if j.waiting => format!("{}% waiting", percent(j.done, j.total)),
+                (DownloadState::Active, _) => format!("{}%", percent(j.done, j.total)),
+                (DownloadState::Waiting, _) => "waiting".to_owned(),
+                (DownloadState::Partial, None) => format!("stopped {}%", percent(j.done, j.total)),
             };
             Row { id: j.job.clone(), mark: ctx.mark(&j.job), cells: vec![title, author, megabytes(j.total.max(j.done)), state], ..Row::default() }
         })
         .collect();
-    let columns = vec![fill("Book"), fill("Author"), right("Size", 9), right("State", 13)];
+    // A failed download says why in the State column, which then needs the room.
+    let state_width = if ctx.failed.is_empty() { 13 } else { 31 };
+    let columns = vec![fill("Book"), fill("Author"), right("Size", 9), right("State", state_width)];
     let count = rows.len();
     let next_step = vec!["D on a book's page".to_owned(), "downloads it".to_owned()];
     let list = List { id: DOWNLOADS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: next_step };

@@ -433,7 +433,7 @@ fn a_missing_file_is_a_server_error_and_nothing_is_left_behind() {
     f.size = Some(10);
     s.downloads.start(0, job("li-00001", vec![f]));
     let ended = s.finished("li-00001");
-    assert!(failed(&ended).contains("not found"), "{ended:?}");
+    assert!(failed(&ended).contains("did not have the file"), "{ended:?}");
     assert!(!failed(&ended).contains("127.0.0.1"), "the address is never in a message: {ended:?}");
     let dest = s.dest("li-00001", "999.m4b");
     assert!(!dest.exists() && !part(&dest).exists(), "nothing written");

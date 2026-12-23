@@ -692,7 +692,8 @@ fn a_redirect_is_reported_with_the_new_address_not_followed() {
     abs.with(|s| s.redirect_to = Some("https://abs.example.com".into()));
     let err = signed_in(&abs).libraries().unwrap_err();
     match cause(&err) {
-        AbsError::Server { status: 301, message } => assert!(message.contains("https://abs.example.com/api/libraries"), "{message}"),
+        // The host only: never the path, a port or an address of this PC.
+        AbsError::Server { status: 301, message } => assert_eq!(message, "abs.example.com"),
         other => panic!("{other:?}"),
     }
 }

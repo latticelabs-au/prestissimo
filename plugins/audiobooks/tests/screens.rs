@@ -444,7 +444,7 @@ fn every_tab_of_5000_books_is_published_within_a_frame() {
     let _budget = budget_lock();
     let here = |id: &str| if id == "li-00007" { OnThisPc::Whole } else { OnThisPc::Nothing };
     let held = HeldBook { id: "li-00003", state: Held::Playing, at: 1000.0 };
-    let ctx = Ctx { header: "alice · books.example", held: Some(held), places: &places, here: &here };
+    let ctx = Ctx { header: "alice · books.example", held: Some(held), places: &places, here: &here, note: None, failed: &HashMap::new() };
     let screens: Vec<(&str, Box<dyn Fn() -> prestissimo_plugin::Screen>)> = vec![
         ("Home", Box::new(|| screens::home(&ctx, &shelves))),
         ("Library", Box::new(|| screens::library_table(&ctx, &library, audiobooks::library::Sort::Title))),
@@ -497,7 +497,7 @@ fn it_keeps_the_rules() {
 fn an_empty_downloads_tab_gives_its_next_step_to_the_list_not_the_title_row() {
     let places = std::collections::HashMap::new();
     let here = |_: &str| OnThisPc::Nothing;
-    let ctx = Ctx { header: "alice · books.example", held: None, places: &places, here: &here };
+    let ctx = Ctx { header: "alice · books.example", held: None, places: &places, here: &here, note: None, failed: &HashMap::new() };
     let screen = screens::downloads_table(&ctx, &[], None);
     let prestissimo_plugin::Body::List(list) = &screen.body else { panic!("a list") };
     assert!(list.sections.iter().all(|s| s.rows.is_empty()));
@@ -793,4 +793,46 @@ fn back_from_a_page_publishes_the_library_and_leaves_the_place_to_the_player() {
     assert!(kit::shown(&test.calls()).len() > before);
     assert_eq!(list_of(&again).unwrap().cursor, None, "the plugin sets no cursor: the player keeps the row {id}");
     assert_eq!(rows_of(&again).len(), books.len());
+}
+
+/// A server that moved its address: the Library says so in its title row, in words, and the
+/// note stays through a key until a read works. Never a path or an address of this PC.
+#[test]
+fn a_moved_server_is_a_note_in_the_title_row_that_survives_a_key() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    abs.with(|s| s.redirect_to = Some("https://abs.example.com".into()));
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    let failure = wait_shown(&test, "the failure", |s| !s.loading && matches!(&s.body, Body::Text(_)) && text_of(s).contains("moved"));
+    assert!(text_of(&failure).contains("Audiobookshelf moved to abs.example.com: change it in Audiobooks' settings."), "{}", text_of(&failure));
+    assert!(failure.header.as_deref().is_some_and(|h| h.starts_with("Home  address wrong\t")), "{:?}", failure.header);
+    assert!(notices(&test).is_empty(), "the screen says it: {:?}", notices(&test));
+    // A key later: the Library's own failure has the note too.
+    plugin.event(Event::Action { key: '2', row: None });
+    let library = wait_shown(&test, "the Library's failure", |s| !s.loading && text_of(s).contains("moved") && s.tabs.iter().any(|t| t.selected && t.label == "Library"));
+    assert!(library.header.as_deref().is_some_and(|h| h.starts_with("Library  address wrong\t")), "{:?}", library.header);
+    for screen in kit::shown(&test.calls()) {
+        // The body says it in words: the account in the title row is the user's own address.
+        let text = text_of(&screen);
+        assert!(!text.contains("127.0.0.1") && !text.contains("http://"), "{text}");
+    }
+    // The server answers again: the note clears.
+    abs.with(|s| s.redirect_to = None);
+    plugin.event(Event::Action { key: 'r', row: None });
+    let library = wait_shown(&test, "the library", is_library);
+    assert!(!library.header.as_deref().unwrap_or_default().contains("address wrong"), "{:?}", library.header);
+}
+
+#[test]
+fn a_server_that_is_gone_is_a_note_that_says_server_not_reached() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    let test = signed_in(&abs);
+    drop(abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    let failure = wait_failure(&test, "could not be reached");
+    assert!(failure.header.as_deref().is_some_and(|h| h.starts_with("Home  server not reached\t")), "{:?}", failure.header);
 }

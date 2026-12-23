@@ -170,7 +170,10 @@ Screens:
 
 - `show(screen)`: publishes its screen. Prestissimo draws the latest one it has.
 - `notice(text)`: a one-line notice on the player's status line, until the next key. While
-  another mode is on screen, it shows there after the plugin's name.
+  another mode is on screen, it shows there after the plugin's name. A notice is one sentence
+  that fits 80 columns: a capital, plain words, a full stop, and no status code or address.
+  State that lasts (a server that cannot be reached) belongs on the plugin's own screen, in the
+  title row or the rows it concerns, until it clears. A notice is for what passes.
 - `ask(id, question)`: a yes or no question in its mode, answered as `Event::Answer`.
 - `settings_form(form)`: its page under Settings › Plugins, answered as `Event::Settings`.
 

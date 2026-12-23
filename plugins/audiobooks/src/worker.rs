@@ -205,6 +205,13 @@ pub(crate) struct Worker {
     books_failed: Option<String>,
     /// Why the chapters of the book (by id) on the page open could not be read.
     book_failed: Option<(String, String)>,
+    /// What lasts of a failed read, in the title row, until a read works again.
+    server_note: Option<&'static str>,
+    /// Why each download that failed did, in a few words, until it starts again or goes.
+    pub(crate) download_failed: HashMap<String, String>,
+    /// For each download handed to the service: the bytes done at its first progress, and whether
+    /// more came since. A failure before any bytes is one that never started.
+    pub(crate) bytes_from: HashMap<String, (u64, bool)>,
     pub(crate) question: Option<Question>,
     /// The plugin's mode is on screen: only then is a screen shown.
     mode_open: bool,
@@ -243,21 +250,80 @@ pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name(name.into()).spawn(work);
 }
 
+/// What a failed request was for, which decides what a 404 means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// Nothing in particular.
+    Anything,
+    /// One book: a 404 says the server has no such book any more.
+    Book,
+    /// The libraries and their books: a 404 says the address is not an Audiobookshelf server.
+    Libraries,
+}
+
+/// The widest a notice or a note is: one sentence that fits 80 columns.
+const SENTENCE: usize = 80;
+
 /// A failure as one plain sentence for the screen. Never a token: the client's errors carry none.
 pub(crate) fn plain(e: &anyhow::Error) -> String {
-    match AbsError::of(e) {
-        Some(AbsError::LoginRefused) => "That username and password were not accepted.".into(),
-        Some(AbsError::SignInNeeded) => "Sign in again.".into(),
-        Some(AbsError::Offline(why)) => format!("The server could not be reached: {why}"),
+    plain_for(e, Asked::Anything)
+}
+
+/// The one mapping from the client's errors to words: a capital, a full stop, within 80 columns,
+/// and no status code, path or address of this PC.
+pub(crate) fn plain_for(e: &anyhow::Error, asked: Asked) -> String {
+    let sentence = match AbsError::of(e) {
+        Some(AbsError::LoginRefused) => "That username and password were not accepted.".to_owned(),
+        Some(AbsError::SignInNeeded) => "Sign in again.".to_owned(),
+        Some(AbsError::Offline(why)) => {
+            // What happened, without the detail in brackets, and never an address.
+            let why = why.split(" (").next().unwrap_or(why).trim();
+            let text = format!("The server could not be reached: {why}.");
+            if names_an_address(why) || text.chars().count() > SENTENCE { "The server could not be reached.".to_owned() } else { text }
+        }
+        Some(AbsError::BadAnswer(_)) => "That address does not answer like an Audiobookshelf server.".to_owned(),
+        Some(AbsError::BadAddress(_)) => "That is not an address Audiobookshelf can be reached at.".to_owned(),
+        Some(AbsError::Untrusted(_)) => "Windows does not trust the server's certificate.".to_owned(),
+        Some(err @ AbsError::Server { status, .. }) => match (*status, asked) {
+            (300..=399, _) => match err.moved_to().map(|host| format!("Audiobookshelf moved to {host}: change it in Audiobooks' settings.")) {
+                Some(text) if text.chars().count() <= SENTENCE => text,
+                _ => "Audiobookshelf moved to a new address: change it in Audiobooks' settings.".to_owned(),
+            },
+            (404, Asked::Book) => "The server has no such book any more.".to_owned(),
+            (404, Asked::Libraries) => "That address does not answer like an Audiobookshelf server.".to_owned(),
+            (404, Asked::Anything) => "The server does not have that.".to_owned(),
+            (429, _) => "The server is busy; try again in a moment.".to_owned(),
+            (500..=599, _) => "The server had a problem; try again later.".to_owned(),
+            (403, _) => "This account may not do that.".to_owned(),
+            _ => "The server would not do that.".to_owned(),
+        },
+        // The plugin's own sentences (a book with no audio) pass, when they are one.
         _ => {
             let text = e.to_string();
-            if text.is_empty() {
-                "Something went wrong talking to the server.".into()
-            } else {
+            if text.ends_with('.') && text.chars().count() <= SENTENCE && text.starts_with(char::is_uppercase) && !names_an_address(&text) {
                 text
+            } else {
+                "Something went wrong talking to the server.".to_owned()
             }
         }
+    };
+    sentence
+}
+
+/// What a lasting failure says in the title row, until a read works again.
+pub(crate) fn note_for(e: &anyhow::Error, asked: Asked) -> Option<&'static str> {
+    match AbsError::of(e)? {
+        AbsError::Offline(_) => Some("server not reached"),
+        AbsError::BadAnswer(_) | AbsError::BadAddress(_) => Some("address wrong"),
+        AbsError::Server { status: 300..=399, .. } => Some("address wrong"),
+        AbsError::Server { status: 404, .. } if asked == Asked::Libraries => Some("address wrong"),
+        _ => None,
     }
+}
+
+/// Whether text holds a web address or a numbered one, which a sentence for the screen never shows.
+fn names_an_address(text: &str) -> bool {
+    text.contains("://") || text.contains("localhost") || text.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
 }
 
 impl Worker {
@@ -290,6 +356,9 @@ impl Worker {
             home_failed: None,
             books_failed: None,
             book_failed: None,
+            server_note: None,
+            download_failed: HashMap::new(),
+            bytes_from: HashMap::new(),
             question: None,
             mode_open: false,
             restored: false,
@@ -354,6 +423,8 @@ impl Worker {
             // Enter on a row: a book's page, or a series' or an author's.
             Event::Row { list, row } if list == screens::SERIES => self.open(Page::Series(row)),
             Event::Row { list, row } if list == screens::AUTHORS => self.open(Page::Author(row)),
+            // Enter on a download that failed tries it again.
+            Event::Row { list, row } if list == screens::DOWNLOADS && self.download_failed.contains_key(&row) => self.download_key(&row),
             Event::Row { list, row } if list == screens::LIBRARY || list == screens::DOWNLOADS || list == screens::SERIES_PAGE => self.open(Page::Book(row)),
             // Enter on a card: the book's page.
             Event::Card { card, .. } => self.open(Page::Book(card)),
@@ -571,6 +642,7 @@ impl Worker {
         self.home_failed = None;
         self.books_failed = None;
         self.book_failed = None;
+        self.server_note = None;
     }
 
     fn answer(&mut self, id: &str, yes: bool) {
@@ -722,8 +794,11 @@ impl Worker {
         if AbsError::of(error).is_some_and(AbsError::needs_sign_in) {
             return self.lost_sign_in("Sign in again.");
         }
-        let message = plain(error);
-        let mut changed = false;
+        let message = plain_for(error, Asked::Libraries);
+        // What lasts, said in the title row until a read works.
+        let note = note_for(error, Asked::Libraries);
+        let mut changed = self.server_note != note;
+        self.server_note = note;
         let mut known = false;
         if home {
             if self.home.is_some() {
@@ -764,6 +839,7 @@ impl Worker {
     /// opening that finds nothing moved sends no screen).
     fn home_loaded(&mut self, shelves: Vec<PersonalShelf>, places: HashMap<String, Progress>) {
         self.home_failed = None;
+        self.server_note = None;
         if self.home.as_ref() == Some(&shelves) && self.places == places {
             return;
         }
@@ -774,6 +850,7 @@ impl Worker {
 
     fn books_loaded(&mut self, library: Library, sig: u64) {
         self.books_failed = None;
+        self.server_note = None;
         self.library = Some(library);
         self.books_sig = Some(sig);
         self.downloads.forget_order();
@@ -816,12 +893,14 @@ impl Worker {
             return self.lost_sign_in("Sign in again.");
         }
         if self.page_book() == Some(id.as_str()) {
-            self.book_failed = Some((id, plain(error)));
+            self.book_failed = Some((id, plain_for(error, Asked::Book)));
+            self.server_note = note_for(error, Asked::Book);
             self.show();
         }
     }
 
     fn book_loaded(&mut self, book: Box<Book>) {
+        self.server_note = None;
         // The place just read is the freshest there is.
         if let Some(place) = book.progress.clone() {
             self.places.insert(book.summary.id.clone(), place);
@@ -900,7 +979,7 @@ impl Worker {
     fn signed_screen(&self) -> Screen {
         let header = self.header().unwrap_or_default();
         let here = |id: &str| self.downloads.here(id);
-        let ctx = Ctx { header: &header, held: self.held(), places: &self.places, here: &here };
+        let ctx = Ctx { header: &header, held: self.held(), places: &self.places, here: &here, note: self.server_note, failed: &self.download_failed };
         let loading = |tab: Tab| screens::loading(&header, tab);
         match self.stack.last() {
             Some(Page::Book(id)) => {
@@ -908,7 +987,7 @@ impl Worker {
                 let book = self.book.as_deref().filter(|b| b.summary.id == *id);
                 let failure = self.book_failed.as_ref().filter(|(failed, _)| failed == id).map(|(_, why)| why.as_str());
                 match (self.summary_of(id), failure) {
-                    (None, Some(why)) => screens::failed(&header, Some(self.tab), why, Some(&back)),
+                    (None, Some(why)) => screens::failed(&header, Some(self.tab), self.server_note, why, Some(&back)),
                     (None, None) => screens::text(Some(header.clone()), "Opening the book...", Vec::new(), Some(&back)),
                     (Some(summary), failure) => screens::book_page(&BookPage { account: &header, summary, book, place: self.places.get(id), held: ctx.held, here: here(id), back: &back, tab: self.tab, failure }),
                 }
@@ -937,7 +1016,7 @@ impl Worker {
                         _ => self.books_failed.as_deref(),
                     };
                     match why {
-                        Some(why) => screens::failed(&header, Some(tab), why, None),
+                        Some(why) => screens::failed(&header, Some(tab), self.server_note, why, None),
                         None => loading(tab),
                     }
                 }
@@ -1033,5 +1112,62 @@ impl Worker {
     /// Prestissimo is quitting: the book's place, by the rules, within the quit limit.
     fn quit(&mut self) {
         self.quit_playback();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server(status: u16, message: &str) -> anyhow::Error {
+        AbsError::Server { status, message: message.into() }.into()
+    }
+
+    /// Every error becomes one plain sentence: a capital, a full stop, within 80 columns, and no
+    /// status code, address or loopback name.
+    #[test]
+    fn every_error_is_one_plain_sentence() {
+        let errors: Vec<(anyhow::Error, Vec<Asked>)> = vec![
+            (AbsError::Offline("nothing answers at that address (connection refused)".into()).into(), vec![Asked::Anything]),
+            (AbsError::Offline("the connection failed (http://127.0.0.1:1234/api: refused)".into()).into(), vec![Asked::Anything]),
+            (AbsError::Offline("a secure connection could not be made, and a very long reason follows it that goes on and on and on".into()).into(), vec![Asked::Anything]),
+            (AbsError::SignInNeeded.into(), vec![Asked::Anything]),
+            (AbsError::LoginRefused.into(), vec![Asked::Anything]),
+            (AbsError::BadAnswer("it does not speak HTTP at http://127.0.0.1".into()).into(), vec![Asked::Anything]),
+            (AbsError::BadAddress("it is not a web address".into()).into(), vec![Asked::Anything]),
+            (AbsError::Untrusted("UnknownIssuer".into()).into(), vec![Asked::Anything]),
+            (server(301, "abs.example.com"), vec![Asked::Libraries]),
+            (server(302, ""), vec![Asked::Anything]),
+            (server(307, "a-very-long-host-name-that-goes-on-and-on.subdomain.another-long-label.example.com"), vec![Asked::Anything]),
+            (server(404, "Not found"), vec![Asked::Anything, Asked::Book, Asked::Libraries]),
+            (server(500, "boom 127.0.0.1"), vec![Asked::Anything]),
+            (server(503, ""), vec![Asked::Anything]),
+            (server(403, ""), vec![Asked::Anything]),
+            (server(429, ""), vec![Asked::Anything]),
+            (server(418, ""), vec![Asked::Anything]),
+            (anyhow::anyhow!("This book has no audio to download."), vec![Asked::Anything]),
+            (anyhow::anyhow!("os error 10061 at 127.0.0.1:80"), vec![Asked::Anything]),
+            (anyhow::anyhow!(""), vec![Asked::Anything]),
+        ];
+        for (error, asked) in errors {
+            for asked in asked {
+                let text = plain_for(&error, asked);
+                assert!(text.starts_with(char::is_uppercase), "{text}");
+                assert!(text.ends_with('.'), "{text}");
+                assert!(text.chars().count() <= 80, "{} chars: {text}", text.chars().count());
+                assert!(!text.contains("127.0.0.1") && !text.contains("http://") && !text.contains("localhost"), "{text}");
+                assert!(!text.as_bytes().windows(3).any(|w| w.iter().all(u8::is_ascii_digit)), "no bare status code: {text}");
+            }
+        }
+        assert_eq!(plain_for(&server(301, "abs.example.com"), Asked::Libraries), "Audiobookshelf moved to abs.example.com: change it in Audiobooks' settings.");
+        assert_eq!(plain_for(&server(302, ""), Asked::Anything), "Audiobookshelf moved to a new address: change it in Audiobooks' settings.");
+        assert_eq!(plain_for(&server(404, ""), Asked::Book), "The server has no such book any more.");
+        assert_eq!(plain_for(&server(404, ""), Asked::Libraries), "That address does not answer like an Audiobookshelf server.");
+        assert_eq!(plain_for(&server(500, ""), Asked::Anything), "The server had a problem; try again later.");
+        assert_eq!(plain_for(&AbsError::Offline("nothing answers at that address (connection refused)".into()).into(), Asked::Anything), "The server could not be reached: nothing answers at that address.");
+        assert_eq!(note_for(&AbsError::Offline("x".into()).into(), Asked::Anything), Some("server not reached"));
+        assert_eq!(note_for(&server(301, ""), Asked::Libraries), Some("address wrong"));
+        assert_eq!(note_for(&server(404, ""), Asked::Book), None);
+        assert_eq!(note_for(&server(500, ""), Asked::Libraries), None);
     }
 }

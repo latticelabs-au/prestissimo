@@ -273,9 +273,44 @@ fn a_download_refused_as_not_signed_in_renews_once_then_asks_to_sign_in() {
     open_page(&test, &mut plugin, A);
     key(&mut plugin, 'D');
     wait_call(&test, "the download", |c| matches!(c, HostCall::Download(_)));
-    download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The server answered 404: not found.".into() });
-    wait_call(&test, "the notice", |c| matches!(c, HostCall::Notice { text } if text == "The download stopped: The server answered 404: not found."));
+    download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The server did not have the file.".into() });
+    wait_call(&test, "the notice", |c| matches!(c, HostCall::Notice { text } if text == "Could not start downloading Book 1: the server did not have the file."));
     assert_eq!(downloads_asked(&test).len(), 1);
+}
+
+/// A download that failed says so in plain words, one sentence of at most 80 columns: one that
+/// never began says it could not start, one that was under way says it stopped. The Downloads row
+/// keeps "failed: ..." until it starts again, and Enter on it tries again.
+#[test]
+fn a_failed_download_says_why_in_one_plain_sentence_and_its_row_says_failed_until_enter_tries_again() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, _place, store) = ready(&abs);
+    open_page(&test, &mut plugin, A);
+    key(&mut plugin, 'D');
+    wait_call(&test, "the download", |c| matches!(c, HostCall::Download(_)));
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 0, total: 3000, waiting: false });
+    store.lock().unwrap().set(A, DownloadState::Partial, 0, 3000);
+    download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The server did not have the file.".into() });
+    wait_call(&test, "the notice", |c| matches!(c, HostCall::Notice { text } if text == "Could not start downloading Book 1: the server did not have the file."));
+
+    // The Downloads tab keeps the state, and Enter on the row starts the download again.
+    plugin.event(Event::Action { key: '5', row: None });
+    let tab = wait_shown(&test, "the downloads", |s| matches!(&s.body, Body::List(l) if l.id == "downloads"));
+    let state = |s: &prestissimo_plugin::Screen| rows_of(s).iter().find(|r| r.id == A).map(|r| r.cells[3].clone());
+    assert_eq!(state(&tab).as_deref(), Some("failed: no file on the server"));
+    plugin.event(Event::Row { list: "downloads".into(), row: A.into() });
+    assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Download(_))).count() == 2), "Enter tried it again");
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 1000, total: 3000, waiting: false });
+    wait_shown(&test, "no longer failed", |s| matches!(&s.body, Body::List(l) if l.id == "downloads") && state(s).is_some_and(|t| !t.starts_with("failed")));
+
+    // Under way, then stopped by the server: "stopped", and long titles are cut to fit.
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 2000, total: 3000, waiting: false });
+    store.lock().unwrap().set(A, DownloadState::Partial, 2000, 3000);
+    download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The download stalled: nothing arrived for 90 seconds. Start it again to carry on.".into() });
+    wait_call(&test, "the notice", |c| matches!(c, HostCall::Notice { text } if text == "The download of Book 1 stopped: nothing came from the server for a while."));
+    for text in notices(&test) {
+        assert!(text.chars().count() <= 80 && text.ends_with('.') && text.starts_with(char::is_uppercase), "{text}");
+    }
 }
 
 /// A long download: the first token runs out partway and is renewed, bytes come with the renewed
