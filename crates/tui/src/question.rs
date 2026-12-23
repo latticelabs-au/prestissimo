@@ -84,62 +84,68 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// The open question, if one is: a Settings question, the delete question of the actions
     /// menu, or a plugin's. O(1) checks; the text is built only while one is open.
     pub fn ask(&self) -> Option<Ask> {
-        if let Some(question) = &self.settings.confirm {
-            let removing = match question {
-                Confirm::RemovePlugin { name, .. } => format!("Remove {name}?"),
-                Confirm::ReplacePlugin { name, how, .. } => format!("Replace {name}, {how}, with the listed one?"),
-                _ => String::new(),
-            };
-            let (title, ask, note, keys) = match question {
-                Confirm::SignOut => (
-                    "Sign out",
-                    "Sign out of Apple Music?".to_string(),
-                    "The saved sign-in and the sign-in window's data are deleted and playback stops. Apple's sign-in window comes back when you next play.",
-                    "y sign out  esc keep it",
-                ),
-                Confirm::Unlink(_) => (
-                    "Unlink claude.ai",
-                    "Unlink claude.ai from this PC?".to_string(),
-                    "Every AI client connected through your relay is signed out. The relay stays in your Cloudflare account.",
-                    "y unlink  esc keep it",
-                ),
-                Confirm::RemovePlugin { .. } => (
-                    "Remove a plugin",
-                    removing,
-                    "Its files go from the plugins folder; its settings stay. A plugin running now goes the next time Prestissimo starts.",
-                    "y remove  esc keep it",
-                ),
-                Confirm::ReplacePlugin { .. } => (
-                    "Replace a plugin",
-                    removing,
-                    "Its settings stay. A plugin running now is replaced the next time Prestissimo starts.",
-                    "y replace  esc keep it",
-                ),
-            };
-            return Some(Ask { title: title.into(), question: ask, note: note.into(), keys: keys.into() });
-        }
-        if let actions::Mode::Confirm(t) = self.actions_mode() {
-            return Some(Ask {
-                title: "Delete from Library".into(),
-                question: format!("Delete \"{}\" from your library?", actions::item_name(&t.item)),
-                note: "It goes from your library on all your devices.".into(),
-                keys: "y delete  esc keep it".into(),
-            });
-        }
-        if let Some(plugin) = self.open_plugin_screen().filter(|_| !self.settings_shown()) {
-            if let Some(question) = plugin.question() {
-                return Some(Ask { title: plugin.title().to_owned(), question: question.to_owned(), note: String::new(), keys: PLUGIN_KEYS.into() });
+        match self.open_question()? {
+            Open::Settings => {
+                let question = self.settings.confirm.as_ref()?;
+                let removing = match question {
+                    Confirm::RemovePlugin { name, .. } => format!("Remove {name}?"),
+                    Confirm::ReplacePlugin { name, how, .. } => format!("Replace {name}, {how}, with the listed one?"),
+                    _ => String::new(),
+                };
+                let (title, ask, note, keys) = match question {
+                    Confirm::SignOut => (
+                        "Sign out",
+                        "Sign out of Apple Music?".to_string(),
+                        "The saved sign-in and the sign-in window's data are deleted and playback stops. Apple's sign-in window comes back when you next play.",
+                        "y sign out  esc keep it",
+                    ),
+                    Confirm::Unlink(_) => (
+                        "Unlink claude.ai",
+                        "Unlink claude.ai from this PC?".to_string(),
+                        "Every AI client connected through your relay is signed out. The relay stays in your Cloudflare account.",
+                        "y unlink  esc keep it",
+                    ),
+                    Confirm::RemovePlugin { .. } => (
+                        "Remove a plugin",
+                        removing,
+                        "Its files go from the plugins folder; its settings stay. A plugin running now goes the next time Prestissimo starts.",
+                        "y remove  esc keep it",
+                    ),
+                    Confirm::ReplacePlugin { .. } => (
+                        "Replace a plugin",
+                        removing,
+                        "Its settings stay. A plugin running now is replaced the next time Prestissimo starts.",
+                        "y replace  esc keep it",
+                    ),
+                };
+                Some(Ask { title: title.into(), question: ask, note: note.into(), keys: keys.into() })
+            }
+            Open::Delete => {
+                let actions::Mode::Confirm(t) = self.actions_mode() else { return None };
+                Some(Ask {
+                    title: "Delete from Library".into(),
+                    question: format!("Delete \"{}\" from your library?", actions::item_name(&t.item)),
+                    note: "It goes from your library on all your devices.".into(),
+                    keys: "y delete  esc keep it".into(),
+                })
+            }
+            Open::Plugin(_) => {
+                let plugin = self.open_plugin_screen()?;
+                Some(Ask { title: plugin.title().to_owned(), question: plugin.question()?.to_owned(), note: String::new(), keys: PLUGIN_KEYS.into() })
+            }
+            Open::Page => {
+                let view = self.plugin_page_view()?;
+                let question = view.question()?;
+                let title = self.plugin_page_title().and_then(|t| t.rsplit(" › ").next().map(str::to_owned)).unwrap_or_else(|| "Question".into());
+                Some(Ask { title, question: question.to_owned(), note: String::new(), keys: PLUGIN_KEYS.into() })
             }
         }
-        let view = self.plugin_page_view()?;
-        let question = view.question()?;
-        let title = self.plugin_page_title().and_then(|t| t.rsplit(" › ").next().map(str::to_owned)).unwrap_or_else(|| "Question".into());
-        Some(Ask { title, question: question.to_owned(), note: String::new(), keys: PLUGIN_KEYS.into() })
     }
 }
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
-    /// Whose question is open: the same order as [`App::ask`], with no text built. O(1).
+    /// Whose question is open, in the one order and with the one wait-under-Settings rule that
+    /// both [`App::ask`] (what is drawn) and [`App::question_key`] (who takes the keys) follow. O(1).
     fn open_question(&self) -> Option<Open> {
         if self.settings.confirm.is_some() {
             return Some(Open::Settings);
