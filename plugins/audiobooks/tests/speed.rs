@@ -157,7 +157,7 @@ fn no_key_waits_on_a_server_that_takes_650_ms_with_5000_books() {
     let took = key_to_screen(&test, &mut plugin, Event::Row { list: "library".into(), row: "li-00005".into() }, "the page", |s| page_of(s).is_some_and(|p| p.title == "Book 5"));
     println!("a book's page opened after {took:?}");
     assert!(took < WAKE, "{took:?}");
-    wait_shown(&test, "the chapters", |s| page_of(s).is_some_and(|p| p.title == "The Lost Way" && !p.list.sections[0].rows.is_empty()));
+    wait_shown(&test, "the chapters", |s| page_of(s).is_some_and(|p| p.title == "The Lost Way" && p.list.sections.first().is_some_and(|s| !s.rows.is_empty())));
     assert!(opened.elapsed() > Duration::from_millis(600), "the chapters waited for the server: {:?}", opened.elapsed());
 
     // A play opens its session on the server (650 ms, then more), and holds up no other key.
@@ -178,15 +178,16 @@ fn no_key_waits_on_a_server_that_takes_650_ms_with_5000_books() {
     plugin.event(Event::Player(PlayerEvent::Playing { at: 1210.0 }));
 
     // Nothing is sent for a position tick, on any tab and on the library: not the whole library,
-    // not a screen at all.
+    // not a screen at all. (A screen that says the time left in the book playing is sent again
+    // once as the minute changes; these 400 ticks cover 40 s, inside one minute.)
     for key in ['2', '3', '1'] {
         key_to_screen(&test, &mut plugin, tab(key), "a tab", |_| true);
         std::thread::sleep(Duration::from_millis(50));
         let before_ticks = shows(&test);
         let started = Instant::now();
         for i in 0..400 {
-            *place.lock().unwrap() = Some(1210.0 + i as f64 * 0.25);
-            plugin.event(Event::Player(PlayerEvent::Position { at: 1210.0 + i as f64 * 0.25 }));
+            *place.lock().unwrap() = Some(1210.0 + i as f64 * 0.1);
+            plugin.event(Event::Player(PlayerEvent::Position { at: 1210.0 + i as f64 * 0.1 }));
         }
         let handed = started.elapsed();
         std::thread::sleep(Duration::from_millis(150));

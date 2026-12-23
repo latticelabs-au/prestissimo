@@ -26,6 +26,7 @@
 use crate::abs::{AbsError, Client, ListeningReport, PlaybackSession, Progress};
 use crate::library::FINISH_MARGIN;
 use crate::places::Ours;
+use crate::screens::{Held, HeldBook};
 use crate::settings::clamp_speed;
 use crate::worker::{spawn, Work, Worker};
 use std::sync::Arc;
@@ -163,9 +164,10 @@ impl Worker {
         self.playback.as_ref().map(|p| p.session.item_id.as_str())
     }
 
-    /// Where the book of `id` is, while it holds the player service.
-    pub(crate) fn playing_at(&self, id: &str) -> Option<f64> {
-        self.playback.as_ref().filter(|p| p.session.item_id == id).map(|p| p.position)
+    /// The book that holds the player service, whether it plays or is paused, and where it is.
+    /// One still opening counts as playing: `P` does nothing for it either.
+    pub(crate) fn held(&self) -> Option<HeldBook<'_>> {
+        self.playback.as_ref().map(|p| HeldBook { id: p.session.item_id.as_str(), state: if p.state == State::Paused { Held::Paused } else { Held::Playing }, at: p.position })
     }
 
     /// Whether a play asked for with `epoch` at `asked_ms` was overtaken: a later play intent

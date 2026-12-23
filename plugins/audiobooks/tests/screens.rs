@@ -9,9 +9,10 @@ mod support;
 
 use audiobooks::abs::{Auth, BookSummary, Credentials, Progress};
 use audiobooks::library::Library;
-use audiobooks::screens::{self, Ctx, OnThisPc};
+use audiobooks::screens::{self, BookPage, Ctx, Held, HeldBook, OnThisPc};
 use kit::*;
 use prestissimo_plugin::testkit::TestHost;
+use prestissimo_plugin::serde_json::json;
 use prestissimo_plugin::{Body, Event, HostCall, Plugin, Search};
 use std::collections::HashMap;
 use std::collections::BTreeMap;
@@ -227,9 +228,9 @@ fn a_books_page_shows_what_is_known_at_once_then_its_chapters_place_and_download
     assert_eq!(p.title, "Book 1");
     assert_eq!(p.info, ["10 h 0 min · 12 chapters · 9 h 30 min left"]);
     assert_eq!(p.status.as_deref(), Some("Reading the chapters..."));
-    assert!(p.list.sections[0].rows.is_empty());
+    assert!(p.list.sections.is_empty(), "no rows are drawn while the chapters are read");
     // Then filled in.
-    let screen = wait_shown(&test, "the chapters", |s| page_of(s).is_some_and(|p| p.title == "The Lost Way" && !p.list.sections[0].rows.is_empty()));
+    let screen = wait_shown(&test, "the chapters", |s| page_of(s).is_some_and(|p| p.title == "The Lost Way" && p.list.sections.first().is_some_and(|s| !s.rows.is_empty())));
     let page = page_of(&screen).unwrap();
     assert_eq!(page.byline.as_deref(), Some("Smith, Jr., Anne, Bo Li · read by Reader One · Wanderers #1 · 2014"));
     assert_eq!(page.info, ["50 min · 3 chapters · 30 min left"]);
@@ -239,9 +240,10 @@ fn a_books_page_shows_what_is_known_at_once_then_its_chapters_place_and_download
     assert_eq!(page.list.id, "book/li-00001");
     assert_eq!(page.list.cursor.as_deref(), Some("1"), "the cursor at the place");
     let rows = &page.list.sections[0].rows;
+    // Started and not playing: the cursor at the place, and no mark, as nothing is heard.
     assert_eq!(rows.iter().map(|r| (r.cells.iter().map(String::as_str).collect::<Vec<_>>(), r.mark.as_deref())).collect::<Vec<_>>(), [
         (vec!["1", "One", "16:40"], None),
-        (vec!["2", "Two", "16:40"], Some("▶")),
+        (vec!["2", "Two", "16:40"], None),
         (vec!["3", "Three", "16:40"], None)
     ]);
     assert_eq!(screen.back.as_deref(), Some("library"));
@@ -441,7 +443,8 @@ fn every_tab_of_5000_books_is_published_within_a_frame() {
     let host = test.host();
     let _budget = budget_lock();
     let here = |id: &str| if id == "li-00007" { OnThisPc::Whole } else { OnThisPc::Nothing };
-    let ctx = Ctx { header: "alice · books.example", playing: Some("li-00003"), places: &places, here: &here };
+    let held = HeldBook { id: "li-00003", state: Held::Playing, at: 1000.0 };
+    let ctx = Ctx { header: "alice · books.example", held: Some(held), places: &places, here: &here };
     let screens: Vec<(&str, Box<dyn Fn() -> prestissimo_plugin::Screen>)> = vec![
         ("Home", Box::new(|| screens::home(&ctx, &shelves))),
         ("Library", Box::new(|| screens::library_table(&ctx, &library, audiobooks::library::Sort::Title))),
@@ -494,10 +497,274 @@ fn it_keeps_the_rules() {
 fn an_empty_downloads_tab_gives_its_next_step_to_the_list_not_the_title_row() {
     let places = std::collections::HashMap::new();
     let here = |_: &str| OnThisPc::Nothing;
-    let ctx = Ctx { header: "alice · books.example", playing: None, places: &places, here: &here };
+    let ctx = Ctx { header: "alice · books.example", held: None, places: &places, here: &here };
     let screen = screens::downloads_table(&ctx, &[], None);
     let prestissimo_plugin::Body::List(list) = &screen.body else { panic!("a list") };
     assert!(list.sections.iter().all(|s| s.rows.is_empty()));
     assert_eq!(list.empty.join(" "), "D on a book's page downloads it");
     assert!(!format!("{:?}", screen.header).contains("nothing yet"), "{:?}", screen.header);
+}
+
+// ---- a read that failed says so, in place of "Loading..." (#42) and on a book's page (#73) ----
+
+/// Waits for a screen that says why, not "Loading...", with `why` in its text.
+fn wait_failure(test: &TestHost, why: &str) -> prestissimo_plugin::Screen {
+    wait_shown(test, why, |s| !s.loading && matches!(&s.body, Body::Text(_)) && text_of(s).contains(why))
+}
+
+#[test]
+fn a_library_that_cannot_load_says_why_and_r_tries_again() {
+    let abs = FakeAbs::start();
+    // The default fake has no library at all.
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    let failure = wait_failure(&test, "The server has no book library.");
+    assert!(text_of(&failure).contains("r tries again"), "{}", text_of(&failure));
+    assert!(!failure.loading);
+    assert_eq!(failure.tabs.iter().filter(|t| t.selected).map(|t| t.label.as_str()).collect::<Vec<_>>(), ["Home"], "the tabs stay");
+    assert!(failure.header.as_deref().is_some_and(|h| h.starts_with("Home\t")), "{:?}", failure.header);
+    assert_eq!(failure.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('r', "refresh"), ('X', "sign out")]);
+    // The same on every tab that needs the books, and still shown after another event.
+    plugin.event(Event::Action { key: '2', row: None });
+    let library = wait_shown(&test, "the failure on Library", |s| !s.loading && text_of(s).contains("The server has no book library.") && s.tabs.iter().any(|t| t.selected && t.label == "Library"));
+    assert_eq!(library.tabs.iter().filter(|t| t.selected).map(|t| t.label.as_str()).collect::<Vec<_>>(), ["Library"]);
+    for key in ['3', '4'] {
+        plugin.event(Event::Action { key, row: None });
+        wait_shown(&test, "the failure on each tab", |s| !s.loading && text_of(s).contains("r tries again") && s.tabs.iter().any(|t| t.selected && t.key == key));
+    }
+    plugin.event(Event::Action { key: '1', row: None });
+    wait_shown(&test, "the failure on Home", |s| !s.loading && text_of(s).contains("r tries again") && s.tabs.iter().any(|t| t.selected && t.label == "Home"));
+    assert!(notices(&test).is_empty(), "the screen says it: {:?}", notices(&test));
+
+    // The server has a library now: r shows Loading... again, then Home.
+    with_library(&abs);
+    let before = kit::shown(&test.calls()).len();
+    plugin.event(Event::Action { key: 'r', row: None });
+    let home = wait_shown(&test, "Home", is_home);
+    assert!(!shelves_of(&home).is_empty());
+    let after = kit::shown(&test.calls());
+    assert!(after[before..].iter().any(is_loading), "Loading... shows while it reads again");
+    plugin.event(Event::Action { key: '2', row: None });
+    wait_shown(&test, "the library", is_library);
+}
+
+#[test]
+fn a_server_that_cannot_be_reached_says_so_on_the_tab() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    let test = signed_in(&abs);
+    drop(abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    let failure = wait_failure(&test, "could not be reached");
+    assert!(text_of(&failure).contains("r tries again"), "{}", text_of(&failure));
+}
+
+#[test]
+fn shelves_that_fail_mark_home_alone_and_the_books_still_show() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    abs.with(|s| s.personalized_fails = 1);
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    let failure = wait_shown(&test, "Home failed", |s| !s.loading && text_of(s).contains("r tries again"));
+    assert!(text_of(&failure).contains("503") || text_of(&failure).len() > "r tries again".len() + 3, "{}", text_of(&failure));
+    assert!(notices(&test).is_empty(), "{:?}", notices(&test));
+    plugin.event(Event::Action { key: '2', row: None });
+    let table = wait_shown(&test, "the table", is_library);
+    assert_eq!(rows_of(&table).len(), 3);
+    // r reads again: the shelves come now.
+    plugin.event(Event::Action { key: '1', row: None });
+    wait_shown(&test, "Home failed", |s| !s.loading && text_of(s).contains("r tries again") && s.tabs.iter().any(|t| t.selected && t.label == "Home"));
+    plugin.event(Event::Action { key: 'r', row: None });
+    wait_shown(&test, "Home", is_home);
+}
+
+#[test]
+fn a_book_that_cannot_be_read_keeps_its_page_and_r_reads_it_again() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    open_library(&test, &mut plugin);
+    // Book 0 is in the library, but the server answers 404 for its page.
+    plugin.event(Event::Row { list: "library".into(), row: "li-00000".into() });
+    let page = wait_shown(&test, "the failed page", |s| page_of(s).is_some_and(|p| p.status.as_deref().is_some_and(|t| t.contains("could not be read"))));
+    let p = page_of(&page).unwrap();
+    assert_eq!(p.title, "Book 0", "what is known stays");
+    assert!(p.status.as_deref().unwrap().starts_with("The chapters could not be read: "), "{:?}", p.status);
+    assert!(!p.status.as_deref().unwrap().contains(".."), "{:?}", p.status);
+    assert!(page.actions.iter().any(|a| (a.key, a.label.as_str()) == ('r', "try again")), "{:?}", page.actions);
+    assert!(page.actions.iter().any(|a| a.key == 'P') && page.actions.iter().any(|a| a.key == 'D'));
+    assert!(p.list.sections.is_empty());
+    assert!(notices(&test).is_empty(), "{:?}", notices(&test));
+    // Still there after another event.
+    plugin.event(Event::Player(prestissimo_plugin::PlayerEvent::Position { at: 5.0 }));
+    plugin.event(Event::ModeClosed);
+    plugin.event(Event::ModeOpened);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(last_shown(&test).and_then(|s| page_of(&s).and_then(|p| p.status.clone())).is_some_and(|t| t.contains("could not be read")));
+
+    // The server has it now: r reads it again.
+    abs.with(|s| s.books.insert("li-00000".into(), expanded_book("li-00000")));
+    let before = kit::shown(&test.calls()).len();
+    plugin.event(Event::Action { key: 'r', row: None });
+    let page = wait_shown(&test, "the chapters", |s| page_of(s).is_some_and(|p| p.title == "The Lost Way" && !p.list.sections.is_empty()));
+    assert_eq!(page_of(&page).unwrap().list.sections[0].rows.len(), 3);
+    assert!(kit::shown(&test.calls())[before..].iter().any(|s| page_of(s).is_some_and(|p| p.status.as_deref() == Some("Reading the chapters..."))), "the status goes back to reading");
+    assert!(!page.actions.iter().any(|a| a.key == 'r'));
+}
+
+#[test]
+fn a_book_the_library_does_not_know_says_why_and_r_tries_again() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    open_library(&test, &mut plugin);
+    plugin.event(Event::Row { list: "library".into(), row: "li-99999".into() });
+    let failure = wait_shown(&test, "the failure", |s| !s.loading && matches!(&s.body, Body::Text(_)) && text_of(s).contains("r tries again"));
+    assert_eq!(failure.back.as_deref(), Some("library"), "Esc goes back");
+    assert!(text_of(&failure).lines().next().is_some_and(|l| !l.is_empty() && l != "r tries again"), "{}", text_of(&failure));
+    abs.with(|s| s.books.insert("li-99999".into(), expanded_book("li-99999")));
+    plugin.event(Event::Action { key: 'r', row: None });
+    wait_shown(&test, "the page", |s| page_of(s).is_some_and(|p| p.title == "The Lost Way"));
+    plugin.event(Event::Back);
+    wait_shown(&test, "the library", is_library);
+}
+
+// ---- a book with no chapters, and chapter names (#64, #62) ----
+
+#[test]
+fn a_book_with_no_chapters_is_one_row_that_enter_plays_from_the_place() {
+    let abs = FakeAbs::start();
+    with_books_to_play(&abs);
+    abs.with(|s| s.books.get_mut("li-00001").unwrap()["media"]["chapters"] = json!([]));
+    let test = signed_in(&abs);
+    answer_as_player(&test);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    open_library(&test, &mut plugin);
+    plugin.event(Event::Row { list: "library".into(), row: "li-00001".into() });
+    let screen = wait_shown(&test, "the page", |s| page_of(s).is_some_and(|p| p.title == "The Lost Way" && !p.list.sections.is_empty()));
+    let page = page_of(&screen).unwrap();
+    let rows = &page.list.sections[0].rows;
+    assert_eq!(rows.iter().map(|r| (r.id.as_str(), r.cells.iter().map(String::as_str).collect::<Vec<_>>())).collect::<Vec<_>>(), [("whole", vec!["1", "The Lost Way", "50:00"])]);
+    assert_eq!(page.list.cursor.as_deref(), Some("whole"));
+    assert!(!page.info[0].contains("chapters"), "{:?}", page.info);
+    plugin.event(Event::Row { list: "book/li-00001".into(), row: "whole".into() });
+    wait_call(&test, "the play", |c| matches!(c, HostCall::Play(_)));
+    assert_eq!(plays(&test)[0].at, 1800.0, "from the place, as P does");
+}
+
+#[test]
+fn chapters_named_by_their_number_read_chapter_n_on_the_page() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    abs.with(|s| {
+        s.books.get_mut("li-00001").unwrap()["media"]["chapters"] = json!([
+            { "id": 0, "start": 0.0, "end": 1000.0, "title": "001" },
+            { "id": 1, "start": 1000.0, "end": 2000.0, "title": "" },
+            { "id": 2, "start": 2000.0, "end": 3000.5, "title": "Epilogue" }
+        ])
+    });
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    open_library(&test, &mut plugin);
+    plugin.event(Event::Row { list: "library".into(), row: "li-00001".into() });
+    let screen = wait_shown(&test, "the page", |s| page_of(s).is_some_and(|p| p.title == "The Lost Way" && !p.list.sections.is_empty()));
+    let titles: Vec<&str> = page_of(&screen).unwrap().list.sections[0].rows.iter().map(|r| r.cells[1].as_str()).collect();
+    assert_eq!(titles, ["Chapter 1", "Chapter 2", "Epilogue"]);
+}
+
+// ---- marks, labels and empty lists (#75, #46, #50) ----
+
+#[test]
+fn a_finished_book_opens_on_chapter_one_with_no_mark() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    abs.with(|s| {
+        let mut finished = expanded_book("li-00002");
+        finished["userMediaProgress"]["isFinished"] = json!(true);
+        finished["userMediaProgress"]["currentTime"] = json!(3000.5);
+        s.books.insert("li-00002".into(), finished);
+    });
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    open_library(&test, &mut plugin);
+    plugin.event(Event::Row { list: "library".into(), row: "li-00002".into() });
+    let screen = wait_shown(&test, "the finished page", |s| page_of(s).is_some_and(|p| p.title == "The Lost Way" && !p.list.sections.is_empty() && p.status.as_deref() == Some("Finished.")));
+    let page = page_of(&screen).unwrap();
+    assert_eq!(page.list.cursor.as_deref(), Some("0"));
+    assert!(page.list.sections[0].rows.iter().all(|r| r.mark.is_none()), "{:?}", page.list.sections[0].rows);
+    assert_eq!(screen.actions[0].label, "play", "P starts it again");
+}
+
+fn page_keys(here: OnThisPc, held: Option<HeldBook<'_>>) -> (Vec<(char, String)>, Option<String>) {
+    let summary = book(1);
+    let place = Progress { current_time: 1800.0, ..place("li-00001", 0.0) };
+    let screen = screens::book_page(&BookPage { account: "alice · books.example", summary: &summary, book: None, place: Some(&place), held, here, back: "library", tab: screens::Tab::Library, failure: None });
+    let line = page_of(&screen).and_then(|p| p.actions.clone());
+    (screen.actions.iter().map(|a| (a.key, a.label.clone())).collect(), line)
+}
+
+/// One action per key, the same words in the hint row and the action line, in every state of a
+/// download. `D` never removes; `x` removes the download whenever any of it is here; `P` is not
+/// offered while the book plays here.
+#[test]
+fn the_pages_keys_say_the_same_words_in_the_hints_and_the_action_line_in_every_state() {
+    let k = |keys: &[(char, &str)]| keys.iter().map(|(c, l)| (*c, l.to_string())).collect::<Vec<_>>();
+    let cases: [(OnThisPc, &[(char, &str)], &str); 5] = [
+        (OnThisPc::Nothing, &[('P', "resume"), ('D', "download")], "▶ Resume (P)   ↓ Download (D)"),
+        (OnThisPc::Partial(10), &[('P', "resume"), ('D', "carry on"), ('x', "remove download")], "▶ Resume (P)   ↓ Carry on (D)   ✕ Remove download (x)"),
+        (OnThisPc::Downloading { done: 1, total: 2 }, &[('P', "resume"), ('D', "stop download"), ('x', "remove download")], "▶ Resume (P)   ↓ Stop download (D)   ✕ Remove download (x)"),
+        (OnThisPc::Waiting, &[('P', "resume"), ('D', "cancel download"), ('x', "remove download")], "▶ Resume (P)   ↓ Cancel download (D)   ✕ Remove download (x)"),
+        (OnThisPc::Whole, &[('P', "resume"), ('x', "remove download")], "▶ Resume (P)   ✕ Remove download (x)"),
+    ];
+    for (here, keys, line) in cases {
+        let (actions, shown_line) = page_keys(here, None);
+        assert_eq!(actions, k(keys), "{here:?}");
+        assert_eq!(shown_line.as_deref(), Some(line), "{here:?}");
+    }
+    // Playing here: no P in the hints and none in the line; Space, the player's, pauses it.
+    let playing = HeldBook { id: "li-00001", state: Held::Playing, at: 1900.0 };
+    let (actions, line) = page_keys(OnThisPc::Nothing, Some(playing));
+    assert_eq!(actions, k(&[('D', "download")]));
+    assert_eq!(line.as_deref(), Some("↓ Download (D)"));
+    let (actions, line) = page_keys(OnThisPc::Whole, Some(playing));
+    assert_eq!(actions, k(&[('x', "remove download")]));
+    assert_eq!(line.as_deref(), Some("✕ Remove download (x)"));
+    // Held and paused: resume. Another book held: this one is its own.
+    let paused = HeldBook { state: Held::Paused, ..playing };
+    assert_eq!(page_keys(OnThisPc::Nothing, Some(paused)).0, k(&[('P', "resume"), ('D', "download")]));
+    let other = HeldBook { id: "li-00009", ..playing };
+    assert_eq!(page_keys(OnThisPc::Nothing, Some(other)).0, k(&[('P', "resume"), ('D', "download")]));
+}
+
+/// A library with no books says what to do, and offers no `P` for a row that is not there.
+#[test]
+fn an_empty_library_gives_its_next_step_to_the_list() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    abs.with(|s| s.items = Vec::new());
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    let screen = open_library(&test, &mut plugin);
+    let list = list_of(&screen).unwrap();
+    assert!(list.sections.iter().all(|s| s.rows.is_empty()));
+    assert_eq!(list.empty, ["Books added on the server", "show here after r"]);
+    assert!(screen.header.as_deref().is_some_and(|h| h.contains("0 books")), "{:?}", screen.header);
+    plugin.event(Event::Action { key: '3', row: None });
+    let series = wait_shown(&test, "the series", |s| matches!(&s.body, Body::List(l) if l.id == "series"));
+    assert_eq!(list_of(&series).unwrap().empty, ["Books in a series on the server", "show here after r"]);
+    plugin.event(Event::Action { key: '4', row: None });
+    let authors = wait_shown(&test, "the authors", |s| matches!(&s.body, Body::List(l) if l.id == "authors"));
+    assert_eq!(list_of(&authors).unwrap().empty, ["Books added on the server", "show their authors here after r"]);
 }

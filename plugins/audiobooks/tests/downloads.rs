@@ -95,7 +95,7 @@ fn d_downloads_a_book_with_its_sign_in_header_and_d_again_stops_it() {
     }
     assert_eq!(value_of(&test, "lengths"), Some(json!({ A: { "111": 1500.25, "222": 1500.25 } })), "each file's length kept");
     let page = wait_shown(&test, "downloading", |s| download_line(s).starts_with("downloading"));
-    assert_eq!(page.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('P', "resume"), ('D', "stop"), ('x', "remove")]);
+    assert_eq!(page.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('P', "resume"), ('D', "stop download"), ('x', "remove download")]);
 
     // D again stops it; the service says so, and what arrived stays.
     key(&mut plugin, 'D');
@@ -104,7 +104,7 @@ fn d_downloads_a_book_with_its_sign_in_header_and_d_again_stops_it() {
     download(&mut plugin, DownloadEvent::Stopped { job: A.into() });
     let page = wait_shown(&test, "stopped", |s| download_line(s).starts_with("download stopped"));
     assert_eq!(download_line(&page), "download stopped at 0 MB of 0 MB");
-    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Carry on (D)   ✕ Remove (x)");
+    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Carry on (D)   ✕ Remove download (x)");
     // And D carries on.
     key(&mut plugin, 'D');
     assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Download(_))).count() == 2));
@@ -135,7 +135,7 @@ fn the_library_and_the_page_show_whole_partial_waiting_and_downloading() {
     // The page shows the bytes.
     let page = open_page(&test, &mut plugin, A);
     assert_eq!(download_line(&page), "downloading 52% (158 MB of 300 MB)");
-    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Stop download (D)");
+    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Stop download (D)   ✕ Remove download (x)");
     download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 225_000_000, total: 300_000_000 });
     wait_shown(&test, "the progress", |s| download_line(s) == "downloading 75% (225 MB of 300 MB)");
     // Done: whole.
@@ -144,8 +144,8 @@ fn the_library_and_the_page_show_whole_partial_waiting_and_downloading() {
     download(&mut plugin, DownloadEvent::Done { job: A.into() });
     let page = wait_shown(&test, "whole", |s| download_line(s).starts_with("downloaded"));
     assert_eq!(download_line(&page), "downloaded");
-    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Remove download (D)");
-    assert_eq!(page.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('P', "resume"), ('D', "remove"), ('x', "remove")]);
+    assert_eq!(action_line(&page), "▶ Resume (P)   ✕ Remove download (x)");
+    assert_eq!(page.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('P', "resume"), ('x', "remove download")]);
     // A part left stopped.
     plugin.event(Event::Back);
     store.lock().unwrap().set("li-00002", DownloadState::Partial, 1000, 3000);
@@ -172,6 +172,26 @@ fn the_library_and_the_page_show_whole_partial_waiting_and_downloading() {
     // D on a row stops it, with no book page open.
     plugin.event(Event::Action { key: 'D', row: Some("li-00002".into()) });
     wait_call(&test, "the stop", |c| matches!(c, HostCall::StopDownload { job } if job == "li-00002"));
+}
+
+/// `D` never removes: on a book that is all here it does nothing, and `x` asks first.
+#[test]
+fn d_on_a_whole_book_does_nothing_and_x_asks_before_removing() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, _place, store) = ready_with(&abs, |store| store.set(A, DownloadState::Whole, 3000, 3000));
+    open_page(&test, &mut plugin, A);
+    key(&mut plugin, 'D');
+    std::thread::sleep(Duration::from_millis(150));
+    let removals = |test: &TestHost| test.calls().iter().filter(|c| matches!(c, HostCall::RemoveDownload { .. })).count();
+    assert!(test.calls().iter().all(|c| !matches!(c, HostCall::Ask { .. })), "D asks nothing");
+    assert_eq!(removals(&test), 0);
+    assert!(downloads_asked(&test).is_empty(), "and starts nothing");
+    key(&mut plugin, 'x');
+    wait_call(&test, "the question", |c| matches!(c, HostCall::Ask { id, .. } if id == "remove"));
+    assert_eq!(removals(&test), 0, "asked first");
+    plugin.event(Event::Answer { id: "remove".into(), yes: true });
+    wait_call(&test, "the removal", |c| matches!(c, HostCall::RemoveDownload { job } if job == A));
+    assert_eq!(store.lock().unwrap().state(A), None);
 }
 
 #[test]

@@ -32,7 +32,7 @@ use crate::lane::Lane;
 use crate::library::{Library, Sort};
 use crate::local::Found;
 use crate::playback::Playback;
-use crate::screens::{self, Ctx, PagePlace, SignIn, Tab};
+use crate::screens::{self, BookPage, Ctx, PagePlace, SignIn, Tab};
 use crate::settings::{Settings, DEFAULT_SPEED};
 use crate::{Config, Shared};
 use prestissimo_plugin::{DownloadJob, Event, Host, Screen};
@@ -67,6 +67,11 @@ pub(crate) enum Work {
     ReadDone { gen: u64, token: u64, complete: bool },
     /// A book, read for its page.
     BookLoaded { gen: u64, book: Box<Book> },
+    /// The read of a book's page failed.
+    BookFailed { gen: u64, id: String, error: anyhow::Error },
+    /// The read of Home's shelves (`home`) or of the books (`books`) failed, or both: the
+    /// library list itself could not be read. The tab that needed it says why.
+    LoadFailed { gen: u64, home: bool, books: bool, error: anyhow::Error },
     /// A short thread's failure, to decide whether to sign in again.
     Failed { gen: u64, error: anyhow::Error },
     /// A listening session opened (or not) on the net lane, for the play asked for under `token`.
@@ -191,6 +196,15 @@ pub(crate) struct Worker {
     book: Option<Box<Book>>,
     /// What the page last shown says of the place, when a book's page was shown last.
     page_place: RefCell<Option<PagePlace>>,
+    /// The book held and the time left in it, as the last screen shown said them: a screen of
+    /// books is shown again when this moves on (once a minute of play).
+    held_left: RefCell<Option<(String, String)>>,
+    /// Why Home's shelves could not be read, while Home has nothing to show.
+    home_failed: Option<String>,
+    /// Why the books could not be read, while the Library, Series and Authors have nothing to show.
+    books_failed: Option<String>,
+    /// Why the chapters of the book (by id) on the page open could not be read.
+    book_failed: Option<(String, String)>,
     pub(crate) question: Option<Question>,
     /// The plugin's mode is on screen: only then is a screen shown.
     mode_open: bool,
@@ -272,6 +286,10 @@ impl Worker {
             places: HashMap::new(),
             book: None,
             page_place: RefCell::new(None),
+            held_left: RefCell::new(None),
+            home_failed: None,
+            books_failed: None,
+            book_failed: None,
             question: None,
             mode_open: false,
             restored: false,
@@ -304,9 +322,11 @@ impl Worker {
                 Work::Home { gen, shelves, places } if gen == self.client_gen => self.home_loaded(shelves, places),
                 Work::Books { gen, library, sig } if gen == self.client_gen => self.books_loaded(*library, sig),
                 Work::BookLoaded { gen, book } if gen == self.client_gen => self.book_loaded(book),
+                Work::BookFailed { gen, id, error } if gen == self.client_gen => self.book_failed(id, &error),
+                Work::LoadFailed { gen, home, books, error } if gen == self.client_gen => self.load_failed(home, books, &error),
                 Work::Failed { gen, error } if gen == self.client_gen => self.failed(&error),
                 Work::ReadDone { gen, token, complete } if gen == self.client_gen => self.read_done(token, complete),
-                Work::Adopt { .. } | Work::SignInFailed { .. } | Work::Home { .. } | Work::Books { .. } | Work::BookLoaded { .. } | Work::Failed { .. } | Work::ReadDone { .. } => {}
+                Work::Adopt { .. } | Work::SignInFailed { .. } | Work::Home { .. } | Work::Books { .. } | Work::BookLoaded { .. } | Work::BookFailed { .. } | Work::LoadFailed { .. } | Work::Failed { .. } | Work::ReadDone { .. } => {}
                 Work::SessionOpened { token, result, at, epoch, asked_ms, client } => self.session_opened(token, result, at, epoch, asked_ms, client),
                 Work::Synced { generation, place, listened, result, server_ms } => self.synced(generation, place, listened, result, server_ms),
                 Work::ResumeChecked { generation, elsewhere, epoch, asked_ms } => self.resume_checked(generation, elsewhere, epoch, asked_ms),
@@ -338,6 +358,10 @@ impl Worker {
             // Enter on a card: the book's page.
             Event::Card { card, .. } => self.open(Page::Book(card)),
             // Enter on a chapter: the book from the chapter's start.
+            Event::Row { list, row } if list.starts_with(screens::BOOK_LIST) && row == screens::WHOLE => {
+                // A book with no chapters is one row: Enter plays it from the place, as P does.
+                self.play_intent(&list[screens::BOOK_LIST.len()..], None, epoch, at_ms);
+            }
             Event::Row { list, row } if list.starts_with(screens::BOOK_LIST) => {
                 let book = &list[screens::BOOK_LIST.len()..];
                 let chapter = self.book.as_ref().filter(|b| b.summary.id == book).and_then(|b| b.chapters.get(row.parse::<usize>().ok()?));
@@ -544,6 +568,9 @@ impl Worker {
         self.places.clear();
         self.stack.clear();
         self.book = None;
+        self.home_failed = None;
+        self.books_failed = None;
+        self.book_failed = None;
     }
 
     fn answer(&mut self, id: &str, yes: bool) {
@@ -570,8 +597,20 @@ impl Worker {
     /// differs (unless a read of the books is already
     /// under way, which is as fresh as this one would be).
     fn reload(&mut self) {
+        // On a book's page that could not be read, r reads the book again.
+        if let Some((id, _)) = self.book_failed.take() {
+            if self.page_book() == Some(id.as_str()) {
+                self.read_book(id);
+                return self.show();
+            }
+        }
         let books = !self.books_in_flight();
+        let failed = self.home_failed.is_some() || self.books_failed.is_some();
         self.load_library(books);
+        // A failure on screen gives way to "Loading..." until the read comes back.
+        if failed {
+            self.show();
+        }
     }
 
     /// Whether a read of the books with the current sign-in is under way.
@@ -611,19 +650,24 @@ impl Worker {
         } else {
             0
         };
+        // Read again: what failed before is no longer the news.
+        self.home_failed = None;
+        if books {
+            self.books_failed = None;
+        }
         let known = if self.library.is_some() { self.books_sig } else { None };
         spawn("audiobooks-library", move || {
             // Whether every book was read, whatever became of the shelves and the places.
-            let read_all = std::cell::Cell::new(false);
-            let read = || -> anyhow::Result<()> {
+            let mut read_all = false;
+            let read = || -> anyhow::Result<(Option<anyhow::Error>, Option<anyhow::Error>, bool)> {
                 let libraries = client.libraries()?;
                 let library = libraries.first().ok_or_else(|| anyhow::anyhow!("The server has no book library."))?;
-                std::thread::scope(|scope| -> anyhow::Result<()> {
+                std::thread::scope(|scope| {
                     // The book pages start at once, beside the shelves and the places.
                     let all = books.then(|| scope.spawn(|| client.books(&library.id)));
                     let shelves = scope.spawn(|| client.personalized(&library.id, 30));
                     let places = client.places();
-                    let shelves = shelves.join().map_err(|_| anyhow::anyhow!("Reading the shelves failed."))?;
+                    let shelves = shelves.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Reading the shelves failed.")));
                     let home = shelves.and_then(|shelves| Ok((shelves, places?)));
                     let home_failed = match home {
                         Ok((shelves, places)) => {
@@ -633,25 +677,76 @@ impl Worker {
                         }
                         Err(e) => Some(e),
                     };
+                    let mut books_failed = None;
+                    let mut complete = false;
                     if let Some(all) = all {
-                        let list = all.join().map_err(|_| anyhow::anyhow!("Reading the books failed."))??;
-                        read_all.set(true);
-                        let sig = books_signature(&list);
-                        if known != Some(sig) {
-                            let _ = me.send(Work::Books { gen, library: Box::new(Library::new(list)), sig });
+                        match all.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Reading the books failed."))) {
+                            Ok(list) => {
+                                complete = true;
+                                let sig = books_signature(&list);
+                                if known != Some(sig) {
+                                    let _ = me.send(Work::Books { gen, library: Box::new(Library::new(list)), sig });
+                                }
+                            }
+                            Err(e) => books_failed = Some(e),
                         }
                     }
-                    home_failed.map_or(Ok(()), Err)
+                    Ok((home_failed, books_failed, complete))
                 })
             };
-            if let Err(error) = read() {
-                let _ = me.send(Work::Failed { gen, error });
+            match read() {
+                // The library list itself failed: every tab that needed it says why.
+                Err(error) => {
+                    let _ = me.send(Work::LoadFailed { gen, home: true, books: true, error });
+                }
+                Ok((home, books_err, complete)) => {
+                    read_all = complete;
+                    if let Some(error) = home {
+                        let _ = me.send(Work::LoadFailed { gen, home: true, books: false, error });
+                    }
+                    if let Some(error) = books_err {
+                        let _ = me.send(Work::LoadFailed { gen, home: false, books: true, error });
+                    }
+                }
             }
-            let complete = read_all.get();
             if books {
-                let _ = me.send(Work::ReadDone { gen, token, complete });
+                let _ = me.send(Work::ReadDone { gen, token, complete: read_all });
             }
         });
+    }
+
+    /// A read of Home's shelves or of the books failed. A lost sign-in goes to the form. Else the
+    /// tab that has nothing to show says why (and no notice comes: the screen says it); a half
+    /// already on screen gets a notice, as the screen has no place for it.
+    fn load_failed(&mut self, home: bool, books: bool, error: &anyhow::Error) {
+        if AbsError::of(error).is_some_and(AbsError::needs_sign_in) {
+            return self.lost_sign_in("Sign in again.");
+        }
+        let message = plain(error);
+        let mut changed = false;
+        let mut known = false;
+        if home {
+            if self.home.is_some() {
+                known = true;
+            } else {
+                self.home_failed = Some(message.clone());
+                changed = true;
+            }
+        }
+        if books {
+            if self.library.is_some() {
+                known = true;
+            } else {
+                self.books_failed = Some(message.clone());
+                changed = true;
+            }
+        }
+        if known {
+            self.host.notice(&message);
+        }
+        if changed {
+            self.show();
+        }
     }
 
     /// The thread that read the books is done: its marker is cleared (only if it is the one
@@ -668,6 +763,7 @@ impl Worker {
     /// Home's shelves and the places as read: shown only when they are not what is known (a mode
     /// opening that finds nothing moved sends no screen).
     fn home_loaded(&mut self, shelves: Vec<PersonalShelf>, places: HashMap<String, Progress>) {
+        self.home_failed = None;
         if self.home.as_ref() == Some(&shelves) && self.places == places {
             return;
         }
@@ -677,6 +773,7 @@ impl Worker {
     }
 
     fn books_loaded(&mut self, library: Library, sig: u64) {
+        self.books_failed = None;
         self.library = Some(library);
         self.books_sig = Some(sig);
         self.downloads.forget_order();
@@ -694,6 +791,7 @@ impl Worker {
         let book = if let Page::Book(id) = &page { Some(id.clone()) } else { None };
         self.stack.push(page);
         self.book = None;
+        self.book_failed = None;
         if let Some(id) = book {
             self.read_book(id);
         }
@@ -706,9 +804,21 @@ impl Worker {
         spawn("audiobooks-book", move || {
             let _ = me.send(match client.book(&id) {
                 Ok(book) => Work::BookLoaded { gen, book: Box::new(book) },
-                Err(error) => Work::Failed { gen, error },
+                Err(error) => Work::BookFailed { gen, id, error },
             });
         });
+    }
+
+    /// The page's book could not be read: the page says why, with `r` to try again. A lost
+    /// sign-in goes to the form.
+    fn book_failed(&mut self, id: String, error: &anyhow::Error) {
+        if AbsError::of(error).is_some_and(AbsError::needs_sign_in) {
+            return self.lost_sign_in("Sign in again.");
+        }
+        if self.page_book() == Some(id.as_str()) {
+            self.book_failed = Some((id, plain(error)));
+            self.show();
+        }
     }
 
     fn book_loaded(&mut self, book: Box<Book>) {
@@ -717,6 +827,7 @@ impl Worker {
             self.places.insert(book.summary.id.clone(), place);
         }
         if self.page_book() == Some(book.summary.id.as_str()) {
+            self.book_failed = None;
             self.book = Some(book);
             self.show();
         }
@@ -727,12 +838,14 @@ impl Worker {
         self.tab = tab;
         self.stack.clear();
         self.book = None;
+        self.book_failed = None;
         self.show();
     }
 
     fn back(&mut self) {
         if self.stack.pop().is_some() {
             self.book = None;
+            self.book_failed = None;
             // Back on a book's page (a series' page opened it): its chapters again.
             if let Some(Page::Book(id)) = self.stack.last().cloned() {
                 self.read_book(id);
@@ -751,13 +864,13 @@ impl Worker {
 
     /// A book by id: as read in full when its page has been read (the most exact), else as the
     /// library or Home knows it.
-    fn summary_of(&self, id: &str) -> Option<BookSummary> {
+    fn summary_of(&self, id: &str) -> Option<&BookSummary> {
         self.book
             .as_ref()
             .filter(|b| b.summary.id == id)
-            .map(|b| b.summary.clone())
-            .or_else(|| self.library.as_ref().and_then(|l| l.book(id).cloned()))
-            .or_else(|| self.home.iter().flatten().flat_map(|s| &s.books).find(|b| b.id == id).cloned())
+            .map(|b| &b.summary)
+            .or_else(|| self.library.as_ref().and_then(|l| l.book(id)))
+            .or_else(|| self.home.iter().flatten().flat_map(|s| &s.books).find(|b| b.id == id))
     }
 
     // ---- showing ----
@@ -787,15 +900,17 @@ impl Worker {
     fn signed_screen(&self) -> Screen {
         let header = self.header().unwrap_or_default();
         let here = |id: &str| self.downloads.here(id);
-        let ctx = Ctx { header: &header, playing: self.playing_book(), places: &self.places, here: &here };
+        let ctx = Ctx { header: &header, held: self.held(), places: &self.places, here: &here };
         let loading = |tab: Tab| screens::loading(&header, tab);
         match self.stack.last() {
             Some(Page::Book(id)) => {
                 let back = self.back_label();
                 let book = self.book.as_deref().filter(|b| b.summary.id == *id);
-                match self.summary_of(id) {
-                    None => screens::text(Some(header.clone()), "Opening the book...", Vec::new(), Some(&back)),
-                    Some(summary) => screens::book_page(&header, &summary, book, self.places.get(id), self.playing_at(id), here(id), &back, self.tab),
+                let failure = self.book_failed.as_ref().filter(|(failed, _)| failed == id).map(|(_, why)| why.as_str());
+                match (self.summary_of(id), failure) {
+                    (None, Some(why)) => screens::failed(&header, Some(self.tab), why, Some(&back)),
+                    (None, None) => screens::text(Some(header.clone()), "Opening the book...", Vec::new(), Some(&back)),
+                    (Some(summary), failure) => screens::book_page(&BookPage { account: &header, summary, book, place: self.places.get(id), held: ctx.held, here: here(id), back: &back, tab: self.tab, failure }),
                 }
             }
             Some(Page::Series(name)) => match &self.library {
@@ -815,7 +930,17 @@ impl Worker {
                     let title_key = |id: &str| crate::library::natural_key(lib.as_ref().and_then(|l| l.book(id)).map_or(id, |b| b.title.as_str()));
                     screens::downloads_table(&ctx, &self.downloads.statuses(title_key), lib.as_ref())
                 },
-                (tab, ..) => loading(tab),
+                // Nothing to show yet: why it could not be read, else that it is being read.
+                (tab, ..) => {
+                    let why = match tab {
+                        Tab::Home => self.home_failed.as_deref(),
+                        _ => self.books_failed.as_deref(),
+                    };
+                    match why {
+                        Some(why) => screens::failed(&header, Some(tab), why, None),
+                        None => loading(tab),
+                    }
+                }
             },
         }
     }
@@ -826,6 +951,7 @@ impl Worker {
         if self.mode_open {
             self.stale.set(false);
             *self.page_place.borrow_mut() = self.place_on_page();
+            *self.held_left.borrow_mut() = self.held_left_now();
             self.host.show(self.screen());
         } else {
             // Something changed that the player has not seen: the next mode opening shows it.
@@ -847,7 +973,14 @@ impl Worker {
         let id = self.page_book()?;
         let summary = self.summary_of(id)?;
         let book = self.book.as_deref().filter(|b| b.summary.id == id);
-        Some(screens::page_place(&summary, book, self.places.get(id), self.playing_at(id)))
+        Some(screens::page_place(summary, book, self.places.get(id), self.held()))
+    }
+
+    /// The book held and the time left in it as a screen of books says it now.
+    fn held_left_now(&self) -> Option<(String, String)> {
+        let held = self.held()?;
+        let summary = self.summary_of(held.id)?;
+        Some((held.id.to_owned(), screens::left_now(summary, self.places.get(held.id), Some(held))))
     }
 
     /// The page of the book playing, while it is on screen, shown again when what it says of the
@@ -855,9 +988,20 @@ impl Worker {
     /// else is shown for a place heard: never a tab, and never the library.
     pub(crate) fn follow_page(&self) {
         let on_page = self.playing_book().is_some_and(|id| self.page_of(id));
-        if on_page && self.place_on_page() != *self.page_place.borrow() {
+        if on_page {
+            if self.place_on_page() != *self.page_place.borrow() {
+                self.show();
+            }
+        } else if self.shows_times_left() && self.held_left_now() != *self.held_left.borrow() {
+            // A screen of books says the time left in the book held: once a minute of play.
             self.show();
         }
+    }
+
+    /// Whether the screen on show says the time left in each book: Home, the Library, and a
+    /// series' or an author's page.
+    fn shows_times_left(&self) -> bool {
+        self.on_books() && (!self.stack.is_empty() || matches!(self.tab, Tab::Home | Tab::Library))
     }
 
     /// Whether the page of book `id` is on screen.
@@ -876,9 +1020,10 @@ impl Worker {
         self.mode_open && self.view == View::Signed && self.stack.is_empty() && self.tab == Tab::Downloads
     }
 
-    /// Shows the page of the book held again, when it is on screen: its place line changed.
+    /// Shows the screen again after the book held started or stopped playing (a play, a pause):
+    /// the page of that book, or a screen of books, whose marks say `▶` or `‖`.
     pub(crate) fn show_page(&self) {
-        if self.page_book().is_some_and(|id| self.playing_book() == Some(id)) {
+        if self.page_book().is_some_and(|id| self.playing_book() == Some(id)) || self.on_books() {
             self.show();
         }
     }

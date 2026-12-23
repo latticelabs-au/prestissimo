@@ -18,6 +18,7 @@
 use crate::abs::{Book, BookSummary, PersonalShelf, Progress};
 use crate::library::{left, Left, Library, Sort};
 use prestissimo_plugin::{Action, Align, Body, Card, Column, Field, Form, Line, List, Page, Row, Screen, Search, Section, Shelf, Shelves, Span, Tone, Width};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// The sign-in form's id.
@@ -118,13 +119,50 @@ impl OnThisPc {
     }
 }
 
-/// What the screens read, besides the books: the header, the book playing, the user's places and
+/// Whether the book held by the plugin's playback plays or is paused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    Playing,
+    Paused,
+}
+
+impl Held {
+    /// The mark of a row or card of the book held: `▶` while it plays, `‖` while it is paused,
+    /// as Apple Music marks its current song.
+    pub fn mark(self) -> &'static str {
+        match self {
+            Held::Playing => "▶",
+            Held::Paused => "‖",
+        }
+    }
+}
+
+/// The book held by the plugin's playback, and where it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldBook<'a> {
+    pub id: &'a str,
+    pub state: Held,
+    /// The place in book seconds, as the player last said it.
+    pub at: f64,
+}
+
+/// What the screens read, besides the books: the header, the book held, the user's places and
 /// what is on this PC.
 pub struct Ctx<'a> {
     pub header: &'a str,
-    pub playing: Option<&'a str>,
+    pub held: Option<HeldBook<'a>>,
     pub places: &'a HashMap<String, Progress>,
     pub here: &'a dyn Fn(&str) -> OnThisPc,
+}
+
+/// The user's place in book `id` now: the server's `place`, unless the book is held here, when it
+/// is where the player is (never finished). The one rule every screen uses, so a row, a card and
+/// the book's page say the same time left.
+pub fn place_now<'p>(id: &str, place: Option<&'p Progress>, playing_at: Option<f64>) -> Option<Cow<'p, Progress>> {
+    match playing_at {
+        Some(at) => Some(Cow::Owned(Progress { current_time: at, is_finished: false, ..place.cloned().unwrap_or_else(|| blank(id)) })),
+        None => place.map(Cow::Borrowed),
+    }
 }
 
 /// A title row, as Apple Music's: the view, then its count or state, two spaces apart, and the
@@ -164,11 +202,24 @@ impl Ctx<'_> {
         Some(title_row(title, count, self.header))
     }
 
+    /// `▶` or `‖` for the book held, else what of it is on this PC.
+    #[inline]
     fn mark(&self, id: &str) -> Option<String> {
-        if self.playing == Some(id) {
-            return Some("▶".to_owned());
+        if let Some(held) = &self.held {
+            if held.id == id {
+                return Some(held.state.mark().to_owned());
+            }
         }
         (self.here)(id).mark().map(str::to_owned)
+    }
+
+    /// The user's place in book `id` now (see [`place_now`]).
+    #[inline]
+    fn place(&self, id: &str) -> Option<Cow<'_, Progress>> {
+        match &self.held {
+            Some(held) if held.id == id => place_now(id, self.places.get(id), Some(held.at)),
+            _ => self.places.get(id).map(Cow::Borrowed),
+        }
     }
 }
 
@@ -208,6 +259,23 @@ pub fn loading(account: &str, tab: Tab) -> Screen {
         body: Body::Text(Vec::new()),
         loading: true,
         actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
+        ..Screen::default()
+    }
+}
+
+/// What a tab or a book's page says when it could not be read: the reason (as the worker's
+/// `plain` makes it), then how to try again. The tabs, the title row and the hints stay. One
+/// look for every failure.
+pub fn failed(account: &str, tab: Option<Tab>, message: &str, back: Option<&str>) -> Screen {
+    Screen {
+        tabs: tab.map(tab_bar).unwrap_or_default(),
+        header: Some(match tab {
+            Some(tab) => title_row(tab.title(), "", account),
+            None => account.to_owned(),
+        }),
+        body: Body::Text(vec![line(message, Tone::Warn), line("r tries again", Tone::Muted)]),
+        actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
+        back: back.map(str::to_owned),
         ..Screen::default()
     }
 }
@@ -268,7 +336,8 @@ pub fn home(ctx: &Ctx, shelves: &[PersonalShelf]) -> Screen {
                 .books
                 .iter()
                 .map(|b| {
-                    let place = ctx.places.get(&b.id);
+                    let place = ctx.place(&b.id);
+                    let place = place.as_deref();
                     let words = match left(b, place) {
                         Left::Unstarted => hours(b.duration),
                         _ => left_text(b, place),
@@ -321,7 +390,7 @@ pub fn library_table(ctx: &Ctx, lib: &Library, sort: Sort) -> Screen {
             Row {
                 id: b.id.clone(),
                 mark: ctx.mark(&b.id),
-                cells: vec![b.title.clone(), f.author.clone(), f.series.clone(), f.length.clone(), left_text(b, ctx.places.get(&b.id))],
+                cells: vec![b.title.clone(), f.author.clone(), f.series.clone(), f.length.clone(), left_text(b, ctx.place(&b.id).as_deref())],
                 ..Row::default()
             }
         })
@@ -330,7 +399,7 @@ pub fn library_table(ctx: &Ctx, lib: &Library, sort: Sort) -> Screen {
     Screen {
         tabs: tab_bar(Tab::Library),
         header: ctx.title("Library", &counted(lib.books.len(), "book", "books")),
-        body: Body::List(List { id: LIBRARY.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: Vec::new() }),
+        body: Body::List(List { id: LIBRARY.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: vec!["Books added on the server".into(), "show here after r".into()] }),
         actions: library_actions(sort),
         back: None,
         loading: false,
@@ -339,7 +408,7 @@ pub fn library_table(ctx: &Ctx, lib: &Library, sort: Sort) -> Screen {
 
 /// How many of `books` are finished.
 fn finished(lib: &Library, books: &[u32], ctx: &Ctx) -> usize {
-    books.iter().filter(|&&i| left(&lib.books[i as usize], ctx.places.get(&lib.books[i as usize].id)) == Left::Finished).count()
+    books.iter().filter(|&&i| left(&lib.books[i as usize], ctx.place(&lib.books[i as usize].id).as_deref()) == Left::Finished).count()
 }
 
 /// The Series tab: every series, with its books and how many are finished.
@@ -353,7 +422,7 @@ pub fn series_table(ctx: &Ctx, lib: &Library) -> Screen {
     Screen {
         tabs: tab_bar(Tab::Series),
         header: ctx.title("Series", &counted(lib.series.len(), "series", "series")),
-        body: Body::List(List { id: SERIES.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: Vec::new() }),
+        body: Body::List(List { id: SERIES.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: vec!["Books in a series on the server".into(), "show here after r".into()] }),
         actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
         back: None,
         loading: false,
@@ -372,7 +441,7 @@ pub fn series_page(ctx: &Ctx, lib: &Library, name: &str, back: &str) -> Screen {
         .map(|(n, &i)| {
             let (b, f) = (&lib.books[i as usize], &lib.facts[i as usize]);
             let number = lib.number_in(i, name).map_or_else(|| (n + 1).to_string(), str::to_owned);
-            Row { id: b.id.clone(), mark: ctx.mark(&b.id), cells: vec![number, b.title.clone(), f.author.clone(), f.length.clone(), left_text(b, ctx.places.get(&b.id))], ..Row::default() }
+            Row { id: b.id.clone(), mark: ctx.mark(&b.id), cells: vec![number, b.title.clone(), f.author.clone(), f.length.clone(), left_text(b, ctx.place(&b.id).as_deref())], ..Row::default() }
         })
         .collect();
     let columns = vec![right("#", 6), fill("Title"), fill("Author"), right("Length", 11), right("Left", 15)];
@@ -395,7 +464,7 @@ pub fn authors_table(ctx: &Ctx, lib: &Library) -> Screen {
     Screen {
         tabs: tab_bar(Tab::Authors),
         header: ctx.title("Authors", &counted(lib.authors.len(), "author", "authors")),
-        body: Body::List(List { id: AUTHORS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: Vec::new() }),
+        body: Body::List(List { id: AUTHORS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: vec!["Books added on the server".into(), "show their authors here after r".into()] }),
         actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
         back: None,
         loading: false,
@@ -409,7 +478,8 @@ pub fn author_page(ctx: &Ctx, lib: &Library, name: &str, back: &str) -> Screen {
     };
     let card = |i: u32, number: Option<&str>| {
         let b = &lib.books[i as usize];
-        let place = ctx.places.get(&b.id);
+        let place = ctx.place(&b.id);
+        let place = place.as_deref();
         let words = match left(b, place) {
             Left::Unstarted => hours(b.duration),
             _ => left_text(b, place),
@@ -467,7 +537,7 @@ pub fn downloads_table(ctx: &Ctx, jobs: &[prestissimo_plugin::DownloadStatus], l
         tabs: tab_bar(Tab::Downloads),
         header: ctx.title("Downloads", &counted(count, "book", "books")),
         body: Body::List(list),
-        actions: vec![action('D', "download or stop", true), action('x', "remove", true), action('X', "sign out", false)],
+        actions: vec![action('D', "carry on or stop", true), action('x', "remove download", true), action('X', "sign out", false)],
         back: None,
         loading: false,
     }
@@ -482,31 +552,45 @@ pub(crate) fn chapter_index(book: &Book, position: f64) -> Option<usize> {
     chapters.iter().position(|c| c.start <= position && position < c.end).or_else(|| chapters.len().checked_sub(1).filter(|&last| position >= chapters[last].end))
 }
 
-/// What a book's page says of the place: the chapter it marks, its status lines, and whether `P`
-/// resumes. The page of the book playing is shown again when this changes (another chapter,
-/// another minute left), never for each place heard.
+/// What `P` does on a book's page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayKey {
+    /// Plays the book (from the start, when it is finished).
+    Play,
+    /// Plays on from the place.
+    Resume,
+}
+
+/// What a book's page says of the place: where the cursor starts, the chapter marked as heard,
+/// its status lines, and what `P` does. The page of the book held is shown again when this
+/// changes (another chapter, another minute left, play or pause), never for each place heard.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PagePlace {
-    pub chapter: Option<usize>,
+    /// The chapter of the place, where the cursor starts: none for a finished book, and for one
+    /// not started and not held.
+    pub cursor: Option<usize>,
+    /// The chapter heard now, with the book's state: `▶` while it plays, `‖` while it is paused.
+    /// Only the book held has one.
+    pub mark: Option<(usize, Held)>,
     /// "Chapter 2 of 3", "Finished." or nothing.
     pub status: Option<String>,
     /// "30 min left", "finished" or nothing.
     pub left: String,
-    pub resume: bool,
+    /// What `P` does: nothing while the book plays here (Space, the player's own, pauses it).
+    pub play: Option<PlayKey>,
 }
 
-/// What the page of `summary` says of the place. `playing_at` is the place while it plays here;
-/// `book` is the book in full, once read.
-pub fn page_place(summary: &BookSummary, book: Option<&Book>, place: Option<&Progress>, playing_at: Option<f64>) -> PagePlace {
-    // Playing here: the place is where the player is, never finished.
-    let shown = match playing_at {
-        Some(at) => Some(Progress { current_time: at, is_finished: false, ..place.cloned().unwrap_or_else(|| blank(&summary.id)) }),
-        None => place.cloned(),
-    };
-    let state = left(summary, shown.as_ref());
-    let at = shown.as_ref().map_or(0.0, |p| p.current_time);
-    let chapter = book.and_then(|b| chapter_index(b, at)).filter(|_| state != Left::Unstarted || playing_at.is_some());
-    let status = match (state, chapter, book) {
+/// What the page of `summary` says of the place. `held` is the book held, if any (its place is
+/// where the player is); `book` is the book in full, once read.
+pub fn page_place(summary: &BookSummary, book: Option<&Book>, place: Option<&Progress>, held: Option<HeldBook<'_>>) -> PagePlace {
+    let held = held.filter(|h| h.id == summary.id);
+    let shown = place_now(&summary.id, place, held.map(|h| h.at));
+    let state = left(summary, shown.as_deref());
+    let at = shown.as_deref().map_or(0.0, |p| p.current_time);
+    let here = book.and_then(|b| chapter_index(b, at));
+    let cursor = here.filter(|_| held.is_some() || matches!(state, Left::Left(_)));
+    let mark = held.zip(here).map(|(h, i)| (i, h.state));
+    let status = match (state, cursor, book) {
         (Left::Finished, _, _) => Some("Finished.".to_owned()),
         (_, Some(i), Some(b)) => Some(format!("Chapter {} of {}", i + 1, b.chapters.len())),
         _ => None,
@@ -516,18 +600,74 @@ pub fn page_place(summary: &BookSummary, book: Option<&Book>, place: Option<&Pro
         Left::Left(seconds) => format!("{} left", hours(seconds)),
         Left::Unstarted => String::new(),
     };
-    PagePlace { chapter, status, left, resume: matches!(state, Left::Left(_)) }
+    let play = match held.map(|h| h.state) {
+        Some(Held::Playing) => None,
+        Some(Held::Paused) if state == Left::Finished => Some(PlayKey::Play),
+        Some(Held::Paused) => Some(PlayKey::Resume),
+        None if matches!(state, Left::Left(_)) => Some(PlayKey::Resume),
+        None => Some(PlayKey::Play),
+    };
+    PagePlace { cursor, mark, status, left, play }
+}
+
+/// The time left in the book as the plugin's screens say it: "30 min left", "finished" or
+/// nothing. `held` is the book held, if any.
+pub fn left_now(summary: &BookSummary, place: Option<&Progress>, held: Option<HeldBook<'_>>) -> String {
+    let held = held.filter(|h| h.id == summary.id);
+    left_text(summary, place_now(&summary.id, place, held.map(|h| h.at)).as_deref())
 }
 
 fn blank(id: &str) -> Progress {
     Progress { item_id: id.into(), current_time: 0.0, duration: 0.0, progress: 0.0, is_finished: false, finished_at_ms: None, started_at_ms: None, last_update_ms: 0, hidden_from_continue_listening: false }
 }
 
+/// The row of a book with no chapters: the whole book as one, played from the place by Enter.
+pub const WHOLE: &str = "whole";
+
+/// The keys of a book's page, once: each key, its word in the hint row and its words in the
+/// action line, so the two cannot disagree. `D` starts, carries on, stops or cancels a download
+/// and never removes; `x` removes it, whenever something of the book is on this PC.
+fn page_keys(play: Option<PlayKey>, here: OnThisPc) -> Vec<(char, &'static str, &'static str)> {
+    let mut keys = Vec::new();
+    match play {
+        Some(PlayKey::Resume) => keys.push(('P', "resume", "▶ Resume (P)")),
+        Some(PlayKey::Play) => keys.push(('P', "play", "▶ Play (P)")),
+        None => {}
+    }
+    match here {
+        OnThisPc::Nothing => keys.push(('D', "download", "↓ Download (D)")),
+        OnThisPc::Partial(_) => keys.push(('D', "carry on", "↓ Carry on (D)")),
+        OnThisPc::Downloading { .. } => keys.push(('D', "stop download", "↓ Stop download (D)")),
+        OnThisPc::Waiting => keys.push(('D', "cancel download", "↓ Cancel download (D)")),
+        OnThisPc::Whole => {}
+    }
+    if here != OnThisPc::Nothing {
+        keys.push(('x', "remove download", "✕ Remove download (x)"));
+    }
+    keys
+}
+
+/// What a book's page is built from.
+pub struct BookPage<'a> {
+    pub account: &'a str,
+    pub summary: &'a BookSummary,
+    /// The book in full, once read.
+    pub book: Option<&'a Book>,
+    pub place: Option<&'a Progress>,
+    /// The book held, if any (this page's or another's).
+    pub held: Option<HeldBook<'a>>,
+    pub here: OnThisPc,
+    pub back: &'a str,
+    pub tab: Tab,
+    /// Why the chapters could not be read, when they could not.
+    pub failure: Option<&'a str>,
+}
+
 /// A book's page: its byline, its facts, what of it is on this PC, and its chapters with the
-/// place marked. Shown at once from what the library knows of the book (`book` is `None`), and
-/// again with its chapters when they are read. `playing_at` is the place while it plays here.
-pub fn book_page(account: &str, summary: &BookSummary, book: Option<&Book>, place: Option<&Progress>, playing_at: Option<f64>, here: OnThisPc, back: &str, tab: Tab) -> Screen {
-    let s = summary;
+/// place marked. Shown at once from what the library knows of the book (`book` is `None`; no list
+/// is drawn then), and again with its chapters when they are read.
+pub fn book_page(page: &BookPage) -> Screen {
+    let BookPage { account, summary: s, book, place, held, here, back, tab, failure } = *page;
     let mut byline = s.authors.join(", ");
     if !s.narrators.is_empty() {
         byline.push_str(&format!(" · read by {}", s.narrators.join(", ")));
@@ -538,9 +678,14 @@ pub fn book_page(account: &str, summary: &BookSummary, book: Option<&Book>, plac
     if let Some(year) = book.and_then(|b| b.published_year.as_deref()) {
         byline.push_str(&format!(" · {year}"));
     }
-    let PagePlace { chapter: current, status, left: left_words, resume } = page_place(s, book, place, playing_at);
-    // Until the chapters are read, the page says so where the place would be.
-    let status = status.or_else(|| book.is_none().then(|| "Reading the chapters...".to_owned()));
+    let held = held.filter(|h| h.id == s.id);
+    let PagePlace { cursor, mark, status, left: left_words, play } = page_place(s, book, place, held);
+    // A read that failed says so where the place would be; until the chapters are read, the page
+    // says that.
+    let status = match failure {
+        Some(why) => Some(format!("The chapters could not be read: {}.", why.trim_end_matches('.'))),
+        None => status.or_else(|| book.is_none().then(|| "Reading the chapters...".to_owned())),
+    };
     let mut facts = vec![hours(s.duration)];
     let chapters = book.map_or(s.num_chapters as usize, |b| b.chapters.len());
     if chapters > 0 {
@@ -558,42 +703,37 @@ pub fn book_page(account: &str, summary: &BookSummary, book: Option<&Book>, plac
         OnThisPc::Partial(bytes) => facts.push(format!("download stopped at {} of {}", megabytes(bytes), megabytes(size.max(bytes)))),
         OnThisPc::Nothing => {}
     }
-    let download = match here {
-        OnThisPc::Whole => "↓ Remove download (D)",
-        OnThisPc::Downloading { .. } => "↓ Stop download (D)",
-        OnThisPc::Waiting => "↓ Cancel download (D)",
-        OnThisPc::Partial(_) => "↓ Carry on (D)   ✕ Remove (x)",
-        OnThisPc::Nothing => "↓ Download (D)",
-    };
-    let action_line = format!("▶ {} (P)   {download}", if resume { "Resume" } else { "Play" });
-    let rows = book
-        .map(|b| {
-            b.chapters
+    let keys = page_keys(play, here);
+    let action_line = (!keys.is_empty()).then(|| keys.iter().map(|k| k.2).collect::<Vec<_>>().join("   "));
+    // No rows to show until the chapters are read: the list has no sections at all then. A book
+    // with no chapters is one row, the whole book.
+    let sections = match book {
+        None => Vec::new(),
+        Some(b) if b.chapters.is_empty() => {
+            let row = Row { id: WHOLE.into(), cells: vec!["1".into(), s.title.clone(), clock(s.duration)], mark: held.map(|h| h.state.mark().to_owned()), ..Row::default() };
+            vec![Section { title: None, rows: vec![row] }]
+        }
+        Some(b) => {
+            let rows = b
+                .chapters
                 .iter()
                 .enumerate()
-                .map(|(i, c)| Row { id: i.to_string(), cells: vec![(i + 1).to_string(), c.title.clone(), clock(c.end - c.start)], mark: (Some(i) == current).then(|| "▶".to_owned()), ..Row::default() })
-                .collect()
-        })
-        .unwrap_or_default();
+                .map(|(i, c)| Row { id: i.to_string(), cells: vec![(i + 1).to_string(), c.title.clone(), clock(c.end - c.start)], mark: mark.filter(|m| m.0 == i).map(|m| m.1.mark().to_owned()), ..Row::default() })
+                .collect();
+            vec![Section { title: None, rows }]
+        }
+    };
+    let list_cursor = book.map(|b| if b.chapters.is_empty() { WHOLE.to_owned() } else { cursor.unwrap_or(0).to_string() });
     let columns = vec![right("#", 5), fill("Chapter"), right("Length", 9)];
-    let list = List { id: format!("{BOOK_LIST}{}", s.id), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: current.map(|i| i.to_string()), columns, empty: Vec::new() };
-    let mut actions = vec![action('P', if resume { "resume" } else { "play" }, false)];
-    actions.push(action(
-        'D',
-        match here {
-            OnThisPc::Whole => "remove",
-            OnThisPc::Downloading { .. } | OnThisPc::Waiting => "stop",
-            OnThisPc::Nothing | OnThisPc::Partial(_) => "download",
-        },
-        false,
-    ));
-    if here != OnThisPc::Nothing {
-        actions.push(action('x', "remove", false));
+    let list = List { id: format!("{BOOK_LIST}{}", s.id), sections, search: Search::Off, cursor: list_cursor, columns, empty: Vec::new() };
+    let mut actions: Vec<Action> = keys.iter().map(|k| action(k.0, k.1, false)).collect();
+    if failure.is_some() {
+        actions.push(action('r', "try again", false));
     }
     Screen {
         tabs: tab_bar(tab),
         header: Some(title_row(&format!("{} › {}", tab.title(), s.title), "", account)),
-        body: Body::Page(Page { title: s.title.clone(), byline: Some(byline), info: vec![facts.join(" · ")], actions: Some(action_line), status, list }),
+        body: Body::Page(Page { title: s.title.clone(), byline: Some(byline), info: vec![facts.join(" · ")], actions: action_line, status, list }),
         actions,
         back: Some(back.to_owned()),
         loading: false,

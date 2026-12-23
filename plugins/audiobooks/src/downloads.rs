@@ -177,11 +177,12 @@ impl Worker {
         tracks(session, |ino| self.host.local_file(book, ino).map(|path| (path, kept.get(ino).and_then(Value::as_f64).unwrap_or(0.0))), remote)
     }
 
-    /// `D` on a book's page: a whole download is removed (asked first), one under way or waiting
-    /// stops, and anything else starts or carries on.
+    /// `D` on a book's page: one under way or waiting stops, and anything else starts or carries
+    /// on. It never removes: a whole download has nothing for `D` to do, and `x` removes
+    /// (asked first).
     pub(crate) fn download_key(&mut self, id: &str) {
         match self.downloads.here(id) {
-            OnThisPc::Whole => self.ask_remove(id),
+            OnThisPc::Whole => {}
             OnThisPc::Downloading { .. } | OnThisPc::Waiting => self.host.stop_download(id),
             OnThisPc::Nothing | OnThisPc::Partial(_) => self.start_download(id),
         }
