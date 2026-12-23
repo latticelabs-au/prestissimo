@@ -289,8 +289,9 @@ version, and that its DLL is the one the plugin list names (its SHA-256). The li
 plugins built and attested by their own repository's release workflow; `owner/repo` installs
 check the manifest and the API version alone. A plugin updates only from where it came from:
 the list, or the repository named at install (a repository renamed since is still the same one).
-Another repository's plugin with the same id is never offered as an update, and never installed
-over yours. The list is fetched only when the marketplace opens or a command needs it, and kept
+Another repository's plugin with the same id is never offered as an update. It is put over yours
+only when you ask: `i` on it asks first, and `y` replaces the plugin installed by hand, or from
+another repository, with the listed one (its settings stay). The list is fetched only when the marketplace opens or a command needs it, and kept
 for a day. Making a plugin starts with "Use this template" on [latticelabs-au/prestissimo-plugin](https://github.com/latticelabs-au/prestissimo-plugin).
 
 Plugins run in one Prestissimo at a time: the window, or the one an AI client started without a

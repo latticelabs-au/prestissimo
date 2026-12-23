@@ -1022,3 +1022,99 @@ fn a_fatal_problem_shows_bold_in_the_warning_colour_and_ordinary_keys_never_clea
     let both = status(&app).0;
     assert!(both.contains("sign") && both.contains("no audio output"), "{both}");
 }
+
+// ---- #68: shelf cards fill the row ----
+
+fn home_with_long_albums(w: u16, h: u16) -> TestApp {
+    let (mut app, n) = {
+        let mut app = App::new(FakeCatalog::demo(50), RecordingEngine::default(), Saved { view: View::Home, sidebar: true, ..Saved::default() });
+        app.set_browse_source(|_r: BrowseRequest| {});
+        let (n, inbox) = prestissimo_tui::inbox();
+        app.set_inbox(inbox);
+        app.resize(w, h);
+        (app, n)
+    };
+    let items: Vec<Item> = (0..10)
+        .map(|i| Item::Album(prestissimo_apple::Album { catalog_id: Some(format!("a{i}")), name: format!("An Album Title Number {i} Long"), artist: format!("Band {i}"), ..Default::default() }))
+        .collect();
+    let page = Page { title: "Home".into(), shelves: vec![Shelf { title: "Albums".into(), items }], ..Page::default() };
+    n.send(prestissimo_tui::Update::Page { key: "home".into(), page: Ok(page) });
+    app.poll_inbox();
+    app
+}
+
+/// The column (in cells) of the last character of `s` that is not a space.
+fn last_column(s: &str) -> usize {
+    s.chars().count() - s.chars().rev().take_while(|c| *c == ' ').count() - 1
+}
+
+#[test]
+fn shelf_cards_fill_the_row_and_the_arrow_ends_where_the_header_does() {
+    for (w, h) in [(120u16, 40u16), (200, 40)] {
+        let app = home_with_long_albums(w, h);
+        assert!(app.sidebar_shown(), "{w} columns");
+        let lines = screen(&draw(&app, w, h));
+        let header = lines.iter().position(|l| l.contains("1 of 10")).unwrap_or_else(|| panic!("{lines:#?}"));
+        let cards = &lines[header + 1];
+        let header_end = last_column(&lines[header]);
+        let arrow = cards.chars().position(|c| c == '›').unwrap_or_else(|| panic!("no › on {cards:?}"));
+        assert_eq!(arrow, header_end, "{w}: the arrow is in the header count's last column");
+        // The cards fill the row, up to the arrow: the layout's count, each its width, the first
+        // few one cell wider when the room does not divide.
+        let chars: Vec<char> = cards.chars().collect();
+        let starts: Vec<usize> = (0..chars.len()).filter(|&i| chars[i..].starts_with(&['A', 'n', ' ', 'A', 'l', 'b', 'u', 'm'])).collect();
+        let first = starts[0];
+        let page_w = arrow - first + 4;
+        let (n, card_w) = prestissimo_tui::pages::card_layout(page_w);
+        assert_eq!(starts.len(), n, "{w}: {n} cards of {card_w} in {page_w}: {cards:?}");
+        let extra = (page_w - 4) % n;
+        for (k, at) in starts.iter().enumerate() {
+            assert_eq!(*at, first + k * card_w + k.min(extra), "{w}: card {k}");
+        }
+        // The names are cut only as far as the room needs: at 200 the whole name shows.
+        if w == 200 {
+            assert!(cards.contains("An Album Title Number 1 Long"), "{cards:?}");
+        }
+        assert!(cards.contains("An Album Title Number 0"), "{cards:?}");
+    }
+}
+
+#[test]
+fn the_arrow_keys_still_move_one_card_and_keep_it_in_view_at_every_width() {
+    for w in [100u16, 120, 160, 200, 240] {
+        let mut app = home_with_long_albums(w, 40);
+        for i in 1..10 {
+            press(&mut app, KeyCode::Right);
+            let term = draw(&app, w, 40);
+            let lines = screen(&term);
+            let header = lines.iter().position(|l| l.contains(&format!("{} of 10", i + 1))).unwrap_or_else(|| panic!("{w}: {i}: {lines:#?}"));
+            // The selected card is lit on the row under the header: it is in view.
+            let buf = term.backend().buffer();
+            assert!((0..w).any(|x| buf[(x, header as u16 + 1)].bg == ratatui::style::Color::Rgb(46, 46, 58)), "{w}: card {i} is in view: {:?}", lines[header + 1]);
+        }
+    }
+}
+
+#[test]
+fn a_shelf_of_fifty_thousand_cards_draws_and_moves_within_the_frame_budget() {
+    let (w, h) = (200u16, 40u16);
+    let mut app = App::new(FakeCatalog::demo(50), RecordingEngine::default(), Saved { view: View::Home, sidebar: true, ..Saved::default() });
+    app.set_browse_source(|_r: BrowseRequest| {});
+    let (n, inbox) = prestissimo_tui::inbox();
+    app.set_inbox(inbox);
+    app.resize(w, h);
+    let items: Vec<Item> = (0..50_000).map(|i| Item::Album(prestissimo_apple::Album { catalog_id: Some(format!("a{i}")), name: format!("An Album Title Number {i} Long"), artist: "Band".into(), ..Default::default() })).collect();
+    n.send(prestissimo_tui::Update::Page { key: "home".into(), page: Ok(Page { title: "Home".into(), shelves: vec![Shelf { title: "Albums".into(), items }], ..Page::default() }) });
+    app.poll_inbox();
+    let mut times = Vec::new();
+    for _ in 0..300 {
+        let t = Instant::now();
+        press(&mut app, KeyCode::Right);
+        draw(&app, w, h);
+        times.push(t.elapsed());
+    }
+    times.sort_unstable();
+    let p95 = times[times.len() * 95 / 100];
+    eprintln!("a shelf of 50,000 cards, key plus frame: p95 {p95:?}, worst {:?}", times.last().unwrap());
+    assert!(p95 < Duration::from_millis(16), "p95 {p95:?}");
+}

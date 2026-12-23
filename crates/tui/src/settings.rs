@@ -406,6 +406,19 @@ pub struct LibraryInfo {
     pub syncing: bool,
 }
 
+/// `text` as a sentence: its first letter a capital and a full stop at its end (or the mark it
+/// has). Messages that carry a host's or a library's error text go through it.
+pub(crate) fn sentence(text: &str) -> String {
+    let text = text.trim();
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else { return String::new() };
+    let mut said: String = first.to_uppercase().chain(chars).collect();
+    if !said.ends_with(['.', '!', '?']) {
+        said.push('.');
+    }
+    said
+}
+
 /// A question waiting for `y`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirm {
@@ -415,6 +428,9 @@ pub enum Confirm {
     /// Removing the plugin with this key, named as it was asked. By key, not by row: the rows
     /// move when the plugins folder is listed anew while the question is open.
     RemovePlugin { key: String, name: String },
+    /// Replacing the plugin with this key (installed by hand, or from another repository, as
+    /// `how` says) with the listed one.
+    ReplacePlugin { key: String, name: String, how: &'static str },
 }
 
 /// When the library's auto sync is due: what the timer thread ([`start_auto_sync`]) is told.
@@ -808,7 +824,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 Check::NotChecked => text("", Tone::Action),
                 Check::Checking => text("Checking...", Tone::Muted),
                 Check::Done(UpdateCheck::Same) => text("Up to date", Tone::Good),
-                Check::Done(UpdateCheck::Newer(v)) => (format!("Version {v} is out"), Tone::Warn),
+                Check::Done(UpdateCheck::Newer(v)) => (format!("Update {v} available"), Tone::Warn),
                 Check::Done(UpdateCheck::Older(_)) => text("Up to date (newer than the latest release)", Tone::Good),
                 Check::Done(UpdateCheck::NoRelease) => text("No release is published yet", Tone::Muted),
                 Check::Done(UpdateCheck::Failed(_)) => text("Could not check", Tone::Warn),
@@ -835,9 +851,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 _ => format!("Enter connects {}: {}", a.name(), item.about().to_lowercase().replace("lets the ai client", "it can then")),
             },
             Item::CheckUpdates => match &s.update {
-                Check::Done(UpdateCheck::Failed(why)) => format!("Could not check: {why}"),
-                Check::Done(UpdateCheck::Newer(v)) => format!("Version {v} is out: copy the update command and run it in PowerShell"),
-                Check::Done(UpdateCheck::Older(v)) => format!("The latest release is {v}; this build is newer"),
+                Check::Done(UpdateCheck::Failed(why)) => sentence(&format!("Could not check: {why}")),
+                Check::Done(UpdateCheck::Newer(v)) => format!("Version {v} is out. Copy the update command and run it in PowerShell."),
+                Check::Done(UpdateCheck::Older(v)) => format!("The latest release is {v}. This build is newer."),
                 _ => item.about().into(),
             },
             Item::AutoSync => {
@@ -1065,6 +1081,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                         }
                         Confirm::Unlink(a) => self.change_assistant(a, false),
                         Confirm::RemovePlugin { key, .. } => self.remove_plugin_key(&key),
+                        Confirm::ReplacePlugin { key, name, .. } => self.replace_plugin_key(&key, &name),
                     }
                 }
                 KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('n' | 'N') => self.settings.confirm = None,
@@ -1589,14 +1606,16 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Outcome::SignedOut(Err(why)) => self.background_status(format!("Signing out failed: {why}")),
             Outcome::Update(check) => {
                 if std::mem::take(&mut self.settings.update_asked) {
+                    // A newer version, an older one and a failure are said once, on the about line
+                    // under the page while the item is selected, so the status line adds no copy.
                     let message = match &check {
-                        UpdateCheck::Same => format!("Prestissimo {VERSION} is up to date"),
-                        UpdateCheck::Newer(v) => format!("Version {v} is out: Copy the update command and run it in PowerShell"),
-                        UpdateCheck::Older(v) => format!("Up to date: this build ({VERSION}) is newer than the latest release ({v})"),
-                        UpdateCheck::NoRelease => "No release of Prestissimo is published yet".into(),
-                        UpdateCheck::Failed(why) => format!("Could not check for updates: {why}"),
+                        UpdateCheck::Same => Some(format!("Prestissimo {VERSION} is up to date.")),
+                        UpdateCheck::NoRelease => Some("No release of Prestissimo is published yet.".to_owned()),
+                        UpdateCheck::Newer(_) | UpdateCheck::Older(_) | UpdateCheck::Failed(_) => None,
                     };
-                    self.background_status(message);
+                    if let Some(message) = message {
+                        self.background_status(message);
+                    }
                 }
                 self.settings.update = Check::Done(check);
             }
@@ -1736,6 +1755,8 @@ pub enum Request {
     InstallPlugin(String),
     UpdatePlugin(String),
     RemovePlugin(String),
+    /// Puts the listed plugin over the one installed with its id, from by hand or another repository.
+    ReplacePlugin(String),
     /// The active audio outputs.
     Outputs,
 }
@@ -1780,6 +1801,10 @@ pub trait Jobs {
     fn install_plugin(&mut self, id: &str) -> Result<String, String>;
     fn update_plugin(&mut self, id: &str) -> Result<String, String>;
     fn remove_plugin(&mut self, id: &str) -> Result<String, String>;
+    /// Replaces the plugin installed with this id by the listed one.
+    fn replace_plugin(&mut self, _id: &str) -> Result<String, String> {
+        Err("Plugins cannot be replaced here.".into())
+    }
     /// The plugins folder's folders, read now.
     fn plugins_found(&mut self) -> Vec<Found>;
     /// The active audio outputs, in Windows' order. Asks Windows: only ever on the worker.
@@ -1832,6 +1857,10 @@ pub fn answer<J: Jobs + ?Sized>(jobs: &mut J, request: Request) -> Outcome {
             let said = jobs.remove_plugin(&id);
             Outcome::PluginChanged { id, said, found: Some(jobs.plugins_found()) }
         }
+        Request::ReplacePlugin(id) => {
+            let said = jobs.replace_plugin(&id);
+            Outcome::PluginChanged { id, said, found: Some(jobs.plugins_found()) }
+        }
         Request::Outputs => Outcome::Outputs(jobs.outputs()),
     }
 }
@@ -1847,7 +1876,7 @@ fn failed(request: &Request) -> Outcome {
         Request::CheckUpdate => Outcome::Update(UpdateCheck::Failed("it failed unexpectedly".into())),
         Request::Copy { .. } | Request::Open { .. } => Outcome::Done(why()),
         Request::PluginIndex { .. } => Outcome::PluginIndex(Err("The list of plugins could not be read: it failed unexpectedly.".into())),
-        Request::InstallPlugin(id) | Request::UpdatePlugin(id) | Request::RemovePlugin(id) => {
+        Request::InstallPlugin(id) | Request::UpdatePlugin(id) | Request::RemovePlugin(id) | Request::ReplacePlugin(id) => {
             Outcome::PluginChanged { id: id.clone(), said: Err(format!("The plugin {id} could not be changed: it failed unexpectedly.")), found: None }
         }
         Request::Outputs => Outcome::Outputs(Err("it failed unexpectedly".into())),
@@ -1957,6 +1986,10 @@ impl Jobs for SystemJobs {
 
     fn remove_plugin(&mut self, id: &str) -> Result<String, String> {
         crate::plugin_cli::remove_plugin(&standard_market()?, id)
+    }
+
+    fn replace_plugin(&mut self, id: &str) -> Result<String, String> {
+        crate::plugin_cli::replace_plugin(&standard_market()?, id)
     }
 
     fn plugins_found(&mut self) -> Vec<Found> {
@@ -2726,6 +2759,46 @@ mod tests {
     }
 
     #[test]
+    fn the_result_of_checking_for_updates_is_said_once_on_the_about_line() {
+        let (mut app, asked) = with_worker(Saved::default());
+        select(&mut app, Item::CheckUpdates);
+        key(&mut app, KeyCode::Enter);
+        assert!(asked.borrow().contains(&Request::CheckUpdate));
+        app.settings_outcome(Outcome::Update(UpdateCheck::Newer("1.3.0".into())));
+        let lines = screen(&app, 80, 30).join("\n");
+        assert_eq!(lines.matches("is out").count(), 1, "said once:\n{lines}");
+        assert!(lines.contains("Update 1.3.0 available"), "the value is not cut at 80 columns:\n{lines}");
+        assert!(app.status().is_none(), "no second copy on the status line: {:?}", app.status());
+        // A failure and an older release are said on the about line alone, as sentences.
+        app.settings_outcome(Outcome::Update(UpdateCheck::Failed("the server did not answer".into())));
+        assert_eq!(app.settings_about(), "Could not check: the server did not answer.");
+        assert!(app.status().is_none());
+        app.settings_outcome(Outcome::Update(UpdateCheck::Older("0.1.0".into())));
+        assert_eq!(app.settings_about(), "The latest release is 0.1.0. This build is newer.");
+    }
+
+    #[test]
+    fn a_sentence_has_a_capital_and_a_full_stop() {
+        assert_eq!(sentence("missing field `api` at line 3"), "Missing field `api` at line 3.");
+        assert_eq!(sentence("Already one."), "Already one.");
+        assert_eq!(sentence("  what now?  "), "What now?");
+        assert_eq!(sentence(""), "");
+    }
+
+    #[test]
+    fn the_label_column_fits_the_longest_label_and_the_values_get_the_rest() {
+        let (mut app, _) = with_worker(Saved::default());
+        ch(&mut app, ',');
+        let lines = screen(&app, 80, 30);
+        let longest = ROWS.iter().filter_map(|r| if let Row::Item(i) = r { Some(app.settings_label(*i).chars().count()) } else { None }).max().unwrap();
+        let (_, _, value_x) = crate::look::columns(Rect::new(0, 0, 80, 30), longest);
+        assert!(value_x < 39, "values start before half the width: {value_x}");
+        let (label, value) = (app.settings_label(Item::SignedIn).to_owned(), app.settings_value(Item::SignedIn).0);
+        let row = lines.iter().find(|l| l.contains(&label)).unwrap_or_else(|| panic!("{}", lines.join("\n")));
+        assert!(row.chars().skip(value_x as usize).collect::<String>().starts_with(&value), "{value:?} starts at column {value_x}: {row:?}");
+    }
+
+    #[test]
     fn about_checks_for_updates_once_by_itself_and_again_when_asked() {
         let (mut app, asked) = with_worker(Saved::default());
         select(&mut app, Item::OpenOn);
@@ -2742,8 +2815,10 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         assert_eq!(asked.borrow().iter().filter(|r| **r == Request::CheckUpdate).count(), 2, "Enter checks again");
         app.settings_outcome(Outcome::Update(UpdateCheck::Newer("0.3.0".into())));
-        assert!(app.status().unwrap().starts_with("Version 0.3.0 is out"));
-        assert_eq!(app.settings_value(Item::CheckUpdates).0, "Version 0.3.0 is out");
+        assert_eq!(app.status(), None, "said once, on the about line");
+        assert_eq!(app.settings_value(Item::CheckUpdates).0, "Update 0.3.0 available");
+        select(&mut app, Item::CheckUpdates);
+        assert_eq!(app.settings_about(), "Version 0.3.0 is out. Copy the update command and run it in PowerShell.");
         select(&mut app, Item::CopyUpdateCommand);
         key(&mut app, KeyCode::Enter);
         assert!(matches!(asked.borrow().last(), Some(Request::Copy { text, .. }) if text == UPDATE_COMMAND));

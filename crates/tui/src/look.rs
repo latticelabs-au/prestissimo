@@ -18,6 +18,9 @@ pub const DIM: Color = Color::DarkGray;
 pub const SELECTED_BG: Color = Color::Rgb(46, 46, 58);
 /// Warnings and failures.
 pub const WARN: Color = Color::Yellow;
+/// The faint box behind a form field's value, so an empty field still shows where it is. The
+/// focused field has [`SELECTED_BG`] instead.
+pub const FIELD_BG: Color = Color::Rgb(30, 30, 40);
 
 /// Where a row's text starts, right of its mark: Apple Music's song lists and a plugin's lists
 /// and tables alike.
@@ -230,6 +233,27 @@ pub fn title_row(buf: &mut Buffer, x: u16, right: u16, y: u16, crumbs: &[&str], 
     }
 }
 
+/// A section's header on row `y`, from `x` to `right` (exclusive): its title in the accent
+/// colour, bold, and a rule running to the right edge. Settings' sections and a plugin's
+/// settings page or the marketplace under Settings draw it.
+pub fn section_header(buf: &mut Buffer, x: u16, right: u16, y: u16, title: &str) {
+    let end = put(buf, x, y, title, right.saturating_sub(x), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
+    if right > end + 2 {
+        hline(buf, end + 1, y, right - end - 1, "─", Style::new().fg(DIM));
+    }
+}
+
+/// The columns of a page of labels and values in `area`: where the labels start, how wide the
+/// label column is, and where the values start. The label column fits the longest label
+/// (`longest` cells) and two more, at most half the width, and the values get the rest. Settings'
+/// pages and every plugin form share it, so they line up.
+pub fn columns(area: Rect, longest: usize) -> (u16, u16, u16) {
+    let label_x = area.x + 3;
+    let wide = (longest as u16).saturating_add(2).max(10);
+    let label_w = wide.min(area.width / 2).min(area.width.saturating_sub(8));
+    (label_x, label_w, label_x + label_w)
+}
+
 /// A row of `w` cells of `symbol` from `x`.
 #[inline]
 pub fn hline(buf: &mut Buffer, x: u16, y: u16, w: u16, symbol: &str, style: Style) {
@@ -313,17 +337,22 @@ pub struct CardFace<'a> {
     pub lit: bool,
 }
 
-/// The cards `left..left + cards` of a shelf of `n`, on the rows of `r` under its header: each
-/// `card_w` cells wide (two of them the gap), the one at `on` selected, with `‹` and `›` where
+/// The cards `left..left + cards` of a shelf of `n`, on the rows of `r` under its header: they
+/// share the room between the two margins (the cells `r` has but 2 each side), each two cells of
+/// it the gap, the first few one cell wider when it does not divide. The one at `on` is
+/// selected, with `‹` at the left edge and `›` in the last column of the header's count where
 /// more are off either side. `lines` is how many rows a card takes (2, or 3 with a third line).
 #[allow(clippy::too_many_arguments)]
-pub fn shelf_cards<'a>(buf: &mut Buffer, r: Rect, card_w: usize, left: usize, cards: usize, n: usize, on: Option<usize>, lines: u16, face: impl Fn(usize) -> CardFace<'a>) {
+pub fn shelf_cards<'a>(buf: &mut Buffer, r: Rect, left: usize, cards: usize, n: usize, on: Option<usize>, lines: u16, face: impl Fn(usize) -> CardFace<'a>) {
     if r.height < 2 {
         return;
     }
-    let text_w = (card_w - 2) as u16;
+    let room = (r.width as usize).saturating_sub(4);
+    let (each, extra) = (room / cards.max(1), room % cards.max(1));
     for (j, i) in (left..(left + cards).min(n)).enumerate() {
-        let cx = r.x + 2 + (j * card_w) as u16;
+        let card_w = (each + usize::from(j < extra)).max(3);
+        let text_w = (card_w - 2) as u16;
+        let cx = r.x + 2 + (j * each + j.min(extra)) as u16;
         let card = face(i);
         let selected = on == Some(i);
         if selected {
@@ -357,7 +386,7 @@ pub fn shelf_cards<'a>(buf: &mut Buffer, r: Rect, card_w: usize, left: usize, ca
         put(buf, r.x, r.y + 1, "‹", 1, marks);
     }
     if left + cards < n {
-        put(buf, r.x + 1 + (cards * card_w) as u16, r.y + 1, "›", 1, marks);
+        put(buf, r.right().saturating_sub(2), r.y + 1, "›", 1, marks);
     }
 }
 

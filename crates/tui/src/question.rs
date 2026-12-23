@@ -36,6 +36,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if let Some(question) = &self.settings.confirm {
             let removing = match question {
                 Confirm::RemovePlugin { name, .. } => format!("Remove {name}?"),
+                Confirm::ReplacePlugin { name, how, .. } => format!("Replace {name}, {how}, with the listed one?"),
                 _ => String::new(),
             };
             let (title, ask, note, keys) = match question {
@@ -56,6 +57,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     removing,
                     "Its files go from the plugins folder; its settings stay. A plugin running now goes the next time Prestissimo starts.",
                     "y remove  esc keep it",
+                ),
+                Confirm::ReplacePlugin { .. } => (
+                    "Replace a plugin",
+                    removing,
+                    "Its settings stay. A plugin running now is replaced the next time Prestissimo starts.",
+                    "y replace  esc keep it",
                 ),
             };
             return Some(Ask { title: title.into(), question: ask, note: note.into(), keys: keys.into() });

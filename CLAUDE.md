@@ -209,7 +209,8 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   `manifest.toml.new` is renamed over the manifest. `source.rs`: where each plugin came from
   (`source.toml` in its folder, with GitHub's number for the repository, `repo_id`, when the
   list gave one); an update comes only from there, and another repository's plugin with the
-  same id is never an update or installed over one. `Home` decides "the same repository": by
+  same id is never an update, and replaces an installed one only through `Market::replace` (the
+  marketplace's `i`, asked first, then one step under `plugins\.lock`). `Home` decides "the same repository": by
   `repo_id` when both sides have one (so a renamed repository's plugin still updates), by
   address otherwise. `plugins\.lock` keeps two
   Prestissimos from changing the folder at once, and a plugin folder that is a link is never

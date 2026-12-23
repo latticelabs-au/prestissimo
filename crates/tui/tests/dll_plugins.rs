@@ -969,8 +969,30 @@ fn a_plugin_settings_page_shows_its_form_and_sends_the_values() {
     assert!(p.line_with("Server").contains("https://abs.example"), "{}", p.line_with("Server"));
     assert!(p.screen().iter().any(|l| l.contains("enter save") && l.contains("esc back")), "{}", p.screen().join("\n"));
 
-    // Every key types here, the player's own included, and a secret shows as dots.
-    p.key(KeyCode::Tab);
+    // The page looks like the rest of Settings (#22): no rule across the width under the title row,
+    // the labels in Settings' columns, and every field in a box, the empty password too.
+    let lines = p.screen();
+    for (y, l) in lines.iter().enumerate().take(8).skip(1) {
+        assert!(l.trim().is_empty() || l.chars().any(|c| c != '─' && c != ' ' && c != '┃' && c != '│'), "row {y} is a bare rule: {l}");
+    }
+    let buf = p.buffer();
+    let row_of = |what: &str| (0..H).find(|&y| line(&buf, y).contains(what)).unwrap();
+    let col_of = |y: u16, what: &str| line(&buf, y).find(what).map(|b| line(&buf, y)[..b].chars().count() as u16).unwrap();
+    let (server_y, password_y) = (row_of("Server"), row_of("Password"));
+    let label_x = col_of(server_y, "Server");
+    assert_eq!(label_x, col_of(password_y, "Password"), "labels in one column");
+    // The values start where look::columns, the one function Settings' pages use, puts them for the
+    // longest label: the same distance from the labels.
+    let (settings_label_x, _, settings_value_x) = prestissimo_tui::look::columns(Rect::new(0, 0, 64, 10), "Password".len());
+    let value_x = col_of(server_y, "https://abs.example");
+    assert_eq!(value_x - label_x, settings_value_x - settings_label_x, "Settings' label column");
+    for x in value_x..value_x + 8 {
+        assert_ne!(buf[(x, password_y)].bg, ratatui::style::Color::Reset, "the empty password shows its box at {x}");
+    }
+
+    // Every key types here, the player's own included, and a secret shows as dots. The server is
+    // filled in, so the form opens on its first empty field, the password.
+    assert!(p.app.plugin_page_open());
     for c in "q0,hunter".chars() {
         p.key(KeyCode::Char(c));
     }

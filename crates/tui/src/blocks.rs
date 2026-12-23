@@ -226,7 +226,13 @@ impl BlockView {
                     state.query = None;
                 }
                 state.folded = None;
-                state.mark_width = list.sections.iter().flat_map(|s| &s.rows).filter_map(|r| r.mark.as_deref()).map(|m| crate::look::width(m) as u16).max().unwrap_or(0).min(MARK_MAX);
+                // The mark column: as wide as the list says or its widest mark, and never narrower
+                // while the screen keeps the list's id, so the rows' text never moves. A one-cell
+                // mark has its own slot and takes no width.
+                let seen = list.sections.iter().flat_map(|s| &s.rows).filter_map(|r| r.mark.as_deref()).map(|m| crate::look::width(m) as u16).max().unwrap_or(0);
+                let kept = if same { state.mark_width } else { 0 };
+                let wide = seen.max(list.mark_width.unwrap_or(0)).min(MARK_MAX).max(kept);
+                state.mark_width = if wide <= 1 { 0 } else { wide };
                 refilter(list, state);
                 let kept = old_row.filter(|_| same).and_then(|id| find(list, state, &id));
                 state.cursor = kept.or_else(|| list.cursor.as_deref().and_then(|id| find(list, state, id))).unwrap_or_else(|| first_row(state));
@@ -261,7 +267,10 @@ impl BlockView {
             }
             state.values = values;
             state.published = form.fields.iter().map(|f| (f.id.clone(), Some(f.value.clone()))).collect();
-            state.focus = focused.and_then(|id| form.fields.iter().position(|f| f.id == id)).unwrap_or(0);
+            // The same form again keeps its focus; one that was not on screen starts on its first
+            // empty field (the password after "Sign in again."), or the first.
+            let first_empty = state.values.iter().position(String::is_empty).unwrap_or(0);
+            state.focus = if same { focused.and_then(|id| form.fields.iter().position(|f| f.id == id)).unwrap_or(first_empty) } else { first_empty };
             state.id = Some(form.id.clone());
         } else {
             self.form = FormState::default();
@@ -521,6 +530,10 @@ impl BlockView {
         let Body::Form(form) = &self.screen.body else { return KeyOutcome::Ignored };
         let state = &mut self.form;
         let fields = form.fields.len();
+        // While the plugin works the form is still: only Esc and the harness's keys act.
+        if form.busy && code != KeyCode::Esc {
+            return KeyOutcome::Handled;
+        }
         match code {
             KeyCode::Esc => return self.back(repeat),
             KeyCode::Tab | KeyCode::Down if fields > 0 => state.focus = (state.focus + 1) % fields,

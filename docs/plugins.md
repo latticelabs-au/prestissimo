@@ -237,11 +237,14 @@ pub struct Screen {
 - **`loading`.** While a screen's books or rows are on their way, publish it with `loading: true`
   (the title row and tabs as they will be): Prestissimo draws "Loading..." once, centred in the
   body, as it does for its own views, and draws no body.
-- **`Body::List(List)`**: rows in sections. `List { id, sections, search, cursor, columns, empty }`. Each
+- **`Body::List(List)`**: rows in sections. `List { id, sections, search, cursor, columns, empty, mark_width }`. Each
   `Section { title, rows }` has an optional heading ("Continue Listening"). Each
   `Row { id, text, detail, mark, dim, search }` has an id sent back in events, a right-hand
   `detail`, a short `mark` before the text (`▶`, `↓`), a `dim` style, and `search`, the text a
-  local search matches when it differs from `text`.
+  local search matches when it differs from `text`. A one-cell mark has Apple Music's mark slot and
+  moves nothing. A wider mark ("↓ now") needs `mark_width` (at most 8): the rows' text then starts
+  in the same column whatever marks the rows carry. A list that does not say it keeps the widest
+  mark it has shown, for as long as its `id` stays.
   - While each new screen has a list with the same `id`, the cursor stays on its row and a
     search box stays open. A list with another id starts afresh: the cursor on its first row, or
     on `cursor` (a row's id), and the search box closed.
@@ -278,10 +281,18 @@ pub struct Screen {
   album's "▶ Play (P)   ⤮ Shuffle (S)"; the keys are the screen's `actions`) and a status line,
   then a list (a book's chapters, as a table).
 - **`Body::Form(Form)`**: `Form { id, title, fields, submit, message, busy }`, with
-  `Field { id, label, value, secret }`. A secret field draws as dots, and its Debug form never
-  shows its value. `message` is a line under the fields (why a sign-in failed), and `busy` shows
-  the form as working, with submit off.
-- **`Body::Text(Vec<Line>)`**: styled lines, for anything else. `Line { spans }`, with
+  `Field { id, label, value, secret, hint }`. A secret field draws as dots, and its Debug form never
+  shows its value. `hint` is an optional example shown dim in an empty field ("https://abs.example.com"):
+  it is not a value, is never sent, and goes at the first character typed. `message` is a line
+  under the fields (why a sign-in failed). `busy` shows the form as working: typing, Tab and Enter
+  do nothing, only Esc (with `back`) and the player's keys act, and `message` is shown muted (say
+  what is going on, "Signing in to abs.example.com...", or a bare "Working..." is shown). A form
+  that was not on screen puts the cursor in its first empty field (the password after "Sign in
+  again"); the same form sent again keeps it. The form is a block at most 64 cells wide, centred
+  and a third of the way down, with each field in a faint box and the labels and values in the
+  columns of Settings' pages.
+- **`Body::Text(Vec<Line>)`**: styled lines, for anything else (a line of one span wider than the
+  screen wraps onto the lines under it, words kept whole). `Line { spans }`, with
   `Span { text, tone }` and `Tone` one of `Normal`, `Muted`, `Dim`, `Accent`, `Warn` and `Bold`.
 - **`Action { key, label, on_row }`**: a key with a label in the status line's hints (`D download`). With
   `on_row`, the event carries the id of the row under the cursor. On a form screen, and while a
@@ -691,9 +702,11 @@ records it. So a plugin whose repository was renamed, or moved, still updates fr
 under its new address. Without that number (installed by `owner/repo` or by hand), the address
 must be the same.
 
-The list's plugin with the same id from another repository is never an update, and is never
-installed over yours: remove yours first to switch. Its data folder would otherwise pass to
-another author's code. A plugin folder that is a link to one elsewhere (your build folder, say)
+The list's plugin with the same id from another repository is never an update. In the
+marketplace, `i` on it asks "Replace <name>, installed by hand, with the listed one?" (or "from
+another repository"), and `y` removes yours and installs the listed one in one step. Its
+settings stay, so what you type there reaches the new plugin: answer yes only for a plugin you
+trust. A plugin folder that is a link to one elsewhere (your build folder, say)
 is never written to: removing it removes the link alone.
 
 Plugins load once, as Prestissimo starts, so what is installed, updated or removed takes effect

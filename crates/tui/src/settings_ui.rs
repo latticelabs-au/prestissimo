@@ -7,7 +7,7 @@
 //! A child module of crate::ui (declared there), so it draws with the helpers there. Only the
 //! rows on screen are touched.
 
-use super::{hline, put, put_right, scrollbar, width, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use super::{put, put_right, scrollbar, width, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
 use crate::look::panel;
 use crate::app::pages::wrap;
 use crate::app::settings::{Row, Tone, KEYS, VERSION};
@@ -50,14 +50,18 @@ pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
         return;
     }
     if let Some(page) = app.settings().plugins.page.as_ref() {
-        crate::app::blocks_ui::draw(buf, area, &page.view);
+        crate::app::blocks_ui::draw_in_settings(buf, area, &page.view);
         return;
     }
     if let Some(market) = app.settings().plugins.market.as_ref() {
-        crate::app::blocks_ui::draw(buf, area, &market.view);
+        crate::app::blocks_ui::draw_in_settings(buf, area, &market.view);
         return;
     }
-    let list = Rect { height: area.height.saturating_sub(1), ..area };
+    // What the selected item does is wrapped under the page, up to 3 lines; the list gives up
+    // the rows for it.
+    let about = app.settings_about();
+    let about_lines = if about.is_empty() { Vec::new() } else { wrap(&about, area.width.saturating_sub(2) as usize, 3) };
+    let list = Rect { height: area.height.saturating_sub(about_lines.len().max(1) as u16), ..area };
     let s = app.settings();
     let (h, len) = (list.height as usize, s.rows.len());
     // The app keeps the selection in view; still, never draw past the end or without it.
@@ -67,20 +71,15 @@ pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
     }
     top = top.min(s.cursor.selected);
     let right = area.right().saturating_sub(1);
-    let label_x = area.x + 3;
-    let label_w = (area.width / 2).clamp(18, 36).min(area.width.saturating_sub(8));
-    let value_x = label_x + label_w;
+    // The label column fits the longest label of the page.
+    let longest = s.rows.iter().filter_map(|r| if let Row::Item(item) = r { Some(width(app.settings_label(*item))) } else { None }).max().unwrap_or(0);
+    let (label_x, label_w, value_x) = crate::look::columns(area, longest);
     let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
     for (n, i) in (top..(top + h).min(len)).enumerate() {
         let y = list.y + n as u16;
         match s.rows[i] {
             Row::Gap => {}
-            Row::Header(section) => {
-                let x = put(buf, area.x + 1, y, section.title(), right.saturating_sub(area.x + 1), accent);
-                if right > x + 2 {
-                    hline(buf, x + 1, y, right - x - 1, "─", Style::new().fg(DIM));
-                }
-            }
+            Row::Header(section) => crate::look::section_header(buf, area.x + 1, right, y, section.title()),
             Row::Item(item) => {
                 let selected = i == s.cursor.selected;
                 if selected {
@@ -109,8 +108,10 @@ pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
         }
     }
     scrollbar(buf, list, len, top);
-    let about = app.settings_about();
-    put(buf, area.x + 1, area.bottom() - 1, &about, area.width.saturating_sub(2), Style::new().fg(DIM));
+    let first = area.bottom().saturating_sub(about_lines.len().max(1) as u16);
+    for (n, line) in about_lines.iter().enumerate() {
+        put(buf, area.x + 1, first + n as u16, line, area.width.saturating_sub(2), Style::new().fg(DIM));
+    }
 }
 
 /// The keys overlay or Settings' question over the screen; None when neither is open.
