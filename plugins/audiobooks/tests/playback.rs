@@ -696,6 +696,9 @@ fn a_lost_session_opens_a_new_one_when_the_book_plays_on() {
     set(&place, 1810.0);
     player(&mut plugin, PlayerEvent::Position { at: 1810.0 });
     requests(&abs, "/api/session/ses-1/sync", 1);
+    // The fake records a request before it answers: wait until the plugin knows the session is
+    // gone, or the pause and the play on below could come first.
+    eventually("the plugin knowing the session is gone", || logs(&test).iter().any(|l| l.contains("no longer has this listening session")));
     set(&place, 1840.0);
     player(&mut plugin, PlayerEvent::Paused { at: 1840.0 });
     // Played on (Space): a new session, from here.

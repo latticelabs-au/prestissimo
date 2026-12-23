@@ -548,6 +548,7 @@ impl Worker {
                 p.dirty = true;
                 if AbsError::of(&e).and_then(AbsError::status) == Some(404) {
                     p.lost = true;
+                    self.host.log("The server no longer has this listening session: playing on opens a new one.");
                 } else {
                     self.failed(&e);
                 }
