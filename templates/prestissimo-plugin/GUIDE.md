@@ -325,20 +325,24 @@ speed when it is not 1.0x, the volume or "muted (m)", and the progress with its 
 what the player service plays for the plugin, or what the plugin reports of its own audio (see
 below).
 
-The status line, in every mode, shows the plugin's question, then a warning or a message (its
-notices too), then the key hints. The hints are the screen's own (its actions, `/ search` on a
-list that searches, `Esc` with where it goes back to, and `0` with the next mode; on a form
-`Tab`, `Enter` with the submit label, `Esc` and `Alt+0`, and with a search box open, the search's
-own keys) and the player's: `space pause`, `n/p chapter` (or `next/prev`), `←/→ seek` (`←/→ move`
-where the screen's body takes the arrows, on a shelf), `[/] speed`, `+/- volume`, `m mute` and
-`q quit`. A hint whose key the screen has an action on is left out, and with a form or a search
+The status line, in every mode, shows a message (its notices too, until the next key), then a
+lasting problem, then the key hints. A question is not on the status line: it is a box over the
+content area, with the plugin's title, the question in bold and the keys `y yes` and `any other
+key no`; the status line shows only those keys while it is open. The hints are one style, a named
+key in lower case (`enter`, `esc`, `tab`, `space`, `alt+0`) or a letter as typed, then a lower
+case verb. They are the screen's own (its actions, `/ search` on a list that searches, `esc back`,
+and `0` with the next mode; on a form `tab next field`, `enter` with the submit label, `esc back`
+and `alt+0`, and with a search box open, the search's own keys) and the player's: `space pause`
+(`space play` while what is heard is paused), `n/p chapter` (or `next/prev`), `←/→ seek` (`←/→ move`
+where the screen's body takes the arrows, on a shelf), `[/] speed`, `+/- volume`, `m mute`,
+`q quit`, `, settings` and `? keys`. A hint whose key the screen has an action on is left out, and with a form or a search
 box open there are none of the player's.
 
 The screen's hints and the player's are fitted to the line together, by importance, so a narrow
 terminal can drop a plugin's own hints too. They go in this order, the first to go first: `m
-mute`, `←/→ seek` and `[/] speed`, `+/- volume`, the next-mode hint (`0` or `Alt+0`), `n/p
-chapter` and `q quit`, then the screen's actions and `Esc`, and last `/ search` and `space
-pause`. Of equal importance the later hint goes first, so the last of a plugin's actions goes
+mute`, `←/→ seek` and `[/] speed`, `+/- volume`, the next-mode hint (`0` or `alt+0`), `n/p
+chapter` and `q quit`, then the screen's actions and `esc`, and last `/ search`, `space
+pause`, `, settings` and `? keys`. Of equal importance the later hint goes first, so the last of a plugin's actions goes
 before its first. On a form, `Tab` and `Enter` stay longest, and with a search box open its own
 keys do. The last hint left always shows.
 

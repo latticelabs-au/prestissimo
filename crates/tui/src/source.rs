@@ -129,14 +129,24 @@ impl<C: Catalog, E: EngineLink> Source for App<C, E> {
     }
 
     fn marks(&self) -> Marks<'_> {
+        // Only the marks that apply: none with nothing queued, and no shuffle, repeat or Autoplay
+        // for a live broadcast. Autoplay follows the queue's end, so not with repeat on or a
+        // station playing.
+        if self.queue.current().is_none() {
+            return Marks::default();
+        }
+        let live = self.playing_live();
+        let station = self.station_name();
+        let repeat = self.queue.repeat();
         Marks {
-            shuffle: self.queue.shuffle(),
-            autoplay: self.autoplay_on(),
-            repeat: match self.queue.repeat() {
+            shuffle: !live && self.queue.shuffle(),
+            autoplay: !live && station.is_none() && repeat == Repeat::Off && self.autoplay_on(),
+            repeat: match repeat {
                 Repeat::Off => None,
+                _ if live => None,
                 r => Some(r.label()),
             },
-            station: self.station_name(),
+            station,
         }
     }
 
@@ -346,6 +356,8 @@ pub const SPEED_HINT: &str = "[/] speed";
 pub const VOLUME_HINT: &str = "+/- volume";
 pub const MUTE_HINT: &str = "m mute";
 pub const QUIT_HINT: &str = "q quit";
+pub const SETTINGS_HINT: &str = ", settings";
+pub const KEYS_HINT: &str = "? keys";
 
 /// One key hint in the status line: its words, its rank (the highest rank is dropped first when
 /// the line does not fit, the later of equal ranks first) and its place (`at`: hints are shown in
@@ -374,6 +386,8 @@ pub mod at {
     pub const VOLUME: u16 = 400;
     pub const MUTE: u16 = 600;
     pub const QUIT: u16 = 900;
+    pub const SETTINGS: u16 = QUIT + 10;
+    pub const KEYS: u16 = QUIT + 20;
 }
 
 /// The hints of the transport and harness keys, the same in every mode (playing or not), each with
@@ -401,6 +415,13 @@ pub fn shared_hints(caps: Caps, on_shelf: bool, space: &'static str, taken: impl
     }
     if !taken('q') {
         hints.push(Hint::new(QUIT_HINT, 3, at::QUIT));
+    }
+    // Settings and the keys list are the harness's in every mode.
+    if !taken(',') {
+        hints.push(Hint::new(SETTINGS_HINT, 1, at::SETTINGS));
+    }
+    if !taken('?') {
+        hints.push(Hint::new(KEYS_HINT, 0, at::KEYS));
     }
     hints
 }
@@ -443,9 +464,20 @@ mod tests {
     #[test]
     fn a_plugin_without_chapters_or_a_speed_gets_the_music_hints() {
         let texts = words(Caps::default(), false, |_| false);
-        assert_eq!(texts, [SPACE_HINT, NEXT_PREVIOUS_HINT, SEEK_HINT, VOLUME_HINT, MUTE_HINT, QUIT_HINT]);
+        assert_eq!(texts, [SPACE_HINT, NEXT_PREVIOUS_HINT, SEEK_HINT, VOLUME_HINT, MUTE_HINT, QUIT_HINT, SETTINGS_HINT, KEYS_HINT]);
         let shelf = words(Caps::default(), true, |_| false);
         assert!(shelf.contains(&MOVE_HINT) && !shelf.contains(&SEEK_HINT), "{shelf:?}");
+    }
+
+    #[test]
+    fn the_space_hint_follows_the_state_heard() {
+        let view = |state, live| PlayView { state, title: "t".into(), artist: "".into(), album: "".into(), position: 0.0, length: 0.0, live, speed: 1.0, loved: false };
+        assert_eq!(space_hint(None), SPACE_PLAY_HINT);
+        assert_eq!(space_hint(Some(&view(PlayState::Playing, false))), SPACE_HINT);
+        assert_eq!(space_hint(Some(&view(PlayState::Loading, false))), SPACE_HINT);
+        assert_eq!(space_hint(Some(&view(PlayState::Paused, false))), SPACE_PLAY_HINT);
+        assert_eq!(space_hint(Some(&view(PlayState::Stopped, false))), SPACE_PLAY_HINT);
+        assert_eq!(space_hint(Some(&view(PlayState::Playing, true))), SPACE_STOP_HINT);
     }
 
     #[test]

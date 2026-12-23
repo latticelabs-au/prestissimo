@@ -232,7 +232,8 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   Music's song, else the mode's own source): `source.rs` (`Source`: Apple Music
   over the app's state, every plugin through the one `PluginSource` adapter; the one transport key
   map), `playbar.rs` (the one play bar, drawn by `ui.rs`' footer with the status line),
-  `volume.rs` (the one volume and mute, applied to the engine and the player service) and
+  `question.rs` (the one yes or no question, a box drawn through `look::panel`, the one panel every
+  overlay uses), `volume.rs` (the one volume and mute, applied to the engine and the player service) and
   `output.rs` (the audio output, chosen in Settings and applied to the engine and the player
   service; `Command::SetOutput` in the engine protocol). The interface's module docs state the
   rules: the player has modes (Apple Music's, then one per plugin, `0` to the next), each its own

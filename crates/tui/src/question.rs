@@ -1,0 +1,81 @@
+//! The one yes or no question, for every mode: Apple Music's own (sign out, unlink claude.ai,
+//! remove a plugin, delete from the library) and every plugin's ([`crate::inproc::Plugin::question`],
+//! from its mode or from its Settings page). It is one box over the content area, drawn by `ui`
+//! through the one panel ([`crate::look::panel`]); the status line shows only its keys while it is
+//! open. Which keys answer is each question's own: a plugin's takes `y` for yes and any other key
+//! for no (the plugin contract), Apple Music's takes `y` for yes and Esc to keep, so a held key
+//! can never answer a destructive question by accident.
+//!
+//! A child module of crate::app, like plugins.rs, so it reads the app's own state.
+
+use super::settings::Confirm;
+use super::{actions, App};
+use crate::catalog::Catalog;
+use crate::engine::EngineLink;
+
+/// What a plugin's question answers with: yes on `y`, no on anything else.
+pub const PLUGIN_KEYS: &str = "y yes  any other key no";
+
+/// The open question, ready to draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ask {
+    /// The box's title: the plugin's for a plugin's question.
+    pub title: String,
+    /// The question, in bold.
+    pub question: String,
+    /// More words under it; may be empty.
+    pub note: String,
+    /// The keys that answer it, in the one hint style (also the status line's words).
+    pub keys: String,
+}
+
+impl<C: Catalog, E: EngineLink> App<C, E> {
+    /// The open question, if one is: a Settings question, the delete question of the actions
+    /// menu, or a plugin's. O(1) checks; the text is built only while one is open.
+    pub fn ask(&self) -> Option<Ask> {
+        if let Some(question) = &self.settings.confirm {
+            let removing = match question {
+                Confirm::RemovePlugin { name, .. } => format!("Remove {name}?"),
+                _ => String::new(),
+            };
+            let (title, ask, note, keys) = match question {
+                Confirm::SignOut => (
+                    "Sign out",
+                    "Sign out of Apple Music?".to_string(),
+                    "The saved sign-in and the sign-in window's data are deleted and playback stops. Apple's sign-in window comes back when you next play.",
+                    "y sign out  esc keep it",
+                ),
+                Confirm::Unlink(_) => (
+                    "Unlink claude.ai",
+                    "Unlink claude.ai from this PC?".to_string(),
+                    "Every AI client connected through your relay is signed out. The relay stays in your Cloudflare account.",
+                    "y unlink  esc keep it",
+                ),
+                Confirm::RemovePlugin { .. } => (
+                    "Remove a plugin",
+                    removing,
+                    "Its files go from the plugins folder; its settings stay. A plugin running now goes the next time Prestissimo starts.",
+                    "y remove  esc keep it",
+                ),
+            };
+            return Some(Ask { title: title.into(), question: ask, note: note.into(), keys: keys.into() });
+        }
+        if let actions::Mode::Confirm(t) = self.actions_mode() {
+            return Some(Ask {
+                title: "Delete from Library".into(),
+                question: format!("Delete \"{}\" from your library?", actions::item_name(&t.item)),
+                note: "It goes from your library on all your devices.".into(),
+                keys: "y delete  esc keep it".into(),
+            });
+        }
+        if let Some(plugin) = self.open_plugin_screen() {
+            if let Some(question) = plugin.question() {
+                return Some(Ask { title: plugin.title().to_owned(), question: question.to_owned(), note: String::new(), keys: PLUGIN_KEYS.into() });
+            }
+        }
+        let view = self.plugin_page_view()?;
+        let question = view.question()?;
+        let title = self.plugin_page_title().and_then(|t| t.rsplit(" › ").next().map(str::to_owned)).unwrap_or_else(|| "Question".into());
+        Some(Ask { title, question: question.to_owned(), note: String::new(), keys: PLUGIN_KEYS.into() })
+    }
+}

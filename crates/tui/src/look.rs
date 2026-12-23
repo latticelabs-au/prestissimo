@@ -44,6 +44,45 @@ pub fn scrollbar(buf: &mut Buffer, r: Rect, len: usize, top: usize) {
     }
 }
 
+/// The one panel every overlay is drawn in (the actions menu, the picker, the naming box, the
+/// credits, the keys list and every question): a bordered box of `w` by `h` cells centred in
+/// `area` (the content area, between the top row and the play bar), with `title` on its top
+/// edge. Everything under it, and a margin of 2 columns either side and 1 row above and below,
+/// is cleared, so no fragment of the screen touches the border; the margin is clipped to `area`.
+/// Returns the inside (a cell of padding left and right), empty when the box is too small to
+/// draw. O(the box's perimeter plus its area), which is the cells it covers anyway.
+pub fn panel(buf: &mut Buffer, area: Rect, w: u16, h: u16, title: &str) -> Rect {
+    let area = area.intersection(buf.area);
+    // Leave room for the margin where the area has it.
+    let w = w.min(if area.width >= 10 { area.width - 4 } else { area.width });
+    let h = h.min(if area.height >= 5 { area.height - 2 } else { area.height });
+    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    let margin = Rect::new(r.x.saturating_sub(2), r.y.saturating_sub(1), w + 4, h + 2).intersection(area);
+    for y in margin.top()..margin.bottom() {
+        for x in margin.left()..margin.right() {
+            buf[(x, y)].reset();
+        }
+    }
+    if w < 6 || h < 3 {
+        return Rect::new(r.x, r.y, 0, 0);
+    }
+    let edge = Style::new().fg(MUTED);
+    let (right, bottom) = (r.right() - 1, r.bottom() - 1);
+    hline(buf, r.x + 1, r.y, w - 2, "─", edge);
+    hline(buf, r.x + 1, bottom, w - 2, "─", edge);
+    for y in r.y + 1..bottom {
+        buf[(r.x, y)].set_symbol("│").set_style(edge);
+        buf[(right, y)].set_symbol("│").set_style(edge);
+    }
+    for (x, y, corner) in [(r.x, r.y, "┌"), (right, r.y, "┐"), (r.x, bottom, "└"), (right, bottom, "┘")] {
+        buf[(x, y)].set_symbol(corner).set_style(edge);
+    }
+    let x = put(buf, r.x + 1, r.y, " ", w - 2, edge);
+    let x = put(buf, x, r.y, title, right.saturating_sub(x + 1), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
+    put(buf, x, r.y, " ", right.saturating_sub(x), edge);
+    Rect::new(r.x + 2, r.y + 1, w - 4, h - 2)
+}
+
 /// A short string formatted on the stack.
 pub struct StackStr {
     buf: [u8; 64],
@@ -199,6 +238,13 @@ pub fn hline(buf: &mut Buffer, x: u16, y: u16, w: u16, symbol: &str, style: Styl
     }
 }
 
+/// The progress row with nothing playing: a dim rule, with no times.
+pub fn idle_progress(buf: &mut Buffer, r: Rect) {
+    if r.width > 2 {
+        hline(buf, r.x + 1, r.y, r.width - 2, "─", Style::new().fg(DIM));
+    }
+}
+
 /// The progress line on the first row of `r`: elapsed, the bar, and the length (or LIVE).
 pub fn progress(buf: &mut Buffer, r: Rect, shown: f64, total: f64, live: bool) {
     let muted = Style::new().fg(MUTED);
@@ -234,7 +280,12 @@ pub fn heading_style() -> Style {
 pub fn tab(buf: &mut Buffer, x: u16, y: u16, right: u16, key: impl std::fmt::Display, label: &str, selected: bool, trail: u16) -> u16 {
     let style = if selected { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { Style::new().fg(MUTED) };
     let mut text = StackStr::new();
-    let _ = write!(text, "{key} {label}");
+    // An empty label is the digit-only form of a narrow row.
+    if label.is_empty() {
+        let _ = write!(text, "{key}");
+    } else {
+        let _ = write!(text, "{key} {label}");
+    }
     put(buf, x + 1, y, text.as_str(), right.saturating_sub(x + 1), style) + trail
 }
 

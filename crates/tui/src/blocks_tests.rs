@@ -271,7 +271,7 @@ fn a_form_types_hides_secrets_and_sends_its_values() {
     assert!(screen.contains("https://abs.example.com") && screen.contains("me@home"), "{screen}");
     assert!(screen.contains(&"•".repeat("s3cret-pass".len())), "{screen}");
     assert!(!screen.contains("s3cret") && !screen.contains("pass"), "the secret shows: {screen}");
-    assert!(screen_hints(&view).contains("Enter Sign in"), "{}", screen_hints(&view));
+    assert!(screen_hints(&view).contains("enter sign in"), "{}", screen_hints(&view));
     // Even in a field too narrow for it, only dots show.
     let narrow = text(&drawn(&view, 24, 7));
     assert!(!narrow.contains("s3cret") && !narrow.contains("pass"), "{narrow}");
@@ -475,7 +475,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(view.key(held(KeyCode::Esc)), KeyOutcome::Handled, "a held Esc goes back once");
     let hints = screen_hints(&view);
-    assert!(hints.contains("Enter Sign in  Esc servers  Alt+0 Apple Music"), "{hints}");
+    assert!(hints.contains("enter sign in  esc back  alt+0 Apple Music"), "{hints}");
     // A busy form goes back too: the plugin decides what that stops.
     view.set(back(sign_in(true, None), "servers"));
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
@@ -488,7 +488,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
     assert_eq!(view.key(held(KeyCode::Backspace)), KeyOutcome::Handled);
     let hints = screen_hints(&view);
-    assert!(hints.contains("Esc library  0 Apple Music"), "{hints}");
+    assert!(hints.contains("esc back  0 Apple Music"), "{hints}");
 
     // A list that searches: in the box, Esc closes it and Backspace deletes; then both go back.
     view.set(back(list_screen(list("books", vec![Section { title: None, rows: rows(&["b1", "b2"]) }], Search::Local, None)), "servers"));
@@ -502,7 +502,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
     let hints = screen_hints(&view);
-    assert!(hints.contains("/ search  Esc servers  0 Apple Music"), "{hints}");
+    assert!(hints.contains("/ search  esc back  0 Apple Music"), "{hints}");
 
     // Text goes back the same way.
     view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: Some("library".into()), tabs: Vec::new(), loading: false });
@@ -532,9 +532,9 @@ fn the_hints_name_the_mode_that_0_moves_to() {
     assert!(!hints(&view).contains("Apple Music"), "{}", hints(&view));
     // In the search box and in a form, typing takes 0, so it is Alt+0 there.
     key(&mut view, KeyCode::Char('/'));
-    assert!(hints(&view).contains("Esc clear  Alt+0 Stand-in b"), "{}", hints(&view));
+    assert!(hints(&view).contains("esc clear  alt+0 Stand-in b"), "{}", hints(&view));
     view.set(sign_in(false, None));
-    assert!(hints(&view).contains("Enter Sign in  Alt+0 Stand-in b"), "{}", hints(&view));
+    assert!(hints(&view).contains("enter sign in  alt+0 Stand-in b"), "{}", hints(&view));
 }
 
 // ---- tabs, shelves and tables ----

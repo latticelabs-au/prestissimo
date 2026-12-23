@@ -2559,12 +2559,12 @@ mod tests {
         let (mut app, _sent, _tx) = app_with(catalog());
         key(&mut app, KeyCode::Char('.'));
         let text = screen(&app, 90, 30).join("\n");
-        for word in ["Song 000", "Song · Artist 0", "Play Next", "Copy Link", "esc close"] {
+        for word in ["Song 000", "Song · Artist 0", "Play Next", "Copy Link"] {
             assert!(text.contains(word), "{word} in\n{text}");
         }
         // A screen too short for every choice scrolls the selection into view.
         key(&mut app, KeyCode::End);
-        let text = screen(&app, 60, 12).join("\n");
+        let text = screen(&app, 60, 20).join("\n");
         assert!(text.contains("Copy Link"), "{text}");
         // Tiny screens never panic.
         for (w, h) in [(24, 8), (30, 9), (1, 1), (0, 0)] {

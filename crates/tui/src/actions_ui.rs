@@ -6,6 +6,7 @@
 //! touched (a long credits list or playlist picker draws one screenful).
 
 use super::{hline, put, width, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use crate::look::panel;
 use crate::actions::{self, CreditsState, Mode, Target};
 use crate::app::App;
 use crate::catalog::Catalog;
@@ -65,7 +66,7 @@ pub(super) fn overlay<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, a
             let detail = target_detail(&m.target);
             let head = [(actions::item_name(&m.target.item), bold), (detail.as_str(), muted)];
             let rows: Vec<&str> = m.choices.iter().map(|c| c.label()).collect();
-            list_box(buf, area, actions::kind_name(&m.target.item), &head, &rows, m.selected, "↑↓ choose · enter · esc close");
+            list_box(buf, area, actions::kind_name(&m.target.item), &head, &rows, m.selected);
             Some(None)
         }
         Mode::Picker(p) => {
@@ -73,16 +74,12 @@ pub(super) fn overlay<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, a
             let mut rows: Vec<&str> = Vec::with_capacity(p.rows());
             rows.push("+ New Playlist");
             rows.extend(p.playlists.iter().map(|pl| pl.name.as_str()));
-            list_box(buf, area, "Add to Playlist", &head, &rows, p.selected, "↑↓ choose · enter add · esc cancel");
+            list_box(buf, area, "Add to Playlist", &head, &rows, p.selected);
             Some(None)
         }
         Mode::Naming(n) => Some(naming(buf, area, &n.target, &n.text)),
-        Mode::Confirm(t) => {
-            let question = format!("Delete \"{}\" from your library?", actions::item_name(&t.item));
-            let head = [(question.as_str(), bold), ("It goes from your library on all your devices.", muted)];
-            list_box(buf, area, "Delete from Library", &head, &[], 0, "y delete · esc keep it");
-            Some(None)
-        }
+        // The delete question is the harness's one question box, drawn by `ui`.
+        Mode::Confirm(_) => Some(None),
         Mode::Credits(c) => {
             credits(buf, area, c, app.rows());
             Some(None)
@@ -99,42 +96,6 @@ fn target_detail(t: &Target) -> String {
     }
 }
 
-/// A box of `w` by `h` cells centred over `area` (clipped to it), cleared, with a border,
-/// `title` on its top edge and `keys` on its bottom edge. Returns the inside (a cell of padding
-/// left and right).
-fn panel(buf: &mut Buffer, area: Rect, w: u16, h: u16, title: &str, keys: &str) -> Rect {
-    let (w, h) = (w.min(area.width), h.min(area.height));
-    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
-    for y in r.top()..r.bottom() {
-        for x in r.left()..r.right() {
-            buf[(x, y)].reset();
-        }
-    }
-    if w < 4 || h < 2 {
-        return Rect::new(r.x, r.y, 0, 0);
-    }
-    let edge = Style::new().fg(MUTED);
-    let (right, bottom) = (r.right() - 1, r.bottom() - 1);
-    hline(buf, r.x + 1, r.y, w - 2, "─", edge);
-    hline(buf, r.x + 1, bottom, w - 2, "─", edge);
-    for y in r.y + 1..bottom {
-        buf[(r.x, y)].set_symbol("│").set_style(edge);
-        buf[(right, y)].set_symbol("│").set_style(edge);
-    }
-    for (x, y, corner) in [(r.x, r.y, "┌"), (right, r.y, "┐"), (r.x, bottom, "└"), (right, bottom, "┘")] {
-        buf[(x, y)].set_symbol(corner).set_style(edge);
-    }
-    let x = put(buf, r.x + 1, r.y, " ", w - 2, edge);
-    let x = put(buf, x, r.y, title, right.saturating_sub(x + 1), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
-    put(buf, x, r.y, " ", right.saturating_sub(x), edge);
-    if !keys.is_empty() {
-        let x = put(buf, r.x + 1, bottom, " ", w - 2, edge);
-        let x = put(buf, x, bottom, keys, right.saturating_sub(x + 1), Style::new().fg(DIM));
-        put(buf, x, bottom, " ", right.saturating_sub(x), edge);
-    }
-    Rect::new(r.x + 2, r.y + 1, w - 4, h - 2)
-}
-
 /// How wide a box for these lines is: the widest line plus room for the border and a marker,
 /// between [`MIN_W`] and [`MAX_W`] (and never wider than `area`).
 fn box_width<'a>(area: Rect, lines: impl IntoIterator<Item = &'a str>) -> u16 {
@@ -144,12 +105,12 @@ fn box_width<'a>(area: Rect, lines: impl IntoIterator<Item = &'a str>) -> u16 {
 
 /// A box with `head` lines, a rule, then `rows` to choose from (the selected one highlighted and
 /// scrolled into view). With no rows there is no rule.
-fn list_box(buf: &mut Buffer, area: Rect, title: &str, head: &[(&str, Style)], rows: &[&str], selected: usize, keys: &str) {
+fn list_box(buf: &mut Buffer, area: Rect, title: &str, head: &[(&str, Style)], rows: &[&str], selected: usize) {
     let rule = usize::from(!rows.is_empty());
-    let lines = head.iter().map(|(s, _)| *s).chain(rows.iter().map(|s| *s)).chain([title, keys]);
+    let lines = head.iter().map(|(s, _)| *s).chain(rows.iter().map(|s| *s)).chain([title]);
     let w = box_width(area, lines);
     let h = (2 + head.len() + rule + rows.len()).min(u16::MAX as usize) as u16;
-    let inner = panel(buf, area, w, h, title, keys);
+    let inner = panel(buf, area, w, h, title);
     if inner.width == 0 {
         return;
     }
@@ -188,8 +149,8 @@ fn list_box(buf: &mut Buffer, area: Rect, title: &str, head: &[(&str, Style)], r
 fn naming(buf: &mut Buffer, area: Rect, target: &Target, text: &str) -> Option<Position> {
     let label = "Name: ";
     let for_what = format!("With {}", actions::item_name(&target.item));
-    let w = box_width(area, [for_what.as_str(), "New Playlist", "enter create · esc cancel"]).max(MIN_W.min(area.width));
-    let inner = panel(buf, area, w.max(44.min(area.width)), 5, "New Playlist", "enter create · esc cancel");
+    let w = box_width(area, [for_what.as_str(), "New Playlist"]).max(MIN_W.min(area.width));
+    let inner = panel(buf, area, w.max(44.min(area.width)), 5, "New Playlist");
     if inner.width == 0 || inner.height < 3 {
         return None;
     }
@@ -226,11 +187,10 @@ fn credits(buf: &mut Buffer, area: Rect, c: &actions::Credits, rows: usize) {
         _ => &[],
     };
     let shown = if note.is_some() { 1 } else { lines.len().min(rows.max(1)) };
-    let keys = if lines.len() > rows { "↑↓ scroll · esc close" } else { "esc close" };
     let widest = lines.iter().map(|l| l.text.as_str()).chain(note.map(|(s, _)| s)).chain([c.title.as_str(), c.subtitle.as_str()]);
     let w = box_width(area, widest).max(40.min(area.width));
     let h = (2 + 2 + 1 + shown).min(u16::MAX as usize) as u16;
-    let inner = panel(buf, area, w, h, "Credits", keys);
+    let inner = panel(buf, area, w, h, "Credits");
     if inner.width == 0 || inner.height < 3 {
         return;
     }

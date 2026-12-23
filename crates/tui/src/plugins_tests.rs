@@ -115,7 +115,7 @@ impl Plugin for Fake {
     }
     fn hints(&self) -> Vec<crate::app::source::Hint> {
         use crate::app::source::Hint;
-        vec![Hint::new("Enter open", 0, 10), Hint::new("0 Apple Music", 4, 11)]
+        vec![Hint::new("enter open", 0, 10), Hint::new("0 Apple Music", 4, 11)]
     }
     fn has_chapters(&self) -> bool {
         self.0.lock().unwrap().chapters
@@ -247,14 +247,51 @@ fn without_plugins_zero_does_nothing_and_there_is_no_mode_label() {
 #[test]
 fn the_mode_label_gives_way_on_a_narrow_terminal() {
     let (mut app, _) = player();
-    assert!(top(&app, 200).ends_with("Apple Music · 0 Fake"));
+    assert!(top(&app, 200).starts_with(" prestissimo ") && top(&app, 200).ends_with("Apple Music · 0 Fake"));
+    // The tabs close up before anything goes: still the whole label, no brand.
     let row = top(&app, 100);
-    assert!(row.ends_with("0 Fake") && !row.contains("Apple Music") && row.contains("9 Queue"), "the tabs first: {row}");
-    assert!(!top(&app, 70).contains("0 Fake"), "{}", top(&app, 70));
+    assert!(row.ends_with("Apple Music · 0 Fake") && !row.contains("prestissimo") && row.contains("9 Queue"), "{row}");
+    // Then the tabs go short (the selected one keeps its name), and the label still shows.
+    let row = top(&app, 70);
+    assert!(row.ends_with("Apple Music · 0 Fake") && row.contains("1 2 3 4 5 Songs 6 7 8 9"), "{row}");
+    // Then the label drops the mode on screen.
+    let row = top(&app, 40);
+    assert!(row.ends_with("0 Fake") && !row.contains("Apple Music") && row.contains("5 Songs"), "{row}");
     key(&mut app, KeyCode::Char('0'));
-    assert!(top(&app, 40).ends_with("0 Apple Music · Fake"), "{}", top(&app, 40));
-    assert!(top(&app, 24).ends_with("0 Apple Music · Fake"), "in a plugin's mode the way back always shows: {}", top(&app, 24));
+    assert!(top(&app, 40).ends_with("0 Apple Music"), "{}", top(&app, 40));
+    assert!(top(&app, 24).ends_with("0 Apple Music"), "in a plugin's mode the way back always shows: {}", top(&app, 24));
     assert!(!top(&app, 24).contains("prestissimo"), "the brand gives way first");
+}
+
+/// At every width the top row has one shape in every mode: the brand in both or neither, the way
+/// to the next mode and the ▶ after the source heard, the label ending in one column, and the
+/// tabs never over it.
+#[test]
+fn the_top_row_has_one_shape_in_every_mode_at_every_width() {
+    for plugins in [1, 2] {
+        let (mut app, seen) = player_with(4, plugins);
+        key(&mut app, KeyCode::Char('0'));
+        says(&mut app, &seen, "take");
+        for _ in 0..plugins {
+            key(&mut app, KeyCode::Char('0'));
+        }
+        for w in (60..=200).step_by(5) {
+            let apple = top(&app, w);
+            // The first plugin's mode, then round to Apple Music's.
+            key(&mut app, KeyCode::Char('0'));
+            let plugin = top(&app, w);
+            for _ in 0..plugins {
+                key(&mut app, KeyCode::Char('0'));
+            }
+            assert_eq!(apple.contains("prestissimo"), plugin.contains("prestissimo"), "{w}: the brand\n{apple}\n{plugin}");
+            assert!(apple.contains("0 Fake") && apple.contains("Fake ▶"), "{w}: {apple}");
+            let next_in_plugin = if plugins == 1 { "0 Apple Music" } else { "0 Other" };
+            assert!(plugin.contains(next_in_plugin), "{w}: {plugin}");
+            assert_eq!(apple.chars().count(), plugin.chars().count(), "{w}: the label ends in one column\n{apple}\n{plugin}");
+            // The tabs are whole and the label is not cut into them.
+            assert!(apple.contains(" 9") && apple.contains("5 Songs") && apple.contains("0 Fake ▶"), "{w}: {apple}");
+        }
+    }
 }
 
 #[test]
@@ -606,9 +643,9 @@ fn both_modes_with_something_playing_draw_the_same_bar_and_status_rows() {
     assert_eq!(apple[2].chars().count(), plugin[2].chars().count());
     // The status row: the player's hints in both, with the transport keys and quit.
     for hints in [&apple[3], &plugin[3]] {
-        assert!(hints.contains("space pause") && hints.contains("+/- volume") && hints.contains("q quit"), "{hints}");
+        assert!(hints.contains("space pause") && hints.contains("q quit") && hints.contains(", settings  ? keys"), "{hints}");
     }
-    assert!(plugin[3].starts_with(" Enter open  0 Apple Music"), "the plugin's own hints come first: {}", plugin[3]);
+    assert!(plugin[3].starts_with(" enter open  0 Apple Music"), "the plugin's own hints come first: {}", plugin[3]);
     // A message goes on the status line in every mode, and the next key clears it.
     app.set_status("The engine said something");
     assert!(footer(&app, 120)[3].contains("The engine said something"));
@@ -660,11 +697,15 @@ fn a_plugins_notice_and_question_use_the_players_status_line() {
     key(&mut app, KeyCode::Down);
     assert!(!footer(&app, 120)[3].contains("Downloaded."), "the next key clears it");
     seen.lock().unwrap().question = Some("Remove this book's download?".into());
+    // The question is a box over the content, with the plugin's title; the status line holds only
+    // its keys.
+    let shown = screen(&app, 120, 20);
+    assert!(shown.contains("Remove this book's download?") && shown.contains("Fake"), "{shown}");
     let status = footer(&app, 120)[3].clone();
-    assert!(status.contains("Remove this book's download?") && status.contains("y yes, any other key no"), "{status}");
-    // A message does not hide a question that waits for its answer.
+    assert!(!status.contains("Remove this book's download?") && status.trim() == "y yes  any other key no", "{status}");
+    // A message does not hide the box that waits for its answer.
     app.set_status("Something else");
-    assert!(footer(&app, 120)[3].contains("Remove this book's download?"));
+    assert!(screen(&app, 120, 20).contains("Remove this book's download?"));
 }
 
 /// `+`, `-` and `m` are the one volume, from either mode, shown in the bar at once.
@@ -784,7 +825,8 @@ fn the_bar_shows_the_book_heard_in_apple_musics_mode_and_the_keys_reach_it() {
     let bar = footer(&app, 120);
     assert!(bar[1].starts_with(" ▶ Chapter 11"), "{}", bar[1]);
     assert!(!bar[1].contains("autoplay") && !bar[1].contains("shuffle"), "{}", bar[1]);
-    assert!(bar[3].contains("n/p chapter") && bar[3].contains("[/] speed") && bar[3].contains("space pause"), "{}", bar[3]);
+    let hints = footer(&app, 200)[3].clone();
+    assert!(hints.contains("n/p chapter") && hints.contains("[/] speed") && hints.contains("space pause"), "{hints}");
     // Space pauses the book and nothing reaches the engine.
     app.engine_mut().take_sent();
     seen.lock().unwrap().commands.clear();
@@ -878,4 +920,23 @@ fn the_shared_bar_and_keys_stay_within_a_frame_over_50000_songs() {
     }
     eprintln!("worst shared key plus frame over 50,000 songs, both modes and the book heard: {worst:?}");
     assert!(worst < Duration::from_millis(16), "{worst:?}");
+}
+
+/// A live broadcast has no shuffle, repeat or Autoplay, and Autoplay is not named while repeat is
+/// on or a station plays.
+#[test]
+fn a_live_broadcast_shows_no_queue_marks() {
+    let (mut app, _seen) = player();
+    let id = music(&mut app);
+    key(&mut app, KeyCode::Char('s'));
+    key(&mut app, KeyCode::Char('r'));
+    let bar = footer(&app, 120)[1].clone();
+    assert!(bar.contains("shuffle") && bar.contains("repeat all") && !bar.contains("autoplay"), "{bar}");
+    app.pages.live.insert(id);
+    let bar = footer(&app, 120)[1].clone();
+    assert!(!bar.contains("shuffle") && !bar.contains("repeat") && !bar.contains("autoplay"), "a live broadcast: {bar}");
+    key(&mut app, KeyCode::Char('r'));
+    key(&mut app, KeyCode::Char('r'));
+    let bar = footer(&app, 120)[1].clone();
+    assert!(!bar.contains("autoplay"), "no Autoplay for a live broadcast: {bar}");
 }

@@ -73,7 +73,7 @@ pub const ASSISTANTS_FRESH: Duration = Duration::from_secs(30);
 /// says so on the status line and must not hold Sync now back for good.
 pub const SYNC_PATIENCE: Duration = Duration::from_secs(10 * 60);
 /// What the help bar says while Settings is open.
-pub const HINT: &str = "↑↓ choose  enter change  ←/→ option  esc back  ? keys  q quit";
+pub const HINT: &str = "↑/↓ choose  enter change  ←/→ option  esc back  ? keys  q quit";
 
 // ---------------------------------------------------------------------------------------------
 // The page: sections and items
@@ -289,7 +289,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("/", "search your library and Apple Music"),
     ("Space", "pause or play, in every mode"),
     ("n  p", "next and previous song (chapter, in a book)"),
-    ("Left  Right", "seek 5 seconds (a book skips by its own lengths; along a shelf on a page)"),
+    ("←/→", "seek 5 seconds (a book skips by its own lengths; along a shelf on a page)"),
     ("[  ]", "slower and faster, in a book"),
     ("+  -", "volume, one for every mode"),
     ("m", "mute and unmute"),
@@ -297,7 +297,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("r", "repeat: off, all, one"),
     ("o", "Autoplay on or off"),
     ("l", "lyrics"),
-    ("Shift+Up  Shift+Down", "scroll unsynced lyrics (Shift+PageUp  Shift+PageDown: a page)"),
+    ("Shift+↑  Shift+↓", "scroll unsynced lyrics (Shift+PageUp  Shift+PageDown: a page)"),
     (".", "actions for what is under the cursor, or the playing song"),
     (",", "Settings (Alt+, while typing)"),
     ("?", "these keys (Alt+? while typing)"),
@@ -306,7 +306,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("q", "quit"),
     ("Ctrl+C", "asks to press it again within 2 seconds, then quits"),
     ("", "Lists"),
-    ("Up  Down  j  k", "move"),
+    ("↑/↓  j  k", "move"),
     ("PageUp  PageDown", "a screen at a time"),
     ("Home  End  g  G", "to the top or the bottom"),
     ("Enter", "play a song, open an album, playlist or artist"),
@@ -314,9 +314,9 @@ pub const KEYS: &[(&str, &str)] = &[
     ("a  A", "add to the queue: last, or next"),
     ("P  S", "play or shuffle all of an opened album or playlist"),
     ("x  Delete", "remove from the queue (in the Queue)"),
-    ("", "Pages: Home, New, Radio, artists, albums"),
-    ("Up  Down", "between shelves"),
-    ("Left  Right", "along a shelf"),
+    ("", "Pages: Home, New, Radio, an artist, an album"),
+    ("↑/↓", "between shelves"),
+    ("←/→", "along a shelf"),
     ("Enter", "play a song (its shelf follows), open an item, play a station"),
     ("P  S", "on an artist's page: play or shuffle their top songs"),
     ("F", "on an artist's page: favourite them (again: remove them)"),
@@ -326,16 +326,16 @@ pub const KEYS: &[(&str, &str)] = &[
     ("r", "try again, when the browse categories could not load"),
     ("", "The search box"),
     ("Esc  Tab  Shift+Tab", "leave the box for the results (a pasted Tab stays a space)"),
-    ("Left  Right  Home  End", "move in the query"),
+    ("←/→  Home  End", "move in the query"),
     ("Ctrl+U  Ctrl+W", "clear the query, delete a word"),
     ("", "Menus and questions"),
-    ("Up  Down  Enter", "choose"),
+    ("↑/↓  Enter", "choose"),
     ("Esc", "close"),
     ("y", "yes, where a menu asks first (delete, sign out)"),
     ("", "Settings"),
-    ("Up  Down", "pick an item"),
+    ("↑/↓", "pick an item"),
     ("Enter  Space", "run it, or turn it on or off"),
-    ("Left  Right", "change an option"),
+    ("←/→", "change an option"),
     ("u", "on a plugin: update it, when the plugin list has a newer version"),
     ("x", "on a plugin: remove it (asked first)"),
     ("Esc", "back"),
@@ -436,6 +436,9 @@ pub struct Settings {
     pub cursor: Cursor,
     /// The keys overlay, while open: its first line shown.
     pub keys: Option<usize>,
+    /// The last first entry the keys overlay can start at (set as it is drawn: wrapping makes it
+    /// depend on the width); 0 until drawn.
+    pub keys_max: std::cell::Cell<usize>,
     pub confirm: Option<Confirm>,
     pub lyrics: bool,
     pub hide_explicit: bool,
@@ -1011,6 +1014,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     // ---- keys ----
 
+    /// What the keys overlay drew: the last entry it can start at.
+    pub(crate) fn note_keys_max(&self, max: usize) {
+        self.settings.keys_max.set(max);
+    }
+
     /// Settings' keys, after an open actions menu's and before everything else: the keys overlay
     /// and Settings' question take every key; `,` and `?` work from anywhere (with Alt while
     /// typing a search); while Settings is open its keys move and change it, and the keys that
@@ -1019,7 +1027,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub(crate) fn settings_key(&mut self, code: KeyCode, ctrl: bool, alt: bool) -> bool {
         if let Some(scroll) = self.settings.keys {
             self.dirty = true;
-            let max = KEYS.len().saturating_sub(self.rows.max(1));
+            // The last first entry the box allows, as it was drawn; until it is drawn, the end.
+            let max = match self.settings.keys_max.get() {
+                0 => KEYS.len().saturating_sub(1),
+                drawn => drawn,
+            };
+            let scroll = scroll.min(max);
             let page = self.rows.max(1);
             self.settings.keys = match code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Backspace | KeyCode::Char('?' | 'q') => None,
@@ -1623,6 +1636,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             self.player.engine_alive = false;
         }
         self.player.halted = true;
+        self.player.fatal = None;
         self.sign_in_declined = true;
         self.last_prefetch = None;
         self.autoplay_resume = false;
@@ -2978,7 +2992,7 @@ mod tests {
         assert!(text.contains("Keys") && text.contains("Anywhere") && text.contains("pause or play"), "{text}");
         key(&mut app, KeyCode::End);
         let end = app.settings.keys.unwrap();
-        assert_eq!(end, KEYS.len() - app.rows());
+        assert_eq!(end, app.settings.keys_max.get(), "the last start the box allows");
         let text = screen(&app, 120, 20).join("\n");
         assert!(text.contains("work too, also while a game has focus"), "the last line shows at the end: {text}");
         key(&mut app, KeyCode::Down);

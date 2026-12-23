@@ -967,7 +967,7 @@ fn a_plugin_settings_page_shows_its_form_and_sends_the_values() {
     p.line_with("Settings › Plugins › Stand-in fixture");
     p.line_with("Stand-in settings");
     assert!(p.line_with("Server").contains("https://abs.example"), "{}", p.line_with("Server"));
-    assert!(p.screen().iter().any(|l| l.contains("Enter Save") && l.contains("Esc Plugins")), "{}", p.screen().join("\n"));
+    assert!(p.screen().iter().any(|l| l.contains("enter save") && l.contains("esc back")), "{}", p.screen().join("\n"));
 
     // Every key types here, the player's own included, and a secret shows as dots.
     p.key(KeyCode::Tab);
@@ -1473,7 +1473,8 @@ fn a_plugin_out_of_sight_publishes_without_a_redraw_and_its_questions_wait_or_ge
     p.key(KeyCode::Char('0'));
     let screen = p.screen();
     assert!(screen[1].contains("hidden 19"), "{}", screen.join("\n"));
-    assert!(screen[H as usize - 1].contains("Remove this book?"), "{}", screen[H as usize - 1]);
+    assert!(screen.join("\n").contains("Remove this book?"), "the question is a box: {}", screen.join("\n"));
+    assert!(screen[H as usize - 1].contains("y yes  any other key no"), "{}", screen[H as usize - 1]);
     p.key(KeyCode::Char('y'));
     p.until_logged(0, r#"event {"kind":"answer","value":{"id":"remove","yes":true}}"#);
 }
@@ -1513,7 +1514,7 @@ fn a_plugin_out_of_sight_speaks_in_the_mode_on_screen() {
     assert!(p.hints().contains("Stand-in b asks a question in its mode: Remove this book?"), "{}", p.hints());
     p.key(KeyCode::Char('0'));
     assert_eq!(p.app.open_plugin_screen().map(|s| s.title()), Some("Stand-in b"));
-    assert!(p.hints().contains("Remove this book?") && !p.hints().contains("asks a question"), "{}", p.hints());
+    assert!(p.screen().join("\n").contains("Remove this book?") && p.hints().contains("y yes  any other key no") && !p.hints().contains("asks a question"), "{}", p.hints());
     p.key(KeyCode::Char('n'));
     p.until_logged(1, r#"event {"kind":"answer","value":{"id":"remove","yes":false}}"#);
 

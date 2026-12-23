@@ -6,7 +6,7 @@
 
 use super::{actions_ui, pages_ui, state_symbol};
 use crate::app::source::{Marks, PlayView};
-use crate::look::{progress, put, put_right, StackStr, ACCENT, DIM, MUTED};
+use crate::look::{idle_progress, progress, put, width, put_right, StackStr, ACCENT, DIM, MUTED};
 use crate::volume::Volume;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -54,22 +54,33 @@ pub(super) fn draw(buf: &mut Buffer, r: Rect, view: Option<&PlayView<'_>>, marks
         Some(v) => {
             let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
             let mut x = put(buf, r.x + 1, y1, state_symbol(v.state), 1, accent) + 1;
-            x = put(buf, x, y1, &v.title, room(x), Style::new().add_modifier(Modifier::BOLD));
+            // Title and artist share the line. When all three do not fit, the album goes first;
+            // then the title is cut so the artist keeps min(its own width, a third of the room).
+            let heart = if v.loved { 1 + width(actions_ui::HEART) } else { 0 };
+            let avail = room(x).saturating_sub(heart as u16) as usize;
+            let (t, a, b) = (width(&v.title), width(&v.artist), width(&v.album));
+            const SEP: usize = 3;
+            let with_artist = a > 0;
+            let all_fit = t + if with_artist { SEP + a } else { 0 } + if b > 0 { SEP + b } else { 0 } <= avail;
+            let title_room = if with_artist && !all_fit && t + SEP + a > avail { avail.saturating_sub(SEP + a.min(avail / 3)) } else { avail };
+            x = put(buf, x, y1, &v.title, title_room as u16, Style::new().add_modifier(Modifier::BOLD));
             if v.loved {
                 x = put(buf, x, y1, " ", room(x), dim);
                 x = put(buf, x, y1, actions_ui::HEART, room(x), Style::new().fg(ACCENT));
             }
-            if !v.artist.is_empty() {
+            if with_artist {
                 x = put(buf, x, y1, " · ", room(x), dim);
                 x = put(buf, x, y1, &v.artist, room(x), muted);
             }
-            if !v.album.is_empty() {
+            if b > 0 && all_fit {
                 x = put(buf, x, y1, " · ", room(x), dim);
                 put(buf, x, y1, &v.album, room(x), dim);
             }
         }
     }
-    // Progress: elapsed, bar, duration. Nothing playing is 0:00 of 0:00.
-    let (shown, total, live) = view.map_or((0.0, 0.0, false), |v| (v.position, v.length, v.live));
-    progress(buf, Rect::new(r.x, y2, r.width, 1), shown, total, live);
+    // Progress: elapsed, bar, duration. With nothing playing it is a dim rule with no times.
+    match view {
+        Some(v) => progress(buf, Rect::new(r.x, y2, r.width, 1), v.position, v.length, v.live),
+        None => idle_progress(buf, Rect::new(r.x, y2, r.width, 1)),
+    }
 }

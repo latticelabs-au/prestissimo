@@ -935,6 +935,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.pages.station.as_ref().filter(|s| s.started).map(|s| s.station.name.as_str())
     }
 
+    /// `r` asks again: the page shown failed to load (not for want of a connection), or the
+    /// browse categories could not be loaded. O(1).
+    pub fn retry_offered(&self) -> bool {
+        if self.browse.is_none() {
+            return false;
+        }
+        if self.shown_page().is_some_and(|p| matches!(&p.load, Load::Failed(why) if why != NOT_CONNECTED)) {
+            return true;
+        }
+        self.view == super::View::Search && self.shown_page().is_none() && self.search.album.is_none() && self.search.browsing() && matches!(self.search.landing.state, super::search::LandingState::Failed(_))
+    }
+
     /// A shelf is selected on the page shown (Left and Right move along it then).
     pub fn page_on_shelf(&self) -> bool {
         !self.sidebar.focused && self.shown_page().is_some_and(|p| p.selected_shelf().is_some())
@@ -1535,7 +1547,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.pages.live.insert(station.id.clone());
         self.play_all(vec![Arc::new(live_song(&station))], false);
         self.status = Some(format!("{}: live", station.name));
-        self.status_sticky = false;
     }
 
     /// Whether a queue entry is a live broadcast (a live station played this session).
@@ -1577,7 +1588,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         };
         ask(BrowseRequest::StationTracks(station.id.clone()));
         self.status = Some(format!("Starting {}...", station.name));
-        self.status_sticky = false;
         self.pages.station = Some(StationPlay { station, started: false, pending: true, asked_at: None, resume: false, dry: 0 });
     }
 
@@ -2328,6 +2338,9 @@ mod tests {
         assert_eq!(t.page().load, Load::Loading);
         t.answer(RADIO, Err("offline".into()));
         assert_eq!(t.page().load, Load::Failed("offline".into()));
+        // The hints say so: r retries here, and is not repeat.
+        let last = wide_status(&t.a);
+        assert!(last.contains("r retry") && !last.contains("r repeat"), "{last}");
         let repeat = t.a.queue().repeat();
         t.ch('r');
         assert_eq!(t.take_asked(), [page(RADIO)], "r retries");
@@ -2337,6 +2350,8 @@ mod tests {
         assert_eq!(t.page().load, Load::Ready);
         t.ch('r');
         assert_ne!(t.a.queue().repeat(), repeat, "on a page that loaded, r is repeat again");
+        let last = wide_status(&t.a);
+        assert!(last.contains("r repeat") && !last.contains("r retry"), "{last}");
     }
 
     #[test]
@@ -2769,6 +2784,14 @@ mod tests {
         t.answer(RADIO, Ok(radio_page()));
         t.sent();
         t
+    }
+
+    /// The status row of a screen wide enough to hold every hint.
+    fn wide_status(a: &TestApp) -> String {
+        let area = ratatui::layout::Rect::new(0, 0, 240, 30);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        crate::ui::draw(&mut buf, area, a);
+        (0..240).map(|x| buf[(x, 29)].symbol()).collect()
     }
 
     /// The whole screen as text.

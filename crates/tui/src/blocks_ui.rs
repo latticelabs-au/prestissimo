@@ -75,6 +75,12 @@ fn title_row(buf: &mut Buffer, x: u16, y: u16, w: u16, header: &str) {
     look::title_row(buf, x, x + w, y, &crumbs[..n], count, note);
 }
 
+/// A verb as a hint says it: lower case first.
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |c| c.to_lowercase().chain(chars).collect())
+}
+
 /// The screen's own key hints for the status line, each with a rank and a place as Apple Music's
 /// own hints have: its actions, `/ search`, `Esc` and where it
 /// goes back to, and `0` with the next mode's title. In a form or a search box, the keys of that.
@@ -95,33 +101,33 @@ pub fn hint_list(view: &BlockView) -> Vec<source::Hint> {
     let next = &view.next_mode;
     match &view.screen.body {
         Body::Form(form) => {
-            add("Tab next field".into(), 0);
-            add(format!("Enter {}", form.submit), 0);
-            if let Some(back) = &view.screen.back {
-                add(format!("Esc {back}"), 2);
+            add("tab next field".into(), 0);
+            add(format!("enter {}", lower_first(&form.submit)), 0);
+            if view.screen.back.is_some() {
+                add("esc back".into(), 2);
             }
             if !next.is_empty() {
-                add(format!("Alt+0 {next}"), 4);
+                add(format!("alt+0 {next}"), 4);
             }
         }
         _ if view.list.query.is_some() => {
             add("type to search".into(), 0);
             add("↑/↓ choose".into(), 1);
-            add("Enter open".into(), 0);
-            add("Esc clear".into(), 0);
+            add("enter open".into(), 0);
+            add("esc clear".into(), 0);
             if !next.is_empty() {
-                add(format!("Alt+0 {next}"), 4);
+                add(format!("alt+0 {next}"), 4);
             }
         }
         _ => {
             for a in &view.screen.actions {
-                add(format!("{} {}", a.key, a.label), 2);
+                add(format!("{} {}", a.key, lower_first(&a.label)), 2);
             }
             if list_of(&view.screen).is_some_and(|l| l.search != Search::Off) {
                 add("/ search".into(), 1);
             }
-            if let Some(back) = &view.screen.back {
-                add(format!("Esc {back}"), 2);
+            if view.screen.back.is_some() {
+                add("esc back".into(), 2);
             }
             if !next.is_empty() {
                 add(format!("0 {next}"), 4);

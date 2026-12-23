@@ -94,6 +94,16 @@ status line, the volume and mute, the playback keys, `,`, `?`, `q` and `Ctrl+C` 
 every mode, and show what you hear, whichever mode is on screen. In an opened album or playlist, `P` plays
 all of it in order and `S` shuffles all of it.
 
+The status line shows, in order: a message (until the next key), a lasting problem (a fatal engine
+error such as a refused sign-in, in bold; it stays until you play something that starts, sign in
+or sign out, and a message shows over it for a moment), the keys of an open menu or question, then
+the keys of where you are. `? keys` and `, settings` are on it in every mode. The hints are in one
+style: a named key in lower case (`enter`, `esc`, `tab`, `space`, `alt+0`) or a letter as typed,
+then a verb. They follow the context: `space play` while paused, `space stop` for a live
+broadcast, `r retry` on a page that did not load, the search box's own keys while you type, and
+the sidebar's while it has the focus. Every yes or no question, Apple Music's and a plugin's,
+is one box over the content (`y` yes; `Esc` keeps, or for a plugin any other key says no).
+
 On a terminal at least 100 columns wide the sidebar shows on the left, as on the web: Home, New,
 Radio, Search, your Library (Recently Added, then Songs, Albums and Artists in the order of the
 tabs `5` to `7`, then Made for You), the Queue and Settings, then your playlists. `Tab` moves

@@ -49,6 +49,10 @@ pub mod blocks;
 #[path = "blocks_ui.rs"]
 pub mod blocks_ui;
 
+/// The one yes or no question every mode asks through (see [`question`]).
+#[path = "question.rs"]
+pub mod question;
+
 /// Sources, the play bar's feed and the one transport key map (see [`source`]).
 #[path = "source.rs"]
 pub mod source;
@@ -347,6 +351,11 @@ pub struct Player {
     /// something, nothing is sent by the app on its own (no warm-up, prefetch or restart), so a
     /// refused token cannot turn into a restart loop or repeated requests to Apple.
     halted: bool,
+    /// The lasting problem the engine reported (a fatal error: no song can play, sign-in
+    /// refused, PlayReady missing), in the words the status line shows in the warning colour.
+    /// Ordinary keys never clear it; the user's play that starts, finishing the sign-in, or
+    /// signing out does. Beside `no_output`, the other lasting problem.
+    pub(crate) fatal: Option<String>,
 }
 
 /// The first line of the lyrics of song `id` the user scrolled the pane to.
@@ -442,7 +451,6 @@ pub struct App<C, E> {
     pub(crate) status: Option<String>,
     /// The status line holds a fatal engine error: background messages (a library sync, a
     /// media-key problem) do not replace it; the user's next key, media key or command does.
-    status_sticky: bool,
     /// Visible list rows (from the terminal height).
     rows: usize,
     dirty: bool,
@@ -556,7 +564,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             lyrics_scroll: None,
             lyrics_drawn: std::cell::Cell::new((0, 0, 0)),
             status: None,
-            status_sticky: false,
             rows: 20,
             dirty: true,
             quit: false,
@@ -887,7 +894,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Finished::SignedIn => {
                 self.sign_in_declined = false;
                 self.status = Some("Signed in to Apple Music.".into());
-                self.status_sticky = false;
+                self.player.fatal = None;
                 if self.player.halted {
                     if self.player.state == PlayState::Paused && self.queue.current().is_some() && !self.plugin_heard() {
                         // Space's path: plays the song on from where the sign-in stopped it.
@@ -899,13 +906,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             Finished::Declined => {
                 self.sign_in_declined = true;
-                self.status = Some("Not signed in to Apple Music: play something to sign in.".into());
-                self.status_sticky = true;
+                self.player.fatal = Some("Not signed in to Apple Music: play something to sign in.".into());
             }
             Finished::Quiet => {}
             Finished::Failed(why) => {
-                self.status = Some(why);
-                self.status_sticky = true;
+                self.player.fatal = Some(why);
             }
         }
     }
@@ -1027,7 +1032,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // Like a key press: a long list still being queued is finished first, and the status
         // line makes way for whatever this key has to say.
         self.run_deferred();
-        self.status_sticky = false;
         if self.status.take().is_some() {
             self.dirty = true;
         }
@@ -1102,7 +1106,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
         // A command clears the status line, as a key does, so an engine failure it causes is the
         // only "Engine:" message there afterwards.
-        self.status_sticky = false;
         if self.status.take().is_some() {
             self.dirty = true;
         }
@@ -1337,16 +1340,20 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status = Some(msg.into());
-        self.status_sticky = false;
         self.dirty = true;
     }
 
-    /// A message from a background job: shown unless a fatal engine error holds the line.
+    /// A message from a background job: a passing one, like any other. A lasting problem has
+    /// its own place ([`App::problem`]), so a message never hides it for good.
     fn background_status(&mut self, msg: String) {
-        if !self.status_sticky {
-            self.status = Some(msg);
-            self.dirty = true;
-        }
+        self.status = Some(msg);
+        self.dirty = true;
+    }
+
+    /// The lasting problem to show on the status line: the engine's fatal error, until the user
+    /// resolves it. None when there is none (a missing audio output is `player().no_output`).
+    pub fn problem(&self) -> Option<&str> {
+        self.player.fatal.as_deref().filter(|s| !s.is_empty())
     }
 
     /// The library changed (a sync finished): reload lists when next shown.
@@ -1545,7 +1552,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             return;
         }
         self.run_deferred();
-        self.status_sticky = false;
         if self.status.take().is_some() {
             self.dirty = true;
         }
@@ -2506,6 +2512,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
                 let p = &mut self.player;
                 p.state = PlayState::Playing;
+                // Something plays: the lasting problem is resolved.
+                p.fatal = None;
                 p.position = position;
                 p.shown = position;
                 if duration > 0.0 {
@@ -2583,7 +2591,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 // Not signed in (no token, or Apple refused it): Apple's sign-in window opens by
                 // itself, once, unless the user just closed one (then their next play opens it).
                 let sign_in = prestissimo_protocol::needs_sign_in(&message) && self.sign_in.is_some();
-                self.status = Some(if !sign_in {
+                self.player.fatal = Some(if !sign_in {
                     message
                 } else if self.sign_in_open {
                     "Apple Music needs you to sign in: Apple's sign-in window is open.".into()
@@ -2596,7 +2604,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     }
                     "Apple Music needs you to sign in: Apple's sign-in window is open.".into()
                 });
-                self.status_sticky = true;
                 self.last_prefetch = None;
                 // An Autoplay answer still on its way no longer starts playback by itself.
                 self.autoplay_resume = false;
@@ -4310,7 +4317,7 @@ mod tests {
             a.on_engine_event(Event::Exiting { reason: "Apple Music refused the sign-in token (HTTP 401)".into() });
             assert_eq!(opened.get(), 1, "the window opens by itself");
             assert!(a.sign_in_open());
-            assert!(a.status().unwrap().contains("sign-in window is open"));
+            assert!(a.problem().unwrap().contains("sign-in window is open"));
             // The warm-up or a second failure while it is open does not open another.
             a.on_engine_event(fatal(prestissimo_protocol::SIGN_IN_MISSING));
             assert_eq!(opened.get(), 1);
@@ -4319,6 +4326,7 @@ mod tests {
             a.sign_in_finished(crate::signin::Finished::SignedIn);
             assert!(!a.sign_in_open());
             assert_eq!(a.status(), Some("Signed in to Apple Music."));
+            assert_eq!(a.problem(), None, "signing in resolves the problem");
             assert!(sent(&mut a).iter().any(|c| matches!(c, Command::Play { .. })), "the song plays on");
         }
 
@@ -4335,7 +4343,7 @@ mod tests {
             a.on_engine_event(fatal(prestissimo_protocol::SIGN_IN_MISSING));
             assert_eq!(opened.get(), 1);
             a.sign_in_finished(crate::signin::Finished::Declined);
-            assert!(a.status().unwrap().contains("play something to sign in"));
+            assert!(a.problem().unwrap().contains("play something to sign in"));
             // Another refusal (a background warm-up, say) stays quiet.
             a.on_engine_event(fatal(REFUSED));
             assert_eq!(opened.get(), 1, "no window storm after a decline");
@@ -4357,7 +4365,7 @@ mod tests {
             }
             a.on_engine_event(fatal("PlayReady is not available on this PC"));
             assert_eq!(opened.get(), 0);
-            assert_eq!(a.status(), Some("PlayReady is not available on this PC"));
+            assert_eq!(a.problem(), Some("PlayReady is not available on this PC"));
         }
 
         fn fatal(message: &str) -> Event {
@@ -4365,21 +4373,23 @@ mod tests {
         }
 
         #[test]
-        fn background_messages_never_replace_a_fatal_error_until_the_user_acts() {
+        fn a_fatal_error_is_a_lasting_problem_that_background_messages_show_over_and_keys_never_clear() {
             let (n, inbox) = crate::inbox::inbox();
             let mut a = live_app(10);
             a.set_inbox(inbox);
             a.on_engine_event(fatal(REFUSED));
-            n.send(crate::Update::LibraryChanged("Library up to date".into()));
-            n.send(crate::Update::Status("Media keys are unavailable: x".into()));
-            a.poll_inbox();
-            assert_eq!(a.status(), Some(REFUSED), "the fatal message stays");
-            // The user acts: the line clears, and later background messages show again.
-            ch(&mut a, 'j');
-            assert_eq!(a.status(), None);
+            assert_eq!(a.problem(), Some(REFUSED));
+            // A background message is a passing one: it shows over the problem until the next key.
             n.send(crate::Update::LibraryChanged("Library up to date".into()));
             a.poll_inbox();
             assert_eq!(a.status(), Some("Library up to date"));
+            assert_eq!(a.problem(), Some(REFUSED), "the problem is still there under it");
+            // Ordinary keys never clear the problem.
+            for c in ['j', '1', 'a'] {
+                ch(&mut a, c);
+                assert_eq!(a.status(), None);
+                assert_eq!(a.problem(), Some(REFUSED), "after {c}");
+            }
         }
 
         /// An app as `main` runs it: warming the engine and prefetching the song under the
@@ -4418,20 +4428,20 @@ mod tests {
             sent(&mut a);
             a.on_engine_event(Event::Loading { catalog_id: "c0".into() });
             a.on_engine_event(fatal(REFUSED));
-            assert_eq!(a.status(), Some(REFUSED));
+            assert_eq!(a.problem(), Some(REFUSED));
             assert_eq!(a.player().state, PlayState::Paused, "playback stops");
             assert_eq!(a.player().shown, 0.0);
             // The engine exits right after: no restart, though the song was loading.
             a.on_engine_event(Event::Exiting { reason: "Apple Music refused the sign-in token (HTTP 401)".into() });
             assert!(sent(&mut a).is_empty(), "a refused token must not restart the engine");
             assert!(!a.engine_alive());
-            assert_eq!(a.status(), Some(REFUSED), "the message stays until the user acts");
+            assert_eq!(a.problem(), Some(REFUSED), "the message stays until the user acts");
             // Stale reports about the song change nothing either (no advance on an Ended).
             a.on_engine_event(Event::Ended { catalog_id: "c0".into() });
             a.on_engine_event(Event::Position { catalog_id: "c0".into(), position: 3.0, duration: 200.0 });
             assert_eq!(cur(&a), "c0");
             assert_eq!(a.player().state, PlayState::Paused);
-            assert_eq!(a.status(), Some(REFUSED));
+            assert_eq!(a.problem(), Some(REFUSED));
             assert!(sent(&mut a).is_empty());
 
             // No warm-up, no prefetch of the song under the cursor, whatever the user looks at.
@@ -4465,9 +4475,9 @@ mod tests {
             assert_eq!(a.player().state, PlayState::Paused);
             assert_eq!(a.player().shown, 42.0);
             assert!(!a.wants_tick(), "no 4 Hz timer once stopped");
-            assert_eq!(a.status(), Some(REFUSED));
+            assert_eq!(a.problem(), Some(REFUSED));
             a.on_tick(Instant::now() + Duration::from_secs(5));
-            assert_eq!(a.status(), Some(REFUSED), "the tick does not replace it");
+            assert_eq!(a.problem(), Some(REFUSED), "the tick does not replace it");
             assert_eq!(look_around(&mut a), Vec::<Command>::new());
             // A media key is the user too: Play goes out, from where it stopped.
             a.handle_media_key(crate::inbox::MediaKey::Play);
@@ -4484,7 +4494,7 @@ mod tests {
             a.on_engine_event(fatal(REFUSED));
             a.on_engine_event(Event::Exiting { reason: "Apple Music refused the sign-in token (HTTP 401)".into() });
             assert_eq!(a.player().state, PlayState::Stopped);
-            assert_eq!(a.status(), Some(REFUSED));
+            assert_eq!(a.problem(), Some(REFUSED));
             assert!(look_around(&mut a).is_empty(), "every warm-up would start an engine that asks Apple again");
             // The link could not even start the engine: the same (prestissimo-engine missing, say).
             let mut b = app(5);
