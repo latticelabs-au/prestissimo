@@ -25,7 +25,7 @@
 //! no timer, so an idle plugin costs no CPU. While a book plays, the player service's position
 //! events drive the reports.
 
-use crate::abs::{AbsError, Book, BookSummary, Client, Credentials, PersonalShelf, Progress};
+use crate::abs::{Library as BookLibrary, AbsError, Book, BookSummary, Client, Credentials, PersonalShelf, Progress};
 use crate::carry_over::{carry_over, CREDENTIALS};
 use crate::downloads::DownloadsView;
 use crate::lane::Lane;
@@ -55,12 +55,15 @@ pub(crate) enum Work {
     Adopt { gen: u64, client: Client, fresh: bool },
     /// A sign-in that failed, with what was typed (never the password) and why.
     SignInFailed { gen: u64, server: String, username: String, message: String },
-    /// Home's shelves and the user's places, read with the sign-in `gen`.
-    Home { gen: u64, shelves: Vec<PersonalShelf>, places: HashMap<String, Progress> },
+    /// The server's book libraries, and the one a read is of, with the sign-in `gen`. Sent before
+    /// the read's other answers.
+    Libraries { gen: u64, list: Vec<BookLibrary>, chosen: String },
+    /// Home's shelves and the user's places, read with the sign-in `gen` from library `library`.
+    Home { gen: u64, library: String, shelves: Vec<PersonalShelf>, places: HashMap<String, Progress> },
     /// Every book, read with the sign-in `gen`, with its orders and groups already made, and the
     /// signature of the list (see [`books_signature`]). Sent only when the list is not the one
     /// held.
-    Books { gen: u64, library: Box<Library>, sig: u64 },
+    Books { gen: u64, library_id: String, library: Box<Library>, sig: u64 },
     /// The thread that reads the books for the sign-in `gen` is done: `token` is the one it was
     /// started with, and the only thing that clears the in-flight marker. `complete` when it read
     /// every book, whatever became of the shelves and the places.
@@ -71,7 +74,7 @@ pub(crate) enum Work {
     BookFailed { gen: u64, id: String, error: anyhow::Error },
     /// The read of Home's shelves (`home`) or of the books (`books`) failed, or both: the
     /// library list itself could not be read. The tab that needed it says why.
-    LoadFailed { gen: u64, home: bool, books: bool, error: anyhow::Error },
+    LoadFailed { gen: u64, library: String, home: bool, books: bool, error: anyhow::Error },
     /// A short thread's failure, to decide whether to sign in again.
     Failed { gen: u64, error: anyhow::Error },
     /// A listening session opened (or not) on the net lane, for the play asked for under `token`.
@@ -163,6 +166,8 @@ pub(crate) struct Worker {
     pub(crate) shared: Arc<Shared>,
     pub(crate) me: Sender<Work>,
     pub(crate) settings: Settings,
+    /// The server's book libraries, as the last read found them.
+    libraries: Vec<BookLibrary>,
     pub(crate) client: Option<Arc<Client>>,
     /// Raised on every sign-in adopted, sign out and sign-in lost: what a thread brings back for
     /// an older one is dropped.
@@ -334,7 +339,8 @@ impl Worker {
             shared,
             me,
             // Loaded at Started, after the carry-over.
-            settings: Settings { speed: DEFAULT_SPEED, device_id: String::new() },
+            libraries: Vec::new(),
+            settings: Settings { speed: DEFAULT_SPEED, device_id: String::new(), library: None },
             client: None,
             client_gen: 0,
             view: View::Starting,
@@ -388,14 +394,15 @@ impl Worker {
                 Work::Event { event, epoch, at_ms } => self.event(event, epoch, at_ms),
                 Work::Adopt { gen, client, fresh } if gen == self.client_gen => self.adopt(client, fresh),
                 Work::SignInFailed { gen, server, username, message } if gen == self.client_gen => self.sign_in_failed(server, username, message),
-                Work::Home { gen, shelves, places } if gen == self.client_gen => self.home_loaded(shelves, places),
-                Work::Books { gen, library, sig } if gen == self.client_gen => self.books_loaded(*library, sig),
+                Work::Libraries { gen, list, chosen } if gen == self.client_gen => self.libraries_read(list, chosen),
+                Work::Home { gen, library, shelves, places } if gen == self.client_gen && self.is_chosen(&library) => self.home_loaded(shelves, places),
+                Work::Books { gen, library_id, library, sig } if gen == self.client_gen && self.is_chosen(&library_id) => self.books_loaded(*library, sig),
                 Work::BookLoaded { gen, book } if gen == self.client_gen => self.book_loaded(book),
                 Work::BookFailed { gen, id, error } if gen == self.client_gen => self.book_failed(id, &error),
-                Work::LoadFailed { gen, home, books, error } if gen == self.client_gen => self.load_failed(home, books, &error),
+                Work::LoadFailed { gen, library, home, books, error } if gen == self.client_gen && (library.is_empty() || self.is_chosen(&library)) => self.load_failed(home, books, &error),
                 Work::Failed { gen, error } if gen == self.client_gen => self.failed(&error),
                 Work::ReadDone { gen, token, complete } if gen == self.client_gen => self.read_done(token, complete),
-                Work::Adopt { .. } | Work::SignInFailed { .. } | Work::Home { .. } | Work::Books { .. } | Work::BookLoaded { .. } | Work::BookFailed { .. } | Work::LoadFailed { .. } | Work::Failed { .. } | Work::ReadDone { .. } => {}
+                Work::Adopt { .. } | Work::SignInFailed { .. } | Work::Libraries { .. } | Work::Home { .. } | Work::Books { .. } | Work::BookLoaded { .. } | Work::BookFailed { .. } | Work::LoadFailed { .. } | Work::Failed { .. } | Work::ReadDone { .. } => {}
                 Work::SessionOpened { token, result, at, epoch, asked_ms, client } => self.session_opened(token, result, at, epoch, asked_ms, client),
                 Work::Synced { generation, place, listened, result, server_ms } => self.synced(generation, place, listened, result, server_ms),
                 Work::ResumeChecked { generation, elsewhere, epoch, asked_ms } => self.resume_checked(generation, elsewhere, epoch, asked_ms),
@@ -448,6 +455,7 @@ impl Worker {
                 }
             }
             // s on the Library tab: the next sort.
+            Event::Action { key: 'L', .. } => self.next_library(),
             Event::Action { key: 's', .. } if self.tab == Tab::Library && self.stack.is_empty() => {
                 self.sort = self.sort.next();
                 self.show();
@@ -630,6 +638,7 @@ impl Worker {
 
     fn forget_library(&mut self) {
         self.question = None;
+        self.libraries.clear();
         self.home = None;
         self.library = None;
         self.books_sig = None;
@@ -728,12 +737,18 @@ impl Worker {
             self.books_failed = None;
         }
         let known = if self.library.is_some() { self.books_sig } else { None };
+        // The library chosen (by id) is read; one the server no longer has gives way to the first.
+        let want = self.settings.library.clone();
         spawn("audiobooks-library", move || {
             // Whether every book was read, whatever became of the shelves and the places.
             let mut read_all = false;
+            // The library read, once known; before that, the one asked for.
+            let chosen = RefCell::new(want.clone().unwrap_or_default());
             let read = || -> anyhow::Result<(Option<anyhow::Error>, Option<anyhow::Error>, bool)> {
                 let libraries = client.libraries()?;
-                let library = libraries.first().ok_or_else(|| anyhow::anyhow!("The server has no book library."))?;
+                let library = want.as_deref().and_then(|id| libraries.iter().find(|l| l.id == id)).or(libraries.first()).ok_or_else(|| anyhow::anyhow!("The server has no book library."))?;
+                *chosen.borrow_mut() = library.id.clone();
+                let _ = me.send(Work::Libraries { gen, list: libraries.clone(), chosen: library.id.clone() });
                 std::thread::scope(|scope| {
                     // The book pages start at once, beside the shelves and the places.
                     let all = books.then(|| scope.spawn(|| client.books(&library.id)));
@@ -744,7 +759,7 @@ impl Worker {
                     let home_failed = match home {
                         Ok((shelves, places)) => {
                             let places = places.into_iter().map(|p| (p.item_id.clone(), p)).collect();
-                            let _ = me.send(Work::Home { gen, shelves: screens::home_order(shelves), places });
+                            let _ = me.send(Work::Home { gen, library: library.id.clone(), shelves: screens::home_order(shelves), places });
                             None
                         }
                         Err(e) => Some(e),
@@ -757,7 +772,7 @@ impl Worker {
                                 complete = true;
                                 let sig = books_signature(&list);
                                 if known != Some(sig) {
-                                    let _ = me.send(Work::Books { gen, library: Box::new(Library::new(list)), sig });
+                                    let _ = me.send(Work::Books { gen, library_id: library.id.clone(), library: Box::new(Library::new(list)), sig });
                                 }
                             }
                             Err(e) => books_failed = Some(e),
@@ -769,15 +784,15 @@ impl Worker {
             match read() {
                 // The library list itself failed: every tab that needed it says why.
                 Err(error) => {
-                    let _ = me.send(Work::LoadFailed { gen, home: true, books: true, error });
+                    let _ = me.send(Work::LoadFailed { gen, library: chosen.borrow().clone(), home: true, books: true, error });
                 }
                 Ok((home, books_err, complete)) => {
                     read_all = complete;
                     if let Some(error) = home {
-                        let _ = me.send(Work::LoadFailed { gen, home: true, books: false, error });
+                        let _ = me.send(Work::LoadFailed { gen, library: chosen.borrow().clone(), home: true, books: false, error });
                     }
                     if let Some(error) = books_err {
-                        let _ = me.send(Work::LoadFailed { gen, home: false, books: true, error });
+                        let _ = me.send(Work::LoadFailed { gen, library: chosen.borrow().clone(), home: false, books: true, error });
                     }
                 }
             }
@@ -785,6 +800,50 @@ impl Worker {
                 let _ = me.send(Work::ReadDone { gen, token, complete: read_all });
             }
         });
+    }
+
+    /// Whether `id` is the library shown: what a read of another one brings is dropped.
+    fn is_chosen(&self, id: &str) -> bool {
+        self.settings.library.as_deref().is_none_or(|chosen| chosen == id)
+    }
+
+    /// The server's book libraries, and the one the read that found them is of. A chosen library
+    /// the server no longer has gives way to the one read, in memory only: the kept id stays.
+    fn libraries_read(&mut self, list: Vec<BookLibrary>, chosen: String) {
+        let kept = self.settings.library.as_deref().is_some_and(|id| list.iter().any(|l| l.id == id));
+        if !kept {
+            self.settings.library = Some(chosen);
+        }
+        let changed = self.libraries.len() != list.len() || self.libraries.iter().zip(&list).any(|(a, b)| a.id != b.id || a.name != b.name);
+        self.libraries = list;
+        if changed && self.library.is_some() {
+            self.show();
+        }
+    }
+
+    /// `L`: the next book library. What was read of this one is dropped, "Loading..." shows, and
+    /// the next is read. Places stay: they are the user's, across libraries. The choice is kept.
+    fn next_library(&mut self) {
+        if self.libraries.len() < 2 || !self.stack.is_empty() {
+            return;
+        }
+        let at = self.libraries.iter().position(|l| Some(l.id.as_str()) == self.settings.library.as_deref()).unwrap_or(0);
+        let next = self.libraries[(at + 1) % self.libraries.len()].id.clone();
+        self.host.set_setting("library", prestissimo_plugin::serde_json::json!(next));
+        self.settings.library = Some(next);
+        self.home = None;
+        self.library = None;
+        self.books_sig = None;
+        self.books_read_at = None;
+        self.books_reading = None;
+        self.home_failed = None;
+        self.books_failed = None;
+        self.stack.clear();
+        self.book = None;
+        self.book_failed = None;
+        self.downloads.forget_order();
+        self.show();
+        self.load_library(true);
     }
 
     /// A read of Home's shelves or of the books failed. A lost sign-in goes to the form. Else the
@@ -955,7 +1014,21 @@ impl Worker {
     // ---- showing ----
 
     fn header(&self) -> Option<String> {
-        self.client.as_ref().map(|c| screens::header(&c.username(), c.server(), c.local_route().is_some(), c.local_plain()))
+        let account = self.client.as_ref().map(|c| screens::header(&c.username(), c.server(), c.local_route().is_some(), c.local_plain()))?;
+        // With more than one book library, the title row names the one shown.
+        Some(match self.library_name() {
+            Some(name) => format!("{name} · {account}"),
+            None => account,
+        })
+    }
+
+    /// The name of the library shown, when the server has two or more.
+    fn library_name(&self) -> Option<&str> {
+        if self.libraries.len() < 2 {
+            return None;
+        }
+        let chosen = self.settings.library.as_deref()?;
+        self.libraries.iter().find(|l| l.id == chosen).map(|l| l.name.as_str())
     }
 
     /// Where Back leads from the page on top, named in the hint row.
@@ -979,7 +1052,7 @@ impl Worker {
     fn signed_screen(&self) -> Screen {
         let header = self.header().unwrap_or_default();
         let here = |id: &str| self.downloads.here(id);
-        let ctx = Ctx { header: &header, held: self.held(), places: &self.places, here: &here, note: self.server_note, failed: &self.download_failed };
+        let ctx = Ctx { header: &header, held: self.held(), places: &self.places, here: &here, note: self.server_note, failed: &self.download_failed, library: self.library_name() };
         let loading = |tab: Tab| screens::loading(&header, tab);
         match self.stack.last() {
             Some(Page::Book(id)) => {

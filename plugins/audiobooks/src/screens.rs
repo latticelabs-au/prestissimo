@@ -160,6 +160,9 @@ pub struct Ctx<'a> {
     pub note: Option<&'a str>,
     /// Why each download that failed did, in a few words, by job.
     pub failed: &'a HashMap<String, String>,
+    /// The name of the library shown, when the server has two or more book libraries: the first
+    /// page of every tab then has `L`, which moves to the next one.
+    pub library: Option<&'a str>,
 }
 
 /// The user's place in book `id` now: the server's `place`, unless the book is held here, when it
@@ -204,6 +207,15 @@ pub fn counted(n: usize, one: &str, many: &str) -> String {
 }
 
 impl Ctx<'_> {
+    /// `actions` of a tab's first page, with `L library: <name>` before the last one (sign out)
+    /// when there is more than one library.
+    fn with_library(&self, mut actions: Vec<Action>) -> Vec<Action> {
+        if let Some(name) = self.library {
+            actions.insert(actions.len().saturating_sub(1), action('L', &format!("library: {name}"), false));
+        }
+        actions
+    }
+
     /// The title row of a view with its count.
     fn title(&self, title: &str, count: &str) -> Option<String> {
         Some(match self.note {
@@ -362,7 +374,7 @@ pub fn home(ctx: &Ctx, shelves: &[PersonalShelf]) -> Screen {
                 .collect(),
         })
         .collect();
-    Screen { tabs: tab_bar(Tab::Home), header: ctx.title("Home", ""), body: Body::Shelves(Shelves { id: HOME.into(), shelves }), actions: home_actions(), back: None, loading: false }
+    Screen { tabs: tab_bar(Tab::Home), header: ctx.title("Home", ""), body: Body::Shelves(Shelves { id: HOME.into(), shelves }), actions: ctx.with_library(home_actions()), back: None, loading: false }
 }
 
 /// The shelf's title: ours for the server's own shelves, else the server's words.
@@ -411,7 +423,7 @@ pub fn library_table(ctx: &Ctx, lib: &Library, sort: Sort) -> Screen {
         tabs: tab_bar(Tab::Library),
         header: ctx.title("Library", &counted(lib.books.len(), "book", "books")),
         body: Body::List(List { id: LIBRARY.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: vec!["Books added on the server".into(), "show here after r".into()] }),
-        actions: library_actions(sort),
+        actions: ctx.with_library(library_actions(sort)),
         back: None,
         loading: false,
     }
@@ -434,7 +446,7 @@ pub fn series_table(ctx: &Ctx, lib: &Library) -> Screen {
         tabs: tab_bar(Tab::Series),
         header: ctx.title("Series", &counted(lib.series.len(), "series", "series")),
         body: Body::List(List { id: SERIES.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: vec!["Books in a series on the server".into(), "show here after r".into()] }),
-        actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
+        actions: ctx.with_library(vec![action('r', "refresh", false), action('X', "sign out", false)]),
         back: None,
         loading: false,
     }
@@ -476,7 +488,7 @@ pub fn authors_table(ctx: &Ctx, lib: &Library) -> Screen {
         tabs: tab_bar(Tab::Authors),
         header: ctx.title("Authors", &counted(lib.authors.len(), "author", "authors")),
         body: Body::List(List { id: AUTHORS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: vec!["Books added on the server".into(), "show their authors here after r".into()] }),
-        actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
+        actions: ctx.with_library(vec![action('r', "refresh", false), action('X', "sign out", false)]),
         back: None,
         loading: false,
     }
@@ -552,7 +564,7 @@ pub fn downloads_table(ctx: &Ctx, jobs: &[prestissimo_plugin::DownloadStatus], l
         tabs: tab_bar(Tab::Downloads),
         header: ctx.title("Downloads", &counted(count, "book", "books")),
         body: Body::List(list),
-        actions: vec![action('D', "carry on or stop", true), action('x', "remove download", true), action('X', "sign out", false)],
+        actions: ctx.with_library(vec![action('D', "carry on or stop", true), action('x', "remove download", true), action('X', "sign out", false)]),
         back: None,
         loading: false,
     }

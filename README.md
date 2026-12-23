@@ -198,6 +198,8 @@ Library is a table of every book (title, author, series, length and time left, o
 authors and series as you type. Series and Authors list theirs, and `Enter` opens a series' page
 (its books in order, numbered) or an author's (a shelf for each series, then the other books).
 Downloads lists the books on this PC, downloading or stopped, with sizes and progress.
+A server with two or more book libraries names the one shown in the title row, and `L` moves to the next
+(the choice is kept for the next start).
 
 `Enter` on a book opens its page: who wrote and read it, its series and year, its length, chapters
 and time left, and its chapters with the place marked. `P` plays a book from your place (a book

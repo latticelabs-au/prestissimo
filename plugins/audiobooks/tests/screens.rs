@@ -444,7 +444,7 @@ fn every_tab_of_5000_books_is_published_within_a_frame() {
     let _budget = budget_lock();
     let here = |id: &str| if id == "li-00007" { OnThisPc::Whole } else { OnThisPc::Nothing };
     let held = HeldBook { id: "li-00003", state: Held::Playing, at: 1000.0 };
-    let ctx = Ctx { header: "alice · books.example", held: Some(held), places: &places, here: &here, note: None, failed: &HashMap::new() };
+    let ctx = Ctx { header: "alice · books.example", held: Some(held), places: &places, here: &here, note: None, failed: &HashMap::new(), library: None };
     let screens: Vec<(&str, Box<dyn Fn() -> prestissimo_plugin::Screen>)> = vec![
         ("Home", Box::new(|| screens::home(&ctx, &shelves))),
         ("Library", Box::new(|| screens::library_table(&ctx, &library, audiobooks::library::Sort::Title))),
@@ -497,7 +497,7 @@ fn it_keeps_the_rules() {
 fn an_empty_downloads_tab_gives_its_next_step_to_the_list_not_the_title_row() {
     let places = std::collections::HashMap::new();
     let here = |_: &str| OnThisPc::Nothing;
-    let ctx = Ctx { header: "alice · books.example", held: None, places: &places, here: &here, note: None, failed: &HashMap::new() };
+    let ctx = Ctx { header: "alice · books.example", held: None, places: &places, here: &here, note: None, failed: &HashMap::new(), library: None };
     let screen = screens::downloads_table(&ctx, &[], None);
     let prestissimo_plugin::Body::List(list) = &screen.body else { panic!("a list") };
     assert!(list.sections.iter().all(|s| s.rows.is_empty()));
@@ -835,4 +835,75 @@ fn a_server_that_is_gone_is_a_note_that_says_server_not_reached() {
     plugin.event(Event::ModeOpened);
     let failure = wait_failure(&test, "could not be reached");
     assert!(failure.header.as_deref().is_some_and(|h| h.starts_with("Home  server not reached\t")), "{:?}", failure.header);
+}
+
+/// Two book libraries: the header names the one shown, `L` moves to the next with "Loading..."
+/// between, the choice is kept for the next start, and a server with one library has no `L`.
+#[test]
+fn l_moves_between_the_servers_book_libraries_and_the_choice_is_kept() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    abs.with(|s| {
+        s.libraries = json!({ "libraries": [
+            { "id": "lib-fiction", "name": "Fiction", "mediaType": "book", "displayOrder": 1 },
+            { "id": "lib-facts", "name": "Facts", "mediaType": "book", "displayOrder": 2 }
+        ] });
+        s.library_items.insert("lib-fiction".into(), (0..3).map(list_item).collect());
+        s.library_items.insert("lib-facts".into(), (10..12).map(list_item).collect());
+    });
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    let library = open_library(&test, &mut plugin);
+    let ids = |s: &prestissimo_plugin::Screen| rows_of(s).iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&library), ["li-00000", "li-00001", "li-00002"]);
+    assert!(library.header.as_deref().is_some_and(|h| h.contains("\tFiction · alice")), "{:?}", library.header);
+    assert_eq!(library.actions.iter().find(|a| a.key == 'L').map(|a| a.label.as_str()), Some("library: Fiction"));
+    // Every tab's first page has it; a page does not.
+    plugin.event(Event::Action { key: '3', row: None });
+    let series = wait_shown(&test, "the series", |s| matches!(&s.body, Body::List(l) if l.id == "series"));
+    assert!(series.actions.iter().any(|a| a.key == 'L'));
+    plugin.event(Event::Action { key: '2', row: None });
+    wait_shown(&test, "the library", is_library);
+
+    let before = kit::shown(&test.calls()).len();
+    plugin.event(Event::Action { key: 'L', row: None });
+    let facts = wait_shown(&test, "the second library", |s| is_library(s) && rows_of(s).iter().any(|r| r.id == "li-00010"));
+    assert!(kit::shown(&test.calls())[before..].iter().any(is_loading), "Loading... shows between");
+    assert_eq!(ids(&facts), ["li-00010", "li-00011"]);
+    assert!(facts.header.as_deref().is_some_and(|h| h.contains("\tFacts · alice")), "{:?}", facts.header);
+    assert_eq!(facts.actions.iter().find(|a| a.key == 'L').map(|a| a.label.as_str()), Some("library: Facts"));
+    assert_eq!(value_of(&test, "library"), Some(json!("lib-facts")));
+
+    // A new plugin on the same host opens on the second library.
+    drop(plugin);
+    let mut again = self::plugin(&test);
+    again.event(Event::ModeOpened);
+    let opened = open_library(&test, &mut again);
+    assert_eq!(ids(&opened), ["li-00010", "li-00011"]);
+
+    // L again is the first.
+    again.event(Event::Action { key: 'L', row: None });
+    wait_shown(&test, "the first library again", |s| is_library(s) && rows_of(s).iter().any(|r| r.id == "li-00000"));
+
+    // A kept id the server no longer has falls back to the first library.
+    drop(again);
+    test.host().set_setting("library", json!("lib-gone"));
+    let mut third = self::plugin(&test);
+    third.event(Event::ModeOpened);
+    let fallen = open_library(&test, &mut third);
+    assert_eq!(ids(&fallen), ["li-00000", "li-00001", "li-00002"]);
+}
+
+#[test]
+fn a_server_with_one_book_library_has_no_l_action_and_no_library_in_the_header() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    let library = open_library(&test, &mut plugin);
+    assert!(!library.actions.iter().any(|a| a.key == 'L'));
+    let account = format!("{USER} · {}", abs.url().trim_start_matches("http://"));
+    assert_eq!(library.header.as_deref().and_then(|h| h.split('\t').nth(1)), Some(account.as_str()));
 }
