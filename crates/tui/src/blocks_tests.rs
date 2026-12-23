@@ -934,3 +934,114 @@ fn tabs_shelves_and_tables_hold_a_frame_at_5000_books() {
     println!("worst of 700 table moves with a frame over 5,000 rows: {:.3} ms", worst.as_secs_f64() * 1000.0);
     assert!(worst < Duration::from_millis(16), "{worst:?}");
 }
+
+/// An action on a row has nothing to act on while no row or card is under the cursor: an empty
+/// list, a search that found nothing, shelves with no cards. It is not hinted and not sent.
+#[test]
+fn an_action_on_a_row_is_neither_hinted_nor_sent_without_a_row() {
+    let actions = || {
+        vec![
+            Action { key: 'P', label: "play".into(), on_row: true },
+            Action { key: 's', label: "sort".into(), on_row: false },
+        ]
+    };
+    // An empty list.
+    let mut view = BlockView::new();
+    let mut screen = list_screen(list("books", vec![Section { title: None, rows: Vec::new() }], Search::Local, None));
+    screen.actions = actions();
+    view.set(screen);
+    let hints = screen_hints(&view);
+    assert!(hints.contains("s sort") && !hints.contains("P play"), "{hints}");
+    assert_eq!(key(&mut view, KeyCode::Char('P')), KeyOutcome::Handled, "nothing is sent");
+    assert_eq!(key(&mut view, KeyCode::Char('s')), KeyOutcome::Send(Event::Action { key: 's', row: None }));
+
+    // A local search that matches nothing, then a match again.
+    let mut screen = list_screen(list("books", vec![Section { title: None, rows: rows(&["b1", "b2"]) }], Search::Local, None));
+    screen.actions = actions();
+    view.set(screen);
+    assert!(screen_hints(&view).contains("P play"));
+    assert_eq!(key(&mut view, KeyCode::Char('P')), KeyOutcome::Send(Event::Action { key: 'P', row: Some("b1".into()) }));
+    key(&mut view, KeyCode::Char('/'));
+    typed(&mut view, "zzz");
+    assert!(!screen_hints(&view).contains("P play"));
+    key(&mut view, KeyCode::Esc);
+    // The box closed: every row is back, with the cursor on one.
+    assert!(screen_hints(&view).contains("P play"));
+
+    // Shelves with no cards.
+    let mut screen = shelves_screen(vec![shelf("home", Vec::new())]);
+    screen.actions = actions();
+    view.set(screen);
+    let hints = screen_hints(&view);
+    assert!(hints.contains("s sort") && !hints.contains("P play"), "{hints}");
+    assert_eq!(key(&mut view, KeyCode::Char('P')), KeyOutcome::Handled);
+}
+
+/// The search box shows a count only once something is typed: "N found", or "no matches" for
+/// none, as Apple Music's search box does. The count is made as the query changes, so a frame
+/// never walks the rows; five thousand rows still hold a frame per key.
+#[test]
+fn the_search_count_comes_with_the_first_character_and_says_no_matches_for_none() {
+    let rows: Vec<Row> = (0..5_000).map(|n| Row { id: format!("b{n}"), cells: vec![format!("Book {n:04}"), format!("Author {}", n % 400)], ..Row::default() }).collect();
+    let mut view = BlockView::new();
+    view.set(list_screen(list("library", vec![Section { title: None, rows }], Search::Local, None)));
+    let _budget = crate::budget_lock();
+    key(&mut view, KeyCode::Char('/'));
+    let out = text(&drawn(&view, 80, 12));
+    assert!(!out.contains("found") && !out.contains("no matches"), "no count before a character: {out}");
+    typed(&mut view, " ");
+    let out = text(&drawn(&view, 80, 12));
+    assert!(!out.contains("found"), "a blank query is no query: {out}");
+    key(&mut view, KeyCode::Backspace);
+    let started = Instant::now();
+    typed(&mut view, "x");
+    let out = text(&drawn(&view, 80, 12));
+    assert!(out.contains("no matches"), "{out}");
+    key(&mut view, KeyCode::Backspace);
+    typed(&mut view, "0001");
+    let out = text(&drawn(&view, 80, 12));
+    assert!(out.contains("1 found"), "{out}");
+    println!("five keys and their frames over 5,000 rows: {:.3} ms", started.elapsed().as_secs_f64() * 1000.0);
+    assert!(started.elapsed() < Duration::from_millis(16 * 5));
+    // Closed and opened again: no count until a character.
+    key(&mut view, KeyCode::Esc);
+    key(&mut view, KeyCode::Char('/'));
+    assert!(!text(&drawn(&view, 80, 12)).contains("found"));
+}
+
+/// A page whose list has no sections draws no list (its rows are still being read): no "Nothing
+/// here yet" under its status line. A section with no rows still draws it.
+#[test]
+fn a_page_with_no_sections_draws_no_list_and_a_section_with_no_rows_says_so() {
+    let page = |sections: Vec<Section>| {
+        let page = Page { title: "A Book".into(), status: Some("Reading the chapters...".into()), list: list("book/b1", sections, Search::Off, None), ..Page::default() };
+        Screen { body: Body::Page(page), ..list_screen(list("x", Vec::new(), Search::Off, None)) }
+    };
+    let mut view = BlockView::new();
+    view.set(page(Vec::new()));
+    let out = text(&drawn(&view, 80, 14));
+    assert!(out.contains("A Book") && out.contains("Reading the chapters..."), "{out}");
+    assert!(!out.contains("Nothing here yet"), "{out}");
+    view.set(page(vec![Section { title: None, rows: Vec::new() }]));
+    let out = text(&drawn(&view, 80, 14));
+    assert!(out.contains("Nothing here yet"), "{out}");
+}
+
+/// A row held and paused is marked ‖ and lit as the playing one is.
+#[test]
+fn a_row_marked_paused_is_lit_like_the_playing_one() {
+    let mark = |m: &str| {
+        let rows = vec![Row { mark: Some(m.into()), cells: vec!["Held Book".into()], ..row("b1", "Held Book") }, Row { cells: vec!["Other Book".into()], ..row("b2", "Other Book") }];
+        let columns = vec![Column { title: "Title".into(), width: Width::Fill, align: Align::Left }];
+        let mut view = BlockView::new();
+        view.set(list_screen(List { columns, ..list("library", vec![Section { title: None, rows }], Search::Off, None) }));
+        key(&mut view, KeyCode::Down);
+        let buf = drawn(&view, 60, 12);
+        let y = (3..12u16).find(|&y| line(&buf, y).contains("Held Book")).expect("the row is drawn");
+        let x = line(&buf, y).chars().collect::<Vec<_>>().windows(9).position(|w| w.iter().collect::<String>() == "Held Book").unwrap() as u16;
+        (buf[(x, y)].fg, buf[(x, y)].modifier.contains(ratatui::style::Modifier::BOLD))
+    };
+    assert_eq!(mark(crate::look::PAUSED_MARK), (crate::look::ACCENT, true));
+    assert_eq!(mark(crate::look::PLAYING_MARK), (crate::look::ACCENT, true));
+    assert_ne!(mark("↓"), (crate::look::ACCENT, true), "a download mark does not light a row");
+}

@@ -114,7 +114,9 @@ pub fn hint_list(view: &BlockView) -> Vec<source::Hint> {
             }
         }
         _ => {
-            for a in &view.screen.actions {
+            // An action on a row is not offered while no row or card is under the cursor.
+            let row = view.selected_row().is_some();
+            for a in view.screen.actions.iter().filter(|a| row || !a.on_row) {
                 add(format!("{} {}", a.key, a.label), 2);
             }
             if list_of(&view.screen).is_some_and(|l| l.search != Search::Off) {
@@ -149,9 +151,16 @@ fn list_rows(buf: &mut Buffer, r: Rect, view: &BlockView, list: &List) {
         put(buf, r.x, r.y, "/", 1, Style::new().fg(ACCENT));
         let end = put(buf, r.x + 2, r.y, query, r.width.saturating_sub(3), Style::new());
         put(buf, end, r.y, "▏", 1, Style::new().fg(ACCENT));
-        if list.search == Search::Local {
+        // The count comes with the first character typed, as Apple Music's search box has it; it
+        // was made once, as the query changed.
+        if list.search == Search::Local && !query.trim().is_empty() {
             let mut found = String::new();
-            let _ = write!(found, "{} found", state.shown.iter().filter(|e| matches!(e, Entry::Row(..))).count());
+            match state.found {
+                0 => found.push_str("no matches"),
+                n => {
+                    let _ = write!(found, "{n} found");
+                }
+            }
             put_right(buf, r.right(), r.y, &found, end + 2, Style::new().fg(MUTED));
         }
         r = Rect::new(r.x, r.y + 1, r.width, r.height - 1);
@@ -212,7 +221,7 @@ fn list_rows(buf: &mut Buffer, r: Rect, view: &BlockView, list: &List) {
                     buf.set_style(Rect::new(r.x, y, r.width, 1), Style::new().bg(SELECTED_BG));
                 }
                 // The row playing is lit as Apple Music lights its playing song.
-                let lit = row.mark.as_deref() == Some(look::PLAYING_MARK);
+                let lit = row.mark.as_deref().is_some_and(look::lights);
                 let (text_style, side_style) = if row.dim {
                     (Style::new().fg(DIM), Style::new().fg(DIM))
                 } else if lit {
@@ -351,7 +360,7 @@ fn shelves_body(buf: &mut Buffer, r: Rect, view: &BlockView, shelves: &Shelves) 
             let card = &shelf.cards[c];
             let title = marked.iter().find(|(m, _)| *m == c).map_or(card.title.as_str(), |(_, t)| t.as_str());
             let third = (card.progress.is_some() || card.detail.is_some()).then(|| (card.progress, card.detail.as_deref().unwrap_or("")));
-            look::CardFace { title, second: &card.subtitle, third, lit: card.mark.is_some() }
+            look::CardFace { title, second: &card.subtitle, third, lit: card.mark.as_deref().is_some_and(look::lights) }
         });
     }
 }
@@ -378,6 +387,11 @@ fn page_body(buf: &mut Buffer, r: Rect, view: &BlockView, page: &Page) {
     }
     if let Some(status) = &page.status {
         line(buf, status, Style::new().fg(ACCENT));
+    }
+    // A page whose list has no sections yet (its rows are being read) draws no list at all; a
+    // section with no rows still says "Nothing here yet".
+    if page.list.sections.is_empty() {
+        return;
     }
     let top = (y + 1).min(r.bottom());
     list_rows(buf, Rect::new(r.x, top, r.width, r.bottom() - top), view, &page.list);

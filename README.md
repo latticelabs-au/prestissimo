@@ -207,6 +207,12 @@ plays: `Space` pauses, `Left` / `Right` go back 15 s and forward 30 s, `n` / `p`
 `[` / `]` change the speed (0.5x to 3.0x, the voice keeps its pitch), and `+` / `-` / `m` are
 Prestissimo's one volume and mute, the same as for Apple Music.
 
+On a book's page the chapter you hear is marked `▶`, or `‖` while the book is paused, and the
+library marks the same book the same way. `P` is offered only when it does something: not while
+the book plays here (that is `Space`). A book with no chapters is one row. A chapter named only
+by its number reads "Chapter 15". If a tab or a book's page cannot be read, it says why and `r`
+tries again. `/` searches a list; its count shows once you type, and says "no matches" for none.
+
 No key waits for the server: a page opens at once with what is known and fills in, and a book's
 session opens in the background. Nothing is sent again for each second of a book playing.
 
@@ -232,7 +238,7 @@ background; the library marks downloaded books with `↓`. A downloaded book pla
 instead of streaming, which matters most for long single-file books. Playing still needs the
 server, which keeps your place as it does for any book. `D` again stops a download, and `D` later
 carries it on from where it stopped. `x` removes a book's download, whole or stopped part way,
-asked first; `D` on a downloaded book does the same. A download that gets nothing for a minute
+asked first; `D` never removes, and does nothing on a book that is all here. A download that gets nothing for a minute
 stops by itself. Books downloaded by earlier versions (in `%LOCALAPPDATA%\prestissimo\audiobooks`)
 are no longer read: download them again, and delete that folder to get the space back.
 

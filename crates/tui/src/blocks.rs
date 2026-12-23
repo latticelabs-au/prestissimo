@@ -90,6 +90,8 @@ pub(super) struct ListState {
     folded: Option<Vec<Vec<String>>>,
     /// The mark column's width in cells; 0 when no row has a mark.
     pub(super) mark_width: u16,
+    /// How many rows are shown, counted once as the query changed (never on a frame).
+    pub(super) found: usize,
 }
 
 /// The cursor on a screen of shelves: the shelf and, in each shelf, the card.
@@ -325,6 +327,10 @@ impl BlockView {
             return Some(KeyOutcome::Handled);
         }
         let row = if action.on_row { self.selected_row().map(str::to_owned) } else { None };
+        // An action on a row has nothing to act on with no row or card under the cursor.
+        if action.on_row && row.is_none() {
+            return Some(KeyOutcome::Handled);
+        }
         Some(KeyOutcome::Send(Event::Action { key: c, row }))
     }
 
@@ -590,6 +596,11 @@ impl BlockView {
 /// Lists the entries to show: every heading and row, or with a local search's query, the rows
 /// in which every word of it appears (under their headings).
 fn refilter(list: &List, state: &mut ListState) {
+    refilter_entries(list, state);
+    state.found = state.shown.iter().filter(|e| matches!(e, Entry::Row(..))).count();
+}
+
+fn refilter_entries(list: &List, state: &mut ListState) {
     state.shown.clear();
     let words: Vec<String> = match (&state.query, list.search) {
         (Some(query), Search::Local) => fold(query).split_whitespace().map(str::to_owned).collect(),

@@ -233,14 +233,14 @@ pub struct Screen {
   the first two spaces is the view's title (bold), the rest is its count or state (muted, and
   "Updating..." while it refreshes). A tab character in it puts what follows at the right edge, dim:
   the account or route. A list draws a scrollbar when its rows do not all fit, and a row whose
-  `mark` is `▶` is lit as Apple Music lights its playing song.
+  `mark` is `▶` (playing) or `‖` (held and paused) is lit as Apple Music lights its playing song.
 - **`loading`.** While a screen's books or rows are on their way, publish it with `loading: true`
   (the title row and tabs as they will be): Prestissimo draws "Loading..." once, centred in the
   body, as it does for its own views, and draws no body.
 - **`Body::List(List)`**: rows in sections. `List { id, sections, search, cursor, columns, empty }`. Each
   `Section { title, rows }` has an optional heading ("Continue Listening"). Each
   `Row { id, text, detail, mark, dim, search }` has an id sent back in events, a right-hand
-  `detail`, a short `mark` before the text (`▶`, `↓`), a `dim` style, and `search`, the text a
+  `detail`, a short `mark` before the text (`▶`, `‖`, `↓`), a `dim` style, and `search`, the text a
   local search matches when it differs from `text`.
   - While each new screen has a list with the same `id`, the cursor stays on its row and a
     search box stays open. A list with another id starts afresh: the cursor on its first row, or
@@ -260,6 +260,11 @@ pub struct Screen {
     do. `List::empty` is the next step: short parts ("D on a book's page", "downloads it"), kept
     whole and shared over as many lines as the width needs, drawn under the message. It is not
     shown for "Nothing found".
+  - **The search box.** `/` opens it. It shows no count until a character is typed; then it says
+    "N found", or "no matches" when none. The count is made once as the query changes.
+  - **Actions with nothing to act on.** An action with `on_row` is neither hinted nor sent while
+    no row or card is under the cursor (an empty list, empty shelves, a search that found
+    nothing).
 - **`Body::Shelves(Shelves)`**: `Shelves { id, shelves }`, with `Shelf { id, title, cards }` and
   `Card { id, title, subtitle, detail, progress, mark }`. They are drawn as Apple Music's pages
   are: each shelf is its title with a rule and "n of N", then its cards in a row with `‹` and `›`
@@ -276,7 +281,9 @@ pub struct Screen {
 - **`Body::Page(Page)`**: `Page { title, byline, info, actions, status, list }`. A title, a byline,
   a few info lines, an optional `actions` line (drawn in the accent colour as Apple Music draws an
   album's "▶ Play (P)   ⤮ Shuffle (S)"; the keys are the screen's `actions`) and a status line,
-  then a list (a book's chapters, as a table).
+  then a list (a book's chapters, as a table). While the list's rows are still being read, publish
+  the page with no sections at all: no list is drawn, not even "Nothing here yet". A section with
+  no rows does draw it.
 - **`Body::Form(Form)`**: `Form { id, title, fields, submit, message, busy }`, with
   `Field { id, label, value, secret }`. A secret field draws as dots, and its Debug form never
   shows its value. `message` is a line under the fields (why a sign-in failed), and `busy` shows
