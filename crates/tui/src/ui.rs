@@ -909,7 +909,7 @@ const OWN_HINTS: [(&str, u8, u16, bool); 11] = [
 fn music_hints(c: &HintCtx<'_>) -> Vec<source::Hint> {
     use source::Hint;
     if c.typing {
-        let mut hints = vec![Hint::new("type to search", 0, 0), Hint::new("enter play", 0, 10), Hint::new("tab results", 1, 20), Hint::new("esc leave", 1, 30)];
+        let mut hints = vec![Hint::new("type to search", 0, 0), Hint::new("enter play", 0, 10), Hint::new("tab results", 2, 20), Hint::new("esc leave", 2, 30)];
         hints.extend(source::typing_hints(c.next_mode));
         return hints;
     }
@@ -1183,7 +1183,7 @@ fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C
     } else if app.settings_open() {
         put(buf, at, r.y, crate::app::settings::HINT, room, dim);
     } else if let Some(plugin) = app.open_plugin_screen() {
-        let shared = if plugin.typing() { source::typing_hints(None) } else { source::shared_hints(app.heard_caps(), plugin.arrows_move(), space, |c| plugin.uses_key(c)) };
+        let shared = if plugin.typing() { source::typing_hints(next_mode_title(app)) } else { source::shared_hints(app.heard_caps(), plugin.arrows_move(), space, |c| plugin.uses_key(c)) };
         put(buf, at, r.y, &fit(plugin.hints().into_iter().chain(shared).collect()), room, dim);
     } else {
         let ctx = HintCtx {

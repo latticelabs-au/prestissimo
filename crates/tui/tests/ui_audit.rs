@@ -1048,9 +1048,7 @@ fn settings_and_keys_stay_on_the_line_while_typing_in_apples_search_box() {
         press(&mut app, KeyCode::Char('/'));
         let hints = hints_of(&app, w, 24);
         assert!(hints.contains(&"alt+? keys".to_owned()), "{w}: {hints:?}");
-        if w >= 80 {
-            assert!(hints.contains(&"alt+, settings".to_owned()), "{w}: {hints:?}");
-        }
+        assert!(hints.contains(&"alt+, settings".to_owned()), "{w}: {hints:?}");
     }
 }
 

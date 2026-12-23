@@ -144,18 +144,13 @@ pub fn hint_list(view: &BlockView) -> Vec<source::Hint> {
             if view.screen.back.is_some() {
                 add("esc back".into(), 2);
             }
-            if !next.is_empty() {
-                add(format!("alt+0 {next}"), 4);
-            }
+            // Alt+0 is the status line's, through `source::typing_hints`, as in every mode.
         }
         _ if view.list.query.is_some() => {
             add("type to search".into(), 0);
-            add("↑/↓ choose".into(), 1);
+            add("↑/↓ choose".into(), 2);
             add("enter open".into(), 0);
             add("esc clear".into(), 0);
-            if !next.is_empty() {
-                add(format!("alt+0 {next}"), 4);
-            }
         }
         _ => {
             // An action on a row is not offered while no row or card is under the cursor.

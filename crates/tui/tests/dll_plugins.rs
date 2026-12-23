@@ -1615,6 +1615,7 @@ fn settings_and_keys_stay_on_the_line_while_typing_in_a_plugins_search_box() {
     p.key(KeyCode::Char('/'));
     let hints = p.hints();
     assert!(hints.contains("alt+, settings") && hints.contains("alt+? keys"), "{hints}");
+    assert_eq!(hints.matches("alt+0 Apple Music").count(), 1, "the way to the next mode is said once: {hints}");
 }
 
 #[test]

@@ -475,7 +475,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(view.key(held(KeyCode::Esc)), KeyOutcome::Handled, "a held Esc goes back once");
     let hints = screen_hints(&view);
-    assert!(hints.contains("enter sign in  esc back  alt+0 Apple Music"), "{hints}");
+    assert!(hints.contains("enter sign in  esc back"), "{hints}");
     // A busy form goes back too: the plugin decides what that stops.
     view.set(back(sign_in(true, None), "servers"));
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
@@ -530,11 +530,12 @@ fn the_hints_name_the_mode_that_0_moves_to() {
     view.set_next_mode("Stand-in b");
     assert!(hints(&view).contains("/ search  0 Stand-in b"), "{}", hints(&view));
     assert!(!hints(&view).contains("Apple Music"), "{}", hints(&view));
-    // In the search box and in a form, typing takes 0, so it is Alt+0 there.
+    // In the search box and in a form, typing takes 0: the status line adds Alt+0 itself
+    // (`source::typing_hints`), so the view's own hints do not say it.
     key(&mut view, KeyCode::Char('/'));
-    assert!(hints(&view).contains("esc clear  alt+0 Stand-in b"), "{}", hints(&view));
+    assert!(hints(&view).contains("esc clear") && !hints(&view).contains("0 Stand-in b"), "{}", hints(&view));
     view.set(sign_in(false, None));
-    assert!(hints(&view).contains("enter sign in  alt+0 Stand-in b"), "{}", hints(&view));
+    assert!(hints(&view).contains("enter sign in") && !hints(&view).contains("0 Stand-in b"), "{}", hints(&view));
 }
 
 // ---- tabs, shelves and tables ----
