@@ -6,7 +6,9 @@
 //! key: `y` is yes, Esc, Backspace and `n` are no. A question of Apple Music's (sign out, unlink,
 //! remove, delete) is strict: any other key does nothing, so a held key can never answer a
 //! destructive question by accident. A plugin's is not (the plugin contract): any other key is no,
-//! except a held key (a repeat) and Ctrl or Alt keys, which are the player's.
+//! except a held key (a repeat), and Ctrl or Alt keys, which do nothing (Alt+0 is the player's, and
+//! Ctrl+C is handled before any question). While Settings or the keys list covers a plugin's
+//! question, the list takes the keys and the question waits.
 //!
 //! A child module of crate::app, like plugins.rs, so it reads the app's own state.
 
@@ -42,7 +44,9 @@ pub fn verdict(strict: bool, key: &KeyEvent) -> Verdict {
         };
     }
     if ctrl != alt {
-        return Verdict::Pass;
+        // Only Alt+0 (the next mode) is the player's. Settings and the keys list would open
+        // under the box and leave the question hidden, so those keys wait for the answer.
+        return if alt && key.code == KeyCode::Char('0') { Verdict::Pass } else { Verdict::Ignore };
     }
     match key.code {
         // A key held down from before the question came answers nothing.
@@ -122,7 +126,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 keys: "y delete  esc keep it".into(),
             });
         }
-        if let Some(plugin) = self.open_plugin_screen() {
+        if let Some(plugin) = self.open_plugin_screen().filter(|_| !self.settings_shown()) {
             if let Some(question) = plugin.question() {
                 return Some(Ask { title: plugin.title().to_owned(), question: question.to_owned(), note: String::new(), keys: PLUGIN_KEYS.into() });
             }
@@ -143,7 +147,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if matches!(self.actions_mode(), actions::Mode::Confirm(_)) {
             return Some(Open::Delete);
         }
-        if let Some(plugin) = self.open_plugin_screen() {
+        if let Some(plugin) = self.open_plugin_screen().filter(|_| !self.settings_shown()) {
             if plugin.question().is_some() {
                 return self.plugin.map(Open::Plugin);
             }
@@ -210,7 +214,9 @@ mod tests {
         held.kind = KeyEventKind::Repeat;
         assert_eq!(verdict(false, &held), Verdict::Ignore);
         let alt = KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT);
-        assert_eq!(verdict(false, &alt), Verdict::Pass, "Alt+, is still the player's");
+        assert_eq!(verdict(false, &alt), Verdict::Ignore, "Alt+, would hide the question under Settings");
+        let alt0 = KeyEvent::new(KeyCode::Char('0'), KeyModifiers::ALT);
+        assert_eq!(verdict(false, &alt0), Verdict::Pass, "Alt+0 is still the player's");
         let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert_eq!(verdict(true, &ctrl_y), Verdict::Ignore, "Ctrl+Y is not y");
     }

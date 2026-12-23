@@ -727,6 +727,34 @@ fn a_plugins_notice_and_question_use_the_players_status_line() {
     assert_eq!(seen.lock().unwrap().keys, [KeyCode::Esc, KeyCode::Char('y')]);
 }
 
+/// The keys list never opens under a plugin's question, and a question that arrives while the
+/// list is open waits: the box that takes the keys is the one drawn on top.
+#[test]
+fn a_plugins_question_is_never_answered_while_hidden_under_the_keys_list() {
+    let (mut app, seen) = player();
+    key(&mut app, KeyCode::Char('0'));
+    seen.lock().unwrap().question = Some("Remove this book's download?".into());
+    seen.lock().unwrap().keys.clear();
+    alt(&mut app, '?');
+    assert!(!app.keys_open(), "Alt+? waits for the answer");
+    key(&mut app, KeyCode::Down);
+    assert!(seen.lock().unwrap().keys == [KeyCode::Esc], "an ordinary key still answers no");
+
+    // The list is open first: the question arrives under it and waits.
+    seen.lock().unwrap().question = None;
+    seen.lock().unwrap().keys.clear();
+    alt(&mut app, '?');
+    assert!(app.keys_open());
+    seen.lock().unwrap().keys.clear();
+    seen.lock().unwrap().question = Some("Remove this book's download?".into());
+    assert!(app.ask().is_none(), "the hidden question is not the open one");
+    key(&mut app, KeyCode::Down);
+    assert!(seen.lock().unwrap().keys.is_empty(), "the plugin heard {:?}", seen.lock().unwrap().keys);
+    assert!(app.keys_open());
+    key(&mut app, KeyCode::Esc);
+    assert!(!app.keys_open() && app.ask().is_some(), "the question is back");
+}
+
 /// `+`, `-` and `m` are the one volume, from either mode, shown in the bar at once.
 #[test]
 fn plus_minus_and_m_change_the_one_volume_from_either_mode_with_immediate_feedback() {
