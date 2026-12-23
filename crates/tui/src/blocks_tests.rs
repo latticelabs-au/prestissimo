@@ -1115,6 +1115,8 @@ fn the_mark_column_is_worked_out_once_per_screen_and_a_5000_row_list_keeps_its_b
     }
     eprintln!("5,000 marked rows, key plus frame: worst {worst:?}");
     assert!(worst < Duration::from_millis(16), "{worst:?}");
+}
+
 /// An action on a row has nothing to act on while no row or card is under the cursor: an empty
 /// list, a search that found nothing, shelves with no cards. It is not hinted and not sent.
 #[test]
