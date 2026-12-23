@@ -350,27 +350,37 @@ fn a_book_starting_pauses_apple_music_and_late_reports_about_the_song_are_stale(
 }
 
 #[test]
-fn apple_musics_mode_keeps_its_own_bar_and_keys_and_playing_it_pauses_the_book() {
+fn apple_musics_mode_shows_the_book_heard_and_playing_a_song_pauses_the_book() {
     let (mut app, seen) = player();
     music(&mut app);
     key(&mut app, KeyCode::Char('0'));
     says(&mut app, &seen, "take");
     key(&mut app, KeyCode::Char('0'));
     app.engine_mut().take_sent();
-    let s = screen(&app, 120, 20);
-    assert!(!s.contains("Chapter 11") && !s.contains("The Book"), "nothing of the book in Apple Music's mode: {s}");
+    let bar = footer(&app, 120);
+    assert!(bar[1].contains("Chapter 11") && bar[1].contains("The Book"), "the book is heard: {}", bar[1]);
+    // Space is the book's, not Apple Music's.
     key(&mut app, KeyCode::Char(' '));
+    assert!(app.engine_mut().take_sent().is_empty(), "nothing for Apple Music");
+    assert_eq!(seen.lock().unwrap().commands, [Command::PlayPause]);
+    key(&mut app, KeyCode::Char(' '));
+    assert!(seen.lock().unwrap().playing, "the book plays again");
+    // Enter on a song plays it: the book pauses first (paused, not let go) and the bar shows the song.
+    key(&mut app, KeyCode::Enter);
     let sent = app.engine_mut().take_sent();
-    assert!(sent.iter().any(|c| matches!(c, Engine::Resume | Engine::Play { .. })), "Space is Apple Music's: {sent:?}");
-    assert_eq!(seen.lock().unwrap().commands, [Command::Pause], "the book paused first");
+    assert!(sent.iter().any(|c| matches!(c, Engine::Resume | Engine::Play { .. })), "{sent:?}");
+    let id = app.current_id().unwrap().to_owned();
+    app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 1.0, duration: 200.0, first_audio_ms: None });
+    assert_eq!(seen.lock().unwrap().commands, [Command::PlayPause, Command::PlayPause, Command::Pause], "the book paused first");
     let s = seen.lock().unwrap();
     assert!(s.audio && !s.playing, "paused, not let go: its mode plays it on");
     drop(s);
+    assert!(!footer(&app, 120)[1].contains("Chapter 11"), "{}", footer(&app, 120)[1]);
     assert!(top(&app, 200).ends_with("Apple Music ▶ · 0 Fake"), "{}", top(&app, 200));
     // What is heard is Apple Music again: the media keys follow.
     app.handle_media_key(MediaKey::PlayPause);
     assert_eq!(app.engine_mut().take_sent(), [Engine::Pause]);
-    assert_eq!(seen.lock().unwrap().commands.len(), 1);
+    assert_eq!(seen.lock().unwrap().commands.len(), 3);
 }
 
 #[test]
@@ -617,7 +627,7 @@ fn the_transport_hints_read_the_same_in_both_modes_playing_or_not() {
     let apple = footer(&app, 220)[3].clone();
     key(&mut app, KeyCode::Char('0'));
     let plugin = footer(&app, 220)[3].clone();
-    for hint in ["space pause", "n/p next/prev", "←/→ seek", "+/- volume", "m mute", "q quit"] {
+    for hint in ["space play", "n/p next/prev", "←/→ seek", "+/- volume", "m mute", "q quit"] {
         assert!(apple.contains(hint), "Apple Music: {hint}: {apple}");
         assert!(plugin.contains(hint), "the plugin, nothing playing: {hint}: {plugin}");
     }
@@ -759,19 +769,74 @@ fn the_ctrl_c_guard_works_in_a_plugins_mode_too() {
     assert!(app.should_quit());
 }
 
-/// The bar is the plugin's own source: nothing of Apple Music's song shows in its mode, and
-/// Apple Music's marks stay out of it.
+/// The one bar shows what is heard, in every mode. While a book plays, Apple Music's mode shows
+/// the book, with none of Apple Music's marks, and Space, n, p and ] reach the book.
 #[test]
-fn a_plugins_bar_shows_its_own_source_and_none_of_apple_musics_marks() {
+fn the_bar_shows_the_book_heard_in_apple_musics_mode_and_the_keys_reach_it() {
     let (mut app, seen) = player();
+    seen.lock().unwrap().chapters = true;
     music(&mut app);
     key(&mut app, KeyCode::Char('s'));
     key(&mut app, KeyCode::Char('0'));
-    assert!(footer(&app, 120)[1].contains("Nothing playing") && !footer(&app, 120)[1].contains("shuffle"), "{}", footer(&app, 120)[1]);
     says(&mut app, &seen, "take");
-    assert!(!footer(&app, 120)[1].contains("shuffle"));
     key(&mut app, KeyCode::Char('0'));
-    assert!(footer(&app, 120)[1].contains("shuffle"), "Apple Music's own mark in Apple Music's mode");
+    assert!(app.open_plugin_screen().is_none(), "Apple Music's mode is on screen");
+    let bar = footer(&app, 120);
+    assert!(bar[1].starts_with(" ▶ Chapter 11"), "{}", bar[1]);
+    assert!(!bar[1].contains("autoplay") && !bar[1].contains("shuffle"), "{}", bar[1]);
+    assert!(bar[3].contains("n/p chapter") && bar[3].contains("[/] speed") && bar[3].contains("space pause"), "{}", bar[3]);
+    // Space pauses the book and nothing reaches the engine.
+    app.engine_mut().take_sent();
+    seen.lock().unwrap().commands.clear();
+    key(&mut app, KeyCode::Char(' '));
+    assert_eq!(seen.lock().unwrap().commands, [Command::PlayPause]);
+    assert!(app.engine_mut().take_sent().is_empty());
+    assert!(footer(&app, 120)[1].starts_with(" ‖ Chapter 11"), "{}", footer(&app, 120)[1]);
+    assert!(footer(&app, 120)[3].contains("space play"), "{}", footer(&app, 120)[3]);
+    // The same with the book paused: n, p and ] still reach it.
+    seen.lock().unwrap().commands.clear();
+    key(&mut app, KeyCode::Char('n'));
+    key(&mut app, KeyCode::Char(']'));
+    assert_eq!(seen.lock().unwrap().commands, [Command::Next, Command::Speed(1.1)]);
+    key(&mut app, KeyCode::Char(' '));
+    assert!(footer(&app, 120)[1].starts_with(" ▶ Chapter 11"), "{}", footer(&app, 120)[1]);
+    assert!(app.engine_mut().take_sent().is_empty());
+}
+
+/// Starting a song in Apple Music pauses the book and the bar shows the song in both modes; in the
+/// plugin's mode Apple Music's marks show and Space pauses Apple Music.
+#[test]
+fn a_song_started_is_heard_and_shown_in_both_modes() {
+    let (mut app, seen) = player();
+    key(&mut app, KeyCode::Char('0'));
+    says(&mut app, &seen, "take");
+    key(&mut app, KeyCode::Char('0'));
+    music(&mut app);
+    assert!(!seen.lock().unwrap().playing, "the book was paused");
+    assert!(!footer(&app, 120)[1].contains("Chapter 11"), "{}", footer(&app, 120)[1]);
+    assert!(footer(&app, 120)[1].starts_with(" ▶ "), "{}", footer(&app, 120)[1]);
+    key(&mut app, KeyCode::Char('s'));
+    key(&mut app, KeyCode::Char('0'));
+    assert!(app.open_plugin_screen().is_some());
+    let bar = footer(&app, 120);
+    assert!(bar[1].starts_with(" ▶ ") && !bar[1].contains("Chapter 11"), "{}", bar[1]);
+    assert!(bar[1].contains("shuffle"), "Apple Music's mark in the plugin's mode: {}", bar[1]);
+    app.engine_mut().take_sent();
+    key(&mut app, KeyCode::Char(' '));
+    assert_eq!(app.engine_mut().take_sent(), [Engine::Pause]);
+    assert!(footer(&app, 120)[1].starts_with(" ‖ "), "{}", footer(&app, 120)[1]);
+}
+
+/// With nothing held and nothing queued, Space in a plugin's mode still reaches that plugin, and
+/// the bar says nothing plays.
+#[test]
+fn with_nothing_heard_space_in_a_plugins_mode_reaches_that_plugin() {
+    let (mut app, seen) = player();
+    key(&mut app, KeyCode::Char('0'));
+    assert!(footer(&app, 120)[1].contains("Nothing playing"), "{}", footer(&app, 120)[1]);
+    key(&mut app, KeyCode::Char(' '));
+    assert_eq!(seen.lock().unwrap().commands, [Command::PlayPause]);
+    assert!(app.engine_mut().take_sent().is_empty());
 }
 
 /// The shared bar, status line and keys cost no more than a frame at the largest library: 1,000
@@ -801,6 +866,16 @@ fn the_shared_bar_and_keys_stay_within_a_frame_over_50000_songs() {
             key(&mut app, KeyCode::Char('0'));
         }
     }
-    eprintln!("worst shared key plus frame over 50,000 songs, both modes: {worst:?}");
+    // The book heard, with Apple Music's mode on screen.
+    assert!(app.open_plugin_screen().is_none() && app.heard().is_some());
+    for n in 0..1000 {
+        let code = [KeyCode::Char('+'), KeyCode::Char('-'), KeyCode::Char(' '), KeyCode::Char(' '), KeyCode::Char(']'), KeyCode::Char('['), KeyCode::Right, KeyCode::Left][n % 8];
+        let t = Instant::now();
+        key(&mut app, code);
+        buf.reset();
+        crate::ui::draw(&mut buf, area, &app);
+        worst = worst.max(t.elapsed());
+    }
+    eprintln!("worst shared key plus frame over 50,000 songs, both modes and the book heard: {worst:?}");
     assert!(worst < Duration::from_millis(16), "{worst:?}");
 }

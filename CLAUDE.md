@@ -228,7 +228,8 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   until plan 2): DLL plugins are adapted onto it, and the TUI's tests implement it for stand-ins
   (`Plugin` trait, `Mailbox` from a plugin's threads, transport `Command`s). The player's look
   (colours and drawing helpers) is `crates/tui/src/look.rs`. What every mode shares is the
-  harness's, built once and showing the mode's own source: `source.rs` (`Source`: Apple Music
+  harness's, built once and showing what is heard (the plugin that last started playing, else Apple
+  Music's song, else the mode's own source): `source.rs` (`Source`: Apple Music
   over the app's state, every plugin through the one `PluginSource` adapter; the one transport key
   map), `playbar.rs` (the one play bar, drawn by `ui.rs`' footer with the status line),
   `volume.rs` (the one volume and mute, applied to the engine and the player service) and
@@ -341,7 +342,7 @@ kept a day) and `plugins\` (the plugins, with `.incoming\` for downloads under w
   bodies, tool arguments or secrets, and no Debug form of a plugin type shows a secret, a form's
   values or an address's token.
 - The play bar, status line, volume and mute, audio output, playback keys and the harness's own
-  keys are the harness's: one shared implementation for every mode, showing the mode's own source.
+  keys are the harness's: one shared implementation for every mode, showing what is heard.
   A plugin draws only its content area.
 - The UI thread never calls into plugin code or waits on it. `prestissimo_protocol::control`
   changes land in the same commit as both ends; the plugin API's types change only by adding

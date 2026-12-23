@@ -9,7 +9,7 @@
 //! moves to the next mode, and `prestissimo <id>` starts in a plugin's. In its mode a plugin sees
 //! every key first.
 //!
-//! Everything every mode shares is the player's, built once and showing the mode's own source (see
+//! Everything every mode shares is the player's, built once and showing what is heard (see
 //! [`crate::app::source`]): the play bar (state, title, speed, volume, progress), the status line
 //! (the plugin's notices, its question and its key hints go through it), the transport keys
 //! (Space, `n`, `p`, Left, Right, `[` and `]`), the one volume with `+`, `-` and `m`, the audio

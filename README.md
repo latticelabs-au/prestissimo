@@ -91,7 +91,7 @@ until the next song), `,` Settings, `?` every key, `q`
 quit (`Alt+,` and `Alt+?` also while typing a search). `Ctrl+C` asks first: it shows "Press Ctrl+C
 again to quit", and a second one within 2 seconds quits (any other key cancels). The play bar, the
 status line, the volume and mute, the playback keys, `,`, `?`, `q` and `Ctrl+C` are the same in
-every mode, and show the mode's own source: in a plugin's mode, the plugin's. In an opened album or playlist, `P` plays
+every mode, and show what you hear, whichever mode is on screen. In an opened album or playlist, `P` plays
 all of it in order and `S` shuffles all of it.
 
 On a terminal at least 100 columns wide the sidebar shows on the left, as on the web: Home, New,
@@ -217,8 +217,9 @@ server's web page shows within 10 minutes of opening the mode, or at once with `
 
 Switching modes never changes what you hear: a book plays on while you look through Apple Music.
 One plays at a time: playing a book pauses Apple Music, and playing anything from Apple Music
-pauses the book, which keeps its place and plays on from Audiobooks. Each mode's bar shows its
-own source, with the same keys; the media keys, headphone buttons and AI clients' pause and skip reach whatever you
+pauses the book, which keeps its place and plays on from Audiobooks. The one bar shows what you
+hear in every mode, like a phone's lock screen, and Space, `n`, `p`, `[` and `]` reach it: while a book
+plays, Apple Music's mode shows the book and Space pauses it. The media keys, headphone buttons and AI clients' pause and skip reach whatever you
 hear.
 
 Your place is kept on the server, as Audiobookshelf's own listening sessions, every 15 seconds and

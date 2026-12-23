@@ -316,7 +316,10 @@ Keys, as Prestissimo handles them:
 
 A plugin draws only its content area, between Prestissimo's top row and its play bar. The play
 bar, the status line, the volume and mute, the audio output and the keys above are Prestissimo's:
-one shared implementation for every mode, showing the mode's own source. The play bar shows what
+one shared implementation for every mode, showing what is heard (the plugin that last started
+playing, while it holds the audio; else Apple Music's song; else the mode on screen's own source, so
+Space in your mode still reaches you). In Apple Music's mode the bar shows your book while it plays.
+The play bar shows what
 the plugin plays: the state, the title (the chapter), the detail (the author and the book), the
 speed when it is not 1.0x, the volume or "muted (m)", and the progress with its times. It follows
 what the player service plays for the plugin, or what the plugin reports of its own audio (see

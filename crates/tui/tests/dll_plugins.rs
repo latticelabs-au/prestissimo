@@ -421,11 +421,14 @@ fn a_plugin_playing_pauses_apple_music_and_the_media_keys_reach_it() {
     p.app.handle_media_key(MediaKey::PlayPause);
     assert!(p.services.player().now().unwrap().1.playing);
 
-    // Apple Music playing again pauses the book, and takes the media keys back.
-    p.key(KeyCode::Char(' '));
+    // Apple Music playing again (Enter on a song: Space is the book's while it is heard) pauses
+    // the book, and takes the media keys back.
+    p.key(KeyCode::Enter);
     assert!(p.app.engine().sent.iter().any(|c| matches!(c, Command::Resume | Command::Play { .. })), "{:?}", p.app.engine().sent);
     assert!(!p.services.player().now().unwrap().1.playing, "the book paused first");
     assert_eq!(p.services.player().holder(), Some(0), "and kept its place");
+    let id = p.app.now_playing().and_then(|n| n.song.catalog_id).unwrap();
+    p.app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 1.0, duration: 200.0, first_audio_ms: None });
     p.app.engine_mut().take_sent();
     p.app.handle_media_key(MediaKey::PlayPause);
     assert_eq!(p.app.engine_mut().take_sent(), [Command::Pause], "the media key went to Apple Music");
@@ -654,7 +657,7 @@ fn one_source_plays_at_a_time_and_the_media_keys_follow_the_plugin_that_started_
 
     // Apple Music about to play pauses what plays, and takes the keys back.
     p.key(KeyCode::Char('0'));
-    p.key(KeyCode::Char(' '));
+    p.key(KeyCode::Enter);
     assert!(p.app.engine().sent.iter().any(|c| matches!(c, Command::Resume | Command::Play { .. })), "{:?}", p.app.engine().sent);
     assert!(!speaker.playing() && !book_playing(&p));
     assert!(p.app.now_playing().unwrap().song.catalog_id.is_some(), "what is heard is Apple Music's");
@@ -735,9 +738,9 @@ fn a_report_sent_before_a_plugin_handled_its_pause_never_pauses_apple_music_agai
     p.key(KeyCode::Char('A'));
     p.wakes.recv_timeout(Duration::from_secs(5)).expect("the plugin never acted");
 
-    // Space in Apple Music's mode: the song plays on, and the plugin is sent a Pause.
+    // Enter on a song in Apple Music's mode: the song plays, and the plugin is sent a Pause.
     p.key(KeyCode::Char('0'));
-    p.key(KeyCode::Char(' '));
+    p.key(KeyCode::Enter);
     assert!(p.app.engine().sent.iter().any(|c| matches!(c, Command::Resume | Command::Play { .. })), "{:?}", p.app.engine().sent);
     p.app.engine_mut().take_sent();
     assert_eq!(p.services.reported(0).map(|r| r.state), Some(PlaybackState::Paused), "taken as paused at once");

@@ -801,8 +801,13 @@ pub fn hint_line(list_open: bool, max: usize) -> String {
 
 /// [`hint_line`], and `on_shelf` when a page's shelf is selected (the arrows move along it).
 pub fn hint_line_with(list_open: bool, on_shelf: bool, max: usize) -> String {
+    hint_line_caps(list_open, on_shelf, source::Caps::default(), source::SPACE_HINT, max)
+}
+
+/// [`hint_line_with`] for a heard source with these `caps` (a book names chapters and a speed).
+fn hint_line_caps(list_open: bool, on_shelf: bool, caps: source::Caps, space: &'static str, max: usize) -> String {
     let own = OWN_HINTS.iter().filter(|h| list_open || !h.3).map(|h| source::Hint::new(h.0, h.1, h.2));
-    source::fit_hints(own.chain(source::shared_hints(source::Caps::default(), on_shelf, |_| false)).collect(), max)
+    source::fit_hints(own.chain(source::shared_hints(caps, on_shelf, space, |_| false)).collect(), max)
 }
 
 // ---- lyrics ----
@@ -971,14 +976,16 @@ fn wrapped_rows(text: &str, w: usize, cap: usize) -> usize {
 /// line.
 fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
     hline(buf, r.x, r.y, r.width, "─", Style::new().fg(DIM));
-    let view = app.mode_view();
-    playbar::draw(buf, Rect::new(r.x, r.y + 1, r.width, 2), view.as_ref(), &app.mode_marks(), app.volume);
-    status_line(buf, Rect::new(r.x, r.y + 3, r.width, 1), app, view.as_ref().is_some_and(|v| v.state == PlayState::Loading));
+    let view = app.heard_view();
+    playbar::draw(buf, Rect::new(r.x, r.y + 1, r.width, 2), view.as_ref(), &app.heard_marks(), app.volume);
+    status_line(buf, Rect::new(r.x, r.y + 3, r.width, 1), app, view.as_ref());
 }
 
 /// The status line: a question a plugin asks, a warning, the last message, or the key hints.
 /// Apple Music's and every plugin's go through it, so a message shows in every mode.
-fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>, loading: bool) {
+fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>, view: Option<&source::PlayView<'_>>) {
+    let loading = view.is_some_and(|v| v.state == PlayState::Loading);
+    let space = source::space_hint(view);
     let muted = Style::new().fg(MUTED);
     let dim = Style::new().fg(DIM);
     let p = &app.player;
@@ -999,10 +1006,10 @@ fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C
     } else if app.settings_open() {
         put(buf, r.x + 1, r.y, crate::app::settings::HINT, room, dim);
     } else if let Some(plugin) = app.open_plugin_screen() {
-        let shared = if plugin.typing() { Vec::new() } else { source::shared_hints(app.mode_caps(), plugin.arrows_move(), |c| plugin.uses_key(c)) };
+        let shared = if plugin.typing() { Vec::new() } else { source::shared_hints(app.heard_caps(), plugin.arrows_move(), space, |c| plugin.uses_key(c)) };
         put(buf, r.x + 1, r.y, &source::fit_hints(plugin.hints().into_iter().chain(shared).collect(), room as usize), room, dim);
     } else {
-        put(buf, r.x + 1, r.y, &hint_line_with(app.list_open(), app.page_on_shelf(), room as usize), room, dim);
+        put(buf, r.x + 1, r.y, &hint_line_caps(app.list_open(), app.page_on_shelf(), app.heard_caps(), space, room as usize), room, dim);
     }
 }
 
@@ -1014,7 +1021,7 @@ mod tests {
     /// and a plugin's keep and drop the shared hints by the same ranks, at any width.
     #[test]
     fn both_modes_fit_the_shared_hints_the_same_way() {
-        let shared = source::shared_hints(source::Caps::default(), false, |_| false);
+        let shared = source::shared_hints(source::Caps::default(), false, source::SPACE_HINT, |_| false);
         for max in [200, 80, 60, 40] {
             let music = hint_line(false, max);
             let own = source::Hint::new("j/k move  enter open", 0, 0);
@@ -1045,7 +1052,7 @@ mod tests {
     fn a_long_set_of_plugin_hints_leaves_the_same_shared_hints_as_apple_music() {
         let own = |texts: &[(&str, u8)]| -> Vec<source::Hint> { texts.iter().enumerate().map(|(i, (t, r))| source::Hint::new(t.to_string(), *r, 10 + i as u16)).collect() };
         let library = own(&[("P play", 2), ("s sort: title", 2), ("r refresh", 2), ("X sign out", 2), ("/ search", 1), ("0 Apple Music", 4)]);
-        let shared = source::shared_hints(source::Caps::default(), false, |_| false);
+        let shared = source::shared_hints(source::Caps::default(), false, source::SPACE_HINT, |_| false);
         for max in [79, 60] {
             let music = hint_line(false, max);
             let plugin = source::fit_hints(library.iter().cloned().chain(shared.iter().cloned()).collect(), max);

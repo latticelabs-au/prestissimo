@@ -1,4 +1,4 @@
-//! The play bar: one bar, drawn by the player in every mode, for the mode's own source (see
+//! The play bar: one bar, drawn by the player in every mode, for the source heard (see
 //! [`crate::app::source`]). Two rows: the state symbol, the title and its detail on the left, and
 //! on the right the marks of Apple Music's queue where they apply (shuffle, Autoplay, repeat, the
 //! station), the speed when it is not 1.0x, and the volume or "muted (m)"; then the progress bar
