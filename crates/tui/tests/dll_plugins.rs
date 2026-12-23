@@ -702,6 +702,31 @@ fn a_plugins_own_audio_reports_wake_and_redraw_the_player_only_for_what_shows() 
     assert!(!p.screen()[0].contains("▶"), "{}", p.screen()[0]);
 }
 
+/// A plugin's own audio, reported as playing, moves the bar's time in Apple Music's mode too: the
+/// player ticks while it plays and stops when it pauses.
+#[test]
+fn a_plugins_reported_audio_ticks_the_bar_in_every_mode_while_it_plays() {
+    use prestissimo_plugin::Playing;
+    let folder = Folder::new("report_tick");
+    folder.plugin("fixture", true);
+    let mut p = player(&folder.plugins(), &[]);
+    assert!(p.app.open_plugin_screen().is_none(), "Apple Music's mode is on screen");
+    assert!(!p.app.wants_tick());
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let report = |p: &mut Player, state: PlaybackState| {
+        let playing = Playing { source: "fixture".into(), title: "Own song".into(), artist: "A".into(), album: "B".into(), length: 200.0, position: 10.0, state, at_ms: at, speed: 1.0 };
+        assert_eq!(p.services.answer(0, HostCall::ReportPlaying(Some(playing))), HostAnswer::Ok);
+        p.app.poll_inbox();
+    };
+    report(&mut p, PlaybackState::Playing);
+    assert!(p.app.wants_tick(), "the song heard moves the bar");
+    p.app.take_dirty();
+    p.app.on_tick(std::time::Instant::now());
+    assert!(p.app.take_dirty(), "a tick redraws the bar");
+    report(&mut p, PlaybackState::Paused);
+    assert!(!p.app.wants_tick(), "no timer once it is paused");
+}
+
 /// A plugin playing its own audio reports from its audio thread. Apple Music about to play
 /// pauses it, taken as done at once. A report it sent before its own thread handled that Pause
 /// still says it plays: it is out of date, and never pauses Apple Music again.

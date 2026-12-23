@@ -292,9 +292,10 @@ impl Plugin for DllPlugin {
         Ok(())
     }
 
-    /// Its progress moves while the player service plays for it.
+    /// Its progress moves while the player service plays for it, or while it reports its own
+    /// audio as playing (the one bar follows what is heard, in every mode).
     fn wants_tick(&self) -> bool {
-        self.service_now().is_some_and(|now| now.playing)
+        self.service_now().is_some_and(|now| now.playing) || self.reported().is_some_and(|p| p.state == PlaybackState::Playing)
     }
 
     fn next_mode(&mut self, title: &str) {
