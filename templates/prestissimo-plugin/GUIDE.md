@@ -363,12 +363,12 @@ content area, with the plugin's title, the question in bold and the keys `y yes`
 key no`; the status line shows only those keys while it is open. The hints are one style, a named
 key in lower case (`enter`, `esc`, `tab`, `space`, `alt+0`) or a letter as typed, then a lower
 case verb. They are the screen's own (its actions, `/ search` on a list that searches, `esc back`,
-and `0` with the next mode; on a form `tab next field`, `enter` with the submit label, `esc back`
-and `alt+0`, and with a search box open, the search's own keys) and the player's: `space pause`
+and `0` with the next mode; on a form `tab next field`, `enter` with the submit label and `esc back`,
+and with a search box open, the search's own keys) and the player's: `space pause`
 (`space play` while what is heard is paused), `n/p chapter` (or `next/prev`), `←/→ seek` (`←/→ move`
 where the screen's body takes the arrows, on a shelf), `[/] speed`, `+/- volume`, `m mute`,
-`q quit`, `, settings` and `? keys`. A hint whose key the screen has an action on is left out, and with a form or a search
-box open there are none of the player's.
+`q quit`, `, settings` and `? keys`. A hint whose key the screen has an action on is left out. With a form or a search
+box open, the player's hints are only `alt+0` with the next mode, `alt+, settings` and `alt+? keys`.
 
 The screen's hints and the player's are fitted to the line together, by importance, so a narrow
 terminal can drop a plugin's own hints too. They go in this order, the first to go first: `m
@@ -376,7 +376,7 @@ mute`, `←/→ seek` and `[/] speed`, `+/- volume`, the next-mode hint (`0` or 
 chapter` and `q quit`, then the screen's actions and `esc`, and last `/ search`, `space
 pause`, `, settings` and `? keys`. Of equal importance the later hint goes first, so the last of a plugin's actions goes
 before its first. On a form, `Tab` and `Enter` stay longest. With a search box open, `type to search` and
-`Enter` do, and its arrows and `Esc` go before `, settings`. The last hint left always shows.
+`Enter` do, and its arrows and `Esc` go before `alt+, settings`. The last hint left always shows.
 
 A question waits in the mode until the user answers it; while another mode is on screen, a notice
 there says the plugin asks. A newer question replaces one still waiting, which then gets no
