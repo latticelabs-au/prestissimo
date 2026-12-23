@@ -442,9 +442,12 @@ pub struct DownloadFile {
 - A job is whole once every file is there at its size. `local_file(job_id, file_id)` gives a
   file's path only then, and only while the file on disk still has that size. It looks the file
   up by its `id`, not its `name`: for `{ id: "ino-123", name: "01.mp3" }`, ask for `"ino-123"`.
-- Events come as `Event::Download`: `Progress { job, done, total }` (at most four a second, and at
-  the end of each file; a file without a size counts at the size its server gives), then
-  `Done { job }`, `Stopped { job }` or `Failed { job, message }`.
+- Events come as `Event::Download`: `Progress { job, done, total, waiting }` (at most four a
+  second, and at the end of each file; a file without a size counts at the size its server gives),
+  then `Done { job }`, `Stopped { job }` or `Failed { job, message }`. The last value before a
+  pause in the bytes is sent within 250 ms, so a page never stays behind. After 5 seconds with
+  nothing arriving, one more `Progress` comes with `waiting: true`; the next progress that moves
+  clears it. `DownloadStatus` carries the same `waiting`.
 - A job with nothing arriving for 90 seconds has stalled: it fails, saying so, and can be started
   again.
 - A stopped download never touches the disk again, not even to trim its partial file.

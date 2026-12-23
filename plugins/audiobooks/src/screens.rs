@@ -99,22 +99,24 @@ pub enum OnThisPc {
     Whole,
     /// Some is here, and nothing is downloading: this many bytes.
     Partial(u64),
-    /// Downloading now: bytes so far of the total.
-    Downloading { done: u64, total: u64 },
+    /// Downloading now: bytes so far of the total, and whether the server has sent nothing for a
+    /// few seconds.
+    Downloading { done: u64, total: u64, waiting: bool },
     /// Waiting behind another download.
     Waiting,
 }
 
 impl OnThisPc {
     /// The mark a table row carries for it (short: the mark column is narrow), before the
-    /// book's own `▶`.
-    pub fn mark(self) -> Option<&'static str> {
+    /// book's own `▶`. A download under way shows its amount in steps of ten, so the library is
+    /// sent again only when the step changes.
+    pub fn mark(self) -> Option<String> {
         match self {
             OnThisPc::Nothing => None,
-            OnThisPc::Whole => Some("↓"),
-            OnThisPc::Partial(_) => Some("↓ stop"),
-            OnThisPc::Downloading { .. } => Some("↓ now"),
-            OnThisPc::Waiting => Some("↓ wait"),
+            OnThisPc::Whole => Some("↓".to_owned()),
+            OnThisPc::Partial(_) => Some("↓ stop".to_owned()),
+            OnThisPc::Downloading { done, total, .. } => Some(format!("↓ {}%", tens(done, total))),
+            OnThisPc::Waiting => Some("↓ wait".to_owned()),
         }
     }
 }
@@ -210,7 +212,7 @@ impl Ctx<'_> {
                 return Some(held.state.mark().to_owned());
             }
         }
-        (self.here)(id).mark().map(str::to_owned)
+        (self.here)(id).mark()
     }
 
     /// The user's place in book `id` now (see [`place_now`]).
@@ -522,6 +524,7 @@ pub fn downloads_table(ctx: &Ctx, jobs: &[prestissimo_plugin::DownloadStatus], l
             };
             let state = match j.state {
                 DownloadState::Whole => "downloaded".to_owned(),
+                DownloadState::Active if j.waiting => format!("{}% waiting", percent(j.done, j.total)),
                 DownloadState::Active => format!("{}%", percent(j.done, j.total)),
                 DownloadState::Waiting => "waiting".to_owned(),
                 DownloadState::Partial => format!("stopped {}%", percent(j.done, j.total)),
@@ -698,7 +701,10 @@ pub fn book_page(page: &BookPage) -> Screen {
     // What is on this PC, as a fact; the keys are in the action line and the hint row.
     match here {
         OnThisPc::Whole => facts.push("downloaded".to_owned()),
-        OnThisPc::Downloading { done, total } => facts.push(format!("downloading {}% ({} of {})", percent(done, total), megabytes(done), megabytes(total.max(size)))),
+        OnThisPc::Downloading { done, total, waiting } => {
+            let tail = if waiting { ", waiting for the server" } else { "" };
+            facts.push(format!("downloading {}% ({} of {}){tail}", percent(done, total), megabytes(done), megabytes(total.max(size))))
+        }
         OnThisPc::Waiting => facts.push("waiting to download".to_owned()),
         OnThisPc::Partial(bytes) => facts.push(format!("download stopped at {} of {}", megabytes(bytes), megabytes(size.max(bytes)))),
         OnThisPc::Nothing => {}
@@ -738,6 +744,11 @@ pub fn book_page(page: &BookPage) -> Screen {
         back: Some(back.to_owned()),
         loading: false,
     }
+}
+
+/// The percentage in steps of ten: what a library mark shows.
+pub fn tens(done: u64, total: u64) -> u64 {
+    percent(done, total) / 10 * 10
 }
 
 fn percent(done: u64, total: u64) -> u64 {

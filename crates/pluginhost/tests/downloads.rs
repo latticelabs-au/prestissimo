@@ -153,7 +153,7 @@ impl Service {
         self.log
             .iter()
             .filter_map(|e| match e {
-                DownloadEvent::Progress { job: j, done, total } if j == job => Some((*done, *total)),
+                DownloadEvent::Progress { job: j, done, total, .. } if j == job => Some((*done, *total)),
                 _ => None,
             })
             .collect()
@@ -208,7 +208,7 @@ fn a_whole_file_arrives_through_a_part_file_with_progress_to_the_end() {
     assert_eq!(asked[0].header("authorization"), Some("Bearer t0ken"), "the plugin's headers go with it");
     assert!(asked[0].header("range").is_none(), "nothing to resume");
     assert_eq!(asked[0].header("accept-encoding"), Some("identity"), "the file as it is, so lengths and ranges hold");
-    assert_eq!(s.status("li-00001"), Some(DownloadStatus { job: "li-00001".into(), state: DownloadState::Whole, done: 1_000_000, total: 1_000_000 }));
+    assert_eq!(s.status("li-00001"), Some(DownloadStatus { job: "li-00001".into(), state: DownloadState::Whole, done: 1_000_000, total: 1_000_000, waiting: false }));
 }
 
 /// A file the plugin gives no size for (a podcast episode, say) is counted at the size its server
@@ -266,7 +266,7 @@ fn a_whole_job_of_files_without_a_size_started_again_fetches_nothing() {
     assert_eq!(s.finished("ep-2"), done("ep-2"));
     let asked: Vec<String> = server.http.requests().iter().map(|r| r.path().to_owned()).collect();
     assert!(asked.is_empty(), "a whole job fetched {asked:?} again");
-    assert_eq!(s.status("ep-2"), Some(DownloadStatus { job: "ep-2".into(), state: DownloadState::Whole, done: 8_000, total: 8_000 }));
+    assert_eq!(s.status("ep-2"), Some(DownloadStatus { job: "ep-2".into(), state: DownloadState::Whole, done: 8_000, total: 8_000, waiting: false }));
     // A file changed on disk since is fetched again, and only that one.
     std::fs::write(s.dest("ep-2", "b.mp3"), b"cut").unwrap();
     s.downloads.start(0, the_job());
@@ -556,6 +556,40 @@ fn a_download_with_nothing_arriving_is_let_go_after_the_stall_limit() {
     release.store(true, Ordering::SeqCst);
 }
 
+/// The last progress of a download reaches the plugin even when the server stops sending, and
+/// after a few quiet seconds the plugin is told the server is slow. It clears when bytes come.
+#[test]
+fn the_last_progress_arrives_when_the_bytes_stop_and_a_quiet_server_is_said_to_be_waiting() {
+    let server = FileServer::start();
+    let data = bytes(20 << 20);
+    server.serve("slow", &data);
+    let release = Arc::new(AtomicBool::new(false));
+    let held_at = 7 << 20;
+    server.with(|f| f.stall = Some(("slow".into(), held_at, release.clone())));
+    let mut s = service("waiting");
+    s.downloads = s.downloads.waiting_after(Duration::from_millis(700));
+    s.downloads.start(0, job("w1", vec![file(&server, "slow", "slow.m4b", &data)]));
+    // The first report comes with the first bytes; the rest of the 7 MB follow within moments,
+    // and the server then holds the connection.
+    s.until(Duration::from_secs(5), |e| matches!(e, DownloadEvent::Progress { .. }));
+    let first = Instant::now();
+    let last = s.until(Duration::from_secs(5), |e| matches!(e, DownloadEvent::Progress { done, .. } if *done == held_at as u64));
+    assert!(first.elapsed() < Duration::from_millis(400), "the last value came {:?} after the first; heard {:?}", first.elapsed(), s.log);
+    eprintln!("the last progress came {:?} after the first bytes", first.elapsed());
+    assert!(matches!(last, DownloadEvent::Progress { .. }));
+    // Then it is said to be waiting, once, and nothing more comes until bytes do.
+    let said = s.until(Duration::from_secs(3), |e| matches!(e, DownloadEvent::Progress { waiting: true, .. }));
+    assert!(matches!(said, DownloadEvent::Progress { done, .. } if done == held_at as u64), "{said:?}");
+    assert!(s.status("w1").unwrap().waiting, "the listing says so too");
+    assert!(s.for_a_while(Duration::from_millis(600)).is_empty(), "nothing more while the bytes are held");
+    // Bytes again: the next progress clears it.
+    release.store(true, Ordering::SeqCst);
+    let cleared = s.until(Duration::from_secs(10), |e| matches!(e, DownloadEvent::Progress { waiting: false, done, .. } if *done > held_at as u64));
+    assert!(matches!(cleared, DownloadEvent::Progress { .. }));
+    assert_eq!(s.finished("w1"), done("w1"));
+    assert!(!s.status("w1").unwrap().waiting);
+}
+
 /// The largest plausible input: a long single-file book. 64 MB through localhost (the fake holds
 /// it in memory) must arrive well within the budget, and progress must not slow it down.
 #[test]
@@ -588,7 +622,7 @@ fn a_job_downloads_whole_then_gives_its_local_files() {
     let seen = s.progress("li-1");
     assert_eq!(seen.last(), Some(&(800, 800)));
     assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "progress only grows, across files");
-    assert_eq!(s.downloads.status(0), [DownloadStatus { job: "li-1".into(), state: DownloadState::Whole, done: 800, total: 800 }]);
+    assert_eq!(s.downloads.status(0), [DownloadStatus { job: "li-1".into(), state: DownloadState::Whole, done: 800, total: 800, waiting: false }]);
     let first = s.downloads.local_file(0, "li-1", "111").unwrap();
     assert!(first.ends_with("Part_1.mp3") && first.exists(), "{}", first.display());
     assert!(s.downloads.local_file(0, "li-1", "999").is_none());
@@ -673,7 +707,7 @@ fn an_unfinished_or_damaged_download_never_counts_and_resumes() {
     s.downloads.stop(0, "li-2");
     assert_eq!(s.finished("li-2"), DownloadEvent::Stopped { job: "li-2".into() });
     release.store(true, Ordering::SeqCst);
-    assert_eq!(s.status("li-2"), Some(DownloadStatus { job: "li-2".into(), state: DownloadState::Partial, done: 1000, total: 2000 }), "the bytes held, known after a restart");
+    assert_eq!(s.status("li-2"), Some(DownloadStatus { job: "li-2".into(), state: DownloadState::Partial, done: 1000, total: 2000, waiting: false }), "the bytes held, known after a restart");
     assert!(s.downloads.local_file(0, "li-2", "111").is_none(), "no manifest yet");
     // The next try only fetches what is missing.
     server.clear();
@@ -787,7 +821,7 @@ fn a_job_of_five_hundred_files_is_scanned_and_resolved_within_budget() {
     let local: Vec<PathBuf> = files.iter().filter_map(|f| s.downloads.local_file(0, "li-3", &f.id)).collect();
     let both = t.elapsed();
     eprintln!("a job of 500 files found in {scanned:?}; scanned and its files resolved in {both:?}");
-    assert_eq!(found, [DownloadStatus { job: "li-3".into(), state: DownloadState::Whole, done: 8000, total: 8000 }]);
+    assert_eq!(found, [DownloadStatus { job: "li-3".into(), state: DownloadState::Whole, done: 8000, total: 8000, waiting: false }]);
     assert_eq!(local.len(), 500);
     assert!(both < Duration::from_millis(50), "{both:?}");
 }
@@ -838,7 +872,7 @@ fn a_plugin_downloads_through_the_host_into_its_own_data_folder() {
     assert_eq!(services.answer(0, HostCall::LocalFile { job: "j1".into(), file: "111".into() }), HostAnswer::LocalFile(Some(local.clone())));
     assert_eq!(std::fs::read(&local).unwrap(), data);
     let HostAnswer::Downloads(status) = services.answer(0, HostCall::Downloads) else { panic!("not a list") };
-    assert_eq!(status, [DownloadStatus { job: "j1".into(), state: DownloadState::Whole, done: 100_000, total: 100_000 }]);
+    assert_eq!(status, [DownloadStatus { job: "j1".into(), state: DownloadState::Whole, done: 100_000, total: 100_000, waiting: false }]);
     assert_eq!(services.answer(0, HostCall::RemoveDownload { job: "j1".into() }), HostAnswer::Ok);
     assert!(!local.exists());
     assert_eq!(services.answer(0, HostCall::StopDownload { job: "j1".into() }), HostAnswer::Ok);

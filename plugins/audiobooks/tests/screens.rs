@@ -437,7 +437,7 @@ fn every_tab_of_5000_books_is_published_within_a_frame() {
     );
     // And one series of all 5,000 books.
     let long_series = Library::new(books.iter().map(|b| BookSummary { series: vec![audiobooks::abs::SeriesPosition { name: "Long".into(), sequence: Some(b.id.len().to_string()) }], ..b.clone() }).collect());
-    let jobs: Vec<prestissimo_plugin::DownloadStatus> = books.iter().map(|b| prestissimo_plugin::DownloadStatus { job: b.id.clone(), state: prestissimo_plugin::DownloadState::Whole, done: 3000, total: 3000 }).collect();
+    let jobs: Vec<prestissimo_plugin::DownloadStatus> = books.iter().map(|b| prestissimo_plugin::DownloadStatus { job: b.id.clone(), state: prestissimo_plugin::DownloadState::Whole, done: 3000, total: 3000, waiting: false }).collect();
     let shelves: Vec<audiobooks::abs::PersonalShelf> = ["continue-listening", "recently-added", "listen-again"].iter().map(|id| audiobooks::abs::PersonalShelf { id: (*id).into(), label: (*id).into(), books: books[..30].to_vec() }).collect();
     let test = TestHost::new();
     let host = test.host();
@@ -723,7 +723,7 @@ fn the_pages_keys_say_the_same_words_in_the_hints_and_the_action_line_in_every_s
     let cases: [(OnThisPc, &[(char, &str)], &str); 5] = [
         (OnThisPc::Nothing, &[('P', "resume"), ('D', "download")], "▶ Resume (P)   ↓ Download (D)"),
         (OnThisPc::Partial(10), &[('P', "resume"), ('D', "carry on"), ('x', "remove download")], "▶ Resume (P)   ↓ Carry on (D)   ✕ Remove download (x)"),
-        (OnThisPc::Downloading { done: 1, total: 2 }, &[('P', "resume"), ('D', "stop download"), ('x', "remove download")], "▶ Resume (P)   ↓ Stop download (D)   ✕ Remove download (x)"),
+        (OnThisPc::Downloading { done: 1, total: 2, waiting: false }, &[('P', "resume"), ('D', "stop download"), ('x', "remove download")], "▶ Resume (P)   ↓ Stop download (D)   ✕ Remove download (x)"),
         (OnThisPc::Waiting, &[('P', "resume"), ('D', "cancel download"), ('x', "remove download")], "▶ Resume (P)   ↓ Cancel download (D)   ✕ Remove download (x)"),
         (OnThisPc::Whole, &[('P', "resume"), ('x', "remove download")], "▶ Resume (P)   ✕ Remove download (x)"),
     ];

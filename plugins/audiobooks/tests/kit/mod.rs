@@ -188,7 +188,7 @@ pub struct Store {
 
 impl Store {
     pub fn set(&mut self, job: &str, state: DownloadState, done: u64, total: u64) {
-        self.jobs.insert(job.into(), DownloadStatus { job: job.into(), state, done, total });
+        self.jobs.insert(job.into(), DownloadStatus { job: job.into(), state, done, total, waiting: false });
     }
 
     pub fn state(&self, job: &str) -> Option<DownloadState> {

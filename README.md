@@ -238,7 +238,8 @@ background; the library marks downloaded books with `↓`. A downloaded book pla
 instead of streaming, which matters most for long single-file books. Playing still needs the
 server, which keeps your place as it does for any book. `D` again stops a download, and `D` later
 carries it on from where it stopped. `x` removes a book's download, whole or stopped part way,
-asked first; `D` never removes, and does nothing on a book that is all here. A download that gets nothing for a minute
+asked first; `D` never removes, and does nothing on a book that is all here. While one runs, the library marks it `↓ 30%`, in steps of ten. After 5 seconds with nothing arriving,
+the page says "waiting for the server". A download that gets nothing for 90 seconds
 stops by itself. Books downloaded by earlier versions (in `%LOCALAPPDATA%\prestissimo\audiobooks`)
 are no longer read: download them again, and delete that folder to get the space back.
 

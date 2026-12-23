@@ -7,8 +7,9 @@
 //!   header. Each file's length in seconds is kept in the setting `lengths`, so a file replaced on
 //!   the server since (another length) streams rather than playing the old one.
 //! - What is on this PC comes from the service: its list at start, then its events. Progress
-//!   changes the page's line and the small Downloads table only: the library's marks say
-//!   `↓ now` without a percentage, so a library of 5,000 books is never sent four times a second.
+//!   changes the page's line and the small Downloads table, and the library's mark only when its
+//!   step of ten per cent changes (`↓ 30%`), so a library of 5,000 books is sent at most ten
+//!   times a download, never four times a second.
 //! - A download refused as not signed in (the token ran out partway) is renewed and started
 //!   again. Refused again before any bytes came with the renewed token, the plugin asks to sign
 //!   in. Once bytes came, that token may run out in turn (a long download outlasts it), and it is
@@ -17,7 +18,7 @@
 //!   behind another book until the token ran out.
 
 use crate::abs::{AudioFile, Book, PlaybackSession};
-use crate::screens::OnThisPc;
+use crate::screens::{tens, OnThisPc};
 use crate::worker::{spawn, Question, Work, Worker};
 use prestissimo_plugin::serde_json::{json, Map, Value};
 use prestissimo_plugin::{DownloadEvent, DownloadFile, DownloadJob, DownloadState, DownloadStatus, TrackSpec};
@@ -52,20 +53,21 @@ impl DownloadsView {
                 DownloadState::Whole => OnThisPc::Whole,
                 DownloadState::Partial if s.done == 0 => OnThisPc::Nothing,
                 DownloadState::Partial => OnThisPc::Partial(s.done),
-                DownloadState::Active => OnThisPc::Downloading { done: s.done, total: s.total },
+                DownloadState::Active => OnThisPc::Downloading { done: s.done, total: s.total, waiting: s.waiting },
                 DownloadState::Waiting => OnThisPc::Waiting,
             },
         }
     }
 
-    /// Bytes arrived for a job under way. True when it was not shown as under way before (its
-    /// mark in the library changes).
-    pub fn progress(&mut self, job: &str, done: u64, total: u64) -> bool {
-        let before = self.jobs.insert(job.to_owned(), DownloadStatus { job: job.to_owned(), state: DownloadState::Active, done, total });
+    /// Bytes arrived for a job under way. True when its mark in the library changes: it was not
+    /// shown as under way before, or its tens step is another one. Whether it waits on the
+    /// server is the page's and the Downloads tab's, not the library's.
+    pub fn progress(&mut self, job: &str, done: u64, total: u64, waiting: bool) -> bool {
+        let before = self.jobs.insert(job.to_owned(), DownloadStatus { job: job.to_owned(), state: DownloadState::Active, done, total, waiting });
         if before.is_none() {
             self.forget_order();
         }
-        before.is_none_or(|s| s.state != DownloadState::Active)
+        before.is_none_or(|s| s.state != DownloadState::Active || tens(s.done, s.total) != tens(done, total))
     }
 
     /// Makes the order again the next time it is asked for: the jobs or the titles changed.
@@ -231,9 +233,9 @@ impl Worker {
     /// What the download service did.
     pub(crate) fn download_event(&mut self, event: DownloadEvent) {
         match event {
-            DownloadEvent::Progress { job, done, total } => {
+            DownloadEvent::Progress { job, done, total, waiting } => {
                 self.arrived(&job, done);
-                let marked = self.downloads.progress(&job, done, total);
+                let marked = self.downloads.progress(&job, done, total, waiting);
                 self.show_downloads(&job, marked);
             }
             DownloadEvent::Done { job } | DownloadEvent::Stopped { job } => {
@@ -369,15 +371,17 @@ mod tests {
 
     #[test]
     fn the_view_reads_the_services_list() {
-        let status = |job: &str, state, done| DownloadStatus { job: job.into(), state, done, total: 100 };
+        let status = |job: &str, state, done| DownloadStatus { job: job.into(), state, done, total: 100, waiting: false };
         let mut view = DownloadsView::new(vec![status("a", DownloadState::Whole, 100), status("b", DownloadState::Partial, 40), status("c", DownloadState::Partial, 0), status("d", DownloadState::Waiting, 0)]);
         assert_eq!(view.here("a"), OnThisPc::Whole);
         assert_eq!(view.here("b"), OnThisPc::Partial(40));
         assert_eq!(view.here("c"), OnThisPc::Nothing, "nothing arrived yet");
         assert_eq!(view.here("e"), OnThisPc::Nothing);
-        assert!(view.progress("d", 10, 100), "waiting, then under way: its mark changes");
-        assert!(!view.progress("d", 20, 100), "under way still: only its bytes");
-        assert_eq!(view.here("d"), OnThisPc::Downloading { done: 20, total: 100 });
+        assert!(view.progress("d", 10, 100, false), "waiting, then under way: its mark changes");
+        assert!(!view.progress("d", 19, 100, false), "under way still, in the same step of ten: only its bytes");
+        assert!(view.progress("d", 20, 100, false), "the next step of ten changes the mark");
+        assert!(!view.progress("d", 20, 100, true), "waiting on the server is not the library's");
+        assert_eq!(view.here("d"), OnThisPc::Downloading { done: 20, total: 100, waiting: true });
         assert_eq!(view.busy().collect::<Vec<_>>(), ["d"]);
     }
 }
