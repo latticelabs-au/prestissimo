@@ -1619,6 +1619,25 @@ fn settings_and_keys_stay_on_the_line_while_typing_in_a_plugins_search_box() {
 }
 
 #[test]
+fn settings_and_keys_outlive_the_search_boxs_own_hints_at_narrow_widths() {
+    let folder = Folder::new("typing_hints_narrow");
+    folder.plugin("a", true);
+    let mut p = player(&folder.plugins(), &[]);
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    p.key(KeyCode::Char('/'));
+    for width in [60u16, 65, 80] {
+        p.app.resize(width, H);
+        p.app.prepare();
+        let area = Rect::new(0, 0, width, H);
+        let mut buf = Buffer::empty(area);
+        ui::draw(&mut buf, area, &p.app);
+        let hints = line(&buf, H - 1);
+        assert!(hints.contains("alt+, settings") && hints.contains("alt+? keys"), "{width} columns: {hints}");
+    }
+}
+
+#[test]
 fn plugins_quit_side_by_side_within_one_limit() {
     let _budget = budget_lock();
     let folder = Folder::new("quit");

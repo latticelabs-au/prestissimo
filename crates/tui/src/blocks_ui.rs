@@ -150,7 +150,7 @@ pub fn hint_list(view: &BlockView) -> Vec<source::Hint> {
             add("type to search".into(), 0);
             add("↑/↓ choose".into(), 2);
             add("enter open".into(), 0);
-            add("esc clear".into(), 0);
+            add("esc clear".into(), 2);
         }
         _ => {
             // An action on a row is not offered while no row or card is under the cursor.
