@@ -127,7 +127,20 @@ impl Market {
     /// order of its checks. Blocking.
     pub fn install(&self, entry: &IndexEntry) -> Result<Installed, String> {
         let _held = hold(&self.root)?;
-        self.install_entry(entry, Source::List { repository: entry.repository.clone(), repo_id: entry.repo_id })
+        self.install_entry(entry, Source::List { repository: entry.repository.clone(), repo_id: entry.repo_id }, false)
+    }
+
+    /// Installs the plugin list's `entry` over the plugin installed with its id, whether that one
+    /// was put there by hand or came from another repository: the old one's manifest, source
+    /// record and DLL are replaced by the listed one's, in one step under one hold of the plugins
+    /// folder. The checks are those
+    /// of [`Market::install`] but the repository's, and run first: a refused one leaves the
+    /// installed plugin as it was. A loaded DLL is renamed `.old`, as in remove and install. The
+    /// plugin's settings (kept outside this folder) stay. A folder that is a link is refused.
+    /// Blocking.
+    pub fn replace(&self, entry: &IndexEntry) -> Result<Installed, String> {
+        let _held = hold(&self.root)?;
+        self.install_entry(entry, Source::List { repository: entry.repository.clone(), repo_id: entry.repo_id }, true)
     }
 
     /// Installs (or reinstalls) the latest release of the GitHub repo `owner/repo`: its manifest
@@ -161,7 +174,7 @@ impl Market {
                 Some(Source::Repo(repository)) => Source::Repo(repository.clone()),
                 _ => Source::List { repository: entry.repository.clone(), repo_id: entry.repo_id },
             };
-            return self.install_entry(entry, record).map(Some);
+            return self.install_entry(entry, record, false).map(Some);
         }
         let name = &installed.name;
         match (&source, index.get(id)) {
@@ -223,12 +236,16 @@ impl Market {
 
     /// [`Market::install`] with the plugins folder held already, recording `record` as where the
     /// plugin came from.
-    fn install_entry(&self, entry: &IndexEntry, record: Source) -> Result<Installed, String> {
+    fn install_entry(&self, entry: &IndexEntry, record: Source, replacing: bool) -> Result<Installed, String> {
         if entry.api != API_VERSION {
             return Err(format!("{} is made for plugin API {}; this Prestissimo speaks {API_VERSION}.", entry.name, entry.api));
         }
         check_id(&entry.id)?;
-        self.check_place(&entry.id, &Home::of_entry(entry))?;
+        if replacing {
+            self.check_not_link(&entry.id)?;
+        } else {
+            self.check_place(&entry.id, &Home::of_entry(entry))?;
+        }
         let (manifest, text) = fetch_manifest(&entry.manifest)?;
         for (field, release, list) in [("id", manifest.id.clone(), entry.id.clone()), ("API", manifest.api.to_string(), entry.api.to_string()), ("version", manifest.version.clone(), entry.version.clone())] {
             if release != list {
@@ -241,13 +258,19 @@ impl Market {
         self.fetch_and_place(&manifest, &text, &entry.dll, Some(&entry.sha256), &record)
     }
 
+    /// Err when the plugins folder's `id` is a link to a folder elsewhere.
+    fn check_not_link(&self, id: &str) -> Result<(), String> {
+        if is_link(&self.root.join(id)) {
+            return Err(format!("The plugins folder's {id} is a link to a folder elsewhere, so Prestissimo leaves it be. Remove the link first to install there."));
+        }
+        Ok(())
+    }
+
     /// Whether plugin `id` from the repository `from` may be placed: its folder is not a link to
     /// one elsewhere, and no plugin of another repository is installed with that id.
     fn check_place(&self, id: &str, from: &Home) -> Result<(), String> {
+        self.check_not_link(id)?;
         let dir = self.root.join(id);
-        if is_link(&dir) {
-            return Err(format!("The plugins folder's {id} is a link to a folder elsewhere, so Prestissimo leaves it be. Remove the link first to install there."));
-        }
         if let Ok(installed) = self.installed(id) {
             let source = read_source(&dir);
             if !Home::of(&installed, source.as_ref()).is(&from.repository, from.repo_id) {

@@ -11,8 +11,8 @@
 use super::{
     centered, hline, put, scrollbar, showing, thousands, width, Current, Kind, StackStr, ACCENT, ACTIONS, DIM, MUTED, SELECTED_BG, WARN,
 };
-use crate::app::pages::{cards_fit, shelf_left, Block, Load, PageView, CARD_W, NOT_CONNECTED};
-use crate::app::{App, Cursor, PlayState};
+use crate::app::pages::{cards_fit, shelf_left, Block, Load, PageView, NOT_CONNECTED};
+use crate::app::{App, Cursor};
 use crate::catalog::Catalog;
 use crate::look;
 use crate::engine::EngineLink;
@@ -159,12 +159,11 @@ fn shelf<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, page: &PageView, 
     }
     let cards = cards_fit(r.width as usize);
     let left = shelf_left(pos, n, cards);
-    let current = app.queue.current().and_then(|s| s.catalog_id.as_deref());
-    let active = app.player.state != PlayState::Stopped;
-    look::shelf_cards(buf, r, CARD_W, left, cards, n, selected.then_some(pos.item), 2, |i| {
+    look::shelf_cards(buf, r, left, cards, n, selected.then_some(pos.item), 2, |i| {
         let item = &sh.items[i];
         let (title, second) = item_lines(item);
-        let lit = active && matches!(item, Item::Song(song) if song.catalog_id.is_some() && song.catalog_id.as_deref() == current);
+        // A song, a live station or a station of songs is lit while it plays, loads or is paused.
+        let lit = app.item_playing(item);
         look::CardFace { title, second, third: None, lit }
     });
 }

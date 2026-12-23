@@ -269,7 +269,7 @@ fn an_opened_list_has_its_action_line_on_top_and_keeps_the_selection_visible() {
 
 #[test]
 fn the_help_bar_offers_p_and_s_while_a_list_is_open_and_fits_any_width() {
-    let full = "/ search  enter play  space pause  n/p next/prev  ←/→ seek  +/- volume  a add  A next  s shuffle queue  r repeat  o autoplay  l lyrics  . more  m mute  1-9 views  tab sidebar  b sidebar  q quit";
+    let full = "/ search  enter play  space pause  n/p next/prev  ←/→ seek  +/- volume  a add  A next  s shuffle queue  r repeat  o autoplay  l lyrics  . more  m mute  1-9 views  tab focus sidebar  b show sidebar  q quit  , settings  ? keys";
     assert_eq!(ui::hint_line(false, 500), full);
     let open = ui::hint_line(true, 500);
     assert!(open.starts_with("/ search  enter play  P play all  S shuffle all  space pause"), "{open}");
@@ -278,17 +278,17 @@ fn the_help_bar_offers_p_and_s_while_a_list_is_open_and_fits_any_width() {
             let line = ui::hint_line(list_open, max);
             let width: usize = line.chars().count();
             assert!(width <= max || !line.contains("  "), "{max}: {line}");
-            assert!(line.contains("enter play"), "the last to go: {line}");
-            assert_eq!(line.contains("P play all"), list_open && max >= 60, "{max} {list_open}: {line}");
+            assert!(line.contains("enter play") && line.contains("? keys"), "the last to go: {line}");
+            assert_eq!(line.contains("P play all"), list_open && max >= 80, "{max} {list_open}: {line}");
         }
     }
     // Lower-value hints go first.
     let narrow = ui::hint_line(true, 80);
-    assert_eq!(narrow, "/ search  enter play  P play all  S shuffle all  space pause  n/p next/prev");
+    assert_eq!(narrow, "/ search  enter play  P play all  S shuffle all  space pause  , settings  ? keys");
     let closed = ui::hint_line(false, 80);
-    assert_eq!(closed, "/ search  enter play  space pause  n/p next/prev  a add  s shuffle queue  q quit");
-    assert_eq!(closed.chars().count(), 80, "exactly as wide as it may be");
-    assert_eq!(ui::hint_line(false, 79), "/ search  enter play  space pause  n/p next/prev  a add  q quit");
+    assert_eq!(closed, "/ search  enter play  space pause  n/p next/prev  q quit  , settings  ? keys");
+    assert_eq!(closed.chars().count(), 76);
+    assert_eq!(ui::hint_line(false, 79), closed);
 
     // On screen: the bottom row.
     let (w, h) = (200u16, 20u16);
@@ -298,7 +298,7 @@ fn the_help_bar_offers_p_and_s_while_a_list_is_open_and_fits_any_width() {
     assert!(bottom(&a).contains("s shuffle queue") && !bottom(&a).contains("P play all"), "{}", bottom(&a));
     open_playlist(&mut a, "Mix");
     assert!(bottom(&a).contains("P play all  S shuffle all"), "{}", bottom(&a));
-    let (w, h) = (64u16, 20u16);
+    let (w, h) = (90u16, 20u16);
     a.resize(w, h);
     let line = draw(&a, w, h)[(h - 1) as usize].clone();
     assert!(line.contains("P play all") && !line.contains('…'), "dropped, not cut: {line}");

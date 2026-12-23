@@ -421,11 +421,14 @@ fn a_plugin_playing_pauses_apple_music_and_the_media_keys_reach_it() {
     p.app.handle_media_key(MediaKey::PlayPause);
     assert!(p.services.player().now().unwrap().1.playing);
 
-    // Apple Music playing again pauses the book, and takes the media keys back.
-    p.key(KeyCode::Char(' '));
+    // Apple Music playing again (Enter on a song: Space is the book's while it is heard) pauses
+    // the book, and takes the media keys back.
+    p.key(KeyCode::Enter);
     assert!(p.app.engine().sent.iter().any(|c| matches!(c, Command::Resume | Command::Play { .. })), "{:?}", p.app.engine().sent);
     assert!(!p.services.player().now().unwrap().1.playing, "the book paused first");
     assert_eq!(p.services.player().holder(), Some(0), "and kept its place");
+    let id = p.app.now_playing().and_then(|n| n.song.catalog_id).unwrap();
+    p.app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 1.0, duration: 200.0, first_audio_ms: None });
     p.app.engine_mut().take_sent();
     p.app.handle_media_key(MediaKey::PlayPause);
     assert_eq!(p.app.engine_mut().take_sent(), [Command::Pause], "the media key went to Apple Music");
@@ -654,7 +657,7 @@ fn one_source_plays_at_a_time_and_the_media_keys_follow_the_plugin_that_started_
 
     // Apple Music about to play pauses what plays, and takes the keys back.
     p.key(KeyCode::Char('0'));
-    p.key(KeyCode::Char(' '));
+    p.key(KeyCode::Enter);
     assert!(p.app.engine().sent.iter().any(|c| matches!(c, Command::Resume | Command::Play { .. })), "{:?}", p.app.engine().sent);
     assert!(!speaker.playing() && !book_playing(&p));
     assert!(p.app.now_playing().unwrap().song.catalog_id.is_some(), "what is heard is Apple Music's");
@@ -735,9 +738,9 @@ fn a_report_sent_before_a_plugin_handled_its_pause_never_pauses_apple_music_agai
     p.key(KeyCode::Char('A'));
     p.wakes.recv_timeout(Duration::from_secs(5)).expect("the plugin never acted");
 
-    // Space in Apple Music's mode: the song plays on, and the plugin is sent a Pause.
+    // Enter on a song in Apple Music's mode: the song plays, and the plugin is sent a Pause.
     p.key(KeyCode::Char('0'));
-    p.key(KeyCode::Char(' '));
+    p.key(KeyCode::Enter);
     assert!(p.app.engine().sent.iter().any(|c| matches!(c, Command::Resume | Command::Play { .. })), "{:?}", p.app.engine().sent);
     p.app.engine_mut().take_sent();
     assert_eq!(p.services.reported(0).map(|r| r.state), Some(PlaybackState::Paused), "taken as paused at once");
@@ -964,10 +967,32 @@ fn a_plugin_settings_page_shows_its_form_and_sends_the_values() {
     p.line_with("Settings › Plugins › Stand-in fixture");
     p.line_with("Stand-in settings");
     assert!(p.line_with("Server").contains("https://abs.example"), "{}", p.line_with("Server"));
-    assert!(p.screen().iter().any(|l| l.contains("Enter Save") && l.contains("Esc Plugins")), "{}", p.screen().join("\n"));
+    assert!(p.screen().iter().any(|l| l.contains("enter save") && l.contains("esc back")), "{}", p.screen().join("\n"));
 
-    // Every key types here, the player's own included, and a secret shows as dots.
-    p.key(KeyCode::Tab);
+    // The page looks like the rest of Settings (#22): no rule across the width under the title row,
+    // the labels in Settings' columns, and every field in a box, the empty password too.
+    let lines = p.screen();
+    for (y, l) in lines.iter().enumerate().take(8).skip(1) {
+        assert!(l.trim().is_empty() || l.chars().any(|c| c != '─' && c != ' ' && c != '┃' && c != '│'), "row {y} is a bare rule: {l}");
+    }
+    let buf = p.buffer();
+    let row_of = |what: &str| (0..H).find(|&y| line(&buf, y).contains(what)).unwrap();
+    let col_of = |y: u16, what: &str| line(&buf, y).find(what).map(|b| line(&buf, y)[..b].chars().count() as u16).unwrap();
+    let (server_y, password_y) = (row_of("Server"), row_of("Password"));
+    let label_x = col_of(server_y, "Server");
+    assert_eq!(label_x, col_of(password_y, "Password"), "labels in one column");
+    // The values start where look::columns, the one function Settings' pages use, puts them for the
+    // longest label: the same distance from the labels.
+    let (settings_label_x, _, settings_value_x) = prestissimo_tui::look::columns(Rect::new(0, 0, 64, 10), "Password".len());
+    let value_x = col_of(server_y, "https://abs.example");
+    assert_eq!(value_x - label_x, settings_value_x - settings_label_x, "Settings' label column");
+    for x in value_x..value_x + 8 {
+        assert_ne!(buf[(x, password_y)].bg, ratatui::style::Color::Reset, "the empty password shows its box at {x}");
+    }
+
+    // Every key types here, the player's own included, and a secret shows as dots. The server is
+    // filled in, so the form opens on its first empty field, the password.
+    assert!(p.app.plugin_page_open());
     for c in "q0,hunter".chars() {
         p.key(KeyCode::Char(c));
     }
@@ -1470,7 +1495,8 @@ fn a_plugin_out_of_sight_publishes_without_a_redraw_and_its_questions_wait_or_ge
     p.key(KeyCode::Char('0'));
     let screen = p.screen();
     assert!(screen[1].contains("hidden 19"), "{}", screen.join("\n"));
-    assert!(screen[H as usize - 1].contains("Remove this book?"), "{}", screen[H as usize - 1]);
+    assert!(screen.join("\n").contains("Remove this book?"), "the question is a box: {}", screen.join("\n"));
+    assert!(screen[H as usize - 1].contains("y yes  any other key no"), "{}", screen[H as usize - 1]);
     p.key(KeyCode::Char('y'));
     p.until_logged(0, r#"event {"kind":"answer","value":{"id":"remove","yes":true}}"#);
 }
@@ -1510,7 +1536,7 @@ fn a_plugin_out_of_sight_speaks_in_the_mode_on_screen() {
     assert!(p.hints().contains("Stand-in b asks a question in its mode: Remove this book?"), "{}", p.hints());
     p.key(KeyCode::Char('0'));
     assert_eq!(p.app.open_plugin_screen().map(|s| s.title()), Some("Stand-in b"));
-    assert!(p.hints().contains("Remove this book?") && !p.hints().contains("asks a question"), "{}", p.hints());
+    assert!(p.screen().join("\n").contains("Remove this book?") && p.hints().contains("y yes  any other key no") && !p.hints().contains("asks a question"), "{}", p.hints());
     p.key(KeyCode::Char('n'));
     p.until_logged(1, r#"event {"kind":"answer","value":{"id":"remove","yes":false}}"#);
 

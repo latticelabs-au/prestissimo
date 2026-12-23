@@ -115,6 +115,16 @@ pub fn install_plugin(market: &Market, what: &str) -> Result<String, String> {
     Ok(format!("Installed {} {}. It starts the next time Prestissimo starts.", installed.name, installed.version))
 }
 
+/// Replaces the plugin installed as `id` (by hand, or from another repository) with the plugin
+/// list's, in a sentence. Its settings stay.
+pub fn replace_plugin(market: &Market, id: &str) -> Result<String, String> {
+    check_id(id)?;
+    let index = fetch(market)?;
+    let entry = index.get(id).ok_or_else(|| format!("No plugin {id} is in the plugin list."))?;
+    let done = market.replace(entry)?;
+    Ok(format!("Replaced {id} with {} {}. It starts the next time Prestissimo starts.", done.name, done.version))
+}
+
 /// Updates plugin `id`, in a sentence.
 pub fn update_plugin(market: &Market, id: &str) -> Result<String, String> {
     check_id(id)?;

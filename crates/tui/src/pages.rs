@@ -45,8 +45,15 @@ use std::time::{Duration, Instant};
 /// A page answer is reused for this long; a section page older than this is asked for again
 /// when shown.
 pub const PAGE_LIFE: Duration = Duration::from_secs(10 * 60);
-/// Columns per item card on a shelf (the card's text and a two-column gap).
+/// The narrowest a card is on a shelf (its text and a two-column gap).
 pub const CARD_W: usize = 24;
+/// On a shelf of more than [`CARD_FEW`] cards, a card is at least this wide: names are cut as
+/// little as the room allows, so a wide window shows fewer, wider cards.
+pub const CARD_WIDE: usize = 30;
+/// A shelf of this many cards or fewer keeps its cards at [`CARD_W`] cells.
+pub const CARD_FEW: usize = 3;
+/// The widest a card is made: past this another card is added instead.
+pub const CARD_MAX: usize = 40;
 /// Rows of a shelf: its header, the cards' two lines, a blank row.
 pub const SHELF_ROWS: usize = 4;
 /// Most lines of a page's notes shown under its title.
@@ -159,10 +166,28 @@ pub struct Placed {
     pub clipped: bool,
 }
 
-/// Cards that fit on a shelf `width` columns wide (a two-column margin each side, for the
-/// scroll marks).
+/// How a shelf `width` columns wide is laid out: how many cards, and how wide each is (its text
+/// and a two-column gap). A two-column margin each side is kept for the scroll marks. The cards
+/// fill the row: as many as fit at [`CARD_W`] cells, but past [`CARD_FEW`] cards each is at
+/// least [`CARD_WIDE`] wide (fewer, wider cards), and none is wider than [`CARD_MAX`]: past that
+/// another card is added. A width that does not divide evenly leaves the first cards one cell
+/// wider ([`look::shelf_cards`] works that out from the room and the count). The one place the
+/// number of cards is decided, for drawing and for the keys. O(1).
+pub fn card_layout(width: usize) -> (usize, usize) {
+    let room = width.saturating_sub(4);
+    let mut cards = (room / CARD_W).max(1);
+    while cards > CARD_FEW && room / cards < CARD_WIDE {
+        cards -= 1;
+    }
+    while room / cards > CARD_MAX {
+        cards += 1;
+    }
+    (cards, (room / cards).max(1))
+}
+
+/// Cards that fit on a shelf `width` columns wide: [`card_layout`]'s count.
 pub fn cards_fit(width: usize) -> usize {
-    (width.saturating_sub(4) / CARD_W).max(1)
+    card_layout(width).0
 }
 
 /// The first visible card of a shelf of `n` items so that `pos.item` is among `cards` shown.
@@ -930,9 +955,42 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         (page, &mut self.browse)
     }
 
+    /// Whether `item` is what plays now (or loads, or is paused): the song with the queue's
+    /// current id, the live station whose id is the current entry's, the station of songs started
+    /// (its first songs came). False once stopped. One answer for every card and row that lights
+    /// a playing item. O(1).
+    pub fn item_playing(&self, item: &Item) -> bool {
+        if self.player.state == PlayState::Stopped {
+            return false;
+        }
+        match item {
+            Item::Song(song) => song.catalog_id.is_some() && song.catalog_id.as_deref() == self.queue.current().and_then(|s| s.catalog_id.as_deref()),
+            Item::Station(station) if station.live => self.queue.current().and_then(|s| s.catalog_id.as_deref()) == Some(station.id.as_str()),
+            Item::Station(station) => self.station_id() == Some(station.id.as_str()),
+            _ => false,
+        }
+    }
+
+    /// The id of the algorithmic station playing (its first songs came).
+    pub fn station_id(&self) -> Option<&str> {
+        self.pages.station.as_ref().filter(|s| s.started).map(|s| s.station.id.as_str())
+    }
+
     /// The algorithmic station playing (its first songs came), for the now-playing bar.
     pub fn station_name(&self) -> Option<&str> {
         self.pages.station.as_ref().filter(|s| s.started).map(|s| s.station.name.as_str())
+    }
+
+    /// `r` asks again: the page shown failed to load (not for want of a connection), or the
+    /// browse categories could not be loaded. O(1).
+    pub fn retry_offered(&self) -> bool {
+        if self.browse.is_none() {
+            return false;
+        }
+        if self.shown_page().is_some_and(|p| matches!(&p.load, Load::Failed(why) if why != NOT_CONNECTED)) {
+            return true;
+        }
+        self.view == super::View::Search && self.shown_page().is_none() && self.search.album.is_none() && self.search.browsing() && matches!(self.search.landing.state, super::search::LandingState::Failed(_))
     }
 
     /// A shelf is selected on the page shown (Left and Right move along it then).
@@ -1535,7 +1593,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.pages.live.insert(station.id.clone());
         self.play_all(vec![Arc::new(live_song(&station))], false);
         self.status = Some(format!("{}: live", station.name));
-        self.status_sticky = false;
     }
 
     /// Whether a queue entry is a live broadcast (a live station played this session).
@@ -1577,7 +1634,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         };
         ask(BrowseRequest::StationTracks(station.id.clone()));
         self.status = Some(format!("Starting {}...", station.name));
-        self.status_sticky = false;
         self.pages.station = Some(StationPlay { station, started: false, pending: true, asked_at: None, resume: false, dry: 0 });
     }
 
@@ -2328,6 +2384,9 @@ mod tests {
         assert_eq!(t.page().load, Load::Loading);
         t.answer(RADIO, Err("offline".into()));
         assert_eq!(t.page().load, Load::Failed("offline".into()));
+        // The hints say so: r retries here, and is not repeat.
+        let last = wide_status(&t.a);
+        assert!(last.contains("r retry") && !last.contains("r repeat"), "{last}");
         let repeat = t.a.queue().repeat();
         t.ch('r');
         assert_eq!(t.take_asked(), [page(RADIO)], "r retries");
@@ -2337,6 +2396,8 @@ mod tests {
         assert_eq!(t.page().load, Load::Ready);
         t.ch('r');
         assert_ne!(t.a.queue().repeat(), repeat, "on a page that loaded, r is repeat again");
+        let last = wide_status(&t.a);
+        assert!(last.contains("r repeat") && !last.contains("r retry"), "{last}");
     }
 
     #[test]
@@ -2727,6 +2788,88 @@ mod tests {
         assert_eq!((p.sel, p.top), (0, 0));
     }
 
+    /// The colour of the first cell of `what` on the 120 by 30 screen.
+    fn colour_of(a: &TestApp, what: &str) -> ratatui::style::Color {
+        let area = ratatui::layout::Rect::new(0, 0, 120, 30);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        crate::ui::draw(&mut buf, area, a);
+        for y in 0..30u16 {
+            let row: Vec<&str> = (0..120u16).map(|x| buf[(x, y)].symbol()).collect();
+            let line: String = row.concat();
+            if let Some(at) = line.find(what) {
+                return buf[(line[..at].chars().count() as u16, y)].fg;
+            }
+        }
+        panic!("no {what:?} on screen:\n{}", screen(a));
+    }
+
+    #[test]
+    fn the_station_playing_is_lit_on_its_card_wherever_the_cursor_is_and_not_once_stopped() {
+        use crate::look::ACCENT;
+        let mut t = T::new(View::Radio, 120);
+        t.take_asked();
+        let page = Page {
+            title: "Radio".into(),
+            shelves: vec![shelf("Live Radio", vec![Item::Station(station("ra.l1", true)), Item::Station(station("ra.l2", true)), Item::Station(station("ra.l3", false))])],
+            ..Page::default()
+        };
+        t.answer(RADIO, Ok(page));
+        t.sent();
+        let l1 = Item::Station(station("ra.l1", true));
+        let l2 = Item::Station(station("ra.l2", true));
+        assert!(!t.a.item_playing(&l1), "nothing plays yet");
+        t.to_block(0);
+        t.key(KeyCode::Enter);
+        playing(&mut t, "ra.l1");
+        // The cursor moves on to the third card: the first stays lit, the second is not.
+        t.key(KeyCode::Right);
+        t.key(KeyCode::Right);
+        assert!(t.a.item_playing(&l1) && !t.a.item_playing(&l2));
+        assert_eq!(colour_of(&t.a, "Station ra.l1"), ACCENT, "the playing station is marked");
+        assert_ne!(colour_of(&t.a, "Station ra.l2"), ACCENT);
+        // Paused, it is still the one; once it ends neither is lit.
+        t.a.on_engine_event(Event::Paused { catalog_id: "ra.l1".into(), position: 0.0 });
+        assert!(t.a.item_playing(&l1));
+        t.a.on_engine_event(Event::Ended { catalog_id: "ra.l1".into() });
+        assert!(!t.a.item_playing(&l1) && !t.a.item_playing(&l2));
+        assert_ne!(colour_of(&t.a, "Station ra.l1"), ACCENT, "not lit once stopped");
+    }
+
+    #[test]
+    fn a_station_of_songs_is_lit_once_its_first_songs_come() {
+        let mut t = T::new(View::Radio, 120);
+        t.take_asked();
+        let own = Item::Station(station("ra.1", false));
+        t.a.play_station(station("ra.1", false));
+        assert!(!t.a.item_playing(&own), "the first songs have not come");
+        t.stations("ra.1", vec![song("r1"), song("r2")]);
+        playing(&mut t, "r1");
+        assert!(t.a.item_playing(&own));
+        assert!(!t.a.item_playing(&Item::Station(station("ra.2", false))), "another station is not");
+        assert!(!t.a.item_playing(&Item::Station(station("ra.1", true))), "nor is a broadcast with that id, which is not the current entry");
+    }
+
+    #[test]
+    fn card_layout_fills_the_row_with_cards_neither_narrow_nor_too_wide() {
+        // The row's room is its width less the two scroll margins.
+        assert_eq!(card_layout(76), (3, 24));
+        assert_eq!(card_layout(100), (3, 32));
+        assert_eq!(card_layout(176), (5, 34));
+        assert_eq!(card_layout(200), (6, 32));
+        for width in 12..400 {
+            let (cards, card_w) = card_layout(width);
+            let room = width.saturating_sub(4);
+            assert!(cards >= 1 && card_w >= 1, "{width}");
+            assert!(cards * card_w <= room.max(card_w), "{width}: {cards} x {card_w} over {room}");
+            // Every cell but the few left over is used.
+            assert!(room.saturating_sub(cards * card_w) < cards, "{width}: {cards} x {card_w} leaves too much of {room}");
+            assert!(card_w <= CARD_MAX || cards == 1, "{width}: {card_w} wide");
+            if width >= 100 {
+                assert!(card_w >= CARD_W, "{width}");
+            }
+        }
+    }
+
     #[test]
     fn shelf_left_follows_the_selected_card() {
         assert_eq!(shelf_left(ShelfPos { item: 0, left: 0 }, 10, 3), 0);
@@ -2769,6 +2912,14 @@ mod tests {
         t.answer(RADIO, Ok(radio_page()));
         t.sent();
         t
+    }
+
+    /// The status row of a screen wide enough to hold every hint.
+    fn wide_status(a: &TestApp) -> String {
+        let area = ratatui::layout::Rect::new(0, 0, 240, 30);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        crate::ui::draw(&mut buf, area, a);
+        (0..240).map(|x| buf[(x, 29)].symbol()).collect()
     }
 
     /// The whole screen as text.

@@ -61,6 +61,7 @@ fn list() -> List {
         cursor: Some("b2".into()),
         columns: vec![Column { title: "Title".into(), width: Width::Fill, align: Align::Left }, Column { title: "Length".into(), width: Width::Fixed(10), align: Align::Right }],
         empty: vec!["D on a book's page".into(), "downloads it".into()],
+        mark_width: Some(6),
     }
 }
 
@@ -80,8 +81,8 @@ fn form() -> Form {
         id: "sign-in".into(),
         title: "Sign in".into(),
         fields: vec![
-            Field { id: "server".into(), label: "Server".into(), value: "https://abs.example".into(), secret: false },
-            Field { id: "password".into(), label: "Password".into(), value: "hunter2".into(), secret: true },
+            Field { id: "server".into(), label: "Server".into(), value: "https://abs.example".into(), secret: false, hint: None },
+            Field { id: "password".into(), label: "Password".into(), value: "hunter2".into(), secret: true, hint: None },
         ],
         submit: "Sign in".into(),
         message: Some("Wrong password".into()),

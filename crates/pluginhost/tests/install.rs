@@ -717,3 +717,82 @@ fn an_install_cut_off_after_its_manifest_records_where_it_came_from_at_the_next_
     assert_eq!(plugins.listing(), placed("fixture"));
     assert_eq!(read_source(&plugins.file("fixture")), Some(Source::Repo("https://github.com/someone/prestissimo-fixture".into())));
 }
+
+#[test]
+fn replace_puts_the_listed_plugin_over_one_from_by_hand_or_another_repository() {
+    let releases = Releases::start();
+    let plugins = Plugins::new("replace");
+    let market = releases.market(&plugins);
+    // Copied in by hand: no source.toml, another repository in its manifest.
+    std::fs::create_dir_all(plugins.file("fixture")).unwrap();
+    std::fs::write(plugins.file("fixture/manifest.toml"), manifest_text("fixture", "0.1.0", 1, "mallory/prestissimo-fixture")).unwrap();
+    std::fs::write(plugins.file("fixture/fixture.dll"), dll("0.1.0")).unwrap();
+    let listed = releases.release("someone/prestissimo-fixture", "fixture", "1.0.0", 1, &dll("1.0.0"));
+    // Install refuses it, as before.
+    assert!(market.install(&listed).unwrap_err().contains("from another repository"));
+    assert_eq!(plugins.version("fixture"), "0.1.0");
+
+    // Replace puts the listed one in, with where it came from.
+    let done = market.replace(&listed).unwrap();
+    assert_eq!((done.version.as_str(), done.before.as_deref()), ("1.0.0", Some("0.1.0")));
+    assert_eq!(plugins.version("fixture"), "1.0.0");
+    assert_eq!(plugins.read("fixture/fixture.dll"), dll("1.0.0"));
+    assert_eq!(read_source(&plugins.file("fixture")), Some(Source::List { repository: "https://github.com/someone/prestissimo-fixture".into(), repo_id: None }));
+    assert_eq!(plugins.listing(), placed("fixture"));
+    assert!(!plugins.file(".lock").exists(), "let go once done");
+
+    // One that came from the list from another repository is replaced the same way.
+    let grace = releases.release("grace/prestissimo-fixture", "fixture", "2.0.0", 1, &dll("2.0.0"));
+    assert!(market.install(&grace).is_err());
+    market.replace(&grace).unwrap();
+    assert_eq!(plugins.version("fixture"), "2.0.0");
+
+    // A refused one (a wrong checksum) leaves the installed plugin as it was.
+    let bad = IndexEntry { sha256: "0".repeat(64), ..releases.release("someone/prestissimo-fixture", "fixture", "3.0.0", 1, &dll("3.0.0")) };
+    assert!(market.replace(&bad).is_err());
+    assert_eq!(plugins.version("fixture"), "2.0.0");
+    assert_eq!(plugins.read("fixture/fixture.dll"), dll("2.0.0"));
+}
+
+#[test]
+fn replace_refuses_a_folder_that_links_elsewhere_and_holds_the_lock() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let releases = Releases::start();
+    let plugins = Plugins::new("replace-link");
+    let market = releases.market(&plugins);
+    let work = plugins.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("manifest.toml"), manifest_text("fixture", "0.1.0", 1, "mallory/prestissimo-fixture")).unwrap();
+    std::fs::write(work.join("fixture.dll"), dll("0.1.0")).unwrap();
+    junction(&plugins.file("fixture"), &work);
+    let entry = releases.release("someone/prestissimo-fixture", "fixture", "1.0.0", 1, &dll("1.0.0"));
+    let asked = releases.http.requests().len();
+    assert!(market.replace(&entry).unwrap_err().contains("is a link to a folder elsewhere"));
+    assert_eq!(releases.http.requests().len(), asked, "nothing fetched");
+    assert_eq!(std::fs::read(work.join("fixture.dll")).unwrap(), dll("0.1.0"));
+    std::fs::remove_dir(plugins.file("fixture")).unwrap();
+
+    // Another Prestissimo holds the folder.
+    let other = std::fs::OpenOptions::new().read(true).write(true).create(true).share_mode(0).open(plugins.file(".lock")).unwrap();
+    assert_eq!(market.replace(&entry).unwrap_err(), "Another Prestissimo is installing, updating or removing plugins now. Try again once it is done.");
+    assert_eq!(releases.http.requests().len(), asked, "nothing fetched");
+    drop(other);
+}
+
+#[test]
+fn replace_of_a_32_mb_plugin_is_within_the_install_budget() {
+    let releases = Releases::start();
+    let plugins = Plugins::new("replace-32mb");
+    let market = releases.market(&plugins);
+    std::fs::create_dir_all(plugins.file("fixture")).unwrap();
+    std::fs::write(plugins.file("fixture/manifest.toml"), manifest_text("fixture", "0.1.0", 1, "mallory/prestissimo-fixture")).unwrap();
+    std::fs::write(plugins.file("fixture/fixture.dll"), dll("0.1.0")).unwrap();
+    let mut big = fixture_bytes();
+    big.resize(32 << 20, 7);
+    let entry = releases.release("someone/prestissimo-fixture", "fixture", "1.0.0", 1, &big);
+    let started = Instant::now();
+    market.replace(&entry).unwrap();
+    let took = started.elapsed();
+    println!("replace of 32 MB: {took:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}

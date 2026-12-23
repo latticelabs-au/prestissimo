@@ -178,8 +178,8 @@ impl Fixture {
     fn settings_form(&self, message: Option<String>) {
         let server = self.host.setting("server").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         let fields = vec![
-            Field { id: "server".into(), label: "Server".into(), value: server, secret: false },
-            Field { id: "password".into(), label: "Password".into(), value: String::new(), secret: true },
+            Field { id: "server".into(), label: "Server".into(), value: server, secret: false, hint: None },
+            Field { id: "password".into(), label: "Password".into(), value: String::new(), secret: true, hint: None },
         ];
         self.host.settings_form(Form { id: "settings".into(), title: "Stand-in settings".into(), fields, submit: "Save".into(), message, busy: false });
     }

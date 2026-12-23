@@ -32,15 +32,13 @@ use crate::catalog::Catalog;
 use crate::engine::EngineLink;
 use crate::plugins_dll::{plugin_key, LoadState};
 use crossterm::event::KeyEvent;
-use prestissimo_plugin::{Action, Body, Event, Line, List, Page, Row, Screen, Search, Section, Span, Tone};
+use prestissimo_plugin::{Action, Body, Event, Line, List, Row, Screen, Search, Section, Span, Tone};
 use prestissimo_pluginhost::market::{newer, Fetched, IndexEntry, Source};
 use prestissimo_pluginhost::Found;
 use std::time::SystemTime;
 
 /// The list's id in the marketplace's screen.
 const LIST: &str = "market";
-/// The id of a plugin's details page's (empty) list.
-const DETAILS: &str = "market-details";
 
 /// The marketplace, while it is open.
 pub struct MarketPage {
@@ -65,7 +63,7 @@ fn rows(fetched: &Fetched, entries: &[PluginEntry], working: &[String]) -> Vec<R
                 Some("working...".to_owned())
             } else {
                 match installed(entries, &p.id) {
-                    Some(e) if !e.home.lists(p) => Some("another one installed".to_owned()),
+                    Some(e) if !e.home.lists(p) => Some(elsewhere(e).to_owned()),
                     Some(e) if newer(&p.version, &e.version) => Some(format!("update {}", p.version)),
                     Some(_) => Some("installed".to_owned()),
                     None => (!p.author.is_empty()).then(|| p.author.clone()),
@@ -85,10 +83,20 @@ fn text(lines: &[(&str, Tone)]) -> Body {
     Body::Text(lines.iter().map(|(t, tone)| Line { spans: vec![Span { text: (*t).to_owned(), tone: *tone }] }).collect())
 }
 
+/// Where an installed plugin that is not the listed one came from: "installed by hand" (it has
+/// no record of coming from anywhere) or "from another repository".
+pub(super) fn elsewhere(e: &PluginEntry) -> &'static str {
+    if e.source.is_none() {
+        "installed by hand"
+    } else {
+        "from another repository"
+    }
+}
+
 /// What the marketplace says when the list's plugin `p` has the id of another plugin installed
-/// here, from another repository.
+/// here: it is not this plugin, and `i` replaces it (asked first).
 fn other_installed(p: &IndexEntry, e: &PluginEntry) -> String {
-    format!("{} is installed with the id {}, from elsewhere: it is not this plugin. To install this one, remove {} first (x in Settings › Plugins).", e.name, p.id, e.name)
+    format!("{} is installed with the id {}, {}: it is not this plugin. i replaces it with the listed one (asked first).", e.name, p.id, elsewhere(e))
 }
 
 /// "2,000 plugins", "1 plugin".
@@ -130,32 +138,35 @@ fn screen(page: &MarketPage, entries: &[PluginEntry], working: &[String], cursor
     Screen { header: Some(header), body: Body::List(list), actions: actions(true), back: back("plugins"), ..Screen::default() }
 }
 
-/// A plugin's details: its description, author, repository, its version and the one installed,
-/// and its API.
+/// A plugin's details as wrapped text: its name, author, description, repository, then its version
+/// and the one installed, in full sentences, and its API.
 fn details(p: &IndexEntry, installed: Option<&PluginEntry>, working: bool) -> Screen {
-    let mut info = Vec::new();
-    if !p.description.is_empty() {
-        info.push(p.description.clone());
-    }
-    info.push(p.repository.clone());
-    info.push(match installed {
+    let version = match installed {
         Some(e) if !e.home.lists(p) => {
-            format!("Version {}; another plugin with the id {} is installed, from elsewhere: remove it first to install this one", p.version, p.id)
+            format!("Version {}. A plugin with the id {} was {}. i replaces it with this one (asked first).", p.version, p.id, if e.source.is_none() { "installed by hand" } else { "installed from another repository" })
         }
-        Some(e) if e.version == p.version => format!("Version {}, installed", p.version),
-        Some(e) => format!("Version {}; version {} is installed", p.version, e.version),
-        None => format!("Version {}", p.version),
-    });
-    info.push(format!("Plugin API {}", p.api));
-    let page = Page {
-        title: p.name.clone(),
-        byline: (!p.author.is_empty()).then(|| format!("by {}", p.author)),
-        info,
-        status: working.then(|| "Working...".to_owned()),
-        list: List { id: DETAILS.into(), ..List::default() },
-        ..Page::default()
+        Some(e) if e.version == p.version => format!("Version {}. It is installed.", p.version),
+        Some(e) => format!("Version {}. Version {} is installed.", p.version, e.version),
+        None => format!("Version {}.", p.version),
     };
-    Screen { header: None, body: Body::Page(page), actions: actions(false), back: Some("marketplace".into()), ..Screen::default() }
+    let mut lines: Vec<(String, Tone)> = vec![(p.name.clone(), Tone::Bold)];
+    if !p.author.is_empty() {
+        lines.push((format!("by {}", p.author), Tone::Muted));
+    }
+    lines.push((String::new(), Tone::Normal));
+    if !p.description.is_empty() {
+        lines.push((p.description.clone(), Tone::Normal));
+    }
+    lines.push((p.repository.clone(), Tone::Muted));
+    lines.push((String::new(), Tone::Normal));
+    lines.push((version, Tone::Normal));
+    lines.push((format!("Plugin API {}.", p.api), Tone::Muted));
+    if working {
+        lines.push((String::new(), Tone::Normal));
+        lines.push(("Working...".to_owned(), Tone::Accent));
+    }
+    let body = Body::Text(lines.into_iter().map(|(t, tone)| Line { spans: vec![Span { text: t, tone }] }).collect());
+    Screen { header: None, body, actions: actions(false), back: Some("marketplace".into()), ..Screen::default() }
 }
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
@@ -292,9 +303,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     fn install_from_market(&mut self, id: &str) {
         let Some(p) = self.listed(id) else { return };
         if let Some(e) = installed(&self.settings.plugins.entries, id) {
-            let said = if !e.home.lists(&p) {
-                other_installed(&p, e)
-            } else if newer(&p.version, &e.version) {
+            if !e.home.lists(&p) {
+                let ask = super::Confirm::ReplacePlugin { key: id.to_owned(), name: e.name.clone(), how: elsewhere(e) };
+                self.settings.confirm = Some(ask);
+                self.dirty = true;
+                return;
+            }
+            let said = if newer(&p.version, &e.version) {
                 format!("{} {} is installed: u updates it to {}.", p.name, e.version, p.version)
             } else {
                 format!("{} is installed already.", p.name)
@@ -429,6 +444,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             return;
         };
         self.start_plugin_work(Request::RemovePlugin(e.key.clone()), &e.key, format!("Removing {}...", e.name));
+    }
+
+    /// The plugin with this key replaced by the listed one, answered yes: the worker removes and
+    /// installs under one hold of the plugins folder.
+    pub(super) fn replace_plugin_key(&mut self, key: &str, name: &str) {
+        self.start_plugin_work(Request::ReplacePlugin(key.to_owned()), key, format!("Replacing {name}..."));
     }
 
     /// The title row while the marketplace is open.
@@ -583,6 +604,18 @@ mod tests {
             self.folder.lock().unwrap().retain(|f| !f.manifest.as_ref().is_ok_and(|m| m.id == id));
             Ok(format!("Removed Plugin {id}."))
         }
+        fn replace_plugin(&mut self, id: &str) -> Result<String, String> {
+            self.note(format!("replace {id}"));
+            if let Some(why) = self.refuse.lock().unwrap().clone() {
+                return Err(why);
+            }
+            let version = self.version_listed(id);
+            let listed = self.list.lock().unwrap().as_ref().ok().and_then(|f| f.index.get(id).cloned()).unwrap();
+            let mut folder = self.folder.lock().unwrap();
+            folder.retain(|f| !f.manifest.as_ref().is_ok_and(|m| m.id == id));
+            folder.push(Found { source: Some(Source::List { repository: listed.repository, repo_id: None }), ..found(id, &version) });
+            Ok(format!("Replaced {id} with Plugin {id} {version}. It starts the next time Prestissimo starts."))
+        }
         fn plugins_found(&mut self) -> Vec<Found> {
             self.folder.lock().unwrap().clone()
         }
@@ -733,7 +766,7 @@ mod tests {
         // Enter shows a plugin's details; Esc goes back to the list, on its row.
         key(&mut app, KeyCode::Enter);
         let text = screen(&app);
-        assert!(text.contains("What beta does") && text.contains("https://github.com/someone/beta") && text.contains("Version 2.0.0, installed") && text.contains("Plugin API 1"), "{text}");
+        assert!(text.contains("What beta does") && text.contains("https://github.com/someone/beta") && text.contains("Version 2.0.0. It is installed.") && text.contains("Plugin API 1"), "{text}");
         key(&mut app, KeyCode::Esc);
         assert_eq!(app.settings.plugins.market.as_ref().unwrap().view.selected_row(), Some("beta"));
 
@@ -797,17 +830,102 @@ mod tests {
 
         browse(&mut app);
         key(&mut app, KeyCode::Down);
-        assert!(line_with(&app, "Plugin beta").contains("another one installed"), "{}", line_with(&app, "Plugin beta"));
-        let refused = "Plugin beta is installed with the id beta, from elsewhere: it is not this plugin. To install this one, remove Plugin beta first (x in Settings › Plugins).";
+        assert!(line_with(&app, "Plugin beta").contains("from another repository"), "{}", line_with(&app, "Plugin beta"));
+        let refused = "Plugin beta is installed with the id beta, from another repository: it is not this plugin. i replaces it with the listed one (asked first).";
         ch(&mut app, 'u');
         assert!(screen(&app).contains(refused), "{}", screen(&app));
+        // i asks first, in the one question box; Esc keeps what is installed.
         ch(&mut app, 'i');
-        assert!(screen(&app).contains(refused), "{}", screen(&app));
+        let text = screen(&app);
+        let ask = app.ask().unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(ask.question, "Replace Plugin beta, from another repository, with the listed one?");
+        assert!(ask.note.starts_with("Its settings stay."), "{ask:?}");
+        assert!(text.contains("Replace a plugin"), "the box is drawn, titled: {text}");
+        key(&mut app, KeyCode::Esc);
+        assert!(app.settings.confirm.is_none() && app.market_open());
+        // The details say it whole, in sentences, with no word cut.
         key(&mut app, KeyCode::Enter);
-        assert!(screen(&app).contains("another plugin with the id beta is installed, from elsewhere"), "{}", screen(&app));
+        let text = screen(&app);
+        assert!(text.contains("Version 9.0.0. A plugin with the id beta was installed from another repository. i replaces it with this one (asked first)."), "{text}");
+        assert!(!text.contains('…'), "{text}");
         std::thread::sleep(Duration::from_millis(50));
         app.poll_inbox();
         assert_eq!(jobs.asked(), ["plugin list, fetch false", "plugin list, fetch true"], "nothing installed or updated");
+    }
+
+    #[test]
+    fn a_plugin_installed_by_hand_is_replaced_by_the_listed_one_after_y() {
+        // Beta was copied in by hand (no source.toml); its manifest names another repository than the list's.
+        let by_hand = Found { source: None, ..found("beta", "0.1.0") };
+        let grace = IndexEntry { repository: "https://github.com/grace/beta".into(), ..listed("beta", "9.0.0") };
+        let jobs = MarketJobs::new(list_of(vec![listed("alpha", "1.0.0"), grace]), vec![by_hand.clone()]);
+        let mut app = market_app(&jobs, vec![(by_hand, LoadState::Loaded)]);
+        browse(&mut app);
+        key(&mut app, KeyCode::Down);
+        assert!(line_with(&app, "Plugin beta").contains("installed by hand"), "{}", line_with(&app, "Plugin beta"));
+        key(&mut app, KeyCode::Enter);
+        let text = screen(&app);
+        assert!(text.contains("A plugin with the id beta was installed by hand. i replaces it with this one (asked first)."), "{text}");
+        // At 80 columns the sentence wraps, whole, with no word cut.
+        app.resize(80, 30);
+        let area = Rect::new(0, 0, 80, 30);
+        let mut buf = Buffer::empty(area);
+        crate::ui::draw(&mut buf, area, &app);
+        let rows: Vec<String> = (0..30).map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect();
+        let words: Vec<&str> = rows.iter().flat_map(|r| r.split_whitespace()).collect();
+        let joined = words.join(" ");
+        assert!(joined.contains("Version 9.0.0. A plugin with the id beta was installed by hand. i replaces it with this one (asked first)."), "{joined}");
+        assert!(!joined.contains('…'), "{joined}");
+        app.resize(W, H);
+        ch(&mut app, 'i');
+        let text = screen(&app);
+        assert_eq!(app.ask().map(|a| a.question).as_deref(), Some("Replace Plugin beta, installed by hand, with the listed one?"), "{text}");
+        // Esc keeps it.
+        key(&mut app, KeyCode::Esc);
+        assert!(jobs.asked().iter().all(|c| !c.starts_with("replace")), "{:?}", jobs.asked());
+        ch(&mut app, 'i');
+        ch(&mut app, 'y');
+        pump(&mut app, "the replacement", |a| a.settings.plugins.working.is_empty() && jobs.asked().iter().any(|c| c == "replace beta"));
+        assert!(screen(&app).contains("Replaced beta with Plugin beta 9.0.0."), "{}", screen(&app));
+        // The folder now holds the listed version, from the list.
+        let entry = app.settings.plugins.entries.iter().find(|e| e.key == "beta").unwrap();
+        assert_eq!(entry.version, "9.0.0");
+        assert!(entry.source.is_some());
+    }
+
+    /// The screen at `w` by `h`.
+    fn screen_at(app: &TestApp, w: u16, h: u16) -> Vec<String> {
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = Buffer::empty(area);
+        crate::ui::draw(&mut buf, area, app);
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect()
+    }
+
+    #[test]
+    fn a_plugins_about_text_wraps_whole_under_the_list_and_its_messages_are_sentences() {
+        let described = Found { manifest: Ok(Manifest::parse("id = \"beta\"\nname = \"Plugin beta\"\nversion = \"1.0.0\"\napi = 1\nauthor = \"someone\"\ndescription = \"A made-up plugin that tells you what it plays and keeps the last few things it showed you in a list\"\nrepository = \"https://github.com/someone/beta\"\n").unwrap()), ..found("beta", "1.0.0") };
+        let broken = found("gamma", "1.0.0");
+        let jobs = MarketJobs::new(list_of(vec![listed("beta", "1.3.0")]), vec![described.clone(), broken.clone()]);
+        let mut app = market_app(&jobs, vec![(described, LoadState::Loaded), (broken, LoadState::Failed("missing field `api` at line 3".into()))]);
+        ch(&mut app, ',');
+        pump(&mut app, "the list kept", |a| a.settings.plugins.index.is_some());
+        app.resize(80, 30);
+        select(&mut app, Item::Plugin(0));
+        let lines = screen_at(&app, 80, 30);
+        let text = lines.join("\n");
+        // The row's own text is whole at 80 columns.
+        assert!(text.contains("update 1.3.0 (u)"), "{text}");
+        // The about text takes up to three lines and nothing is cut.
+        let words = lines.iter().flat_map(|l| l.split_whitespace()).collect::<Vec<_>>().join(" ");
+        assert!(words.contains("Version 1.3.0 is out. u updates it. A made-up plugin that tells you what it plays and keeps the last few things it showed you in a list. Enter turns it on or off from the next start; x removes it."), "{words}");
+        assert!(!text.contains('…'), "{text}");
+        let about_rows = lines.iter().filter(|l| ["Version 1.3.0 is out", "what it plays", "next start"].iter().any(|p| l.contains(p))).count();
+        assert!((1..=3).contains(&about_rows), "{about_rows} rows:\n{text}");
+
+        // A host's error text is a sentence, then the key.
+        select(&mut app, Item::Plugin(1));
+        let words = screen_at(&app, 80, 30).iter().flat_map(|l| l.split_whitespace().map(str::to_owned).collect::<Vec<_>>()).collect::<Vec<_>>().join(" ");
+        assert!(words.contains("Missing field `api` at line 3. Enter turns it off."), "{words}");
     }
 
     #[test]

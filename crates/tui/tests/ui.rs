@@ -772,13 +772,16 @@ fn a_page_of_shelves_draws_beside_the_sidebar_at_100_columns_and_alone_at_80() {
         assert_eq!(find(&term, "Top Picks"), Some((4, x0 + 2)));
         assert!(s[4].contains("1 of 8") && s[4].contains('─'), "{}", s[4]);
         assert_eq!(find(&term, "Made Up Song 0"), Some((5, x0 + 2)));
-        assert_eq!(find(&term, "Made Up Song 2"), Some((5, x0 + 2 + 48)));
+        // The cards share the room between the margins: 24 cells each at 100 columns, and 25 (the
+        // first one 26) at 80, where 76 cells do not divide by three.
+        let third = if with_sidebar { 48 } else { 51 };
+        assert_eq!(find(&term, "Made Up Song 2"), Some((5, x0 + 2 + third)));
         assert!(find(&term, "Made Up Song 3").is_none(), "three cards fit");
         assert_eq!(find(&term, "Made Up Singer"), Some((6, x0 + 2)));
         assert!(s[5].contains('›'), "more to the right: {}", s[5]);
         let buf = term.backend().buffer();
         assert_eq!(buf[(x0 as u16 + 2, 5)].bg, selected, "the first card is selected");
-        assert_ne!(buf[(x0 as u16 + 26, 5)].bg, selected);
+        assert_ne!(buf[(x0 as u16 + 28, 5)].bg, selected);
         assert_eq!(find(&term, "Recently Played").map(|p| p.0), Some(8));
         assert_eq!(find(&term, "Made Up Radio").map(|p| p.0), Some(13));
         assert_eq!(find(&term, "Live radio").map(|p| p.0), Some(14), "a live station says so");
@@ -789,7 +792,7 @@ fn a_page_of_shelves_draws_beside_the_sidebar_at_100_columns_and_alone_at_80() {
         }
         term.draw(|f| ui::render(f, &app)).unwrap();
         let s = screen(&term);
-        assert_eq!(find(&term, "Made Up Song 5"), Some((5, x0 + 2 + 48)));
+        assert_eq!(find(&term, "Made Up Song 5"), Some((5, x0 + 2 + third)));
         assert!(find(&term, "Made Up Song 2").is_none());
         assert!(from(&s[5], x0).starts_with('‹'), "{}", s[5]);
         assert!(s[4].contains("6 of 8"), "{}", s[4]);

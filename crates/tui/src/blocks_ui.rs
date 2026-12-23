@@ -13,8 +13,8 @@
 
 use super::blocks::{list_of, BlockView, Entry};
 use super::source;
-use super::pages::{cards_fit, shelf_left, ShelfPos, CARD_W};
-use crate::look::{self, hline, put, put_right, width, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use super::pages::{cards_fit, shelf_left, ShelfPos};
+use crate::look::{self, hline, put, put_right, width, ACCENT, DIM, FIELD_BG, MUTED, SELECTED_BG, WARN};
 use prestissimo_plugin::{Align, Body, Column, Form, Line, List, Page, Search, Shelves, Tone, Width};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -23,8 +23,29 @@ use std::fmt::Write as _;
 
 /// Draws `view` into `area`: the header, a rule, then the body.
 pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView) {
+    draw_with(buf, area, view, false);
+}
+
+/// Draws `view` as a page of Settings (a plugin's settings page, the marketplace): its header is
+/// a Settings section header (the accent title and a rule to the right edge, on one row), with
+/// no rule under it, and the body follows at once.
+pub fn draw_in_settings(buf: &mut Buffer, area: Rect, view: &BlockView) {
+    draw_with(buf, area, view, true);
+}
+
+fn draw_with(buf: &mut Buffer, area: Rect, view: &BlockView, in_settings: bool) {
     let area = area.intersection(buf.area);
     if area.width < 3 || area.height == 0 {
+        return;
+    }
+    if in_settings {
+        let mut body = area;
+        if let Some(header) = &view.screen.header {
+            let title = header.split_once('\t').map_or(header.as_str(), |(t, _)| t);
+            look::section_header(buf, area.x + 1, area.right().saturating_sub(1), area.y, &title.replace("  ", " · "));
+            body = Rect::new(area.x, area.y + 1, area.width, area.height.saturating_sub(1));
+        }
+        draw_body(buf, Rect::new(body.x + 1, body.y, body.width.saturating_sub(2), body.height), view);
         return;
     }
     // Tabs take the first row, like Apple Music's.
@@ -43,7 +64,14 @@ pub fn draw(buf: &mut Buffer, area: Rect, view: &BlockView) {
         return;
     }
     hline(buf, area.x, area.y + 1, area.width, "─", Style::new().fg(DIM));
-    let body = Rect::new(x, area.y + 2, w, area.height - 2);
+    draw_body(buf, Rect::new(x, area.y + 2, w, area.height - 2), view);
+}
+
+/// The body of a screen in `body`: loading, or its list, shelves, page, form or text.
+fn draw_body(buf: &mut Buffer, body: Rect, view: &BlockView) {
+    if body.height == 0 {
+        return;
+    }
     if view.screen.loading {
         // Said once, in the body, as Apple Music's own views say it.
         look::centered(buf, body, "Loading...", Style::new().fg(DIM));
@@ -75,6 +103,12 @@ fn title_row(buf: &mut Buffer, x: u16, y: u16, w: u16, header: &str) {
     look::title_row(buf, x, x + w, y, &crumbs[..n], count, note);
 }
 
+/// A verb as a hint says it: lower case first.
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |c| c.to_lowercase().chain(chars).collect())
+}
+
 /// The screen's own key hints for the status line, each with a rank and a place as Apple Music's
 /// own hints have: its actions, `/ search`, `Esc` and where it
 /// goes back to, and `0` with the next mode's title. In a form or a search box, the keys of that.
@@ -95,33 +129,36 @@ pub fn hint_list(view: &BlockView) -> Vec<source::Hint> {
     let next = &view.next_mode;
     match &view.screen.body {
         Body::Form(form) => {
-            add("Tab next field".into(), 0);
-            add(format!("Enter {}", form.submit), 0);
-            if let Some(back) = &view.screen.back {
-                add(format!("Esc {back}"), 2);
+            // A form working takes no key but Esc.
+            if !form.busy {
+                add("tab next field".into(), 0);
+                add(format!("enter {}", lower_first(&form.submit)), 0);
+            }
+            if view.screen.back.is_some() {
+                add("esc back".into(), 2);
             }
             if !next.is_empty() {
-                add(format!("Alt+0 {next}"), 4);
+                add(format!("alt+0 {next}"), 4);
             }
         }
         _ if view.list.query.is_some() => {
             add("type to search".into(), 0);
             add("↑/↓ choose".into(), 1);
-            add("Enter open".into(), 0);
-            add("Esc clear".into(), 0);
+            add("enter open".into(), 0);
+            add("esc clear".into(), 0);
             if !next.is_empty() {
-                add(format!("Alt+0 {next}"), 4);
+                add(format!("alt+0 {next}"), 4);
             }
         }
         _ => {
             for a in &view.screen.actions {
-                add(format!("{} {}", a.key, a.label), 2);
+                add(format!("{} {}", a.key, lower_first(&a.label)), 2);
             }
             if list_of(&view.screen).is_some_and(|l| l.search != Search::Off) {
                 add("/ search".into(), 1);
             }
-            if let Some(back) = &view.screen.back {
-                add(format!("Esc {back}"), 2);
+            if view.screen.back.is_some() {
+                add("esc back".into(), 2);
             }
             if !next.is_empty() {
                 add(format!("0 {next}"), 4);
@@ -220,11 +257,12 @@ fn list_rows(buf: &mut Buffer, r: Rect, view: &BlockView, list: &List) {
                 } else {
                     (Style::new(), Style::new().fg(MUTED))
                 };
+                // A one-cell mark has Apple Music's mark slot; a wider one a column the list keeps.
                 let mut x = line.x + look::MARK_W;
+                if let Some(mark) = &row.mark {
+                    put(buf, line.x + 1, y, mark, mark_w.max(1).min(line.right().saturating_sub(line.x + 1)), Style::new().fg(ACCENT));
+                }
                 if mark_w > 0 {
-                    if let Some(mark) = &row.mark {
-                        put(buf, line.x + 1, y, mark, mark_w.min(line.right().saturating_sub(line.x + 1)), Style::new().fg(ACCENT));
-                    }
                     x += mark_w + 1;
                 }
                 if let Some(columns) = &columns {
@@ -347,7 +385,7 @@ fn shelves_body(buf: &mut Buffer, r: Rect, view: &BlockView, shelves: &Shelves) 
         }
         // Only the cards on screen are touched; a marked one makes its title here.
         let marked: Vec<(usize, String)> = (left..(left + cards).min(count)).filter_map(|c| shelf.cards[c].mark.as_ref().map(|m| (c, format!("{m} {}", shelf.cards[c].title)))).collect();
-        look::shelf_cards(buf, sr, CARD_W, left, cards, count, selected.then_some(item), state.lines, |c| {
+        look::shelf_cards(buf, sr, left, cards, count, selected.then_some(item), state.lines, |c| {
             let card = &shelf.cards[c];
             let title = marked.iter().find(|(m, _)| *m == c).map_or(card.title.as_str(), |(_, t)| t.as_str());
             let third = (card.progress.is_some() || card.detail.is_some()).then(|| (card.progress, card.detail.as_deref().unwrap_or("")));
@@ -383,43 +421,63 @@ fn page_body(buf: &mut Buffer, r: Rect, view: &BlockView, page: &Page) {
     list_rows(buf, Rect::new(r.x, top, r.width, r.bottom() - top), view, &page.list);
 }
 
-/// A form: its title, each field with its label (a secret as dots), then its message.
+/// The widest a form is drawn: its block is centred, as the Settings page is a column.
+const FORM_W: u16 = 64;
+
+/// A form: its title, each field with its label (a secret as dots) in a faint box, then its
+/// message. The block is centred, at most [`FORM_W`] wide, and starts a third of the way down
+/// when there is room, as [`look::centered`] places text. Labels and values sit in Settings'
+/// columns ([`look::columns`]). An empty field shows its example dim; a working form shows the
+/// plugin's message, or "Working...".
 fn form_body(buf: &mut Buffer, r: Rect, view: &BlockView, form: &Form) {
     if r.height == 0 {
         return;
     }
-    put(buf, r.x, r.y, &form.title, r.width, Style::new().add_modifier(Modifier::BOLD));
-    let label_w = form.fields.iter().map(|f| width(&f.label) as u16).max().unwrap_or(0).clamp(4, 20).min(r.width / 3);
-    let field_x = r.x + label_w + 2;
-    let field_w = r.right().saturating_sub(field_x);
+    // Title, a gap, the fields, a gap and the message.
+    let block_h = (form.fields.len() as u16).saturating_add(4);
+    let bw = r.width.min(FORM_W);
+    let by = r.y + (r.height / 3).min(r.height.saturating_sub(block_h));
+    let block = Rect::new(r.x + (r.width - bw) / 2, by, bw, r.bottom() - by);
+    put(buf, block.x + 1, block.y, &form.title, block.width.saturating_sub(2), Style::new().add_modifier(Modifier::BOLD));
+    let longest = form.fields.iter().map(|f| width(&f.label)).max().unwrap_or(0);
+    let (label_x, label_w, field_x) = look::columns(block, longest);
+    let field_w = block.right().saturating_sub(field_x + 1);
     let state = &view.form;
-    let mut y = r.y + 2;
+    let mut y = block.y + 2;
     for (i, field) in form.fields.iter().enumerate() {
-        if y >= r.bottom() {
+        if y >= block.bottom() {
             return;
         }
         let focused = i == state.focus;
-        put(buf, r.x, y, &field.label, label_w, if focused { Style::new().fg(ACCENT) } else { Style::new().fg(MUTED) });
-        if focused {
-            buf.set_style(Rect::new(field_x, y, field_w, 1), Style::new().bg(SELECTED_BG));
-        }
+        put(buf, label_x, y, &field.label, label_w.saturating_sub(1), if focused { Style::new().fg(ACCENT) } else { Style::new().fg(MUTED) });
+        // Every field shows its box; the focused one is lit.
+        buf.set_style(Rect::new(field_x, y, field_w, 1), Style::new().bg(if focused { SELECTED_BG } else { FIELD_BG }));
         let value = state.values.get(i).map(String::as_str).unwrap_or("");
-        // The end of a long value stays in view, where typing happens; a secret is only dots.
-        let room = field_w.saturating_sub(1) as usize;
-        let count = value.chars().count();
-        let shown: String = if field.secret { "•".repeat(count.min(room)) } else { value.chars().skip(count.saturating_sub(room)).collect() };
-        let end = put(buf, field_x, y, &shown, field_w, Style::new());
-        if focused && end < r.right() {
+        let end = if value.is_empty() {
+            // The example is not a value, and the first character typed replaces it.
+            if let Some(hint) = &field.hint {
+                put(buf, field_x + 1, y, hint, field_w.saturating_sub(1), Style::new().fg(DIM));
+            }
+            field_x
+        } else {
+            // The end of a long value stays in view, where typing happens; a secret is only dots.
+            let room = field_w.saturating_sub(1) as usize;
+            let count = value.chars().count();
+            let shown: String = if field.secret { "•".repeat(count.min(room)) } else { value.chars().skip(count.saturating_sub(room)).collect() };
+            put(buf, field_x, y, &shown, field_w, Style::new())
+        };
+        if focused && !form.busy && end < block.right() {
             put(buf, end, y, "▏", 1, Style::new().fg(ACCENT));
         }
         y += 1;
     }
     let y = y + 1;
-    if y < r.bottom() {
+    if y < block.bottom() {
+        let width = block.width.saturating_sub(2);
         if form.busy {
-            put(buf, r.x, y, "Working...", r.width, Style::new().fg(MUTED));
+            put(buf, block.x + 1, y, form.message.as_deref().unwrap_or("Working..."), width, Style::new().fg(MUTED));
         } else if let Some(message) = &form.message {
-            put(buf, r.x, y, message, r.width, Style::new().fg(WARN));
+            put(buf, block.x + 1, y, message, width, Style::new().fg(WARN));
         }
     }
 }
@@ -435,16 +493,34 @@ fn tone(tone: Tone) -> Style {
     }
 }
 
-/// Styled lines, from the first one scrolled to.
+/// Styled lines, from the first one scrolled to. A line of one span wider than the area wraps
+/// onto the lines under it (words kept whole), so a sentence is read whole; a line of several
+/// spans is cut at the edge. Only the lines that are drawn are wrapped.
 fn text_body(buf: &mut Buffer, r: Rect, view: &BlockView, lines: &[Line]) {
     let h = r.height as usize;
     view.list.page.set(h);
     let top = view.list.cursor.min(lines.len().saturating_sub(h));
-    for (n, line) in lines.iter().skip(top).take(h).enumerate() {
-        let y = r.y + n as u16;
+    let mut y = r.y;
+    for line in lines.iter().skip(top) {
+        if y >= r.bottom() {
+            break;
+        }
+        if let [span] = line.spans.as_slice() {
+            if width(&span.text) > r.width as usize {
+                for part in crate::app::pages::wrap(&span.text, r.width as usize, r.bottom().saturating_sub(y) as usize) {
+                    if y >= r.bottom() {
+                        break;
+                    }
+                    put(buf, r.x, y, &part, r.width, tone(span.tone));
+                    y += 1;
+                }
+                continue;
+            }
+        }
         let mut x = r.x;
         for span in &line.spans {
             x = put(buf, x, y, &span.text, r.right().saturating_sub(x), tone(span.tone));
         }
+        y += 1;
     }
 }

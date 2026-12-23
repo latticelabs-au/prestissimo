@@ -89,6 +89,10 @@ pub struct SignIn {
     pub busy: bool,
 }
 
+/// The cells the marks of a book's row take: "↓ stop" and "↓ wait" are the widest, so the titles
+/// stay in one column whatever a book shows.
+const MARKS: u16 = 6;
+
 /// What of a book is on this PC, from the download service.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OnThisPc {
@@ -236,13 +240,22 @@ fn left_text(book: &BookSummary, place: Option<&Progress>) -> String {
 /// The sign-in form. The password field is always empty: Prestissimo keeps what is typed there
 /// until it is sent.
 pub fn sign_in(form: &SignIn) -> Screen {
-    let field = |id: &str, label: &str, value: &str, secret: bool| Field { id: id.into(), label: label.into(), value: value.into(), secret };
-    let message = form.message.clone().or_else(|| (!form.busy).then(|| "Prestissimo keeps you signed in; your password is never stored.".to_owned()));
+    let field = |id: &str, label: &str, value: &str, secret: bool| Field { id: id.into(), label: label.into(), value: value.into(), secret, hint: None };
+    let server = Field { hint: Some("https://abs.example.com".into()), ..field("server", "Server", &form.server, false) };
+    // While it runs, the message says where: the host from the server field.
+    let message = form.message.clone().or_else(|| {
+        if form.busy {
+            let host = form.server.trim().trim_start_matches("https://").trim_start_matches("http://").split('/').next().unwrap_or("");
+            Some(if host.is_empty() { "Signing in...".to_owned() } else { format!("Signing in to {host}...") })
+        } else {
+            Some("Prestissimo keeps you signed in; your password is never stored.".to_owned())
+        }
+    });
     Screen {
         body: Body::Form(Form {
             id: SIGN_IN.into(),
             title: "Sign in to Audiobookshelf".into(),
-            fields: vec![field("server", "Server", &form.server, false), field("username", "Username", &form.username, false), field("password", "Password", "", true)],
+            fields: vec![server, field("username", "Username", &form.username, false), field("password", "Password", "", true)],
             submit: "Sign in".into(),
             message,
             busy: form.busy,
@@ -330,7 +343,7 @@ pub fn library_table(ctx: &Ctx, lib: &Library, sort: Sort) -> Screen {
     Screen {
         tabs: tab_bar(Tab::Library),
         header: ctx.title("Library", &counted(lib.books.len(), "book", "books")),
-        body: Body::List(List { id: LIBRARY.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: Vec::new() }),
+        body: Body::List(List { id: LIBRARY.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: Vec::new(), mark_width: Some(MARKS) }),
         actions: library_actions(sort),
         back: None,
         loading: false,
@@ -353,7 +366,7 @@ pub fn series_table(ctx: &Ctx, lib: &Library) -> Screen {
     Screen {
         tabs: tab_bar(Tab::Series),
         header: ctx.title("Series", &counted(lib.series.len(), "series", "series")),
-        body: Body::List(List { id: SERIES.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: Vec::new() }),
+        body: Body::List(List { id: SERIES.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: Vec::new(), mark_width: None }),
         actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
         back: None,
         loading: false,
@@ -377,7 +390,7 @@ pub fn series_page(ctx: &Ctx, lib: &Library, name: &str, back: &str) -> Screen {
         .collect();
     let columns = vec![right("#", 6), fill("Title"), fill("Author"), right("Length", 11), right("Left", 15)];
     let done = finished(lib, &group.books, ctx);
-    let list = List { id: SERIES_PAGE.into(), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: None, columns, empty: Vec::new() };
+    let list = List { id: SERIES_PAGE.into(), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: None, columns, empty: Vec::new(), mark_width: Some(MARKS) };
     Screen {
         tabs: tab_bar(Tab::Series),
         header: ctx.title(&format!("Series › {name}"), &counted(group.books.len(), "book", "books")),
@@ -395,7 +408,7 @@ pub fn authors_table(ctx: &Ctx, lib: &Library) -> Screen {
     Screen {
         tabs: tab_bar(Tab::Authors),
         header: ctx.title("Authors", &counted(lib.authors.len(), "author", "authors")),
-        body: Body::List(List { id: AUTHORS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: Vec::new() }),
+        body: Body::List(List { id: AUTHORS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: Vec::new(), mark_width: None }),
         actions: vec![action('r', "refresh", false), action('X', "sign out", false)],
         back: None,
         loading: false,
@@ -462,7 +475,7 @@ pub fn downloads_table(ctx: &Ctx, jobs: &[prestissimo_plugin::DownloadStatus], l
     let columns = vec![fill("Book"), fill("Author"), right("Size", 9), right("State", 13)];
     let count = rows.len();
     let next_step = vec!["D on a book's page".to_owned(), "downloads it".to_owned()];
-    let list = List { id: DOWNLOADS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: next_step };
+    let list = List { id: DOWNLOADS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: next_step, mark_width: Some(MARKS) };
     Screen {
         tabs: tab_bar(Tab::Downloads),
         header: ctx.title("Downloads", &counted(count, "book", "books")),
@@ -576,7 +589,7 @@ pub fn book_page(account: &str, summary: &BookSummary, book: Option<&Book>, plac
         })
         .unwrap_or_default();
     let columns = vec![right("#", 5), fill("Chapter"), right("Length", 9)];
-    let list = List { id: format!("{BOOK_LIST}{}", s.id), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: current.map(|i| i.to_string()), columns, empty: Vec::new() };
+    let list = List { id: format!("{BOOK_LIST}{}", s.id), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: current.map(|i| i.to_string()), columns, empty: Vec::new(), mark_width: Some(MARKS) };
     let mut actions = vec![action('P', if resume { "resume" } else { "play" }, false)];
     actions.push(action(
         'D',

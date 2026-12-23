@@ -737,3 +737,384 @@ fn the_empty_library_hint_wraps_whole_beside_the_lyrics() {
         assert!(joined.contains("Settings › Library › Sync now"), "{w}: the step is whole: {list:#?}");
     }
 }
+
+// ---- #72: the play bar ----
+
+fn playing_app(song: prestissimo_apple::Song, w: u16, h: u16) -> TestApp {
+    let mut app = app_at(FakeCatalog::new(vec![song]), View::Songs, false, w, h);
+    press(&mut app, KeyCode::Enter);
+    let id = app.queue().current().and_then(|s| s.catalog_id.clone()).unwrap();
+    app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id, position: 10.0, duration: 200.0, first_audio_ms: None });
+    app
+}
+
+#[test]
+fn a_long_title_leaves_the_artist_room_and_the_album_goes_first() {
+    let (w, h) = (120, 30);
+    let mut long = song(1, 200_000);
+    long.name = "A Remarkably Long Title That Goes On And On Past Any Sensible Limit For A Song Name In A Terminal Window, Extended Mix".into();
+    let app = playing_app(long.clone(), w, h);
+    let bar = screen(&draw(&app, w, h))[(h - 3) as usize].clone();
+    assert!(bar.contains("Marigold + The Lantern"), "the artist shows whole: {bar}");
+    assert!(bar.contains('…'), "the title is cut: {bar}");
+    assert!(!bar.contains("Quiet Orchid"), "the album goes first: {bar}");
+    // A short title shows all three.
+    let app = playing_app(song(2, 200_000), w, h);
+    let bar = screen(&draw(&app, w, h))[(h - 3) as usize].clone();
+    assert!(bar.contains("Short 2") && bar.contains("Marigold") && bar.contains("Quiet Orchid"), "{bar}");
+    // A narrow bar still keeps the first cells of the artist (a third of the room).
+    let app = playing_app(long, 60, h);
+    let bar = screen(&draw(&app, 60, h))[(h - 3) as usize].clone();
+    assert!(bar.contains("Marigold"), "the artist keeps its first 8 cells at 60 columns: {bar}");
+}
+
+#[test]
+fn the_bar_names_only_the_marks_that_apply_and_idle_has_no_times() {
+    let (w, h) = (120, 30);
+    let mut app = playing_app(song(1, 200_000), w, h);
+    let bar = |app: &TestApp| screen(&draw(app, w, h))[(h - 3) as usize].clone();
+    assert!(bar(&app).contains("autoplay"), "{}", bar(&app));
+    press(&mut app, KeyCode::Char('r'));
+    assert!(bar(&app).contains("repeat all") && !bar(&app).contains("autoplay"), "{}", bar(&app));
+    // Nothing playing: the words and the volume, and a rule with no times.
+    let idle = app_at(FakeCatalog::new(vec![song(1, 200_000)]), View::Songs, false, w, h);
+    let rows = screen(&draw(&idle, w, h));
+    assert!(rows[(h - 3) as usize].contains("Nothing playing") && rows[(h - 3) as usize].contains("vol 50%"), "{}", rows[(h - 3) as usize]);
+    assert!(!rows[(h - 3) as usize].contains("autoplay"), "{}", rows[(h - 3) as usize]);
+    let progress = &rows[(h - 2) as usize];
+    assert!(!progress.contains("0:00") && progress.contains('─'), "{progress}");
+}
+
+// ---- #14, #17: the status line's hints ----
+
+/// The status row, split into its hints (two spaces apart).
+fn hints_of(app: &TestApp, w: u16, h: u16) -> Vec<String> {
+    let row = screen(&draw(app, w, h))[(h - 1) as usize].clone();
+    row.trim().split("  ").filter(|s| !s.is_empty()).map(str::to_owned).collect()
+}
+
+/// One style: a named key in lower case or a letter as typed, then a lower-case verb. The ways to
+/// other modes name the mode, so their word is a title.
+fn well_formed(hint: &str) -> bool {
+    if hint == "type to search" {
+        return true;
+    }
+    let (key, verb) = match hint.split_once(' ') {
+        Some(parts) => parts,
+        None => return false,
+    };
+    let key_ok = matches!(key, "enter" | "esc" | "tab" | "space" | "↑/↓" | "←/→")
+        || key.starts_with("alt+")
+        || key.starts_with("shift+")
+        || key.starts_with("ctrl+")
+        || key.chars().count() <= 3;
+    let mode_name = key == "0" || key == "alt+0";
+    key_ok && !hint.contains(" · ") && (mode_name || verb.chars().next().is_some_and(|c| c.is_ascii_lowercase()))
+}
+
+#[test]
+fn every_hint_is_in_one_style_and_keys_and_settings_stay_while_the_width_allows() {
+    for (w, h) in [(200u16, 30u16), (80, 24)] {
+        let mut app = app_at(FakeCatalog::demo(200), View::Songs, true, w, h);
+        press(&mut app, KeyCode::Esc);
+        let mut screens: Vec<(&str, Vec<String>)> = vec![("songs", hints_of(&app, w, h))];
+        press(&mut app, KeyCode::Tab);
+        screens.push(("sidebar focus", hints_of(&app, w, h)));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('9'));
+        screens.push(("queue", hints_of(&app, w, h)));
+        press(&mut app, KeyCode::Char('5'));
+        press(&mut app, KeyCode::Char('.'));
+        screens.push(("actions menu", hints_of(&app, w, h)));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('?'));
+        screens.push(("keys list", hints_of(&app, w, h)));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char(','));
+        screens.push(("settings", hints_of(&app, w, h)));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('/'));
+        screens.push(("search box", hints_of(&app, w, h)));
+        for (name, hints) in &screens {
+            assert!(!hints.is_empty(), "{name} at {w}");
+            for hint in hints {
+                assert!(well_formed(hint), "{name} at {w}: {hint:?} in {hints:?}");
+            }
+        }
+    }
+    // The way to settings and the keys list shows in every width the line can hold them.
+    for w in [200u16, 120, 80, 60] {
+        let mut app = app_at(FakeCatalog::demo(200), View::Songs, false, w, 24);
+        press(&mut app, KeyCode::Esc);
+        let hints = hints_of(&app, w, 24);
+        assert!(hints.contains(&"? keys".to_owned()) && hints.contains(&", settings".to_owned()), "{w}: {hints:?}");
+    }
+    let mut app = app_at(FakeCatalog::demo(200), View::Songs, false, 40, 24);
+    press(&mut app, KeyCode::Esc);
+    assert!(hints_of(&app, 40, 24).contains(&"? keys".to_owned()));
+    // At 80 columns the line is the one the owner asked for.
+    let mut app = app_at(FakeCatalog::demo(200), View::Songs, false, 80, 24);
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(hints_of(&app, 80, 24).join("  "), "/ search  enter play  space play  n/p next/prev  q quit  , settings  ? keys");
+}
+
+#[test]
+fn the_hints_follow_the_context_in_apple_musics_mode() {
+    let (w, h) = (200u16, 30u16);
+    let joined = |app: &TestApp| hints_of(app, w, h).join("  ");
+    // The search box: typing takes the transport keys.
+    let mut app = app_at(FakeCatalog::demo(200), View::Songs, true, w, h);
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('a'));
+    press(&mut app, KeyCode::Char('b'));
+    let typing = joined(&app);
+    assert!(typing.contains("type to search") && typing.contains("esc leave") && !typing.contains("space") && !typing.contains("q quit"), "{typing}");
+    // The sidebar with the focus has its own keys.
+    let mut app = app_at(FakeCatalog::demo(200), View::Songs, true, w, h);
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Tab);
+    let side = joined(&app);
+    assert!(side.starts_with("↑/↓ choose  enter open  tab focus list  b hide sidebar"), "{side}");
+    // The words for tab and b say what they do now.
+    let w = 260u16;
+    let joined = |app: &TestApp| hints_of(app, w, h).join("  ");
+    let mut on = app_at(FakeCatalog::demo(200), View::Songs, true, w, h);
+    press(&mut on, KeyCode::Esc);
+    assert!(joined(&on).contains("tab focus sidebar") && joined(&on).contains("b hide sidebar"), "{}", joined(&on));
+    let mut off = app_at(FakeCatalog::demo(200), View::Songs, false, w, h);
+    press(&mut off, KeyCode::Esc);
+    assert!(joined(&off).contains("b show sidebar"), "{}", joined(&off));
+    // Space says what it does for what is heard.
+    let mut app = app_at(FakeCatalog::new(vec![song(1, 200_000)]), View::Songs, false, w, h);
+    press(&mut app, KeyCode::Esc);
+    assert!(joined(&app).contains("space play"), "{}", joined(&app));
+    press(&mut app, KeyCode::Enter);
+    let id = app.queue().current().and_then(|s| s.catalog_id.clone()).unwrap();
+    app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id, position: 5.0, duration: 200.0, first_audio_ms: None });
+    assert!(joined(&app).contains("space pause"), "{}", joined(&app));
+    press(&mut app, KeyCode::Char(' '));
+    assert!(joined(&app).contains("space play") && !joined(&app).contains("space pause"), "{}", joined(&app));
+    // An open menu shows only its keys, and the selected choice's verb.
+    press(&mut app, KeyCode::Char('.'));
+    let menu = joined(&app);
+    assert!(menu.starts_with("↑/↓ choose  enter ") && menu.ends_with("esc close") && !menu.contains("/ search"), "{menu}");
+}
+
+// ---- #35, #24: the panel ----
+
+/// The box the screen draws: (left, top, right, bottom) of the first "┌" to its "┘".
+fn box_of(rows: &[String], title: &str) -> Option<(usize, usize, usize, usize)> {
+    let top = rows.iter().position(|r| r.contains('┌') && r.contains(title))?;
+    let chars: Vec<char> = rows[top].chars().collect();
+    let left = chars.iter().position(|&c| c == '┌')?;
+    let right = chars.iter().rposition(|&c| c == '┐')?;
+    let bottom = (top..rows.len()).find(|&y| rows[y].chars().nth(left) == Some('└'))?;
+    Some((left, top, right, bottom))
+}
+
+/// The 2 cells outside each border and the rows above and below are blank.
+fn assert_clear_margin(rows: &[String], b: (usize, usize, usize, usize), what: &str) {
+    let (left, top, right, bottom) = b;
+    let cell = |y: usize, x: usize| rows[y].chars().nth(x).unwrap_or(' ');
+    for y in top..=bottom {
+        for x in [left.wrapping_sub(2), left.wrapping_sub(1), right + 1, right + 2] {
+            if x < rows[y].chars().count() {
+                assert_eq!(cell(y, x), ' ', "{what}: row {y} column {x}: {}", rows[y]);
+            }
+        }
+    }
+    for y in [top.wrapping_sub(1), bottom + 1] {
+        if y < rows.len() {
+            for x in left.saturating_sub(2)..=(right + 2).min(rows[y].chars().count().saturating_sub(1)) {
+                assert_eq!(cell(y, x), ' ', "{what}: margin row {y} column {x}: {}", rows[y]);
+            }
+        }
+    }
+}
+
+#[test]
+fn every_overlay_has_a_cleared_margin_and_leaves_the_bar_whole() {
+    for (w, h) in [(120u16, 30u16), (200, 30)] {
+        let mut app = app_at(FakeCatalog::demo(200), View::Songs, false, w, h);
+        press(&mut app, KeyCode::Char('.'));
+        let rows = screen(&draw(&app, w, h));
+        let b = box_of(&rows, "Song").expect("the menu");
+        assert_clear_margin(&rows, b, "menu");
+        assert!(b.1 >= 1 && b.3 <= (h - 5) as usize, "the box sits between the top row and the play bar: {b:?}");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('?'));
+        let rows = screen(&draw(&app, w, h));
+        let b = box_of(&rows, "Keys").expect("the keys list");
+        assert_clear_margin(&rows, b, "keys");
+        assert!(rows[(h - 4) as usize].chars().all(|c| c == '─'), "the play bar's rule is whole: {}", rows[(h - 4) as usize]);
+    }
+}
+
+#[test]
+fn the_keys_list_is_as_wide_as_its_longest_line_needs_and_wraps_instead_of_cutting() {
+    let (w, h) = (200u16, 40u16);
+    let mut app = app_at(FakeCatalog::demo(200), View::Songs, false, w, h);
+    press(&mut app, KeyCode::Char('?'));
+    let rows = screen(&draw(&app, w, h));
+    let (left, top, right, bottom) = box_of(&rows, "Keys").expect("the keys list");
+    for y in top + 1..bottom {
+        let chars: Vec<char> = rows[y].chars().collect();
+        assert!(!chars[left..=right].contains(&'…'), "nothing is cut: {}", rows[y]);
+        // One right border: the cell left of it is neither a border nor a scroll thumb.
+        assert!(!matches!(chars[right - 1], '│' | '┃'), "{}", rows[y]);
+    }
+    assert!(rows[(h - 4) as usize].chars().all(|c| c == '─'), "the rule stays whole: {}", rows[(h - 4) as usize]);
+    // Narrow: lines wrap, and the end of the list is reachable.
+    let (w, h) = (80u16, 24u16);
+    let mut app = app_at(FakeCatalog::demo(200), View::Songs, false, w, h);
+    press(&mut app, KeyCode::Char('?'));
+    press(&mut app, KeyCode::End);
+    let text = screen(&draw(&app, w, h)).join("\n");
+    assert!(text.contains("Play/Pause  Next  Previous  Stop"), "{text}");
+    assert!(text.contains("work too"), "{text}");
+}
+
+#[test]
+fn a_thousand_scroll_keys_in_the_keys_list_stay_within_a_frame_each() {
+    let (w, h) = (200u16, 60u16);
+    let mut app = app_at(FakeCatalog::demo(50_000), View::Songs, false, w, h);
+    press(&mut app, KeyCode::Char('?'));
+    let mut worst = std::time::Duration::ZERO;
+    for n in 0..1000 {
+        let code = if (n / 20) % 2 == 0 { KeyCode::Down } else { KeyCode::Up };
+        let t = std::time::Instant::now();
+        press(&mut app, code);
+        let _ = draw(&app, w, h);
+        worst = worst.max(t.elapsed());
+    }
+    eprintln!("worst keys-list scroll key plus frame at 200x60: {worst:?}");
+    assert!(worst < std::time::Duration::from_millis(16), "{worst:?}");
+}
+
+// ---- #21: a lasting problem ----
+
+#[test]
+fn a_fatal_problem_shows_bold_in_the_warning_colour_and_ordinary_keys_never_clear_it() {
+    let (w, h) = (120u16, 30u16);
+    let mut app = app_at(FakeCatalog::demo(50), View::Songs, false, w, h);
+    app.on_engine_event(prestissimo_protocol::Event::Error { catalog_id: None, message: prestissimo_protocol::SIGN_IN_REFUSED.into(), fatal: true });
+    let status = |app: &TestApp| {
+        let term = draw(app, w, h);
+        let buf = term.backend().buffer().clone();
+        let row = (h - 1) as usize;
+        (line(&buf, h - 1), buf[(2, row as u16)].fg, buf[(2, row as u16)].modifier.contains(ratatui::style::Modifier::BOLD))
+    };
+    let (text, fg, bold) = status(&app);
+    assert!(text.contains("sign-in") || text.contains("sign in"), "{text}");
+    assert_eq!(fg, ratatui::style::Color::Yellow);
+    assert!(bold);
+    for c in ['j', '1', 'a'] {
+        press(&mut app, KeyCode::Char(c));
+        assert_eq!(status(&app).0, text, "after {c}");
+    }
+    // A passing message shows over it until the next key, then the problem is back.
+    app.set_status("Something passing");
+    assert!(status(&app).0.contains("Something passing"));
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(status(&app).0, text);
+    // No audio output does not hide it, and is added when it fits.
+    app.on_engine_event(prestissimo_protocol::Event::NoOutputDevice);
+    let both = status(&app).0;
+    assert!(both.contains("sign") && both.contains("no audio output"), "{both}");
+}
+
+// ---- #68: shelf cards fill the row ----
+
+fn home_with_long_albums(w: u16, h: u16) -> TestApp {
+    let (mut app, n) = {
+        let mut app = App::new(FakeCatalog::demo(50), RecordingEngine::default(), Saved { view: View::Home, sidebar: true, ..Saved::default() });
+        app.set_browse_source(|_r: BrowseRequest| {});
+        let (n, inbox) = prestissimo_tui::inbox();
+        app.set_inbox(inbox);
+        app.resize(w, h);
+        (app, n)
+    };
+    let items: Vec<Item> = (0..10)
+        .map(|i| Item::Album(prestissimo_apple::Album { catalog_id: Some(format!("a{i}")), name: format!("An Album Title Number {i} Long"), artist: format!("Band {i}"), ..Default::default() }))
+        .collect();
+    let page = Page { title: "Home".into(), shelves: vec![Shelf { title: "Albums".into(), items }], ..Page::default() };
+    n.send(prestissimo_tui::Update::Page { key: "home".into(), page: Ok(page) });
+    app.poll_inbox();
+    app
+}
+
+/// The column (in cells) of the last character of `s` that is not a space.
+fn last_column(s: &str) -> usize {
+    s.chars().count() - s.chars().rev().take_while(|c| *c == ' ').count() - 1
+}
+
+#[test]
+fn shelf_cards_fill_the_row_and_the_arrow_ends_where_the_header_does() {
+    for (w, h) in [(120u16, 40u16), (200, 40)] {
+        let app = home_with_long_albums(w, h);
+        assert!(app.sidebar_shown(), "{w} columns");
+        let lines = screen(&draw(&app, w, h));
+        let header = lines.iter().position(|l| l.contains("1 of 10")).unwrap_or_else(|| panic!("{lines:#?}"));
+        let cards = &lines[header + 1];
+        let header_end = last_column(&lines[header]);
+        let arrow = cards.chars().position(|c| c == '›').unwrap_or_else(|| panic!("no › on {cards:?}"));
+        assert_eq!(arrow, header_end, "{w}: the arrow is in the header count's last column");
+        // The cards fill the row, up to the arrow: the layout's count, each its width, the first
+        // few one cell wider when the room does not divide.
+        let chars: Vec<char> = cards.chars().collect();
+        let starts: Vec<usize> = (0..chars.len()).filter(|&i| chars[i..].starts_with(&['A', 'n', ' ', 'A', 'l', 'b', 'u', 'm'])).collect();
+        let first = starts[0];
+        let page_w = arrow - first + 4;
+        let (n, card_w) = prestissimo_tui::pages::card_layout(page_w);
+        assert_eq!(starts.len(), n, "{w}: {n} cards of {card_w} in {page_w}: {cards:?}");
+        let extra = (page_w - 4) % n;
+        for (k, at) in starts.iter().enumerate() {
+            assert_eq!(*at, first + k * card_w + k.min(extra), "{w}: card {k}");
+        }
+        // The names are cut only as far as the room needs: at 200 the whole name shows.
+        if w == 200 {
+            assert!(cards.contains("An Album Title Number 1 Long"), "{cards:?}");
+        }
+        assert!(cards.contains("An Album Title Number 0"), "{cards:?}");
+    }
+}
+
+#[test]
+fn the_arrow_keys_still_move_one_card_and_keep_it_in_view_at_every_width() {
+    for w in [100u16, 120, 160, 200, 240] {
+        let mut app = home_with_long_albums(w, 40);
+        for i in 1..10 {
+            press(&mut app, KeyCode::Right);
+            let term = draw(&app, w, 40);
+            let lines = screen(&term);
+            let header = lines.iter().position(|l| l.contains(&format!("{} of 10", i + 1))).unwrap_or_else(|| panic!("{w}: {i}: {lines:#?}"));
+            // The selected card is lit on the row under the header: it is in view.
+            let buf = term.backend().buffer();
+            assert!((0..w).any(|x| buf[(x, header as u16 + 1)].bg == ratatui::style::Color::Rgb(46, 46, 58)), "{w}: card {i} is in view: {:?}", lines[header + 1]);
+        }
+    }
+}
+
+#[test]
+fn a_shelf_of_fifty_thousand_cards_draws_and_moves_within_the_frame_budget() {
+    let (w, h) = (200u16, 40u16);
+    let mut app = App::new(FakeCatalog::demo(50), RecordingEngine::default(), Saved { view: View::Home, sidebar: true, ..Saved::default() });
+    app.set_browse_source(|_r: BrowseRequest| {});
+    let (n, inbox) = prestissimo_tui::inbox();
+    app.set_inbox(inbox);
+    app.resize(w, h);
+    let items: Vec<Item> = (0..50_000).map(|i| Item::Album(prestissimo_apple::Album { catalog_id: Some(format!("a{i}")), name: format!("An Album Title Number {i} Long"), artist: "Band".into(), ..Default::default() })).collect();
+    n.send(prestissimo_tui::Update::Page { key: "home".into(), page: Ok(Page { title: "Home".into(), shelves: vec![Shelf { title: "Albums".into(), items }], ..Page::default() }) });
+    app.poll_inbox();
+    let mut times = Vec::new();
+    for _ in 0..300 {
+        let t = Instant::now();
+        press(&mut app, KeyCode::Right);
+        draw(&app, w, h);
+        times.push(t.elapsed());
+    }
+    times.sort_unstable();
+    let p95 = times[times.len() * 95 / 100];
+    eprintln!("a shelf of 50,000 cards, key plus frame: p95 {p95:?}, worst {:?}", times.last().unwrap());
+    assert!(p95 < Duration::from_millis(16), "p95 {p95:?}");
+}

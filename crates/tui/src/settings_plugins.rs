@@ -355,11 +355,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub(super) fn plugin_about(&self, i: usize) -> String {
         let Some(e) = self.plugin_entry(i) else { return String::new() };
         if e.removed {
-            return "Removed here: it goes the next time Prestissimo starts".into();
+            return "Removed here: it goes the next time Prestissimo starts.".into();
         }
-        let about = self.plugin_about_now(i, e);
+        let about = super::sentence(&self.plugin_about_now(i, e));
         match self.plugin_update(i) {
-            Some(version) => format!("Version {version} is out: u updates it. {about}"),
+            Some(version) => format!("Version {version} is out. u updates it. {about}"),
             None => about,
         }
     }
@@ -367,9 +367,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     fn plugin_about_now(&self, i: usize, e: &PluginEntry) -> String {
         let off = self.plugin_off(&e.key);
         match (&e.state, &e.stopped) {
-            (LoadState::NextStart, _) if !off => "Installed or updated here: it runs from the next time Prestissimo starts. x removes it (asked first)".into(),
-            (LoadState::Failed(why), _) if !off => format!("{why} Enter turns it off."),
-            (LoadState::Loaded, Some(why)) if !off => format!("{why} It starts again the next time Prestissimo starts. Enter turns it off."),
+            (LoadState::NextStart, _) if !off => "Installed or updated here: it runs from the next time Prestissimo starts. x removes it (asked first).".into(),
+            (LoadState::Failed(why), _) if !off => format!("{} Enter turns it off.", super::sentence(why)),
+            (LoadState::Loaded, Some(why)) if !off => format!("{} It starts again the next time Prestissimo starts. Enter turns it off.", super::sentence(why)),
             (LoadState::NotHere, _) => {
                 "Plugins run in the Prestissimo that has remote control, and another one has it. Enter turns this one on or off from the next start".into()
             }

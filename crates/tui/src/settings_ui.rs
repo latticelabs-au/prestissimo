@@ -7,9 +7,10 @@
 //! A child module of crate::ui (declared there), so it draws with the helpers there. Only the
 //! rows on screen are touched.
 
-use super::{hline, put, put_right, scrollbar, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use super::{put, put_right, scrollbar, width, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use crate::look::panel;
 use crate::app::pages::wrap;
-use crate::app::settings::{Confirm, Row, Tone, KEYS, VERSION};
+use crate::app::settings::{Row, Tone, KEYS, VERSION};
 use crate::app::App;
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
@@ -18,8 +19,6 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 
 const GOOD: Color = Color::Green;
-/// The widest box.
-const MAX_W: u16 = 76;
 
 /// The title row: "Settings" (or "Settings › Plugins › <name>" on a plugin's page), and the
 /// version on the right.
@@ -51,14 +50,18 @@ pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
         return;
     }
     if let Some(page) = app.settings().plugins.page.as_ref() {
-        crate::app::blocks_ui::draw(buf, area, &page.view);
+        crate::app::blocks_ui::draw_in_settings(buf, area, &page.view);
         return;
     }
     if let Some(market) = app.settings().plugins.market.as_ref() {
-        crate::app::blocks_ui::draw(buf, area, &market.view);
+        crate::app::blocks_ui::draw_in_settings(buf, area, &market.view);
         return;
     }
-    let list = Rect { height: area.height.saturating_sub(1), ..area };
+    // What the selected item does is wrapped under the page, up to 3 lines; the list gives up
+    // the rows for it.
+    let about = app.settings_about();
+    let about_lines = if about.is_empty() { Vec::new() } else { wrap(&about, area.width.saturating_sub(2) as usize, 3) };
+    let list = Rect { height: area.height.saturating_sub(about_lines.len().max(1) as u16), ..area };
     let s = app.settings();
     let (h, len) = (list.height as usize, s.rows.len());
     // The app keeps the selection in view; still, never draw past the end or without it.
@@ -68,20 +71,15 @@ pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
     }
     top = top.min(s.cursor.selected);
     let right = area.right().saturating_sub(1);
-    let label_x = area.x + 3;
-    let label_w = (area.width / 2).clamp(18, 36).min(area.width.saturating_sub(8));
-    let value_x = label_x + label_w;
+    // The label column fits the longest label of the page.
+    let longest = s.rows.iter().filter_map(|r| if let Row::Item(item) = r { Some(width(app.settings_label(*item))) } else { None }).max().unwrap_or(0);
+    let (label_x, label_w, value_x) = crate::look::columns(area, longest);
     let accent = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
     for (n, i) in (top..(top + h).min(len)).enumerate() {
         let y = list.y + n as u16;
         match s.rows[i] {
             Row::Gap => {}
-            Row::Header(section) => {
-                let x = put(buf, area.x + 1, y, section.title(), right.saturating_sub(area.x + 1), accent);
-                if right > x + 2 {
-                    hline(buf, x + 1, y, right - x - 1, "─", Style::new().fg(DIM));
-                }
-            }
+            Row::Header(section) => crate::look::section_header(buf, area.x + 1, right, y, section.title()),
             Row::Item(item) => {
                 let selected = i == s.cursor.selected;
                 if selected {
@@ -110,128 +108,87 @@ pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app:
         }
     }
     scrollbar(buf, list, len, top);
-    let about = app.settings_about();
-    put(buf, area.x + 1, area.bottom() - 1, &about, area.width.saturating_sub(2), Style::new().fg(DIM));
+    let first = area.bottom().saturating_sub(about_lines.len().max(1) as u16);
+    for (n, line) in about_lines.iter().enumerate() {
+        put(buf, area.x + 1, first + n as u16, line, area.width.saturating_sub(2), Style::new().fg(DIM));
+    }
 }
 
 /// The keys overlay or Settings' question over the screen; None when neither is open.
 pub(super) fn overlay<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>) -> Option<Option<Position>> {
     let s = app.settings();
     if let Some(scroll) = s.keys {
-        keys(buf, area, app.rows(), scroll);
+        keys(buf, area, app, scroll);
         return Some(None);
     }
-    if let Some(question) = &s.confirm {
-        confirm(buf, area, question);
-        return Some(None);
-    }
-    None
+    // A question is the harness's one question box, drawn by `ui`.
+    s.confirm.as_ref().map(|_| None)
 }
 
-/// A box of `w` by `h` cells centred over `area` (clipped to it), cleared, with a border, `title`
-/// on its top edge and `keys` on its bottom edge. Returns the inside (a cell of padding left and
-/// right).
-fn panel(buf: &mut Buffer, area: Rect, w: u16, h: u16, title: &str, keys: &str) -> Rect {
-    let (w, h) = (w.min(area.width), h.min(area.height));
-    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
-    for y in r.top()..r.bottom() {
-        for x in r.left()..r.right() {
-            buf[(x, y)].reset();
-        }
-    }
-    if w < 6 || h < 3 {
-        return Rect::new(r.x, r.y, 0, 0);
-    }
-    let edge = Style::new().fg(MUTED);
-    let (right, bottom) = (r.right() - 1, r.bottom() - 1);
-    hline(buf, r.x + 1, r.y, w - 2, "─", edge);
-    hline(buf, r.x + 1, bottom, w - 2, "─", edge);
-    for y in r.y + 1..bottom {
-        buf[(r.x, y)].set_symbol("│").set_style(edge);
-        buf[(right, y)].set_symbol("│").set_style(edge);
-    }
-    for (x, y, corner) in [(r.x, r.y, "┌"), (right, r.y, "┐"), (r.x, bottom, "└"), (right, bottom, "┘")] {
-        buf[(x, y)].set_symbol(corner).set_style(edge);
-    }
-    let x = put(buf, r.x + 1, r.y, " ", w - 2, edge);
-    let x = put(buf, x, r.y, title, right.saturating_sub(x + 1), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
-    put(buf, x, r.y, " ", right.saturating_sub(x), edge);
-    if !keys.is_empty() {
-        let x = put(buf, r.x + 1, bottom, " ", w - 2, edge);
-        let x = put(buf, x, bottom, keys, right.saturating_sub(x + 1), Style::new().fg(DIM));
-        put(buf, x, bottom, " ", right.saturating_sub(x), edge);
-    }
-    Rect::new(r.x + 2, r.y + 1, w - 4, h - 2)
-}
-
-/// Every key, `rows` lines at a time from `scroll`: headings, then each key and what it does.
-fn keys(buf: &mut Buffer, area: Rect, rows: usize, scroll: usize) {
-    let visible = rows.max(1);
-    let w = area.width.saturating_sub(4).min(MAX_W);
-    let h = (visible + 2).min(area.height as usize) as u16;
-    let hint = if KEYS.len() > visible { "↑↓ scroll · esc close" } else { "esc close" };
-    let inner = panel(buf, area, w, h, "Keys", hint);
-    if inner.width == 0 || inner.height == 0 {
+/// Every key, from the entry `scroll`: headings, then each key and what it does. The box is as
+/// wide as its longest line needs (up to the content width minus 4); a description that does not
+/// fit wraps under its own column. Only the entries drawn are wrapped, from the first one shown
+/// until the box is full. The scroll thumb stands on the right border itself.
+fn keys<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>, scroll: usize) {
+    let key_w = KEYS.iter().filter(|(k, _)| !k.is_empty()).map(|(k, _)| width(k)).max().unwrap_or(0) as u16 + 2;
+    let desc_w = KEYS.iter().map(|(_, d)| width(d)).max().unwrap_or(0) as u16;
+    let w = (1 + key_w + desc_w + 4).min(area.width.saturating_sub(4)).max(20.min(area.width));
+    // As tall as the entries unwrapped, or the content area: wrapping only ever adds lines.
+    let h = (KEYS.len() + 2).min(area.height.saturating_sub(2).max(3) as usize) as u16;
+    let inner = panel(buf, area, w, h, "Keys");
+    if inner.width < 12 || inner.height == 0 {
         return;
     }
     let shown = inner.height as usize;
-    let top = scroll.min(KEYS.len().saturating_sub(shown));
-    let key_w = 24.min(inner.width / 2);
-    for (n, (k, what)) in KEYS.iter().skip(top).take(shown).enumerate() {
-        let y = inner.y + n as u16;
-        if k.is_empty() {
-            put(buf, inner.x, y, what, inner.width, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
+    let key_w = key_w.min(inner.width / 2);
+    let desc_x = inner.x + 1 + key_w;
+    let desc_room = inner.width.saturating_sub(1 + key_w).max(4);
+    // The lines an entry takes: one for a heading or a description that fits.
+    let lines_of = |i: usize| -> usize {
+        let (k, what) = KEYS[i];
+        if k.is_empty() || width(what) <= desc_room as usize {
+            1
         } else {
-            put(buf, inner.x + 1, y, k, key_w.saturating_sub(2), Style::new().add_modifier(Modifier::BOLD));
-            put(buf, inner.x + 1 + key_w, y, what, inner.width.saturating_sub(1 + key_w), Style::new());
+            wrap(what, desc_room as usize, shown).len().max(1)
         }
-    }
-    if KEYS.len() > shown {
-        scrollbar(buf, Rect { x: inner.x + 1, width: inner.width, ..inner }, KEYS.len(), top);
-    }
-}
-
-/// The question before signing out, unlinking claude.ai or removing a plugin: only `y` answers
-/// it.
-fn confirm(buf: &mut Buffer, area: Rect, question: &Confirm) {
-    let removing = match question {
-        Confirm::RemovePlugin { name, .. } => format!("Remove {name}?"),
-        _ => String::new(),
     };
-    let (title, ask, note, keys) = match question {
-        Confirm::SignOut => (
-            "Sign out",
-            "Sign out of Apple Music?",
-            "The saved sign-in and the sign-in window's data are deleted and playback stops. Apple's sign-in window comes back when you next play.",
-            "y sign out · esc keep it",
-        ),
-        Confirm::Unlink(_) => (
-            "Unlink claude.ai",
-            "Unlink claude.ai from this PC?",
-            "Every AI client connected through your relay is signed out. The relay stays in your Cloudflare account.",
-            "y unlink · esc keep it",
-        ),
-        Confirm::RemovePlugin { .. } => (
-            "Remove a plugin",
-            removing.as_str(),
-            "Its files go from the plugins folder; its settings stay. A plugin running now goes the next time Prestissimo starts.",
-            "y remove · esc keep it",
-        ),
-    };
-    let w = area.width.saturating_sub(4).min(60);
-    let text_w = w.saturating_sub(4) as usize;
-    let lines = wrap(note, text_w.max(10), 5);
-    let h = (2 + 2 + lines.len()) as u16;
-    let inner = panel(buf, area, w, h, title, keys);
-    if inner.width == 0 || inner.height == 0 {
-        return;
+    // The last first-entry that still shows the end of the list whole: walk back from the end.
+    let (mut first_max, mut used) = (KEYS.len(), 0);
+    while first_max > 0 {
+        let n = lines_of(first_max - 1);
+        if used + n > shown {
+            break;
+        }
+        used += n;
+        first_max -= 1;
     }
-    put(buf, inner.x, inner.y, ask, inner.width, Style::new().add_modifier(Modifier::BOLD));
-    for (n, line) in lines.iter().enumerate() {
-        let y = inner.y + 2 + n as u16;
+    app.note_keys_max(first_max);
+    let top = scroll.min(first_max);
+    let mut y = inner.y;
+    for &(k, what) in KEYS.iter().skip(top) {
         if y >= inner.bottom() {
             break;
         }
-        put(buf, inner.x, y, line, inner.width, Style::new().fg(MUTED));
+        if k.is_empty() {
+            put(buf, inner.x, y, what, inner.width, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD));
+            y += 1;
+            continue;
+        }
+        put(buf, inner.x + 1, y, k, key_w.saturating_sub(1), Style::new().add_modifier(Modifier::BOLD));
+        if width(what) <= desc_room as usize {
+            put(buf, desc_x, y, what, desc_room, Style::new());
+            y += 1;
+        } else {
+            for part in wrap(what, desc_room as usize, shown) {
+                if y >= inner.bottom() {
+                    break;
+                }
+                put(buf, desc_x, y, &part, desc_room, Style::new());
+                y += 1;
+            }
+        }
+    }
+    if KEYS.len() > shown {
+        scrollbar(buf, Rect { width: inner.width + 2, ..inner }, KEYS.len(), top);
     }
 }

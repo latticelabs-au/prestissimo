@@ -55,6 +55,7 @@ fn signing_in_keeps_the_sign_in_and_never_the_password() {
     assert_eq!(f.submit, "Sign in");
     assert_eq!(f.fields.iter().map(|f| (f.id.as_str(), f.secret)).collect::<Vec<_>>(), [("server", false), ("username", false), ("password", true)]);
     assert_eq!(f.message.as_deref(), Some("Prestissimo keeps you signed in; your password is never stored."));
+    assert_eq!(f.fields[0].hint.as_deref(), Some("https://abs.example.com"), "the example is a hint, not a value");
 
     // The old checks: every field filled in.
     plugin.event(form(&[("server", abs.url()), ("username", USER), ("password", "")]));
@@ -67,7 +68,7 @@ fn signing_in_keeps_the_sign_in_and_never_the_password() {
     assert_eq!((f.fields[0].value.as_str(), f.fields[1].value.as_str(), f.fields[2].value.as_str()), (abs.url(), USER, ""));
 
     plugin.event(form(&[("server", abs.url()), ("username", USER), ("password", PASSWORD)]));
-    assert!(kit::shown(&test.calls()).iter().any(|s| matches!(&s.body, Body::Form(f) if f.busy)), "busy while it runs");
+    assert!(kit::shown(&test.calls()).iter().any(|s| matches!(&s.body, Body::Form(f) if f.busy && f.message.as_deref().is_some_and(|m| m.starts_with("Signing in to ") && m.ends_with("...")))), "busy while it runs, saying where");
     wait_shown(&test, "Home", is_home);
     let kept = test.host().secret("credentials").expect("the sign-in is kept");
     let credentials = Credentials::from_json(&kept).unwrap();

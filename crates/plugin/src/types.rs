@@ -192,6 +192,12 @@ pub struct List {
     /// "Nothing here yet", as Apple Music's own empty lists do. Empty for no next step.
     #[serde(default)]
     pub empty: Vec<String>,
+    /// The cells the marks of the rows take (at most 8), when a mark is wider than one cell
+    /// ("↓ now"). The rows' text then starts in the same column whatever marks the rows carry. A
+    /// list that does not say keeps the widest mark it has shown, for as long as the screen keeps
+    /// its id. A one-cell mark ("▶") needs no width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark_width: Option<u16>,
 }
 
 /// One column of a table.
@@ -358,6 +364,10 @@ pub struct Field {
     /// Drawn as dots.
     #[serde(default)]
     pub secret: bool,
+    /// An example shown dim in the field while it is empty ("https://abs.example.com"). It is not
+    /// a value: it is never sent, and it goes at the first character typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 impl std::fmt::Debug for Field {
@@ -369,7 +379,7 @@ impl std::fmt::Debug for Field {
         } else {
             s.field("value", &self.value);
         }
-        s.field("secret", &self.secret).finish()
+        s.field("secret", &self.secret).field("hint", &self.hint).finish()
     }
 }
 

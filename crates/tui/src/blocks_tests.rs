@@ -33,7 +33,7 @@ fn rows(ids: &[&str]) -> Vec<Row> {
 }
 
 fn list(id: &str, sections: Vec<Section>, search: Search, cursor: Option<&str>) -> List {
-    List { id: id.into(), sections, search, cursor: cursor.map(str::to_owned), columns: Vec::new(), empty: Vec::new() }
+    List { id: id.into(), sections, search, cursor: cursor.map(str::to_owned), columns: Vec::new(), empty: Vec::new(), mark_width: None }
 }
 
 fn list_screen(list: List) -> Screen {
@@ -226,7 +226,7 @@ fn the_cursor_stays_on_its_row_when_a_new_screen_arrives() {
 }
 
 fn sign_in(busy: bool, message: Option<&str>) -> Screen {
-    let field = |id: &str, label: &str, secret: bool| Field { id: id.into(), label: label.into(), value: String::new(), secret };
+    let field = |id: &str, label: &str, secret: bool| Field { id: id.into(), label: label.into(), value: String::new(), secret, hint: None };
     Screen {
         header: None,
         body: Body::Form(Form {
@@ -271,7 +271,7 @@ fn a_form_types_hides_secrets_and_sends_its_values() {
     assert!(screen.contains("https://abs.example.com") && screen.contains("me@home"), "{screen}");
     assert!(screen.contains(&"•".repeat("s3cret-pass".len())), "{screen}");
     assert!(!screen.contains("s3cret") && !screen.contains("pass"), "the secret shows: {screen}");
-    assert!(screen_hints(&view).contains("Enter Sign in"), "{}", screen_hints(&view));
+    assert!(screen_hints(&view).contains("enter sign in"), "{}", screen_hints(&view));
     // Even in a field too narrow for it, only dots show.
     let narrow = text(&drawn(&view, 24, 7));
     assert!(!narrow.contains("s3cret") && !narrow.contains("pass"), "{narrow}");
@@ -294,8 +294,8 @@ fn a_form_types_hides_secrets_and_sends_its_values() {
 /// A settings form whose secret the plugin filled in, busy or not.
 fn saved_settings(busy: bool) -> Screen {
     let fields = vec![
-        Field { id: "server".into(), label: "Server".into(), value: "https://abs.example.com".into(), secret: false },
-        Field { id: "token".into(), label: "Token".into(), value: "pre-filled".into(), secret: true },
+        Field { id: "server".into(), label: "Server".into(), value: "https://abs.example.com".into(), secret: false, hint: None },
+        Field { id: "token".into(), label: "Token".into(), value: "pre-filled".into(), secret: true, hint: None },
     ];
     Screen { body: Body::Form(Form { id: "settings".into(), title: "Settings".into(), fields, submit: "Save".into(), message: None, busy }), ..Screen::default() }
 }
@@ -475,7 +475,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(view.key(held(KeyCode::Esc)), KeyOutcome::Handled, "a held Esc goes back once");
     let hints = screen_hints(&view);
-    assert!(hints.contains("Enter Sign in  Esc servers  Alt+0 Apple Music"), "{hints}");
+    assert!(hints.contains("enter sign in  esc back  alt+0 Apple Music"), "{hints}");
     // A busy form goes back too: the plugin decides what that stops.
     view.set(back(sign_in(true, None), "servers"));
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
@@ -488,7 +488,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
     assert_eq!(view.key(held(KeyCode::Backspace)), KeyOutcome::Handled);
     let hints = screen_hints(&view);
-    assert!(hints.contains("Esc library  0 Apple Music"), "{hints}");
+    assert!(hints.contains("esc back  0 Apple Music"), "{hints}");
 
     // A list that searches: in the box, Esc closes it and Backspace deletes; then both go back.
     view.set(back(list_screen(list("books", vec![Section { title: None, rows: rows(&["b1", "b2"]) }], Search::Local, None)), "servers"));
@@ -502,7 +502,7 @@ fn a_screen_that_says_where_back_leads_goes_back_on_esc_and_backspace() {
     assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
     assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
     let hints = screen_hints(&view);
-    assert!(hints.contains("/ search  Esc servers  0 Apple Music"), "{hints}");
+    assert!(hints.contains("/ search  esc back  0 Apple Music"), "{hints}");
 
     // Text goes back the same way.
     view.set(Screen { header: None, body: Body::Text(vec![Line::default(); 3]), actions: Vec::new(), back: Some("library".into()), tabs: Vec::new(), loading: false });
@@ -532,9 +532,9 @@ fn the_hints_name_the_mode_that_0_moves_to() {
     assert!(!hints(&view).contains("Apple Music"), "{}", hints(&view));
     // In the search box and in a form, typing takes 0, so it is Alt+0 there.
     key(&mut view, KeyCode::Char('/'));
-    assert!(hints(&view).contains("Esc clear  Alt+0 Stand-in b"), "{}", hints(&view));
+    assert!(hints(&view).contains("esc clear  alt+0 Stand-in b"), "{}", hints(&view));
     view.set(sign_in(false, None));
-    assert!(hints(&view).contains("Enter Sign in  Alt+0 Stand-in b"), "{}", hints(&view));
+    assert!(hints(&view).contains("enter sign in  alt+0 Stand-in b"), "{}", hints(&view));
 }
 
 // ---- tabs, shelves and tables ----
@@ -932,5 +932,187 @@ fn tabs_shelves_and_tables_hold_a_frame_at_5000_books() {
     view.set(library_a);
     let worst = moves(&mut view, &[KeyCode::Down, KeyCode::Down, KeyCode::PageDown, KeyCode::Up, KeyCode::PageUp, KeyCode::End, KeyCode::Home], 700);
     println!("worst of 700 table moves with a frame over 5,000 rows: {:.3} ms", worst.as_secs_f64() * 1000.0);
+    assert!(worst < Duration::from_millis(16), "{worst:?}");
+}
+
+// ---- #54: a form that is working, its focus, its example and its place ----
+
+fn form_with(busy: bool, message: Option<&str>, values: [&str; 3], hint: bool) -> Screen {
+    let field = |id: &str, label: &str, value: &str, secret: bool, hint: Option<&str>| Field { id: id.into(), label: label.into(), value: value.into(), secret, hint: hint.map(str::to_owned) };
+    Screen {
+        body: Body::Form(Form {
+            id: "signin".into(),
+            title: "Sign in to Audiobookshelf".into(),
+            fields: vec![field("server", "Server", values[0], false, hint.then_some("https://abs.example.com")), field("username", "Username", values[1], false, None), field("password", "Password", values[2], true, None)],
+            submit: "Sign in".into(),
+            message: message.map(str::to_owned),
+            busy,
+        }),
+        back: Some("back".into()),
+        ..Screen::default()
+    }
+}
+
+fn values_of(view: &BlockView) -> Vec<String> {
+    view.form.values.clone()
+}
+
+#[test]
+fn a_form_that_is_working_takes_no_typing_and_says_what_it_is_doing() {
+    let mut view = BlockView::new();
+    view.set(form_with(false, None, ["https://abs.example.com", "me", ""], false));
+    typed(&mut view, "pw");
+    view.set(form_with(true, Some("Signing in to abs.example.com..."), ["https://abs.example.com", "me", ""], false));
+    let before = values_of(&view);
+    let focus = view.form.focus;
+    assert_eq!(key(&mut view, KeyCode::Char('x')), KeyOutcome::Handled);
+    assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Handled);
+    assert_eq!(key(&mut view, KeyCode::Tab), KeyOutcome::Handled);
+    assert_eq!(key(&mut view, KeyCode::Enter), KeyOutcome::Handled, "nothing sent while it works");
+    assert_eq!((values_of(&view), view.form.focus), (before, focus), "values and focus are as they were");
+    // Only Esc and the player's keys are offered.
+    let hints = screen_hints(&view);
+    assert!(!hints.contains("enter") && !hints.contains("tab") && hints.contains("esc back"), "{hints}");
+    let screen = text(&drawn(&view, 80, 20));
+    assert!(screen.contains("Signing in to abs.example.com..."), "{screen}");
+    assert!(!screen.contains("Working..."), "the plugin's message wins: {screen}");
+    // With no message from the plugin, a bare Working...
+    view.set(form_with(true, None, ["https://abs.example.com", "me", ""], false));
+    assert!(text(&drawn(&view, 80, 20)).contains("Working..."));
+    // Esc still goes back.
+    assert!(matches!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back)));
+}
+
+#[test]
+fn a_new_form_focuses_its_first_empty_field_and_the_same_form_keeps_its_focus() {
+    let mut view = BlockView::new();
+    // Server and username filled in, as after "Sign in again": the password has the focus.
+    view.set(form_with(false, None, ["https://abs.example.com", "me", ""], false));
+    assert_eq!(view.form.focus, 2);
+    // Another screen, then a form with nothing filled in: the first field.
+    view.set(Screen { body: Body::Text(Vec::new()), ..Screen::default() });
+    view.set(form_with(false, None, ["", "", ""], false));
+    assert_eq!(view.form.focus, 0);
+    // The same form sent again keeps where the user is.
+    key(&mut view, KeyCode::Tab);
+    view.set(form_with(false, Some("That was refused."), ["", "", ""], false));
+    assert_eq!(view.form.focus, 1);
+    // A form that is full starts on its first field.
+    view.set(Screen { body: Body::Text(Vec::new()), ..Screen::default() });
+    view.set(form_with(false, None, ["a", "b", "c"], false));
+    assert_eq!(view.form.focus, 0);
+}
+
+#[test]
+fn an_empty_field_shows_its_example_dim_and_it_is_never_a_value() {
+    let mut view = BlockView::new();
+    view.set(form_with(false, None, ["", "", ""], true));
+    let buf = drawn(&view, 80, 20);
+    let screen = text(&buf);
+    assert!(screen.contains("https://abs.example.com"), "{screen}");
+    // Dim, in the field.
+    let (y, x) = (0..20u16).find_map(|y| line(&buf, y).find("https://abs.example.com").map(|x| (y, line(&buf, y)[..x].chars().count() as u16))).unwrap();
+    assert_eq!(buf[(x, y)].fg, crate::look::DIM);
+    // The first character typed replaces it, and what is sent holds only what was typed.
+    typed(&mut view, "h");
+    assert!(!text(&drawn(&view, 80, 20)).contains("https://abs.example.com"));
+    key(&mut view, KeyCode::Backspace);
+    assert!(text(&drawn(&view, 80, 20)).contains("https://abs.example.com"), "back when it is empty again");
+    typed(&mut view, "srv");
+    key(&mut view, KeyCode::Tab);
+    typed(&mut view, "me");
+    key(&mut view, KeyCode::Tab);
+    typed(&mut view, "pw");
+    let KeyOutcome::Send(Event::Form { values, .. }) = key(&mut view, KeyCode::Enter) else { panic!("sends") };
+    assert_eq!(values["server"], "srv");
+    assert!(values.values().all(|v| !v.contains("abs.example.com")), "{values:?}");
+}
+
+#[test]
+fn a_form_is_centred_a_third_of_the_way_down_in_a_block_of_at_most_64_cells() {
+    let mut view = BlockView::new();
+    view.set(form_with(false, None, ["", "", ""], false));
+    let buf = drawn(&view, 120, 40);
+    let (title_y, title_x) = (0..40u16).find_map(|y| line(&buf, y).find("Sign in to Audiobookshelf").map(|x| (y, line(&buf, y)[..x].chars().count()))).unwrap();
+    // The body starts under the header rows (2), and the form a third of the way down it.
+    assert_eq!(title_y as usize, 2 + 38 / 3, "a third of the way down");
+    // The block is 64 wide, in the middle: the title is at its left edge, plus a cell.
+    assert_eq!(title_x, (120 - 64) / 2 + 1, "centred");
+    // Every field shows a box, the empty password too.
+    let password_y = (0..40u16).find(|&y| line(&buf, y).contains("Password")).unwrap();
+    let value_x = (0..120u16).rev().find(|&x| buf[(x, password_y)].bg != ratatui::style::Color::Reset).expect("a box") ;
+    assert!(value_x > title_x as u16 + 20, "the box runs over the value column");
+    assert_ne!(buf[(value_x, password_y)].bg, ratatui::style::Color::Reset);
+    // A short window keeps the whole form in view.
+    let short = drawn(&view, 80, 9);
+    for label in ["Server", "Username", "Password"] {
+        assert!(text(&short).contains(label), "{label}: {}", text(&short));
+    }
+}
+
+// ---- #58: the rows' text never moves with their marks ----
+
+fn marked_list(marks: &[Option<&str>], mark_width: Option<u16>) -> Screen {
+    let rows = marks.iter().enumerate().map(|(i, m)| Row { mark: m.map(str::to_owned), ..row(&format!("b{i}"), &format!("Book {i}")) }).collect();
+    let mut l = list("books", vec![Section { title: None, rows }], Search::Off, None);
+    l.mark_width = mark_width;
+    list_screen(l)
+}
+
+/// The column the first row's title starts in.
+fn title_column(view: &BlockView) -> usize {
+    let buf = drawn(view, 60, 10);
+    (0..10u16).find_map(|y| line(&buf, y).find("Book 0").map(|x| line(&buf, y)[..x].chars().count())).expect("the first row")
+}
+
+#[test]
+fn row_text_starts_in_one_column_whatever_marks_the_rows_carry() {
+    let mut view = BlockView::new();
+    view.set(marked_list(&[None, None], None));
+    let plain = title_column(&view);
+    // A one-cell mark takes Apple Music's mark slot, with no width of its own.
+    view.set(marked_list(&[Some("▶"), None], None));
+    assert_eq!(title_column(&view), plain, "the first ▶ moves nothing");
+    let buf = drawn(&view, 60, 10);
+    assert!(text(&buf).contains('▶'));
+    // A wide mark with the width the list declares: the same column in every state.
+    view.set(marked_list(&[None, None], Some(6)));
+    let declared = title_column(&view);
+    view.set(marked_list(&[Some("↓ now"), None], Some(6)));
+    assert_eq!(title_column(&view), declared);
+    view.set(marked_list(&[Some("▶"), None], Some(6)));
+    assert_eq!(title_column(&view), declared);
+    // A list that does not declare it keeps the widest mark it has shown, as long as it keeps its id.
+    let mut view = BlockView::new();
+    view.set(marked_list(&[None, None], None));
+    view.set(marked_list(&[Some("↓ wait"), None], None));
+    let widest = title_column(&view);
+    assert!(widest > plain);
+    view.set(marked_list(&[None, None], None));
+    assert_eq!(title_column(&view), widest, "the column never shrinks");
+    view.set(marked_list(&[Some("▶"), None], None));
+    assert_eq!(title_column(&view), widest);
+    // Another list starts afresh.
+    let mut other = marked_list(&[None, None], None);
+    if let Body::List(l) = &mut other.body {
+        l.id = "other".into();
+    }
+    view.set(other);
+    assert_eq!(title_column(&view), plain);
+}
+
+#[test]
+fn the_mark_column_is_worked_out_once_per_screen_and_a_5000_row_list_keeps_its_budget() {
+    let marks: Vec<Option<&str>> = (0..5000).map(|i| if i % 3 == 0 { Some("↓ now") } else { None }).collect();
+    let mut view = BlockView::new();
+    view.set(marked_list(&marks, Some(6)));
+    let mut worst = Duration::ZERO;
+    for _ in 0..200 {
+        let started = Instant::now();
+        key(&mut view, KeyCode::Down);
+        drawn(&view, 120, 40);
+        worst = worst.max(started.elapsed());
+    }
+    eprintln!("5,000 marked rows, key plus frame: worst {worst:?}");
     assert!(worst < Duration::from_millis(16), "{worst:?}");
 }

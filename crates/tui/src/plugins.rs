@@ -10,8 +10,8 @@
 //! Switching modes never changes what is heard. One source plays at a time: a plugin that starts
 //! playing pauses Apple Music ([`App::yield_audio`]) and every other plugin playing, and takes
 //! the transport ([`App::settle_audio`]); Apple Music about to play pauses every plugin playing
-//! ([`App::reclaim_audio`], called on every Play or Resume sent to the engine). Each mode's
-//! screen shows and controls only its own source. The media keys, the media overlay and AI
+//! ([`App::reclaim_audio`], called on every Play or Resume sent to the engine). The one play bar
+//! and the transport keys follow what is heard in every mode ([`App::heard`]). The media keys, the media overlay and AI
 //! clients' transport reach what is heard: the source that last started playing.
 //!
 //! A plugin without a mode ([`Plugin::has_mode`], a DLL plugin whose manifest declares none)
@@ -318,7 +318,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// The plugin with the transport: the one that last started playing, while it still holds
     /// the speakers. None: Apple Music has it.
-    fn transport_plugin(&self) -> Option<usize> {
+    pub(super) fn transport_plugin(&self) -> Option<usize> {
         self.transport_plugin.filter(|&i| self.plugins[i].holds_audio())
     }
 

@@ -9,9 +9,9 @@
 //! [`Plugin::command`]); a DLL plugin plays through the player service or reports its own audio,
 //! and either way it is a [`Plugin`] here.
 //!
-//! Each mode shows and controls its own source: the play bar (see `ui`) draws the [`PlayView`] of
-//! the mode on screen, and [`App::playback_key`] sends Space, `n`, `p`, Left, Right, `[` and `]`
-//! to that source, and `+`, `-` and `m` to the one volume ([`crate::volume`]). What differs comes
+//! One source is heard at a time, and the one play bar shows it in every mode, like a phone's lock
+//! screen ([`App::heard`]): the play bar (see `ui`) draws the [`PlayView`] of the heard source,
+//! and [`App::playback_key`] sends Space, `n`, `p`, Left, Right, `[` and `]` to it, and `+`, `-` and `m` to the one volume ([`crate::volume`]). What differs comes
 //! from the source: Apple Music's Left and Right seek 5 seconds, a book skips by its own lengths,
 //! and `n` and `p` move by song or by chapter.
 //!
@@ -33,7 +33,7 @@ use std::time::Instant;
 const SLOWEST_TENTHS: f64 = 5.0;
 const FASTEST_TENTHS: f64 = 30.0;
 
-/// A transport command for the source of the mode on screen.
+/// A transport command for the heard source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
     PlayPause,
@@ -129,14 +129,24 @@ impl<C: Catalog, E: EngineLink> Source for App<C, E> {
     }
 
     fn marks(&self) -> Marks<'_> {
+        // Only the marks that apply: none with nothing queued, and no shuffle, repeat or Autoplay
+        // for a live broadcast. Autoplay follows the queue's end, so not with repeat on or a
+        // station playing.
+        if self.queue.current().is_none() {
+            return Marks::default();
+        }
+        let live = self.playing_live();
+        let station = self.station_name();
+        let repeat = self.queue.repeat();
         Marks {
-            shuffle: self.queue.shuffle(),
-            autoplay: self.autoplay_on(),
-            repeat: match self.queue.repeat() {
+            shuffle: !live && self.queue.shuffle(),
+            autoplay: !live && station.is_none() && repeat == Repeat::Off && self.autoplay_on(),
+            repeat: match repeat {
                 Repeat::Off => None,
+                _ if live => None,
                 r => Some(r.label()),
             },
-            station: self.station_name(),
+            station,
         }
     }
 
@@ -219,37 +229,50 @@ impl Source for PluginSource<'_> {
     }
 }
 
-// ---- the mode on screen ----
+// ---- the source heard ----
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
-    /// What plays in the mode on screen: Apple Music's, or the open plugin's.
-    pub fn mode_view(&self) -> Option<PlayView<'_>> {
+    /// The source the one play bar shows and the transport keys reach, in every mode, like a
+    /// phone's lock screen: the plugin that last started playing while it still holds audio
+    /// (`Some(index)`); failing that Apple Music (`None`) when its queue has a current song;
+    /// failing both the mode on screen's own source, so Space in a plugin's mode still reaches
+    /// that plugin. O(1).
+    pub fn heard(&self) -> Option<usize> {
+        match self.transport_plugin() {
+            Some(i) => Some(i),
+            None if self.queue.current().is_some() => None,
+            None => self.plugin,
+        }
+    }
+
+    /// What the heard source plays.
+    pub fn heard_view(&self) -> Option<PlayView<'_>> {
         let now = Instant::now();
-        match self.plugin {
+        match self.heard() {
             Some(i) => plugin_view(&*self.plugins[i], now),
             None => Source::view(self, now),
         }
     }
 
-    /// What the source of the mode on screen can do.
-    pub fn mode_caps(&self) -> Caps {
-        match self.plugin {
+    /// What the heard source can do.
+    pub fn heard_caps(&self) -> Caps {
+        match self.heard() {
             Some(i) => plugin_caps(&*self.plugins[i]),
             None => Source::caps(self),
         }
     }
 
-    /// The marks the bar adds for the mode on screen: Apple Music's own, none for a plugin.
-    pub fn mode_marks(&self) -> Marks<'_> {
-        match self.plugin {
+    /// The marks the bar adds for the heard source: Apple Music's own, none for a plugin.
+    pub fn heard_marks(&self) -> Marks<'_> {
+        match self.heard() {
             Some(_) => Marks::default(),
             None => Source::marks(self),
         }
     }
 
-    /// A transport command for the source of the mode on screen.
-    pub(crate) fn mode_transport(&mut self, op: Transport) -> Result<(), String> {
-        match self.plugin {
+    /// A transport command for the heard source.
+    pub(crate) fn heard_transport(&mut self, op: Transport) -> Result<(), String> {
+        match self.heard() {
             Some(i) => {
                 let done = PluginSource(&mut *self.plugins[i]).transport(op);
                 // A plugin that started playing pauses Apple Music, and takes the transport.
@@ -265,7 +288,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// `_`) and `m` are the one volume's. True when the key was one of them. The caller has seen
     /// that no Ctrl or Alt makes it something else.
     pub(crate) fn playback_key(&mut self, key: KeyEvent) -> bool {
-        let caps = self.mode_caps();
+        let caps = self.heard_caps();
         // Shift+Up and Shift+Down scroll unsynced lyrics a line, Shift+PageUp and Shift+PageDown a
         // page, while the pane shows them (otherwise the key is someone else's).
         if key.modifiers.contains(crossterm::event::KeyModifiers::SHIFT) {
@@ -301,7 +324,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             _ => return false,
         };
-        if let Err(message) = self.mode_transport(op) {
+        if let Err(message) = self.heard_transport(op) {
             self.status = Some(message);
         }
         self.dirty = true;
@@ -312,6 +335,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 // ---- the hints the transport keys have, in every mode ----
 
 pub const SPACE_HINT: &str = "space pause";
+pub const SPACE_PLAY_HINT: &str = "space play";
+pub const SPACE_STOP_HINT: &str = "space stop";
+
+/// The Space hint for what is heard: pause while it plays or loads, stop for a live broadcast
+/// playing, play when it is paused, stopped or nothing is heard.
+pub fn space_hint(view: Option<&PlayView<'_>>) -> &'static str {
+    match view {
+        Some(v) if v.state == PlayState::Playing && v.live => SPACE_STOP_HINT,
+        Some(v) if matches!(v.state, PlayState::Playing | PlayState::Loading) => SPACE_HINT,
+        _ => SPACE_PLAY_HINT,
+    }
+}
 pub const NEXT_PREVIOUS_HINT: &str = "n/p next/prev";
 pub const NEXT_PREVIOUS_CHAPTER_HINT: &str = "n/p chapter";
 pub const SEEK_HINT: &str = "←/→ seek";
@@ -321,6 +356,8 @@ pub const SPEED_HINT: &str = "[/] speed";
 pub const VOLUME_HINT: &str = "+/- volume";
 pub const MUTE_HINT: &str = "m mute";
 pub const QUIT_HINT: &str = "q quit";
+pub const SETTINGS_HINT: &str = ", settings";
+pub const KEYS_HINT: &str = "? keys";
 
 /// One key hint in the status line: its words, its rank (the highest rank is dropped first when
 /// the line does not fit, the later of equal ranks first) and its place (`at`: hints are shown in
@@ -349,17 +386,19 @@ pub mod at {
     pub const VOLUME: u16 = 400;
     pub const MUTE: u16 = 600;
     pub const QUIT: u16 = 900;
+    pub const SETTINGS: u16 = QUIT + 10;
+    pub const KEYS: u16 = QUIT + 20;
 }
 
 /// The hints of the transport and harness keys, the same in every mode (playing or not), each with
 /// its rank, in the one list every mode draws from: the words and ranks are typed here and
 /// nowhere else. `taken` says a key is the screen's own (an action on it), so its hint is the
-/// screen's, not the player's. `on_shelf`: the screen's body takes the arrows to move along a
+/// screen's, not the player's. `space` is the Space hint ([`space_hint`]). `on_shelf`: the screen's body takes the arrows to move along a
 /// shelf, which the hint says.
-pub fn shared_hints(caps: Caps, on_shelf: bool, taken: impl Fn(char) -> bool) -> Vec<Hint> {
+pub fn shared_hints(caps: Caps, on_shelf: bool, space: &'static str, taken: impl Fn(char) -> bool) -> Vec<Hint> {
     let mut hints = Vec::with_capacity(8);
     if !taken(' ') {
-        hints.push(Hint::new(SPACE_HINT, 1, at::SPACE));
+        hints.push(Hint::new(space, 1, at::SPACE));
     }
     if !taken('n') && !taken('p') {
         hints.push(Hint::new(if caps.chapters { NEXT_PREVIOUS_CHAPTER_HINT } else { NEXT_PREVIOUS_HINT }, 3, at::NEXT_PREVIOUS));
@@ -376,6 +415,13 @@ pub fn shared_hints(caps: Caps, on_shelf: bool, taken: impl Fn(char) -> bool) ->
     }
     if !taken('q') {
         hints.push(Hint::new(QUIT_HINT, 3, at::QUIT));
+    }
+    // Settings and the keys list are the harness's in every mode.
+    if !taken(',') {
+        hints.push(Hint::new(SETTINGS_HINT, 1, at::SETTINGS));
+    }
+    if !taken('?') {
+        hints.push(Hint::new(KEYS_HINT, 0, at::KEYS));
     }
     hints
 }
@@ -409,7 +455,7 @@ mod tests {
 
     /// The words of the shared hints, in order.
     fn words(caps: Caps, on_shelf: bool, taken: impl Fn(char) -> bool) -> Vec<&'static str> {
-        shared_hints(caps, on_shelf, taken).into_iter().map(|h| match h.text {
+        shared_hints(caps, on_shelf, SPACE_HINT, taken).into_iter().map(|h| match h.text {
             Cow::Borrowed(text) => text,
             Cow::Owned(_) => unreachable!("the shared hints are fixed words"),
         }).collect()
@@ -418,9 +464,20 @@ mod tests {
     #[test]
     fn a_plugin_without_chapters_or_a_speed_gets_the_music_hints() {
         let texts = words(Caps::default(), false, |_| false);
-        assert_eq!(texts, [SPACE_HINT, NEXT_PREVIOUS_HINT, SEEK_HINT, VOLUME_HINT, MUTE_HINT, QUIT_HINT]);
+        assert_eq!(texts, [SPACE_HINT, NEXT_PREVIOUS_HINT, SEEK_HINT, VOLUME_HINT, MUTE_HINT, QUIT_HINT, SETTINGS_HINT, KEYS_HINT]);
         let shelf = words(Caps::default(), true, |_| false);
         assert!(shelf.contains(&MOVE_HINT) && !shelf.contains(&SEEK_HINT), "{shelf:?}");
+    }
+
+    #[test]
+    fn the_space_hint_follows_the_state_heard() {
+        let view = |state, live| PlayView { state, title: "t".into(), artist: "".into(), album: "".into(), position: 0.0, length: 0.0, live, speed: 1.0, loved: false };
+        assert_eq!(space_hint(None), SPACE_PLAY_HINT);
+        assert_eq!(space_hint(Some(&view(PlayState::Playing, false))), SPACE_HINT);
+        assert_eq!(space_hint(Some(&view(PlayState::Loading, false))), SPACE_HINT);
+        assert_eq!(space_hint(Some(&view(PlayState::Paused, false))), SPACE_PLAY_HINT);
+        assert_eq!(space_hint(Some(&view(PlayState::Stopped, false))), SPACE_PLAY_HINT);
+        assert_eq!(space_hint(Some(&view(PlayState::Playing, true))), SPACE_STOP_HINT);
     }
 
     #[test]

@@ -72,7 +72,7 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
     // are the player's as in every mode (see crate::app's plugins). Settings and the keys list
     // open over it from every mode.
     if let Some(plugin) = app.open_plugin_screen() {
-        mode_row(buf, Rect::new(area.x, area.y, area.width, 1), app);
+        top_row(buf, Rect::new(area.x, area.y, area.width, 1), app, false);
         let content = Rect::new(area.x, area.y + 1, area.width, area.height - 1 - FOOTER_ROWS);
         if app.settings_open() {
             settings_ui::title(buf, Rect { height: 1, ..content }, app);
@@ -81,13 +81,14 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
             plugin.draw(buf, content, std::time::Instant::now());
         }
         footer(buf, Rect::new(area.x, area.y + area.height - FOOTER_ROWS, area.width, FOOTER_ROWS), app);
-        // The keys list, and Settings' questions, over everything.
-        return settings_ui::overlay(buf, area, app).flatten();
+        // The keys list and every question, over the content area.
+        question_box(buf, content, app);
+        return settings_ui::overlay(buf, content, app).flatten();
     }
     let rows = list_rows(area.height) as u16;
     // Song rows and the now-playing bar read the Favourite hearts from this, for this frame.
     let _hearts = actions_ui::Hearts::lend(app);
-    tabs(buf, Rect::new(area.x, area.y, area.width, 1), app);
+    top_row(buf, Rect::new(area.x, area.y, area.width, 1), app, true);
     // Below the tabs: the sidebar on the left of a wide enough terminal (b turns it off), then
     // the view: its title or search box, then its list or page.
     let mut main = Rect::new(area.x, area.y + 1, area.width, rows + 2);
@@ -149,15 +150,53 @@ pub fn draw<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C
         }
         pages_ui::sidebar(buf, r, app);
     }
-    // An open actions menu or dialog goes over everything (and has the text cursor, if any).
-    if let Some(at) = actions_ui::overlay(buf, area, app) {
+    // An open actions menu or dialog goes over the content area (and has the text cursor, if
+    // any), between the top row and the play bar, which stay whole. So do the keys overlay and
+    // every question.
+    let content = Rect::new(area.x, area.y + 1, area.width, area.height - 1 - FOOTER_ROWS);
+    question_box(buf, content, app);
+    if let Some(at) = actions_ui::overlay(buf, content, app) {
         return at;
     }
-    // So do the keys overlay and Settings' questions.
-    if let Some(at) = settings_ui::overlay(buf, area, app) {
+    if let Some(at) = settings_ui::overlay(buf, content, app) {
         return at;
     }
     cursor
+}
+
+/// The open question, if one is, as one box over the content area: its title, the question in
+/// bold, its note, and the keys that answer it.
+fn question_box<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>) {
+    let Some(ask) = app.ask() else { return };
+    let w = (area.width.saturating_sub(4)).min(60);
+    let text_w = w.saturating_sub(4).max(10) as usize;
+    let asked = crate::app::pages::wrap(&ask.question, text_w, 3);
+    let note = crate::app::pages::wrap(&ask.note, text_w, 5);
+    let note_rows = if note.is_empty() { 0 } else { note.len() + 1 };
+    let h = (2 + asked.len() + note_rows + 2) as u16;
+    let inner = crate::look::panel(buf, area, w, h, &ask.title);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let mut y = inner.y;
+    for line in &asked {
+        put(buf, inner.x, y, line, inner.width, Style::new().add_modifier(Modifier::BOLD));
+        y += 1;
+    }
+    if !note.is_empty() {
+        y += 1;
+        for line in &note {
+            if y >= inner.bottom() {
+                return;
+            }
+            put(buf, inner.x, y, line, inner.width, Style::new().fg(MUTED));
+            y += 1;
+        }
+    }
+    let keys_y = inner.bottom().saturating_sub(1);
+    if keys_y >= y {
+        put(buf, inner.x, keys_y, &ask.keys, inner.width, Style::new().fg(WARN));
+    }
 }
 
 // ---- small helpers ----
@@ -221,27 +260,38 @@ fn brand(buf: &mut Buffer, r: Rect) -> u16 {
     put(buf, r.x, r.y, BRAND, r.width, Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)) + 1
 }
 
-/// The top row in a plugin's mode: the player's brand and the mode label.
-fn mode_row<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
-    let label = mode_label_width(app, false);
-    let x = if width(BRAND) as u16 + 2 + label <= r.width { brand(buf, r) } else { r.x };
-    mode_label(buf, x, r.right(), r.y, app);
-}
-
 /// The modes, in order: Apple Music (None), then each plugin with a mode.
 fn modes<'a, C: Catalog, E: EngineLink>(app: &'a App<C, E>) -> impl Iterator<Item = (Option<usize>, &'a str)> + 'a {
     std::iter::once((None, "Apple Music")).chain(app.plugin_modes().map(|(i, t)| (Some(i), t)))
 }
 
-/// The width of the mode label (0 without plugins); `short` leaves out the mode on screen.
-fn mode_label_width<C: Catalog, E: EngineLink>(app: &App<C, E>, short: bool) -> u16 {
+/// How much of the mode label shows: every mode, every mode but the one on screen, or only the
+/// mode `0` moves to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LabelForm {
+    Full,
+    Short,
+    Next,
+}
+
+/// The modes a label of this form lists.
+fn label_modes<'a, C: Catalog, E: EngineLink>(app: &'a App<C, E>, form: LabelForm) -> impl Iterator<Item = (Option<usize>, &'a str)> + 'a {
+    let next = app.mode_after();
+    modes(app).filter(move |(m, _)| match form {
+        LabelForm::Full => true,
+        LabelForm::Short => *m != app.plugin,
+        LabelForm::Next => *m == next,
+    })
+}
+
+/// The width of the mode label of this form (0 without plugins).
+fn mode_label_width<C: Catalog, E: EngineLink>(app: &App<C, E>, form: LabelForm) -> u16 {
     if !app.has_modes() {
         return 0;
     }
     let next = app.mode_after();
-    let shown = modes(app).filter(|(m, _)| !short || *m != app.plugin);
     let (mut w, mut n) = (0u16, 0u16);
-    for (m, title) in shown {
+    for (m, title) in label_modes(app, form) {
         w += width(title) as u16 + if m == next { 2 } else { 0 } + if app.mode_heard(m) { 2 } else { 0 };
         n += 1;
     }
@@ -249,21 +299,13 @@ fn mode_label_width<C: Catalog, E: EngineLink>(app: &App<C, E>, short: bool) -> 
 }
 
 /// The mode label at the right end of the top row, the player's own in every mode: Apple Music
-/// and each plugin, the one on screen lit, the one `0` moves to with its key, and ▶ after the one
-/// heard. The mode on screen is left out when the whole label does not fit after `left`, and the
-/// label altogether when even that does not.
-fn mode_label<C: Catalog, E: EngineLink>(buf: &mut Buffer, left: u16, right: u16, y: u16, app: &App<C, E>) {
-    let room = right.saturating_sub(left + 1);
-    let short = match (mode_label_width(app, false), mode_label_width(app, true)) {
-        (0, _) => return,
-        (w, _) if w <= room => false,
-        (_, w) if w <= room => true,
-        _ => return,
-    };
+/// and each plugin, the one on screen lit, the one `0` moves to with its key, and ▶ after the
+/// one heard.
+fn mode_label<C: Catalog, E: EngineLink>(buf: &mut Buffer, right: u16, y: u16, app: &App<C, E>, form: LabelForm) {
     let next = app.mode_after();
-    let mut x = right.saturating_sub(mode_label_width(app, short) + 1);
+    let mut x = right.saturating_sub(mode_label_width(app, form) + 1);
     let mut first = true;
-    for (m, title) in modes(app).filter(|(m, _)| !short || *m != app.plugin) {
+    for (m, title) in label_modes(app, form) {
         if !first {
             x = put(buf, x, y, " · ", 3, Style::new().fg(DIM));
         }
@@ -279,29 +321,71 @@ fn mode_label<C: Catalog, E: EngineLink>(buf: &mut Buffer, left: u16, right: u16
     }
 }
 
-fn tabs<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
-    // Each tab is "N Title" with a space each side; the name goes first when everything fits
-    // (with the mode label at the right end), and on a narrow terminal the tabs close up to one
-    // space apart.
+/// What the top row shows at one width, the same in every mode. As the width shrinks: the tabs
+/// close up, the brand goes, the tabs go short (only the digit of those not selected), the label
+/// drops the mode on screen, then keeps only the mode `0` moves to.
+struct TopRow {
+    brand: bool,
+    /// Spaces after each tab.
+    trail: u16,
+    short: bool,
+    label: Option<LabelForm>,
+}
+
+/// The widths of Apple Music's tabs: spaced, closed up, and short. Each tab is "N Title" with a
+/// space before it (and one after when spaced).
+fn tab_widths<C: Catalog, E: EngineLink>(app: &App<C, E>) -> (u16, u16, u16) {
     let labels: u16 = View::ALL.iter().map(|v| 2 + width(v.title()) as u16).sum();
     let n = View::ALL.len() as u16;
-    let modes = mode_label_width(app, false);
-    let modes = if modes > 0 { modes + 2 } else { 0 };
-    let (brand_shown, trail) = if width(BRAND) as u16 + 1 + labels + 2 * n + modes <= r.width {
-        (true, 1)
-    } else if labels + 2 * n <= r.width {
-        (false, 1)
-    } else {
-        (false, 0)
-    };
+    let short: u16 = View::ALL.iter().map(|v| 1 + if *v == app.view { 2 + width(v.title()) as u16 } else { 1 }).sum();
+    (labels + 2 * n, labels + n, short)
+}
+
+fn top_layout<C: Catalog, E: EngineLink>(app: &App<C, E>, w: u16) -> TopRow {
+    let brand = width(BRAND) as u16 + 1;
+    let (spaced, closed, short) = tab_widths(app);
+    if !app.has_modes() {
+        // Without plugins: the brand when the spaced tabs fit with it, the spaced tabs when they fit.
+        return TopRow { brand: brand + spaced <= w, trail: u16::from(spaced <= w), short: false, label: None };
+    }
+    let full = mode_label_width(app, LabelForm::Full) + 2;
+    // The brand shows only when the closed-up tabs and the whole label fit with it, whatever mode
+    // is on screen, so it comes and goes at the same width everywhere.
+    let has_brand = brand + closed + full <= w;
+    if brand + spaced + full <= w {
+        return TopRow { brand: true, trail: 1, short: false, label: Some(LabelForm::Full) };
+    }
+    if has_brand {
+        return TopRow { brand: true, trail: 0, short: false, label: Some(LabelForm::Full) };
+    }
+    if closed + full <= w {
+        return TopRow { brand: false, trail: 0, short: false, label: Some(LabelForm::Full) };
+    }
+    let label = [LabelForm::Full, LabelForm::Short, LabelForm::Next].into_iter().find(|&f| short + mode_label_width(app, f) + 2 <= w);
+    TopRow { brand: false, trail: 0, short: true, label }
+}
+
+/// The top row, one shape in every mode: the brand at the left, Apple Music's tabs after it
+/// (only in Apple Music's mode, `tabs`), and the mode label at the right end.
+fn top_row<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>, tabs: bool) {
+    let t = top_layout(app, r.width);
     let mut x = r.x;
-    if brand_shown {
+    if t.brand {
         x = brand(buf, r);
     }
-    for (i, v) in View::ALL.iter().enumerate() {
-        x = crate::look::tab(buf, x, r.y, r.right(), i + 1, v.title(), *v == app.view, trail);
+    if tabs {
+        for (i, v) in View::ALL.iter().enumerate() {
+            let selected = *v == app.view;
+            let label = if t.short && !selected { "" } else { v.title() };
+            x = crate::look::tab(buf, x, r.y, r.right(), i + 1, label, selected, t.trail);
+        }
     }
-    mode_label(buf, x, r.right(), r.y, app);
+    // In a plugin's mode there are no tabs to make room for, so the way back to the next mode
+    // shows even where Apple Music's own row would have none.
+    let form = t.label.or_else(|| (!tabs && app.has_modes() && mode_label_width(app, LabelForm::Next) < r.width).then_some(LabelForm::Next));
+    if let Some(form) = form {
+        mode_label(buf, r.right(), r.y, app, form);
+    }
 }
 
 /// The view's list, or the page shown (see [`pages_ui`]).
@@ -772,11 +856,39 @@ fn autoplay_header(buf: &mut Buffer, r: Rect, c: &SongCols, autoplay_on: bool) {
     }
 }
 
-/// Apple Music's own key hints in the help bar, each with its rank and its place among the shared
-/// hints ([`source::shared_hints`]: space, next, seek, volume, mute and quit are those, typed once
-/// in `source.rs`): when the line does not fit, the highest rank goes first (the later of equal
-/// ranks first). `P` and `S` only while an album or playlist is open.
-const OWN_HINTS: [(&str, u8, u16, bool); 14] = [
+/// What the status line's hints depend on in Apple Music's mode (see [`music_hints`]).
+#[derive(Clone, Copy)]
+struct HintCtx<'a> {
+    /// An album or playlist is open: `P` and `S` play all of it.
+    list_open: bool,
+    /// A page's shelf is selected: the arrows move along it.
+    on_shelf: bool,
+    /// What the heard source can do.
+    caps: source::Caps,
+    /// The Space hint for the heard source's state.
+    space: &'static str,
+    /// A page or the browse categories failed to load: `r` asks again.
+    retry: bool,
+    /// The sidebar is on screen, and has the focus.
+    sidebar_shown: bool,
+    sidebar_focused: bool,
+    /// The search box has the focus: typing.
+    typing: bool,
+    /// The title of the mode `0` moves to; None without plugins.
+    next_mode: Option<&'a str>,
+}
+
+impl Default for HintCtx<'_> {
+    fn default() -> Self {
+        HintCtx { list_open: false, on_shelf: false, caps: source::Caps::default(), space: source::SPACE_HINT, retry: false, sidebar_shown: false, sidebar_focused: false, typing: false, next_mode: None }
+    }
+}
+
+/// Apple Music's own key hints, each with its rank and its place among the shared hints
+/// ([`source::shared_hints`]: space, next, seek, volume, mute, quit, settings and keys are
+/// those, typed once in `source.rs`): when the line does not fit, the highest rank goes first
+/// (the later of equal ranks first). `P` and `S` only while an album or playlist is open.
+const OWN_HINTS: [(&str, u8, u16, bool); 11] = [
     ("/ search", 1, 0, false),
     ("enter play", 0, 10, false),
     ("P play all", 2, 20, true),
@@ -784,25 +896,85 @@ const OWN_HINTS: [(&str, u8, u16, bool); 14] = [
     ("a add", 4, source::at::VOLUME + 10, false),
     ("A next", 6, source::at::VOLUME + 20, false),
     ("s shuffle queue", 4, source::at::VOLUME + 30, false),
-    ("r repeat", 7, source::at::VOLUME + 40, false),
     ("o autoplay", 8, source::at::VOLUME + 50, false),
     ("l lyrics", 7, source::at::VOLUME + 60, false),
     (". more", 4, source::at::VOLUME + 70, false),
     ("1-9 views", 9, source::at::MUTE + 10, false),
-    ("tab sidebar", 9, source::at::MUTE + 20, false),
-    ("b sidebar", 9, source::at::MUTE + 30, false),
 ];
 
-/// The help bar's text for a line `max` cells wide: the hints that fit, lowest-value ones dropped
-/// first, two spaces apart.
+/// Apple Music's hints for its status line, own and shared, in one list: first match wins. The
+/// search box (typing: no transport hints, Space, n, p and q type text), the sidebar with the
+/// focus, then the list or page, with `r retry` where a load failed and the sidebar words that
+/// say what `tab` and `b` do now.
+fn music_hints(c: &HintCtx<'_>) -> Vec<source::Hint> {
+    use source::Hint;
+    if c.typing {
+        let mut hints = vec![Hint::new("type to search", 0, 0), Hint::new("enter play", 0, 10), Hint::new("tab results", 1, 20), Hint::new("esc leave", 1, 30)];
+        if let Some(next) = c.next_mode {
+            hints.push(Hint::new(format!("alt+0 {next}"), 4, 40));
+        }
+        hints.push(Hint::new("alt+, settings", 5, 50));
+        hints.push(Hint::new("alt+? keys", 3, 60));
+        return hints;
+    }
+    let mut hints: Vec<Hint> = Vec::with_capacity(24);
+    if c.sidebar_focused {
+        hints.extend([Hint::new("↑/↓ choose", 0, 0), Hint::new("enter open", 0, 10), Hint::new("tab focus list", 2, 20), Hint::new("b hide sidebar", 4, 30)]);
+    } else {
+        hints.extend(OWN_HINTS.iter().filter(|h| c.list_open || !h.3).map(|h| Hint::new(h.0, h.1, h.2)));
+        hints.push(Hint::new(if c.retry { "r retry" } else { "r repeat" }, 7, source::at::VOLUME + 40));
+        hints.push(Hint::new("tab focus sidebar", 9, source::at::MUTE + 20));
+        hints.push(Hint::new(if c.sidebar_shown { "b hide sidebar" } else { "b show sidebar" }, 9, source::at::MUTE + 30));
+    }
+    hints.extend(source::shared_hints(c.caps, c.on_shelf, c.space, |_| false));
+    hints
+}
+
+/// The help bar's text for a line `max` cells wide with the list closed or open, as the status
+/// line has it by default: the hints that fit, lowest-value ones dropped first, two spaces apart.
 pub fn hint_line(list_open: bool, max: usize) -> String {
     hint_line_with(list_open, false, max)
 }
 
 /// [`hint_line`], and `on_shelf` when a page's shelf is selected (the arrows move along it).
 pub fn hint_line_with(list_open: bool, on_shelf: bool, max: usize) -> String {
-    let own = OWN_HINTS.iter().filter(|h| list_open || !h.3).map(|h| source::Hint::new(h.0, h.1, h.2));
-    source::fit_hints(own.chain(source::shared_hints(source::Caps::default(), on_shelf, |_| false)).collect(), max)
+    source::fit_hints(music_hints(&HintCtx { list_open, on_shelf, ..HintCtx::default() }), max)
+}
+
+/// The keys of an open overlay (a question, the actions menu, the keys list), as hints: only
+/// these show while it is open. None when no overlay is open.
+fn overlay_hints<C: Catalog, E: EngineLink>(app: &App<C, E>) -> Option<Vec<source::Hint>> {
+    use crate::actions::Mode;
+    fn words(text: &str) -> Vec<source::Hint> {
+        text.split("  ").enumerate().map(|(i, h)| source::Hint::new(h.to_owned(), 0, i as u16)).collect()
+    }
+    if let Some(ask) = app.ask() {
+        return Some(words(&ask.keys));
+    }
+    if app.settings().keys.is_some() {
+        return Some(words("↑/↓ scroll  esc close"));
+    }
+    match app.actions_mode() {
+        Mode::Closed | Mode::Confirm(_) => None,
+        Mode::Menu(m) => {
+            let verb = m.choices.get(m.selected).map_or_else(|| "choose".to_owned(), |c| c.label().to_lowercase());
+            Some(words(&format!("↑/↓ choose  enter {verb}  esc close")))
+        }
+        Mode::Picker(_) => Some(words("↑/↓ choose  enter add  esc cancel")),
+        Mode::Naming(_) => Some(words("enter create  esc cancel")),
+        Mode::Credits(c) => Some(words(if matches!(&c.state, crate::actions::CreditsState::Lines(l) if l.len() > app.rows()) { "↑/↓ scroll  esc close" } else { "esc close" })),
+    }
+}
+
+/// The title of the mode `0` moves to; None without plugins.
+fn next_mode_title<C: Catalog, E: EngineLink>(app: &App<C, E>) -> Option<&str> {
+    if !app.has_modes() {
+        return None;
+    }
+    match app.mode_after() {
+        None => Some("Apple Music"),
+        Some(i) => app.plugin_modes().find(|(m, _)| *m == i).map(|(_, t)| t),
+    }
 }
 
 // ---- lyrics ----
@@ -971,38 +1143,63 @@ fn wrapped_rows(text: &str, w: usize, cap: usize) -> usize {
 /// line.
 fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>) {
     hline(buf, r.x, r.y, r.width, "─", Style::new().fg(DIM));
-    let view = app.mode_view();
-    playbar::draw(buf, Rect::new(r.x, r.y + 1, r.width, 2), view.as_ref(), &app.mode_marks(), app.volume);
-    status_line(buf, Rect::new(r.x, r.y + 3, r.width, 1), app, view.as_ref().is_some_and(|v| v.state == PlayState::Loading));
+    let view = app.heard_view();
+    playbar::draw(buf, Rect::new(r.x, r.y + 1, r.width, 2), view.as_ref(), &app.heard_marks(), app.volume);
+    status_line(buf, Rect::new(r.x, r.y + 3, r.width, 1), app, view.as_ref());
 }
 
-/// The status line: a question a plugin asks, a warning, the last message, or the key hints.
-/// Apple Music's and every plugin's go through it, so a message shows in every mode.
-fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>, loading: bool) {
+/// The status line, the same in every mode. In order: a passing message (until the next key), the
+/// lasting problem (a fatal engine error, or no audio output: they stay until resolved, and
+/// come back after a message), the keys of an open overlay or question, Loading, then the key
+/// hints of the mode on screen. A question is a box, not a line (see [`question_box`]).
+fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>, view: Option<&source::PlayView<'_>>) {
+    let loading = view.is_some_and(|v| v.state == PlayState::Loading);
+    let space = source::space_hint(view);
     let muted = Style::new().fg(MUTED);
     let dim = Style::new().fg(DIM);
     let p = &app.player;
     let room = r.width.saturating_sub(1);
-    let question = app.open_plugin_screen().and_then(|plugin| plugin.question()).or_else(|| app.plugin_page_view().and_then(|v| v.question()));
-    if let Some(question) = question {
-        let end = put(buf, r.x + 1, r.y, question, room, Style::new().fg(WARN).add_modifier(Modifier::BOLD));
-        put(buf, end, r.y, "  y yes, any other key no", r.right().saturating_sub(end), Style::new().fg(WARN));
+    let at = r.x + 1;
+    let fit = |hints: Vec<source::Hint>| source::fit_hints(hints, room as usize);
+    if let Some(msg) = &app.status {
+        put(buf, at, r.y, msg, room, Style::new());
+    } else if let Some(problem) = app.problem() {
+        // Bold in the warning colour; the missing output is added when it fits.
+        let warn = Style::new().fg(WARN).add_modifier(Modifier::BOLD);
+        let end = put(buf, at, r.y, problem, room, warn);
+        if p.no_output {
+            let also = " · no audio output";
+            if width(problem) + width(also) <= room as usize {
+                put(buf, end, r.y, also, r.right().saturating_sub(end), Style::new().fg(WARN));
+            }
+        }
     } else if p.no_output {
-        put(buf, r.x + 1, r.y, "No audio output: connect speakers or headphones (playback waits for one)", room, Style::new().fg(WARN));
-    } else if let Some(msg) = &app.status {
-        put(buf, r.x + 1, r.y, msg, room, Style::new());
+        put(buf, at, r.y, "No audio output: connect speakers or headphones (playback waits for one)", room, Style::new().fg(WARN).add_modifier(Modifier::BOLD));
+    } else if let Some(hints) = overlay_hints(app) {
+        put(buf, at, r.y, &fit(hints), room, dim);
     } else if loading {
-        put(buf, r.x + 1, r.y, "Loading…", room, muted);
+        put(buf, at, r.y, "Loading…", room, muted);
     } else if let Some(view) = app.plugin_page_view() {
         // A plugin's settings page, or the marketplace: its own keys.
-        put(buf, r.x + 1, r.y, &source::fit_hints(blocks_ui::hint_list(view), room as usize), room, dim);
+        put(buf, at, r.y, &fit(blocks_ui::hint_list(view)), room, dim);
     } else if app.settings_open() {
-        put(buf, r.x + 1, r.y, crate::app::settings::HINT, room, dim);
+        put(buf, at, r.y, crate::app::settings::HINT, room, dim);
     } else if let Some(plugin) = app.open_plugin_screen() {
-        let shared = if plugin.typing() { Vec::new() } else { source::shared_hints(app.mode_caps(), plugin.arrows_move(), |c| plugin.uses_key(c)) };
-        put(buf, r.x + 1, r.y, &source::fit_hints(plugin.hints().into_iter().chain(shared).collect(), room as usize), room, dim);
+        let shared = if plugin.typing() { Vec::new() } else { source::shared_hints(app.heard_caps(), plugin.arrows_move(), space, |c| plugin.uses_key(c)) };
+        put(buf, at, r.y, &fit(plugin.hints().into_iter().chain(shared).collect()), room, dim);
     } else {
-        put(buf, r.x + 1, r.y, &hint_line_with(app.list_open(), app.page_on_shelf(), room as usize), room, dim);
+        let ctx = HintCtx {
+            list_open: app.list_open(),
+            on_shelf: app.page_on_shelf(),
+            caps: app.heard_caps(),
+            space,
+            retry: app.retry_offered(),
+            sidebar_shown: app.sidebar.shown_at(r.width),
+            sidebar_focused: app.sidebar.focused,
+            typing: app.search_focused(),
+            next_mode: next_mode_title(app),
+        };
+        put(buf, at, r.y, &fit(music_hints(&ctx)), room, dim);
     }
 }
 
@@ -1014,7 +1211,7 @@ mod tests {
     /// and a plugin's keep and drop the shared hints by the same ranks, at any width.
     #[test]
     fn both_modes_fit_the_shared_hints_the_same_way() {
-        let shared = source::shared_hints(source::Caps::default(), false, |_| false);
+        let shared = source::shared_hints(source::Caps::default(), false, source::SPACE_HINT, |_| false);
         for max in [200, 80, 60, 40] {
             let music = hint_line(false, max);
             let own = source::Hint::new("j/k move  enter open", 0, 0);
@@ -1045,7 +1242,7 @@ mod tests {
     fn a_long_set_of_plugin_hints_leaves_the_same_shared_hints_as_apple_music() {
         let own = |texts: &[(&str, u8)]| -> Vec<source::Hint> { texts.iter().enumerate().map(|(i, (t, r))| source::Hint::new(t.to_string(), *r, 10 + i as u16)).collect() };
         let library = own(&[("P play", 2), ("s sort: title", 2), ("r refresh", 2), ("X sign out", 2), ("/ search", 1), ("0 Apple Music", 4)]);
-        let shared = source::shared_hints(source::Caps::default(), false, |_| false);
+        let shared = source::shared_hints(source::Caps::default(), false, source::SPACE_HINT, |_| false);
         for max in [79, 60] {
             let music = hint_line(false, max);
             let plugin = source::fit_hints(library.iter().cloned().chain(shared.iter().cloned()).collect(), max);

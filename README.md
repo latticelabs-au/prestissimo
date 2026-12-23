@@ -91,8 +91,18 @@ until the next song), `,` Settings, `?` every key, `q`
 quit (`Alt+,` and `Alt+?` also while typing a search). `Ctrl+C` asks first: it shows "Press Ctrl+C
 again to quit", and a second one within 2 seconds quits (any other key cancels). The play bar, the
 status line, the volume and mute, the playback keys, `,`, `?`, `q` and `Ctrl+C` are the same in
-every mode, and show the mode's own source: in a plugin's mode, the plugin's. In an opened album or playlist, `P` plays
+every mode, and show what you hear, whichever mode is on screen. In an opened album or playlist, `P` plays
 all of it in order and `S` shuffles all of it.
+
+The status line shows, in order: a message (until the next key), a lasting problem (a fatal engine
+error such as a refused sign-in, in bold; it stays until you play something that starts, sign in
+or sign out, and a message shows over it for a moment), the keys of an open menu or question, then
+the keys of where you are. `? keys` and `, settings` are on it in every mode. The hints are in one
+style: a named key in lower case (`enter`, `esc`, `tab`, `space`, `alt+0`) or a letter as typed,
+then a verb. They follow the context: `space play` while paused, `space stop` for a live
+broadcast, `r retry` on a page that did not load, the search box's own keys while you type, and
+the sidebar's while it has the focus. Every yes or no question, Apple Music's and a plugin's,
+is one box over the content (`y` yes; `Esc` keeps, or for a plugin any other key says no).
 
 On a terminal at least 100 columns wide the sidebar shows on the left, as on the web: Home, New,
 Radio, Search, your Library (Recently Added, then Songs, Albums and Artists in the order of the
@@ -217,8 +227,9 @@ server's web page shows within 10 minutes of opening the mode, or at once with `
 
 Switching modes never changes what you hear: a book plays on while you look through Apple Music.
 One plays at a time: playing a book pauses Apple Music, and playing anything from Apple Music
-pauses the book, which keeps its place and plays on from Audiobooks. Each mode's bar shows its
-own source, with the same keys; the media keys, headphone buttons and AI clients' pause and skip reach whatever you
+pauses the book, which keeps its place and plays on from Audiobooks. The one bar shows what you
+hear in every mode, like a phone's lock screen, and Space, `n`, `p`, `[` and `]` reach it: while a book
+plays, Apple Music's mode shows the book and Space pauses it. The media keys, headphone buttons and AI clients' pause and skip reach whatever you
 hear.
 
 Your place is kept on the server, as Audiobookshelf's own listening sessions, every 15 seconds and
@@ -278,8 +289,9 @@ version, and that its DLL is the one the plugin list names (its SHA-256). The li
 plugins built and attested by their own repository's release workflow; `owner/repo` installs
 check the manifest and the API version alone. A plugin updates only from where it came from:
 the list, or the repository named at install (a repository renamed since is still the same one).
-Another repository's plugin with the same id is never offered as an update, and never installed
-over yours. The list is fetched only when the marketplace opens or a command needs it, and kept
+Another repository's plugin with the same id is never offered as an update. It is put over yours
+only when you ask: `i` on it asks first, and `y` replaces the plugin installed by hand, or from
+another repository, with the listed one (its settings stay). The list is fetched only when the marketplace opens or a command needs it, and kept
 for a day. Making a plugin starts with "Use this template" on [latticelabs-au/prestissimo-plugin](https://github.com/latticelabs-au/prestissimo-plugin).
 
 Plugins run in one Prestissimo at a time: the window, or the one an AI client started without a
