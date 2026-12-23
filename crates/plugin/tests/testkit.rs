@@ -27,6 +27,31 @@ fn an_answer_for_some_calls_keeps_the_defaults_for_the_rest() {
 }
 
 #[test]
+fn a_call_is_seen_only_once_answered() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let test = TestHost::new();
+    let answered = Arc::new(AtomicBool::new(false));
+    let flag = answered.clone();
+    test.answer_some(move |call| match call {
+        HostCall::Play(_) => {
+            std::thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+            None
+        }
+        _ => None,
+    });
+    let host = test.host();
+    let thread = std::thread::spawn(move || {
+        let _ = host.play(PlayRequest::default());
+    });
+    let seen = test.wait_until(Duration::from_secs(5), |calls| calls.iter().any(|c| matches!(c, HostCall::Play(_))));
+    assert!(seen, "the play call is seen");
+    assert!(answered.load(Ordering::SeqCst), "what the answer did is done when the wait sees the call");
+    thread.join().unwrap();
+}
+
+#[test]
 fn waiting_wakes_on_the_call_and_gives_up_at_its_limit() {
     let test = TestHost::new();
     let host = test.host();

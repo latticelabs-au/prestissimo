@@ -64,7 +64,6 @@ fn requests(abs: &FakeAbs, path: &str, n: usize) {
 fn pause_reported(abs: &FakeAbs, at: f64) {
     eventually("the pause's place on the server", || abs.with(|s| s.place_of(A)).map(|p| p.0) == Some(at));
     eventually("the server's time read back", || abs.requests_to(&format!("/api/me/progress/{A}")).len() >= 2);
-    std::thread::sleep(Duration::from_millis(50));
 }
 
 /// What the event thread may wait for: Quit, measured.
