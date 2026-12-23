@@ -7,7 +7,7 @@ use prestissimo_protocol::{Command as Engine, Event as EngineEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What the stand-in plugin saw and what it reports.
 #[derive(Default)]
@@ -386,6 +386,19 @@ fn a_book_starting_pauses_apple_music_and_late_reports_about_the_song_are_stale(
     assert!(top(&app, 120).ends_with("0 Apple Music · Fake ▶"), "{}", top(&app, 120));
 }
 
+/// A song heard while a plugin's mode is on screen: the bar shows the song, so its tick redraws.
+#[test]
+fn a_song_heard_in_a_plugins_mode_redraws_on_the_tick() {
+    let (mut app, _seen) = player();
+    music(&mut app);
+    key(&mut app, KeyCode::Char('0'));
+    assert!(app.open_plugin_screen().is_some(), "the plugin's mode is on screen");
+    assert!(app.wants_tick(), "the song plays");
+    app.take_dirty();
+    app.on_tick(Instant::now() + Duration::from_secs(1));
+    assert!(app.take_dirty(), "the song's bar moves in the plugin's mode");
+}
+
 #[test]
 fn apple_musics_mode_shows_the_book_heard_and_playing_a_song_pauses_the_book() {
     let (mut app, seen) = player();
@@ -706,6 +719,12 @@ fn a_plugins_notice_and_question_use_the_players_status_line() {
     // A message does not hide the box that waits for its answer.
     app.set_status("Something else");
     assert!(screen(&app, 120, 20).contains("Remove this book's download?"));
+    // The one question key: any key but y is no, which the plugin hears as Esc, and y is yes.
+    seen.lock().unwrap().keys.clear();
+    key(&mut app, KeyCode::Char('k'));
+    assert_eq!(seen.lock().unwrap().keys, [KeyCode::Esc]);
+    key(&mut app, KeyCode::Char('y'));
+    assert_eq!(seen.lock().unwrap().keys, [KeyCode::Esc, KeyCode::Char('y')]);
 }
 
 /// `+`, `-` and `m` are the one volume, from either mode, shown in the bar at once.
@@ -822,6 +841,11 @@ fn the_bar_shows_the_book_heard_in_apple_musics_mode_and_the_keys_reach_it() {
     says(&mut app, &seen, "take");
     key(&mut app, KeyCode::Char('0'));
     assert!(app.open_plugin_screen().is_none(), "Apple Music's mode is on screen");
+    // The bar shows the book's time and progress, so the 4 Hz tick follows the book, not the mode.
+    assert!(app.wants_tick(), "the book plays, so its time moves");
+    app.take_dirty();
+    app.on_tick(Instant::now());
+    assert!(app.take_dirty(), "a tick redraws the bar for the book");
     let bar = footer(&app, 120);
     assert!(bar[1].starts_with(" ▶ Chapter 11"), "{}", bar[1]);
     assert!(!bar[1].contains("autoplay") && !bar[1].contains("shuffle"), "{}", bar[1]);
@@ -835,6 +859,7 @@ fn the_bar_shows_the_book_heard_in_apple_musics_mode_and_the_keys_reach_it() {
     assert!(app.engine_mut().take_sent().is_empty());
     assert!(footer(&app, 120)[1].starts_with(" ‖ Chapter 11"), "{}", footer(&app, 120)[1]);
     assert!(footer(&app, 120)[3].contains("space play"), "{}", footer(&app, 120)[3]);
+    assert!(!app.wants_tick(), "no timer once the book is paused");
     // The same with the book paused: n, p and ] still reach it.
     seen.lock().unwrap().commands.clear();
     key(&mut app, KeyCode::Char('n'));

@@ -653,17 +653,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
                 Mode::Naming(n)
             }
-            // Only `y` deletes: Enter chose Delete from Library in the menu, so a held Enter
-            // (auto-repeat) must never answer this too.
-            Mode::Confirm(target) => match code {
-                KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
-                    let working = format!("Deleting {} from your library...", quoted(&target.item));
-                    self.ask_worker(Request::DeleteFromLibrary(target.item), working);
-                    return true;
-                }
-                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('n' | 'N') => Mode::Closed,
-                _ => Mode::Confirm(target),
-            },
+            // The delete question is answered before any key gets here: see `App::question_key`.
+            Mode::Confirm(target) => Mode::Confirm(target),
             Mode::Credits(mut c) => match code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Backspace => Mode::Closed,
                 code => {
@@ -679,6 +670,20 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             },
         };
         true
+    }
+
+    /// The answer to the delete question ([`crate::app::question`] decides which key gives it).
+    pub(crate) fn answer_delete_question(&mut self, yes: bool) {
+        match std::mem::take(&mut self.actions.mode) {
+            Mode::Confirm(target) => {
+                self.dirty = true;
+                if yes {
+                    let working = format!("Deleting {} from your library...", quoted(&target.item));
+                    self.ask_worker(Request::DeleteFromLibrary(target.item), working);
+                }
+            }
+            other => self.actions.mode = other,
+        }
     }
 
     /// Pasted text while a dialog is open: into the name input, ignored elsewhere. False when
@@ -881,8 +886,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     // ---- answers ----
 
     /// An action finished ([`Update::ActionDone`]): the data the worker sent ahead of it is
-    /// taken in, the message goes to the status line (unless empty, or a fatal engine error holds
-    /// the line), and a changed library is synced again in the background.
+    /// taken in, the message goes to the status line as a passing one (unless empty; a lasting
+    /// problem returns after the next key), and a changed library is synced again in the background.
     pub(crate) fn finish_action(&mut self, message: String, library_changed: bool) {
         while let Some(o) = self.actions.outcomes.as_ref().and_then(|r| r.try_recv().ok()) {
             self.take_outcome(o);

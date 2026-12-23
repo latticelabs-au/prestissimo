@@ -940,7 +940,7 @@ impl Worker {
         }
         let book = if let Page::Book(id) = &page { Some(id.clone()) } else { None };
         self.stack.push(page);
-        self.library_query.clear();
+        // The Library's search stays, so going back from a page found by it shows the results.
         self.book = None;
         self.book_failed = None;
         if let Some(id) = book {
@@ -1192,7 +1192,9 @@ impl Worker {
     /// Shows the screen again after the book held started or stopped playing (a play, a pause):
     /// the page of that book, or a screen of books, whose marks say `▶` or `‖`.
     pub(crate) fn show_page(&self) {
-        if self.page_book().is_some_and(|id| self.playing_book() == Some(id)) || self.on_books() {
+        // The Series and Authors tabs have no book marks: nothing on them changes with a play.
+        let marked = self.on_books() && !(self.stack.is_empty() && matches!(self.tab, Tab::Series | Tab::Authors));
+        if self.page_book().is_some_and(|id| self.playing_book() == Some(id)) || marked {
             self.show();
         }
     }

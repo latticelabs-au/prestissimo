@@ -6,7 +6,7 @@
 //!
 //! The play bar, the status line and the keys the player handles itself belong to the player
 //! (see [`crate::app::source`]): this draws none of them. What a screen adds to the status line is
-//! its own key hints ([`hints`]) and the question it asks ([`BlockView::question`]).
+//! its own key hints ([`hints`]) and the question it asks ([`BlockView::question`], drawn as the one question box).
 //!
 //! Only the rows on screen are drawn, and rows are drawn with no heap formatting, so a list of
 //! thousands of rows draws as fast as one of ten.
@@ -45,6 +45,13 @@ fn draw_with(buf: &mut Buffer, area: Rect, view: &BlockView, in_settings: bool) 
             look::section_header(buf, area.x + 1, area.right().saturating_sub(1), area.y, &title.replace("  ", " · "));
             body = Rect::new(area.x, area.y + 1, area.width, area.height.saturating_sub(1));
         }
+        // A form sits where Settings' own rows do: at the top left, in the same columns.
+        if let (Body::Form(form), false) = (&view.screen.body, view.screen.loading) {
+            if body.height > 0 {
+                form_body(buf, body, view, form, true);
+            }
+            return;
+        }
         draw_body(buf, Rect::new(body.x + 1, body.y, body.width.saturating_sub(2), body.height), view);
         return;
     }
@@ -81,7 +88,7 @@ fn draw_body(buf: &mut Buffer, body: Rect, view: &BlockView) {
         Body::List(list) => list_rows(buf, body, view, list),
         Body::Shelves(shelves) => shelves_body(buf, body, view, shelves),
         Body::Page(page) => page_body(buf, body, view, page),
-        Body::Form(form) => form_body(buf, body, view, form),
+        Body::Form(form) => form_body(buf, body, view, form, false),
         Body::Text(lines) => text_body(buf, body, view, lines),
     }
 }
@@ -114,7 +121,7 @@ fn lower_first(text: &str) -> String {
 /// goes back to, and `0` with the next mode's title. In a form or a search box, the keys of that.
 /// The status line fits them with the shared transport hints through one function
 /// ([`source::fit_hints`]), so both modes drop the same ones first. Empty while a question is open
-/// (the status line shows the question then).
+/// (the question is a box, with its keys on the status line then).
 pub fn hint_list(view: &BlockView) -> Vec<source::Hint> {
     if view.question.is_some() {
         return Vec::new();
@@ -443,16 +450,22 @@ const FORM_W: u16 = 64;
 /// message. The block is centred, at most [`FORM_W`] wide, and starts a third of the way down
 /// when there is room, as [`look::centered`] places text. Labels and values sit in Settings'
 /// columns ([`look::columns`]). An empty field shows its example dim; a working form shows the
-/// plugin's message, or "Working...".
-fn form_body(buf: &mut Buffer, r: Rect, view: &BlockView, form: &Form) {
+/// plugin's message, or "Working...". As a page of Settings (`in_settings`) it is not centred: it
+/// starts at the top left of the body with the full width, as Settings' own rows do, so the
+/// labels and values line up with theirs.
+fn form_body(buf: &mut Buffer, r: Rect, view: &BlockView, form: &Form, in_settings: bool) {
     if r.height == 0 {
         return;
     }
     // Title, a gap, the fields, a gap and the message.
     let block_h = (form.fields.len() as u16).saturating_add(4);
-    let bw = r.width.min(FORM_W);
-    let by = r.y + (r.height / 3).min(r.height.saturating_sub(block_h));
-    let block = Rect::new(r.x + (r.width - bw) / 2, by, bw, r.bottom() - by);
+    let block = if in_settings {
+        r
+    } else {
+        let bw = r.width.min(FORM_W);
+        let by = r.y + (r.height / 3).min(r.height.saturating_sub(block_h));
+        Rect::new(r.x + (r.width - bw) / 2, by, bw, r.bottom() - by)
+    };
     put(buf, block.x + 1, block.y, &form.title, block.width.saturating_sub(2), Style::new().add_modifier(Modifier::BOLD));
     let longest = form.fields.iter().map(|f| width(&f.label)).max().unwrap_or(0);
     let (label_x, label_w, field_x) = look::columns(block, longest);

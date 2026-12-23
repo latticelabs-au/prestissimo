@@ -910,11 +910,7 @@ fn music_hints(c: &HintCtx<'_>) -> Vec<source::Hint> {
     use source::Hint;
     if c.typing {
         let mut hints = vec![Hint::new("type to search", 0, 0), Hint::new("enter play", 0, 10), Hint::new("tab results", 1, 20), Hint::new("esc leave", 1, 30)];
-        if let Some(next) = c.next_mode {
-            hints.push(Hint::new(format!("alt+0 {next}"), 4, 40));
-        }
-        hints.push(Hint::new("alt+, settings", 5, 50));
-        hints.push(Hint::new("alt+? keys", 3, 60));
+        hints.extend(source::typing_hints(c.next_mode));
         return hints;
     }
     let mut hints: Vec<Hint> = Vec::with_capacity(24);
@@ -1149,8 +1145,9 @@ fn footer<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>)
 }
 
 /// The status line, the same in every mode. In order: a passing message (until the next key), the
-/// lasting problem (a fatal engine error, or no audio output: they stay until resolved, and
-/// come back after a message), the keys of an open overlay or question, Loading, then the key
+/// keys of an open overlay or question (they come first: an overlay is open only while the user
+/// answers it), the lasting problem (a fatal engine error, or no audio output: they stay until
+/// resolved, and come back after a message), Loading, then the key
 /// hints of the mode on screen. A question is a box, not a line (see [`question_box`]).
 fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>, view: Option<&source::PlayView<'_>>) {
     let loading = view.is_some_and(|v| v.state == PlayState::Loading);
@@ -1163,6 +1160,9 @@ fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C
     let fit = |hints: Vec<source::Hint>| source::fit_hints(hints, room as usize);
     if let Some(msg) = &app.status {
         put(buf, at, r.y, msg, room, Style::new());
+    } else if let Some(hints) = overlay_hints(app) {
+        // An open overlay's keys come first: it is the user's answer to the problem, not hidden by it.
+        put(buf, at, r.y, &fit(hints), room, dim);
     } else if let Some(problem) = app.problem() {
         // Bold in the warning colour; the missing output is added when it fits.
         let warn = Style::new().fg(WARN).add_modifier(Modifier::BOLD);
@@ -1175,8 +1175,6 @@ fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C
         }
     } else if p.no_output {
         put(buf, at, r.y, "No audio output: connect speakers or headphones (playback waits for one)", room, Style::new().fg(WARN).add_modifier(Modifier::BOLD));
-    } else if let Some(hints) = overlay_hints(app) {
-        put(buf, at, r.y, &fit(hints), room, dim);
     } else if loading {
         put(buf, at, r.y, "Loading…", room, muted);
     } else if let Some(view) = app.plugin_page_view() {
@@ -1185,7 +1183,7 @@ fn status_line<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C
     } else if app.settings_open() {
         put(buf, at, r.y, crate::app::settings::HINT, room, dim);
     } else if let Some(plugin) = app.open_plugin_screen() {
-        let shared = if plugin.typing() { Vec::new() } else { source::shared_hints(app.heard_caps(), plugin.arrows_move(), space, |c| plugin.uses_key(c)) };
+        let shared = if plugin.typing() { source::typing_hints(None) } else { source::shared_hints(app.heard_caps(), plugin.arrows_move(), space, |c| plugin.uses_key(c)) };
         put(buf, at, r.y, &fit(plugin.hints().into_iter().chain(shared).collect()), room, dim);
     } else {
         let ctx = HintCtx {

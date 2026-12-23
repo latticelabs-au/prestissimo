@@ -11,7 +11,8 @@
 //!
 //! Everything every mode shares is the player's, built once and showing what is heard (see
 //! [`crate::app::source`]): the play bar (state, title, speed, volume, progress), the status line
-//! (the plugin's notices, its question and its key hints go through it), the transport keys
+//! (the plugin's notices and its key hints go through it; its question is the one box of
+//! [`crate::app::question`], with only its keys on the status line), the transport keys
 //! (Space, `n`, `p`, Left, Right, `[` and `]`), the one volume with `+`, `-` and `m`, the audio
 //! output, Settings (`,`), the keys list (`?`) and quitting (`q`, and Ctrl+C asked twice). A plugin
 //! draws only its content area, and its [`Plugin::now_playing`], [`Plugin::speed`] and
@@ -94,8 +95,8 @@ pub trait Plugin: Send {
         Vec::new()
     }
 
-    /// The yes or no question it asks, which the status line shows in place of everything but
-    /// its answer: `y` answers yes, any other key no.
+    /// The yes or no question it asks, which shows in the one question box ([`crate::app::question`]),
+    /// with only its keys on the status line: `y` answers yes, any other key no.
     fn question(&self) -> Option<&str> {
         None
     }

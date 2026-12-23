@@ -210,6 +210,42 @@ fn no_key_waits_on_a_server_that_takes_650_ms_with_5000_books() {
     assert!(took < Duration::from_millis(1_900), "{took:?}");
 }
 
+/// The last minute of a book: the time left reads "under 1 min" for all of it, so the 5,000-row
+/// Library is not sent again for each second (#77).
+#[test]
+fn the_last_minute_of_a_book_sends_no_library_again() {
+    let abs = FakeAbs::start();
+    big_library(&abs);
+    let test = signed_in(&abs);
+    let (place, _store) = answer_as_services(&test);
+    let mut plugin = plugin_with(&test, Config::standard());
+    let _budget = budget_lock();
+    plugin.event(Event::ModeOpened);
+    wait_shown(&test, "Home", is_home);
+    plugin.event(tab('2'));
+    wait_shown(&test, "the library", is_library);
+    let before = plays(&test).len();
+    plugin.event(Event::Action { key: 'P', row: Some("li-00005".into()) });
+    assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Play(_))).count() > before), "it never played");
+    // The book is 36,005 s long: 59 s are left at 35,946 s, and the ticks stop 15 s short of the end.
+    *place.lock().unwrap() = Some(35_946.0);
+    plugin.event(Event::Player(PlayerEvent::Playing { at: 35_946.0 }));
+    std::thread::sleep(Duration::from_millis(300));
+    let before_ticks = library_screens(&test);
+    for i in 0..176 {
+        let at = 35_946.0 + i as f64 * 0.25;
+        *place.lock().unwrap() = Some(at);
+        plugin.event(Event::Player(PlayerEvent::Position { at }));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let sent = library_screens(&test) - before_ticks;
+    println!("the last minute of a book, in ticks of 0.25 s: {sent} library screens sent");
+    assert!(sent <= 1, "the library was sent {sent} times in the last minute");
+    let last = last_shown(&test).unwrap();
+    let cells: Vec<_> = rows_of(&last).iter().filter(|r| r.id == "li-00005").map(|r| r.cells.clone()).collect();
+    assert!(rows_of(&last).iter().any(|r| r.cells.last().is_some_and(|c| c == "under 1 min left")), "the row says the last minute in one word: {cells:?}");
+}
+
 /// A test host signed in to the fake: the sign-in is made before the fake is slow.
 fn signed_in_slowly(abs: &FakeAbs) -> TestHost {
     let delay = abs.with(|s| s.delay.take());

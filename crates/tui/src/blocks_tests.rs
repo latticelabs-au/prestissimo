@@ -1103,6 +1103,7 @@ fn row_text_starts_in_one_column_whatever_marks_the_rows_carry() {
 
 #[test]
 fn the_mark_column_is_worked_out_once_per_screen_and_a_5000_row_list_keeps_its_budget() {
+    let _budget = crate::budget_lock();
     let marks: Vec<Option<&str>> = (0..5000).map(|i| if i % 3 == 0 { Some("↓ now") } else { None }).collect();
     let mut view = BlockView::new();
     view.set(marked_list(&marks, Some(6)));
@@ -1175,16 +1176,25 @@ fn the_search_count_comes_with_the_first_character_and_says_no_matches_for_none(
     let out = text(&drawn(&view, 80, 12));
     assert!(!out.contains("found"), "a blank query is no query: {out}");
     key(&mut view, KeyCode::Backspace);
-    let started = Instant::now();
-    typed(&mut view, "x");
-    let out = text(&drawn(&view, 80, 12));
+    // Each key and its frame is timed on its own: the budget is 16 ms a key, not for the lot.
+    let mut worst = Duration::ZERO;
+    let mut step = |view: &mut BlockView, code: KeyCode| {
+        let started = Instant::now();
+        key(view, code);
+        let out = text(&drawn(view, 80, 12));
+        worst = worst.max(started.elapsed());
+        out
+    };
+    let out = step(&mut view, KeyCode::Char('x'));
     assert!(out.contains("no matches"), "{out}");
-    key(&mut view, KeyCode::Backspace);
-    typed(&mut view, "0001");
-    let out = text(&drawn(&view, 80, 12));
+    step(&mut view, KeyCode::Backspace);
+    for c in "000".chars() {
+        step(&mut view, KeyCode::Char(c));
+    }
+    let out = step(&mut view, KeyCode::Char('1'));
     assert!(out.contains("1 found"), "{out}");
-    println!("five keys and their frames over 5,000 rows: {:.3} ms", started.elapsed().as_secs_f64() * 1000.0);
-    assert!(started.elapsed() < Duration::from_millis(16 * 5));
+    println!("the worst of six search keys with their frames over 5,000 rows: {:.3} ms", worst.as_secs_f64() * 1000.0);
+    assert!(worst < Duration::from_millis(16), "{worst:?}");
     // Closed and opened again: no count until a character.
     key(&mut view, KeyCode::Esc);
     key(&mut view, KeyCode::Char('/'));
@@ -1297,7 +1307,7 @@ fn a_tab_or_enter_is_no_going_back_and_the_plugins_cursor_wins() {
     view.set(page_screen("book/x", "library"));
     view.set(library(None));
     assert_eq!(view.selected_row(), Some("a"), "no back was pressed: the first row");
-    // A remote search's query is not kept.
+    // A remote search's query is kept too: see the test below.
     let remote = |query: bool| {
         let mut l = list("found", vec![Section { title: None, rows: rows(&["r1", "r2"]) }], Search::Remote, None);
         if query {
@@ -1311,7 +1321,37 @@ fn a_tab_or_enter_is_no_going_back_and_the_plugins_cursor_wins() {
     view.set(Screen { back: Some("found".into()), ..page_screen("book/z", "found") });
     key(&mut view, KeyCode::Esc);
     view.set(remote(false));
-    assert_eq!(view.query(), None, "the plugin's back screen holds the plain list");
+    assert_eq!(view.query(), Some("x"), "the query is back in the box");
+    assert_eq!(view.take_resend(), Some(Event::Search { list: "found".into(), query: "x".into() }), "and the plugin hears it once");
+    assert_eq!(view.take_resend(), None);
+}
+
+/// A book opened from a remote search comes back with the search open and the query sent again,
+/// whether the plugin kept its results or not. A going back with no search open sends nothing.
+#[test]
+fn back_from_a_remote_search_puts_the_query_back_and_sends_it_again() {
+    let remote = || list_screen(list("library", vec![Section { title: None, rows: rows(&["a", "b", "c"]) }], Search::Remote, None));
+    let mut view = BlockView::new();
+    view.set(remote());
+    key(&mut view, KeyCode::Char('/'));
+    assert!(matches!(key(&mut view, KeyCode::Char('s')), KeyOutcome::Send(Event::Search { .. })));
+    key(&mut view, KeyCode::Char('e'));
+    key(&mut view, KeyCode::Down);
+    let row = view.selected_row().map(str::to_owned).unwrap();
+    view.set(page_screen("book/x", "library"));
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
+    view.set(remote());
+    assert_eq!(view.query(), Some("se"));
+    assert_eq!(view.selected_row(), Some(row.as_str()));
+    assert_eq!(view.take_resend(), Some(Event::Search { list: "library".into(), query: "se".into() }));
+    // With no search open there is nothing to send.
+    key(&mut view, KeyCode::Esc);
+    view.set(remote());
+    view.set(page_screen("book/y", "library"));
+    key(&mut view, KeyCode::Esc);
+    view.set(remote());
+    assert_eq!(view.query(), None);
+    assert_eq!(view.take_resend(), None);
 }
 
 #[test]

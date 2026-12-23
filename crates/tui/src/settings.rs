@@ -1035,8 +1035,28 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.settings.keys_max.set(max);
     }
 
+    /// The answer to Settings' open question ([`crate::app::question`] decides which key gives it):
+    /// yes does what the question asked, no keeps things as they are.
+    pub(crate) fn answer_settings_question(&mut self, yes: bool) {
+        let Some(question) = self.settings.confirm.take() else { return };
+        self.dirty = true;
+        if !yes {
+            return;
+        }
+        match question {
+            Confirm::SignOut => {
+                if self.ask_settings_worker(Request::SignOut) {
+                    self.status = Some("Signing out...".into());
+                }
+            }
+            Confirm::Unlink(a) => self.change_assistant(a, false),
+            Confirm::RemovePlugin { key, .. } => self.remove_plugin_key(&key),
+            Confirm::ReplacePlugin { key, name, .. } => self.replace_plugin_key(&key, &name),
+        }
+    }
+
     /// Settings' keys, after an open actions menu's and before everything else: the keys overlay
-    /// and Settings' question take every key; `,` and `?` work from anywhere (with Alt while
+    /// takes every key (Settings' question is answered before, by `App::question_key`); `,` and `?` work from anywhere (with Alt while
     /// typing a search); while Settings is open its keys move and change it, and the keys that
     /// would act on the view under it do nothing. False when the key is someone else's (a digit
     /// or `/` closes Settings first).
@@ -1067,28 +1087,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             };
             return true;
         }
-        if let Some(question) = self.settings.confirm.clone() {
-            self.dirty = true;
-            match code {
-                // Only `y`: Enter chose the item, so a held Enter must never answer this too.
-                KeyCode::Char('y' | 'Y') if !ctrl && !alt => {
-                    self.settings.confirm = None;
-                    match question {
-                        Confirm::SignOut => {
-                            if self.ask_settings_worker(Request::SignOut) {
-                                self.status = Some("Signing out...".into());
-                            }
-                        }
-                        Confirm::Unlink(a) => self.change_assistant(a, false),
-                        Confirm::RemovePlugin { key, .. } => self.remove_plugin_key(&key),
-                        Confirm::ReplacePlugin { key, name, .. } => self.replace_plugin_key(&key, &name),
-                    }
-                }
-                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('n' | 'N') => self.settings.confirm = None,
-                _ => {}
-            }
-            return true;
-        }
+        // A question is answered before any key gets here: see `App::question_key`.
         // Apple Music's search box is not on screen in a plugin's mode, whatever its focus.
         let typing = self.search_focused() && self.plugin.is_none();
         // `,` and `?`: plain (or AltGr) unless typing, Alt anywhere.

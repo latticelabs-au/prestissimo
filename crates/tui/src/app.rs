@@ -449,8 +449,6 @@ pub struct App<C, E> {
     /// it. Set while drawing.
     lyrics_drawn: std::cell::Cell<(usize, usize, usize)>,
     pub(crate) status: Option<String>,
-    /// The status line holds a fatal engine error: background messages (a library sync, a
-    /// media-key problem) do not replace it; the user's next key, media key or command does.
     /// Visible list rows (from the terminal height).
     rows: usize,
     dirty: bool,
@@ -1562,6 +1560,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             return;
         }
         self.quit_armed = None;
+        // An open question takes its keys before any other (see [`question`]).
+        if self.question_key(key) {
+            return;
+        }
         // A plugin's mode takes every key (see [`plugins`]).
         if self.plugin_open() {
             self.plugin_key(key);
@@ -2710,8 +2712,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
         if shown != p.shown {
             p.shown = shown;
-            // Apple Music's bar is not on screen in a plugin's mode.
-            self.dirty |= self.plugin.is_none();
+            // Apple Music's bar shows whenever it is the source heard, in any mode.
+            self.dirty |= self.heard().is_none();
         }
     }
 

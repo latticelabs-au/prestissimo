@@ -173,6 +173,9 @@ pub struct BlockView {
     left: Vec<Kept>,
     /// Esc or Backspace sent `Back` and no other screen has come since.
     going_back: bool,
+    /// A search to send again for the plugin: a going back to a list with a remote search puts
+    /// the query back in the box, and the plugin shows the results only when it hears it.
+    resend: Option<Event>,
 }
 
 impl Default for BlockView {
@@ -193,7 +196,7 @@ pub(super) fn list_of(screen: &Screen) -> Option<&List> {
 impl BlockView {
     /// An empty screen, until the plugin publishes one.
     pub fn new() -> BlockView {
-        BlockView { screen: Screen::default(), list: ListState::default(), shelves: ShelvesState::default(), form: FormState::default(), question: None, next_mode: "Apple Music".into(), left: Vec::new(), going_back: false }
+        BlockView { screen: Screen::default(), list: ListState::default(), shelves: ShelvesState::default(), form: FormState::default(), question: None, next_mode: "Apple Music".into(), left: Vec::new(), going_back: false, resend: None }
     }
 
     /// The title of the mode `0` moves to, named in the hints. Apple Music until told otherwise;
@@ -276,8 +279,17 @@ impl BlockView {
                     Some(Kept::List { row, query, top, .. }) => Some((row.as_deref(), query.as_deref(), *top)),
                     _ => None,
                 };
-                if let (Some((_, Some(query), _)), Search::Local, false) = (back_to, list.search, same) {
-                    state.query = Some(query.to_owned());
+                if let (Some((_, Some(query), _)), false) = (back_to, same) {
+                    match list.search {
+                        Search::Local => state.query = Some(query.to_owned()),
+                        // The plugin keeps its results for the query it was sent last, so the
+                        // same query sent again changes nothing when it already shows them.
+                        Search::Remote => {
+                            state.query = Some(query.to_owned());
+                            self.resend = Some(Event::Search { list: list.id.clone(), query: query.to_owned() });
+                        }
+                        Search::Off => {}
+                    }
                 }
                 state.folded = None;
                 // The mark column: as wide as the list says or its widest mark, and never narrower
@@ -357,7 +369,7 @@ impl BlockView {
             Kept::Shelves { snapshot: self.shelves_snapshot()?, top: self.shelves.top.get(), lefts: self.shelves.left.iter().map(Cell::get).collect() }
         } else {
             let list = list_of(&self.screen)?;
-            let query = self.list.query.clone().filter(|_| list.search == Search::Local);
+            let query = self.list.query.clone().filter(|_| list.search != Search::Off);
             Kept::List { id: list.id.clone(), row: self.selected_row().map(str::to_owned), query, top: self.list.top.get() }
         };
         self.left.retain(|k| !k.is(shelves, id));
@@ -368,7 +380,12 @@ impl BlockView {
         None
     }
 
-    /// A yes or no question in place of the hints; the next key answers it.
+    /// The search to send the plugin again after the last screen (see `resend`), once.
+    pub fn take_resend(&mut self) -> Option<Event> {
+        self.resend.take()
+    }
+
+    /// A yes or no question, drawn as the one question box; the next key answers it.
     pub fn ask(&mut self, id: String, question: String) {
         self.question = Some((id, question));
     }

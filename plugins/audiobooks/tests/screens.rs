@@ -968,6 +968,38 @@ fn a_search_shows_books_series_and_authors_in_sections_and_says_when_nothing_mat
     assert!(plain.header.as_deref().is_some_and(|h| h.starts_with("Library  7 books\t")), "{:?}", plain.header);
 }
 
+/// A book opened from the Library's search goes back to the search results: the plugin keeps the
+/// query across the page, and hears it again when the player puts it back in the box.
+#[test]
+fn back_from_a_book_found_by_a_search_shows_the_results_again() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    abs.with(|s| {
+        s.items = (0..7).map(|i| {
+            let mut item = list_item(i);
+            item["media"]["metadata"]["title"] = json!(if i == 3 { "Cycle Breaker".to_owned() } else { format!("T{i}") });
+            item
+        }).collect();
+    });
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    open_library(&test, &mut plugin);
+    let found_only = |s: &prestissimo_plugin::Screen| is_library(s) && list_of(s).is_some_and(|l| l.sections.iter().any(|x| x.title.as_deref() == Some("Books")));
+    plugin.event(Event::Search { list: "library".into(), query: "cycle".into() });
+    wait_shown(&test, "the results", found_only);
+    plugin.event(Event::Row { list: "library".into(), row: "li-00003".into() });
+    wait_shown(&test, "the book's page", |s| page_of(s).is_some());
+    plugin.event(Event::Back);
+    let again = wait_shown(&test, "the results again", |s| is_library(s) && list_of(s).is_some_and(|l| l.sections.iter().any(|x| x.title.as_deref() == Some("Books"))));
+    assert_eq!(list_of(&again).unwrap().sections[0].rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["li-00003"]);
+    // The player sends the query again as it restores the box: nothing changes.
+    let before = kit::shown(&test.calls()).len();
+    plugin.event(Event::Search { list: "library".into(), query: "cycle".into() });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(kit::shown(&test.calls()).len(), before, "the same query publishes nothing again");
+}
+
 /// A search that matches nearly every book sends at most 500 rows a section.
 #[test]
 fn a_search_sends_at_most_five_hundred_rows_a_section() {

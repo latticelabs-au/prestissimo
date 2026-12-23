@@ -323,9 +323,16 @@ fn right(title: &str, cells: u16) -> Column {
 fn left_text(book: &BookSummary, place: Option<&Progress>) -> String {
     match left(book, place) {
         Left::Finished => "finished".to_owned(),
-        Left::Left(seconds) => format!("{} left", hours(seconds)),
+        Left::Left(seconds) => format!("{} left", left_words(seconds)),
         Left::Unstarted => String::new(),
     }
+}
+
+/// The time left, changing at most once a minute: the last minute is one word, so a screen that
+/// says it is not sent again for each second of it (a 5,000-row table sent every second would
+/// be work for nothing).
+fn left_words(seconds: f64) -> String {
+    if seconds.is_finite() && seconds < 60.0 { "under 1 min".to_owned() } else { hours(seconds) }
 }
 
 /// The sign-in form. The password field is always empty: Prestissimo keeps what is typed there
@@ -708,7 +715,7 @@ pub fn page_place(summary: &BookSummary, book: Option<&Book>, place: Option<&Pro
     };
     let left = match state {
         Left::Finished => "finished".to_owned(),
-        Left::Left(seconds) => format!("{} left", hours(seconds)),
+        Left::Left(seconds) => format!("{} left", left_words(seconds)),
         Left::Unstarted => String::new(),
     };
     let play = match held.map(|h| h.state) {
@@ -906,6 +913,9 @@ mod tests {
         assert_eq!(hours(206_820.0), "57 h 27 min");
         assert_eq!(hours(2_700.0), "45 min");
         assert_eq!(hours(30.0), "30 s");
+        assert_eq!(left_words(59.9), "under 1 min", "the last minute is one word, so it is sent once");
+        assert_eq!(left_words(60.0), "1 min");
+        assert_eq!(left_words(5_400.0), "1 h 30 min");
         assert_eq!(hours(f64::NAN), "0 s");
         assert_eq!(megabytes(713_000_000), "713 MB");
         assert_eq!(megabytes(1_400_000_000), "1.4 GB");

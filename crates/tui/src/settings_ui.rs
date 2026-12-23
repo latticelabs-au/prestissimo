@@ -44,7 +44,7 @@ fn tone_style(tone: Tone) -> Style {
 
 /// The page in `area` (the view's body): its rows from the first one shown, then, on the last
 /// line, what the selected item does. Or a plugin's settings page, drawn as a block screen (its
-/// keys and questions are on the status line).
+/// keys are on the status line, its questions in the question box).
 pub(super) fn body<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>) {
     if area.height == 0 || area.width < 12 {
         return;

@@ -426,6 +426,19 @@ pub fn shared_hints(caps: Caps, on_shelf: bool, space: &'static str, taken: impl
     hints
 }
 
+/// The harness hints that work while the user types (in a search box or a form), where the
+/// transport keys type text: the way to the next mode (when `next_mode` names one), Settings
+/// and the keys list, ranked as in [`shared_hints`] so they are among the last to be dropped.
+pub fn typing_hints(next_mode: Option<&str>) -> Vec<Hint> {
+    let mut hints = Vec::with_capacity(3);
+    if let Some(next) = next_mode {
+        hints.push(Hint::new(format!("alt+0 {next}"), 4, at::SETTINGS - 10));
+    }
+    hints.push(Hint::new("alt+, settings", 1, at::SETTINGS));
+    hints.push(Hint::new("alt+? keys", 0, at::KEYS));
+    hints
+}
+
 /// The status line's hints for a line `max` cells wide, in every mode: `hints` (the screen's own
 /// and [`shared_hints`]) in the order of their places, two spaces apart, the highest rank
 /// dropped first (the later of equal ranks first) until they fit. The last one left stays.

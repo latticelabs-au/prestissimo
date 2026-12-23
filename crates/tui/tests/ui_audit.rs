@@ -1023,6 +1023,37 @@ fn a_fatal_problem_shows_bold_in_the_warning_colour_and_ordinary_keys_never_clea
     assert!(both.contains("sign") && both.contains("no audio output"), "{both}");
 }
 
+#[test]
+fn an_open_overlay_keeps_its_keys_on_the_line_under_a_lasting_problem() {
+    let (w, h) = (120u16, 30u16);
+    let mut app = app_at(FakeCatalog::demo(50), View::Songs, false, w, h);
+    app.on_engine_event(prestissimo_protocol::Event::Error { catalog_id: None, message: prestissimo_protocol::SIGN_IN_REFUSED.into(), fatal: true });
+    press(&mut app, KeyCode::Char('.'));
+    let menu = hints_of(&app, w, h).join("  ");
+    assert!(menu.starts_with("↑/↓ choose  enter ") && menu.ends_with("esc close"), "{menu}");
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('?'));
+    assert_eq!(hints_of(&app, w, h).join("  "), "↑/↓ scroll  esc close");
+    press(&mut app, KeyCode::Esc);
+    let after = hints_of(&app, w, h).join("  ");
+    assert!(after.contains("sign"), "the problem is back once the overlay closes: {after}");
+}
+
+// ---- #14: the settings and keys hints while typing ----
+
+#[test]
+fn settings_and_keys_stay_on_the_line_while_typing_in_apples_search_box() {
+    for w in [200u16, 120, 80, 60] {
+        let mut app = app_at(FakeCatalog::demo(200), View::Songs, false, w, 24);
+        press(&mut app, KeyCode::Char('/'));
+        let hints = hints_of(&app, w, 24);
+        assert!(hints.contains(&"alt+? keys".to_owned()), "{w}: {hints:?}");
+        if w >= 80 {
+            assert!(hints.contains(&"alt+, settings".to_owned()), "{w}: {hints:?}");
+        }
+    }
+}
+
 // ---- #68: shelf cards fill the row ----
 
 fn home_with_long_albums(w: u16, h: u16) -> TestApp {

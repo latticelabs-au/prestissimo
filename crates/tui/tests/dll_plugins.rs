@@ -665,8 +665,8 @@ fn one_source_plays_at_a_time_and_the_media_keys_follow_the_plugin_that_started_
 }
 
 /// A plugin playing its own audio reports its place each second, its mode on screen: the player
-/// wakes only for news, and redraws only when what shows changed (the mode label's mark), never
-/// for a report its mode does not draw.
+/// wakes only for news, and redraws only when what shows changed (the mode label's mark, or the
+/// song the one bar names), never for a position report.
 #[test]
 fn a_plugins_own_audio_reports_wake_and_redraw_the_player_only_for_what_shows() {
     use prestissimo_plugin::Playing;
@@ -696,7 +696,7 @@ fn a_plugins_own_audio_reports_wake_and_redraw_the_player_only_for_what_shows() 
     for s in 1..=5u64 {
         assert_eq!(report(&mut p, "Song A", s as f64, PlaybackState::Playing, at + s * 1000), (false, false), "playing on, at {s} s");
     }
-    assert_eq!(report(&mut p, "Song B", 0.0, PlaybackState::Playing, at + 6_000), (true, false), "another song: news, but nothing its mode shows changed");
+    assert_eq!(report(&mut p, "Song B", 0.0, PlaybackState::Playing, at + 6_000), (true, true), "another song: news, and the one bar shows its title");
     assert_eq!(p.app.now_playing().unwrap().song.name, "Song B");
     assert_eq!(report(&mut p, "Song B", 1.0, PlaybackState::Paused, at + 7_000), (true, true), "paused: the mark goes");
     assert!(!p.screen()[0].contains("▶"), "{}", p.screen()[0]);
@@ -963,6 +963,11 @@ fn a_plugin_settings_page_shows_its_form_and_sends_the_values() {
     // Settings › Plugins: Enter opens its page, under the plugin's name.
     p.select(Item::Plugin(0));
     p.line_with("Enter opens its settings");
+    // Settings' own label column, as its plugin list has it.
+    let list_label_x = {
+        let row = p.line_with("Stand-in fixture");
+        row[..row.find("Stand-in fixture").unwrap()].chars().count()
+    };
     p.key(KeyCode::Enter);
     p.line_with("Settings › Plugins › Stand-in fixture");
     p.line_with("Stand-in settings");
@@ -981,6 +986,7 @@ fn a_plugin_settings_page_shows_its_form_and_sends_the_values() {
     let (server_y, password_y) = (row_of("Server"), row_of("Password"));
     let label_x = col_of(server_y, "Server");
     assert_eq!(label_x, col_of(password_y, "Password"), "labels in one column");
+    assert_eq!(label_x as usize, list_label_x, "the form's labels start where Settings' own labels do, not centred");
     // The values start where look::columns, the one function Settings' pages use, puts them for the
     // longest label: the same distance from the labels.
     let (settings_label_x, _, settings_value_x) = prestissimo_tui::look::columns(Rect::new(0, 0, 64, 10), "Password".len());
@@ -1572,6 +1578,18 @@ fn the_hints_name_the_mode_that_0_moves_to() {
     assert!(p.hints().contains("0 Apple Music"), "{}", p.hints());
     p.until_shown("Row 3", Duration::from_secs(2));
     assert!(p.hints().contains("/ search  0 Apple Music"), "{}", p.hints());
+}
+
+#[test]
+fn settings_and_keys_stay_on_the_line_while_typing_in_a_plugins_search_box() {
+    let folder = Folder::new("typing_hints");
+    folder.plugin("a", true);
+    let mut p = player(&folder.plugins(), &[]);
+    p.key(KeyCode::Char('0'));
+    p.until_shown("Row 3", Duration::from_secs(2));
+    p.key(KeyCode::Char('/'));
+    let hints = p.hints();
+    assert!(hints.contains("alt+, settings") && hints.contains("alt+? keys"), "{hints}");
 }
 
 #[test]

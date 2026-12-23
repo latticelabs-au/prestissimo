@@ -327,9 +327,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.transport_plugin().is_some()
     }
 
-    /// Whether the plugin on screen moves by itself.
+    /// Whether a plugin that shows on screen moves by itself: the one whose mode is open, or the
+    /// one heard, whose time and progress the one play bar shows in every mode. Ticks only while
+    /// it plays, so idle CPU stays at 0.
     pub(super) fn plugin_wants_tick(&self) -> bool {
         self.plugin.is_some_and(|i| self.plugins[i].wants_tick())
+            || self.heard().is_some_and(|i| self.plugins[i].wants_tick())
     }
 
     pub(super) fn plugin_now_playing(&self) -> Option<NowPlaying> {
@@ -510,7 +513,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             None => self.plugin == Some(plugin),
         };
-        if heard || line {
+        // The bar shows the plugin heard in every mode: a chapter that changed redraws it.
+        if heard || line || self.heard() == Some(plugin) {
             self.dirty = true;
         }
     }
@@ -521,7 +525,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.note_from_plugin(note.into());
     }
 
-    /// A line from a plugin, or about one, for the status line (a fatal engine error holds it).
+    /// A line from a plugin, or about one, for the status line (a passing message).
     fn note_from_plugin(&mut self, note: String) {
         self.background_status(note);
     }

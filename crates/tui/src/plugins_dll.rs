@@ -113,7 +113,12 @@ impl DllPlugin {
         match payload {
             // A stopped plugin calls nothing more; these could only be late.
             Payload::Screen(_) | Payload::Ask { .. } if self.stopped => {}
-            Payload::Screen(screen) => self.view.set(screen),
+            Payload::Screen(screen) => {
+                self.view.set(screen);
+                if let Some(search) = self.view.take_resend() {
+                    self.send(search);
+                }
+            }
             // Without a mode, or in a headless player, nobody would ever see it: no, at once.
             Payload::Ask { id, .. } if !self.manifest.mode || self.headless => self.send(Event::Answer { id, yes: false }),
             Payload::Ask { id, question } => self.view.ask(id, question),

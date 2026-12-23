@@ -251,7 +251,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// The screen of the plugin's settings page or the marketplace while one is open, for the
-    /// status line: its keys and its question.
+    /// status line (its keys) and the question box.
     pub fn plugin_page_view(&self) -> Option<&BlockView> {
         let plugins = &self.settings.plugins;
         if !self.settings.open {

@@ -227,7 +227,7 @@ pub struct Screen {
     pub tabs: Vec<Tab>,          // a row of tabs under the top row, like Apple Music's
     pub body: Body,              // List, Shelves, Page, Form or Text
     pub actions: Vec<Action>,    // single keys in the status line's hints
-    pub back: Option<String>,    // where going back leads, shown as `Esc <back>`
+    pub back: Option<String>,    // where going back leads: Esc goes back and the hint reads `esc back`
     pub loading: bool,           // the body is not in yet: "Loading..." is drawn once, centred
 }
 ```
@@ -256,8 +256,9 @@ pub struct Screen {
     was on, the scroll is as it was, and a local search box is open with its query, as in Apple
     Music's Albums view. Shelves return to the shelf and the card. Prestissimo keeps the last 16.
     So the plugin's back screen needs no cursor of its own. A tab key or Enter on a row is not a
-    going back: there the plugin's `cursor` wins. A remote search's query is not kept: publish
-    the plain list.
+    going back: there the plugin's `cursor` wins. A remote search's query is kept too: Prestissimo
+    puts it back in the box and sends `Event::Search` with it once, so publish what the plugin
+    showed before (the results for that query are the best back screen), or the plain list.
   - `search`: `Search::Off` (no search box), `Search::Local` (Prestissimo keeps the rows in which
     every word of the query appears, case and accents aside) or `Search::Remote` (Prestissimo
     sends each query as `Event::Search`, and the plugin publishes the results in a list with the
