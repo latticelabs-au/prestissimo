@@ -375,8 +375,8 @@ terminal can drop a plugin's own hints too. They go in this order, the first to 
 mute`, `←/→ seek` and `[/] speed`, `+/- volume`, the next-mode hint (`0` or `alt+0`), `n/p
 chapter` and `q quit`, then the screen's actions and `esc`, and last `/ search`, `space
 pause`, `, settings` and `? keys`. Of equal importance the later hint goes first, so the last of a plugin's actions goes
-before its first. On a form, `Tab` and `Enter` stay longest, and with a search box open its own
-keys do. The last hint left always shows.
+before its first. On a form, `Tab` and `Enter` stay longest. With a search box open, `type to search` and
+`Enter` do, and its arrows and `Esc` go before `, settings`. The last hint left always shows.
 
 A question waits in the mode until the user answers it; while another mode is on screen, a notice
 there says the plugin asks. A newer question replaces one still waiting, which then gets no
