@@ -768,3 +768,29 @@ fn an_empty_library_gives_its_next_step_to_the_list() {
     let authors = wait_shown(&test, "the authors", |s| matches!(&s.body, Body::List(l) if l.id == "authors"));
     assert_eq!(list_of(&authors).unwrap().empty, ["Books added on the server", "show their authors here after r"]);
 }
+
+/// Back from a book's page publishes the plain library again, with no cursor of its own: the
+/// player puts the row, the scroll and the search back (see its `back_returns_to_the_row_and_the_search_it_left`),
+/// so the plugin needs nothing for it.
+#[test]
+fn back_from_a_page_publishes_the_library_and_leaves_the_place_to_the_player() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    abs.with(|s| s.items = (0..40).map(list_item).collect());
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    let library = open_library(&test, &mut plugin);
+    let books = rows_of(&library);
+    assert!(books.len() >= 30, "{}", books.len());
+    let id = books[29].id.clone();
+    plugin.event(Event::Row { list: "library".into(), row: id.clone() });
+    let page = wait_shown(&test, "the book's page", |s| page_of(s).is_some());
+    assert_eq!(page.back.as_deref(), Some("library"));
+    let before = kit::shown(&test.calls()).len();
+    plugin.event(Event::Back);
+    let again = wait_shown(&test, "the library again", |s| is_library(s));
+    assert!(kit::shown(&test.calls()).len() > before);
+    assert_eq!(list_of(&again).unwrap().cursor, None, "the plugin sets no cursor: the player keeps the row {id}");
+    assert_eq!(rows_of(&again).len(), books.len());
+}

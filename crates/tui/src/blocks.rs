@@ -25,6 +25,11 @@
 //! - Esc closes the search box, with the cursor kept on its row. Otherwise, on a screen that says
 //!   where going back leads ([`Screen::back`]), Esc goes back, and so does Backspace outside a
 //!   form; without one, both are the player's. Enter on a row sends it.
+//! - Going back returns to what was left: when the screen that comes after a back has the id of
+//!   a list or shelves the view left before (the last 16 are kept), its cursor row, scroll and
+//!   local search are as they were, and the shelves' card and scroll too. A key on a tab or
+//!   Enter on a row is no going back: there the plugin's cursor wins. A remote search's query is
+//!   not kept: the plugin's screen holds the plain list.
 //! - An action's key sends it, with the row under the cursor when the action is on a row.
 //! - In a form, typing goes into the focused field; Tab and Down go to the next field, Shift+Tab
 //!   and Up to the one before; Enter sends every field's value. A secret field's value is dropped
@@ -54,6 +59,35 @@ const FIELD_MAX: usize = 512;
 const QUERY_MAX: usize = 200;
 /// The widest mark column, in cells.
 const MARK_MAX: u16 = 8;
+/// How many screens' places a view keeps for going back.
+const KEPT_MAX: usize = 16;
+
+/// The shelves as they were: their id, the shelf the cursor was on, and in each shelf (by its id)
+/// the card.
+type ShelvesSnapshot = (String, Option<String>, Vec<(String, Option<String>)>);
+
+/// What a view keeps of a list or shelves it left, for going back.
+enum Kept {
+    List { id: String, row: Option<String>, query: Option<String>, top: usize },
+    Shelves { snapshot: ShelvesSnapshot, top: usize, lefts: Vec<usize> },
+}
+
+impl Kept {
+    fn is(&self, shelves: bool, id: &str) -> bool {
+        match self {
+            Kept::List { id: kept, .. } => !shelves && kept == id,
+            Kept::Shelves { snapshot, .. } => shelves && snapshot.0 == id,
+        }
+    }
+}
+
+/// What a screen is a place of: shelves (true) or a list, and its id.
+fn place_of(screen: &Screen) -> Option<(bool, &str)> {
+    match &screen.body {
+        Body::Shelves(s) => Some((true, s.id.as_str())),
+        _ => list_of(screen).map(|l| (false, l.id.as_str())),
+    }
+}
 
 /// What a key did.
 #[derive(Clone, Debug, PartialEq)]
@@ -135,6 +169,10 @@ pub struct BlockView {
     pub(super) question: Option<(String, String)>,
     /// The title of the mode `0` moves to, for the hints.
     pub(super) next_mode: String,
+    /// The places of the lists and shelves left, oldest first, for going back.
+    left: Vec<Kept>,
+    /// Esc or Backspace sent `Back` and no other screen has come since.
+    going_back: bool,
 }
 
 impl Default for BlockView {
@@ -155,7 +193,7 @@ pub(super) fn list_of(screen: &Screen) -> Option<&List> {
 impl BlockView {
     /// An empty screen, until the plugin publishes one.
     pub fn new() -> BlockView {
-        BlockView { screen: Screen::default(), list: ListState::default(), shelves: ShelvesState::default(), form: FormState::default(), question: None, next_mode: "Apple Music".into() }
+        BlockView { screen: Screen::default(), list: ListState::default(), shelves: ShelvesState::default(), form: FormState::default(), question: None, next_mode: "Apple Music".into(), left: Vec::new(), going_back: false }
     }
 
     /// The title of the mode `0` moves to, named in the hints. Apple Music until told otherwise;
@@ -206,16 +244,23 @@ impl BlockView {
     /// it was sent with), and closes on another. A form keeps what was typed into it, except in
     /// a field whose value the plugin changed.
     pub fn set(&mut self, screen: Screen) {
+        let restore = self.remember(&screen);
         let old_list = list_of(&self.screen).map(|l| l.id.clone());
         let old_row = self.selected_row().map(str::to_owned);
         let was_text = matches!(self.screen.body, Body::Text(_));
-        let old_shelves = match &self.screen.body {
-            Body::Shelves(old) => Some((old.id.clone(), self.selected_card(old).map(|(s, _)| s.to_owned()), old.shelves.iter().enumerate().map(|(i, s)| (s.id.clone(), self.shelves.item.get(i).and_then(|&c| s.cards.get(c)).map(|c| c.id.clone()))).collect::<Vec<_>>())),
-            _ => None,
+        let old_shelves = match &restore {
+            Some(Kept::Shelves { snapshot, .. }) => Some(snapshot.clone()),
+            _ => self.shelves_snapshot(),
         };
         self.screen = screen;
         if let Body::Shelves(new) = &self.screen.body {
             shelves_set(&mut self.shelves, new, old_shelves);
+            if let Some(Kept::Shelves { top, lefts, .. }) = &restore {
+                self.shelves.top.set(*top);
+                if lefts.len() == self.shelves.left.len() {
+                    self.shelves.left.iter().zip(lefts).for_each(|(cell, at)| cell.set(*at));
+                }
+            }
         } else {
             self.shelves = ShelvesState::default();
         }
@@ -227,13 +272,20 @@ impl BlockView {
                 if !same || list.search == Search::Off {
                     state.query = None;
                 }
+                let back_to = match &restore {
+                    Some(Kept::List { row, query, top, .. }) => Some((row.as_deref(), query.as_deref(), *top)),
+                    _ => None,
+                };
+                if let (Some((_, Some(query), _)), Search::Local, false) = (back_to, list.search, same) {
+                    state.query = Some(query.to_owned());
+                }
                 state.folded = None;
                 state.mark_width = list.sections.iter().flat_map(|s| &s.rows).filter_map(|r| r.mark.as_deref()).map(|m| crate::look::width(m) as u16).max().unwrap_or(0).min(MARK_MAX);
                 refilter(list, state);
-                let kept = old_row.filter(|_| same).and_then(|id| find(list, state, &id));
+                let kept = old_row.filter(|_| same).or_else(|| back_to.and_then(|(row, _, _)| row.map(str::to_owned))).and_then(|id| find(list, state, &id));
                 state.cursor = kept.or_else(|| list.cursor.as_deref().and_then(|id| find(list, state, id))).unwrap_or_else(|| first_row(state));
                 if !same {
-                    state.top.set(0);
+                    state.top.set(back_to.map_or(0, |(_, _, top)| top));
                 }
             }
             None => {
@@ -268,6 +320,43 @@ impl BlockView {
         } else {
             self.form = FormState::default();
         }
+    }
+
+    /// The snapshot of the shelves on screen: what [`shelves_set`] needs to put the cursor back.
+    fn shelves_snapshot(&self) -> Option<ShelvesSnapshot> {
+        let Body::Shelves(old) = &self.screen.body else { return None };
+        let cards = old.shelves.iter().enumerate().map(|(i, s)| (s.id.clone(), self.shelves.item.get(i).and_then(|&c| s.cards.get(c)).map(|c| c.id.clone()))).collect();
+        Some((old.id.clone(), self.selected_card(old).map(|(s, _)| s.to_owned()), cards))
+    }
+
+    /// Before `next` replaces the screen: keeps the place of the list or shelves it leaves, or,
+    /// after a going back, hands back what was kept of the one it returns to. Nothing happens
+    /// while the same list or shelves are published again.
+    fn remember(&mut self, next: &Screen) -> Option<Kept> {
+        let (now, then) = (place_of(&self.screen), place_of(next));
+        if now == then {
+            return None;
+        }
+        // Any other place is the end of a going back, kept or not.
+        if std::mem::take(&mut self.going_back) {
+            let at = then.and_then(|(shelves, id)| self.left.iter().position(|k| k.is(shelves, id)))?;
+            self.left.truncate(at + 1);
+            return self.left.pop();
+        }
+        let (shelves, id) = now?;
+        let kept = if shelves {
+            Kept::Shelves { snapshot: self.shelves_snapshot()?, top: self.shelves.top.get(), lefts: self.shelves.left.iter().map(Cell::get).collect() }
+        } else {
+            let list = list_of(&self.screen)?;
+            let query = self.list.query.clone().filter(|_| list.search == Search::Local);
+            Kept::List { id: list.id.clone(), row: self.selected_row().map(str::to_owned), query, top: self.list.top.get() }
+        };
+        self.left.retain(|k| !k.is(shelves, id));
+        self.left.push(kept);
+        if self.left.len() > KEPT_MAX {
+            self.left.remove(0);
+        }
+        None
     }
 
     /// A yes or no question in place of the hints; the next key answers it.
@@ -342,11 +431,14 @@ impl BlockView {
     }
 
     /// Esc or Backspace: back, when the screen says where to.
-    fn back(&self, repeat: bool) -> KeyOutcome {
+    fn back(&mut self, repeat: bool) -> KeyOutcome {
         match &self.screen.back {
             None => KeyOutcome::Ignored,
             Some(_) if repeat => KeyOutcome::Handled,
-            Some(_) => KeyOutcome::Send(Event::Back),
+            Some(_) => {
+                self.going_back = true;
+                KeyOutcome::Send(Event::Back)
+            }
         }
     }
 

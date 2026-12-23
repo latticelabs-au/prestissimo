@@ -1045,3 +1045,126 @@ fn a_row_marked_paused_is_lit_like_the_playing_one() {
     assert_eq!(mark(crate::look::PLAYING_MARK), (crate::look::ACCENT, true));
     assert_ne!(mark("↓"), (crate::look::ACCENT, true), "a download mark does not light a row");
 }
+
+/// A book's page, whose back leads to the library.
+fn page_screen(id: &str, back: &str) -> Screen {
+    let chapters = list(id, vec![Section { title: None, rows: rows(&["c1", "c2"]) }], Search::Off, None);
+    Screen { body: Body::Page(Page { title: "Dusk".into(), list: chapters, ..Page::default() }), back: Some(back.into()), ..Screen::default() }
+}
+
+/// Esc or Backspace from a page returns to the row, the scroll and the local search it left, as
+/// Apple Music's Albums view does.
+#[test]
+fn back_returns_to_the_row_and_the_search_it_left() {
+    let book = |i: usize| Row { cells: vec![format!("Book {i:04}")], ..row(&format!("b{i}"), &format!("Book {i:04}")) };
+    let library = || list_screen(list("library", vec![Section { title: None, rows: (0..5_000).map(book).collect() }], Search::Local, None));
+    let mut view = BlockView::new();
+    view.set(library());
+    assert_eq!(key(&mut view, KeyCode::Char('/')), KeyOutcome::Handled);
+    typed(&mut view, "Book 3");
+    for _ in 0..30 {
+        key(&mut view, KeyCode::Down);
+    }
+    let row = view.selected_row().map(str::to_owned).unwrap();
+    assert_eq!(key(&mut view, KeyCode::Enter), KeyOutcome::Send(Event::Row { list: "library".into(), row: row.clone() }));
+    view.list.top.set(7);
+    view.set(page_screen("book/x", "library"));
+    assert_eq!(view.query(), None, "a page has no search box open");
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
+
+    // The plugin's back screen has no cursor: the view restores the row, the query and the scroll.
+    let _budget = crate::budget_lock();
+    let started = Instant::now();
+    view.set(library());
+    assert_eq!(view.list.top.get(), 7, "the scroll is as it was");
+    let area = Rect::new(0, 0, 200, 60);
+    let mut buf = Buffer::empty(area);
+    draw(&mut buf, area, &view);
+    let took = started.elapsed();
+    println!("the restoring set and its frame at 5,000 rows: {:.3} ms", took.as_secs_f64() * 1000.0);
+    assert_eq!(view.selected_row(), Some(row.as_str()));
+    assert_eq!(view.query(), Some("Book 3"));
+    let framed = text(&buf);
+    assert!(framed.contains(&format!("Book {:04}", row[1..].parse::<usize>().unwrap())), "the selected row is drawn: {framed}");
+    assert!(took < Duration::from_millis(16), "{took:?}");
+    assert_eq!(shown(&view).len(), (0..5_000).filter(|i| format!("{i:04}").contains('3')).count(), "the rows the search found");
+
+    // Backspace goes back the same way, and a page published again meanwhile does not lose the way.
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Handled, "closes the box");
+    key(&mut view, KeyCode::Down);
+    let row = view.selected_row().map(str::to_owned);
+    view.set(page_screen("book/y", "library"));
+    assert_eq!(key(&mut view, KeyCode::Backspace), KeyOutcome::Send(Event::Back));
+    view.set(page_screen("book/y", "library"));
+    view.set(library());
+    assert_eq!(view.selected_row().map(str::to_owned), row, "a refreshed page between does not lose the way back");
+}
+
+#[test]
+fn a_tab_or_enter_is_no_going_back_and_the_plugins_cursor_wins() {
+    let library = |cursor: Option<&str>| list_screen(list("library", vec![Section { title: None, rows: rows(&["a", "b", "c", "d"]) }], Search::Local, cursor));
+    let mut view = BlockView::new();
+    view.set(library(None));
+    key(&mut view, KeyCode::Down);
+    key(&mut view, KeyCode::Down);
+    assert_eq!(view.selected_row(), Some("c"));
+    // A tab leaves for another list and comes back by the plugin's own cursor.
+    view.set(list_screen(list("series", vec![Section { title: None, rows: rows(&["s1"]) }], Search::Off, None)));
+    view.set(library(Some("b")));
+    assert_eq!(view.selected_row(), Some("b"));
+    view.set(page_screen("book/x", "library"));
+    view.set(library(None));
+    assert_eq!(view.selected_row(), Some("a"), "no back was pressed: the first row");
+    // A remote search's query is not kept.
+    let remote = |query: bool| {
+        let mut l = list("found", vec![Section { title: None, rows: rows(&["r1", "r2"]) }], Search::Remote, None);
+        if query {
+            l.cursor = None;
+        }
+        list_screen(l)
+    };
+    view.set(remote(true));
+    key(&mut view, KeyCode::Char('/'));
+    key(&mut view, KeyCode::Char('x'));
+    view.set(Screen { back: Some("found".into()), ..page_screen("book/z", "found") });
+    key(&mut view, KeyCode::Esc);
+    view.set(remote(false));
+    assert_eq!(view.query(), None, "the plugin's back screen holds the plain list");
+}
+
+#[test]
+fn back_to_shelves_returns_to_the_shelf_and_card() {
+    let mut view = BlockView::new();
+    view.set(sample_shelves());
+    key(&mut view, KeyCode::Down);
+    key(&mut view, KeyCode::Right);
+    let at = |view: &BlockView| match &view.screen.body {
+        Body::Shelves(s) => view.selected_card(s).map(|(a, b)| (a.to_owned(), b.to_owned())),
+        _ => None,
+    };
+    assert_eq!(at(&view), Some(("b".into(), "b2".into())));
+    assert_eq!(key(&mut view, KeyCode::Enter), KeyOutcome::Send(Event::Card { shelves: "home".into(), shelf: "b".into(), card: "b2".into() }));
+    view.set(page_screen("book/x", "home"));
+    assert_eq!(key(&mut view, KeyCode::Esc), KeyOutcome::Send(Event::Back));
+    view.set(sample_shelves());
+    assert_eq!(at(&view), Some(("b".into(), "b2".into())));
+
+    // Without a back, the first card.
+    view.set(page_screen("book/x", "home"));
+    view.set(sample_shelves());
+    assert_eq!(at(&view), Some(("a".into(), "a1".into())));
+}
+
+#[test]
+fn only_the_last_sixteen_places_are_kept_and_one_per_id() {
+    let mut view = BlockView::new();
+    for i in 0..40 {
+        view.set(page_screen(&format!("book/{i}"), "library"));
+        view.set(page_screen(&format!("book/{i}"), "library"));
+    }
+    assert_eq!(view.left.len(), 16);
+    view.set(page_screen("book/0", "library"));
+    view.set(page_screen("book/39", "library"));
+    view.set(page_screen("book/0", "library"));
+    assert_eq!(view.left.iter().filter(|k| k.is(false, "book/0")).count(), 1, "one place per id");
+}

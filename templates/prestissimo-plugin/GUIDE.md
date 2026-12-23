@@ -245,6 +245,13 @@ pub struct Screen {
   - While each new screen has a list with the same `id`, the cursor stays on its row and a
     search box stays open. A list with another id starts afresh: the cursor on its first row, or
     on `cursor` (a row's id), and the search box closed.
+  - Going back returns to what was left. When Esc or Backspace sent `Event::Back` and the next
+    screen has the id of a list (or shelves) Prestissimo left before, the cursor is on the row it
+    was on, the scroll is as it was, and a local search box is open with its query, as in Apple
+    Music's Albums view. Shelves return to the shelf and the card. Prestissimo keeps the last 16.
+    So the plugin's back screen needs no cursor of its own. A tab key or Enter on a row is not a
+    going back: there the plugin's `cursor` wins. A remote search's query is not kept: publish
+    the plain list.
   - `search`: `Search::Off` (no search box), `Search::Local` (Prestissimo keeps the rows in which
     every word of the query appears, case and accents aside) or `Search::Remote` (Prestissimo
     sends each query as `Event::Search`, and the plugin publishes the results in a list with the
