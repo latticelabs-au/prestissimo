@@ -127,6 +127,22 @@ pub struct Library {
     pub authors: Vec<AuthorGroup>,
     series_ix: HashMap<String, u32>,
     author_ix: HashMap<String, u32>,
+    /// Folded text for a search, made once with the library: each book's title, and its title
+    /// with its authors and series; each series' and each author's name.
+    title_fold: Vec<String>,
+    book_fold: Vec<String>,
+    series_fold: Vec<String>,
+    author_fold: Vec<String>,
+}
+
+/// What a search of the library found: the books whose title matches, in the order asked for,
+/// and the series and authors whose name matches (indexes into [`Library::series`] and
+/// [`Library::authors`], in their own order).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    pub books: Vec<u32>,
+    pub series: Vec<u32>,
+    pub authors: Vec<u32>,
 }
 
 impl Library {
@@ -209,7 +225,46 @@ impl Library {
                 }
             }
         }
-        Library { books, facts, by_id, orders: [by_title, by_author, by_series, by_added, by_length], series, authors, series_ix, author_ix }
+        let title_fold: Vec<String> = books.iter().map(|b| fold_text(&b.title)).collect();
+        let book_fold = books
+            .iter()
+            .zip(&title_fold)
+            .map(|(b, t)| {
+                let mut key = t.clone();
+                for text in b.authors.iter().chain(b.series.iter().map(|s| &s.name)) {
+                    key.push(' ');
+                    key.push_str(&fold_text(text));
+                }
+                key
+            })
+            .collect();
+        let series_fold = series.iter().map(|s| fold_text(&s.name)).collect();
+        let author_fold = authors.iter().map(|a| fold_text(&a.name)).collect();
+        Library { books, facts, by_id, orders: [by_title, by_author, by_series, by_added, by_length], series, authors, series_ix, author_ix, title_fold, book_fold, series_fold, author_fold }
+    }
+
+    /// The books, series and authors that match `query`: every word of it appears, case and
+    /// accents aside. Books match by title, in `sort` order; a query that matches no title, series
+    /// or author on its own (an author and a title together) matches the books whose title,
+    /// authors and series together hold it. One pass over the folded text made with the library:
+    /// nothing is sorted or folded here but the query.
+    pub fn search(&self, sort: Sort, query: &str) -> Found {
+        let folded = fold_text(query);
+        let words: Vec<&str> = folded.split_whitespace().collect();
+        if words.is_empty() {
+            return Found::default();
+        }
+        let has = |key: &str| words.iter().all(|w| key.contains(w));
+        let order = self.order(sort);
+        let mut found = Found {
+            books: order.iter().copied().filter(|&i| has(&self.title_fold[i as usize])).collect(),
+            series: (0..self.series.len() as u32).filter(|&s| has(&self.series_fold[s as usize])).collect(),
+            authors: (0..self.authors.len() as u32).filter(|&a| has(&self.author_fold[a as usize])).collect(),
+        };
+        if found == Found::default() {
+            found.books = order.iter().copied().filter(|&i| has(&self.book_fold[i as usize])).collect();
+        }
+        found
     }
 
     /// A book, by its id.
@@ -268,6 +323,15 @@ fn series_key(b: &BookSummary) -> String {
         Some(s) => format!("0{}\0{:012.3}", natural_key(&s.name), sequence(s).unwrap_or(999_999_999.0)),
         None => "1".to_owned(),
     }
+}
+
+/// Text for matching: lower case, accents off, as [`natural_key`] folds, with nothing dropped.
+pub fn fold_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        fold_char(c, &mut out);
+    }
+    out
 }
 
 /// A title for sorting, the way Audiobookshelf's `titleIgnorePrefix` reads it: leading

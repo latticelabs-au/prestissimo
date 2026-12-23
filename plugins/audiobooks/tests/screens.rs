@@ -131,7 +131,7 @@ fn the_library_is_a_table_that_s_sorts_and_that_searches_each_book_once() {
     plugin.event(Event::ModeOpened);
     let screen = open_library(&test, &mut plugin);
     let list = list_of(&screen).unwrap();
-    assert_eq!(list.search, Search::Local);
+    assert_eq!(list.search, Search::Remote, "the Library's search is the plugin's: it answers with sections");
     assert_eq!(list.columns.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Title", "Author", "Series", "Length", "Left"]);
     assert_eq!(screen.tabs.iter().filter(|t| t.selected).map(|t| t.label.as_str()).collect::<Vec<_>>(), ["Library"]);
     let rows = rows_of(&screen);
@@ -906,4 +906,82 @@ fn a_server_with_one_book_library_has_no_l_action_and_no_library_in_the_header()
     assert!(!library.actions.iter().any(|a| a.key == 'L'));
     let account = format!("{USER} · {}", abs.url().trim_start_matches("http://"));
     assert_eq!(library.header.as_deref().and_then(|h| h.split('\t').nth(1)), Some(account.as_str()));
+}
+
+/// Typing in the Library's search shows sections as Apple Music's search does: "Books" (title
+/// matches), "Series" (a matching series in reading order, as "#n Title") and "Authors". The
+/// title row counts them, and nothing found says so in words.
+#[test]
+fn a_search_shows_books_series_and_authors_in_sections_and_says_when_nothing_matches() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    // A series of seven books whose titles sort out of order, and one title that holds "cycle".
+    abs.with(|s| {
+        s.items = (0..7)
+            .map(|i| {
+                let mut item = list_item(i);
+                item["media"]["metadata"]["title"] = json!(if i == 3 { "Cycle Breaker".to_owned() } else { format!("T{}", (i * 3) % 7) });
+                item
+            })
+            .collect();
+    });
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    let library = open_library(&test, &mut plugin);
+    assert_eq!(list_of(&library).unwrap().search, Search::Remote);
+    let search = |plugin: &mut audiobooks::Audiobooks, query: &str| plugin.event(Event::Search { list: "library".into(), query: query.into() });
+    let sections = |s: &prestissimo_plugin::Screen| list_of(s).map(|l| l.sections.iter().map(|x| x.title.clone().unwrap_or_default()).collect::<Vec<_>>()).unwrap_or_default();
+
+    search(&mut plugin, "cycle");
+    let found = wait_shown(&test, "the sections", |s| is_library(s) && sections(s) == ["Books", "Series"]);
+    let list = list_of(&found).unwrap();
+    assert_eq!(list.sections[0].rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["li-00003"], "Books holds the title matches only");
+    let series: Vec<(&str, &str)> = list.sections[1].rows.iter().map(|r| (r.id.as_str(), r.cells[0].as_str())).collect();
+    assert_eq!(series, [
+        ("li-00000", "#1 T0"), ("li-00001", "#2 T3"), ("li-00002", "#3 T6"), ("li-00003", "#4 Cycle Breaker"),
+        ("li-00004", "#5 T5"), ("li-00005", "#6 T1"), ("li-00006", "#7 T4")
+    ], "the series in reading order, whatever the titles sort to");
+    assert_eq!(list.sections[1].rows[1].cells[2], "Cycle #2");
+    assert!(found.header.as_deref().is_some_and(|h| h.starts_with("Library  1 book · 1 series\t")), "{:?}", found.header);
+
+    search(&mut plugin, "author 2");
+    let found = wait_shown(&test, "the author", |s| is_library(s) && sections(s) == ["Authors"]);
+    assert_eq!(rows_of(&found).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["li-00002"]);
+    assert!(found.header.as_deref().is_some_and(|h| h.starts_with("Library  1 author\t")), "{:?}", found.header);
+
+    // An author and a title together match no section alone: the books that hold both.
+    search(&mut plugin, "author 2 t6");
+    let found = wait_shown(&test, "the spanning query", |s| is_library(s) && sections(s) == ["Books"]);
+    assert_eq!(rows_of(&found).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["li-00002"]);
+
+    search(&mut plugin, "zzz");
+    let found = wait_shown(&test, "no match", |s| is_library(s) && sections(s).is_empty());
+    assert_eq!(list_of(&found).unwrap().none_found.as_deref(), Some("No books match"));
+    assert!(found.header.as_deref().is_some_and(|h| h.starts_with("Library  no matches\t")), "{:?}", found.header);
+
+    // The box closes: the plain table again, and a re-send meanwhile keeps the search.
+    search(&mut plugin, "");
+    let plain = wait_shown(&test, "the table", |s| is_library(s) && sections(s) == [""]);
+    assert_eq!(rows_of(&plain).len(), 7);
+    assert!(plain.header.as_deref().is_some_and(|h| h.starts_with("Library  7 books\t")), "{:?}", plain.header);
+}
+
+/// A search that matches nearly every book sends at most 500 rows a section.
+#[test]
+fn a_search_sends_at_most_five_hundred_rows_a_section() {
+    let abs = FakeAbs::start();
+    with_library(&abs);
+    abs.with(|s| s.items = (0..2_000).map(|i| light_item(i, 400, 8)).collect());
+    let test = signed_in(&abs);
+    let mut plugin = plugin(&test);
+    plugin.event(Event::ModeOpened);
+    open_library(&test, &mut plugin);
+    plugin.event(Event::Search { list: "library".into(), query: "o".into() });
+    let found = wait_shown(&test, "the capped sections", |s| is_library(s) && list_of(s).is_some_and(|l| l.sections.len() >= 2));
+    let list = list_of(&found).unwrap();
+    for section in &list.sections {
+        assert!(section.rows.len() <= 500, "{:?}: {}", section.title, section.rows.len());
+    }
+    assert!(found.header.as_deref().is_some_and(|h| h.contains("2,000 books")), "the count is of every match: {:?}", found.header);
 }

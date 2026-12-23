@@ -212,6 +212,9 @@ pub(crate) struct Worker {
     book_failed: Option<(String, String)>,
     /// What lasts of a failed read, in the title row, until a read works again.
     server_note: Option<&'static str>,
+    /// What the Library's search box holds, as the player last sent it. The Library is shown as
+    /// its search says until it is empty, or the Library is left.
+    library_query: String,
     /// Why each download that failed did, in a few words, until it starts again or goes.
     pub(crate) download_failed: HashMap<String, String>,
     /// For each download handed to the service: the bytes done at its first progress, and whether
@@ -363,6 +366,7 @@ impl Worker {
             books_failed: None,
             book_failed: None,
             server_note: None,
+            library_query: String::new(),
             download_failed: HashMap::new(),
             bytes_from: HashMap::new(),
             question: None,
@@ -456,6 +460,14 @@ impl Worker {
             }
             // s on the Library tab: the next sort.
             Event::Action { key: 'L', .. } => self.next_library(),
+            // The Library's search box: the sections for the query, or the plain table for none.
+            Event::Search { list, query } if list == screens::LIBRARY => {
+                let query = query.trim().to_owned();
+                if query != self.library_query {
+                    self.library_query = query;
+                    self.show();
+                }
+            }
             Event::Action { key: 's', .. } if self.tab == Tab::Library && self.stack.is_empty() => {
                 self.sort = self.sort.next();
                 self.show();
@@ -639,6 +651,7 @@ impl Worker {
     fn forget_library(&mut self) {
         self.question = None;
         self.libraries.clear();
+        self.library_query.clear();
         self.home = None;
         self.library = None;
         self.books_sig = None;
@@ -839,6 +852,7 @@ impl Worker {
         self.home_failed = None;
         self.books_failed = None;
         self.stack.clear();
+        self.library_query.clear();
         self.book = None;
         self.book_failed = None;
         self.downloads.forget_order();
@@ -926,6 +940,7 @@ impl Worker {
         }
         let book = if let Page::Book(id) = &page { Some(id.clone()) } else { None };
         self.stack.push(page);
+        self.library_query.clear();
         self.book = None;
         self.book_failed = None;
         if let Some(id) = book {
@@ -974,6 +989,7 @@ impl Worker {
     /// A tab's first page.
     fn go_tab(&mut self, tab: Tab) {
         self.tab = tab;
+        self.library_query.clear();
         self.stack.clear();
         self.book = None;
         self.book_failed = None;
@@ -1075,6 +1091,7 @@ impl Worker {
             },
             None => match (self.tab, &self.library, &self.home) {
                 (Tab::Home, _, Some(shelves)) => screens::home(&ctx, shelves),
+                (Tab::Library, Some(lib), _) if !self.library_query.is_empty() => screens::library_search(&ctx, lib, self.sort, &self.library_query),
                 (Tab::Library, Some(lib), _) => screens::library_table(&ctx, lib, self.sort),
                 (Tab::Series, Some(lib), _) => screens::series_table(&ctx, lib),
                 (Tab::Authors, Some(lib), _) => screens::authors_table(&ctx, lib),

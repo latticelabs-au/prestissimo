@@ -183,6 +183,12 @@ fn no_key_waits_on_a_server_that_takes_650_ms_with_5000_books() {
     for key in ['2', '3', '1'] {
         key_to_screen(&test, &mut plugin, tab(key), "a tab", |_| true);
         std::thread::sleep(Duration::from_millis(50));
+        // The screen may have been built a few seconds behind the first tick (the pause above
+        // left the player at 1200 s): that one change of the minute is a screen, rightly. The
+        // ticks that follow stay inside the minute and send none.
+        *place.lock().unwrap() = Some(1210.0);
+        plugin.event(Event::Player(PlayerEvent::Position { at: 1210.0 }));
+        std::thread::sleep(Duration::from_millis(100));
         let before_ticks = shows(&test);
         let started = Instant::now();
         for i in 0..400 {
@@ -191,7 +197,7 @@ fn no_key_waits_on_a_server_that_takes_650_ms_with_5000_books() {
         }
         let handed = started.elapsed();
         std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(shows(&test), before_ticks, "a position tick sent a screen on tab {key}");
+        assert_eq!(shows(&test), before_ticks, "a position tick sent a screen on tab {key}: {:?}", kit::shown(&test.calls()).iter().skip(before_ticks.saturating_sub(1)).map(|s| (s.header.clone(), s.tabs.iter().find(|t| t.selected).map(|t| t.label.clone()), s.loading)).collect::<Vec<_>>());
         assert!(handed < Duration::from_millis(20), "400 ticks handed over in {handed:?}");
     }
     println!("400 position ticks on three tabs sent no screen");
@@ -440,4 +446,33 @@ fn a_failing_shelves_request_does_not_make_every_reopen_read_the_books() {
     }
     assert_eq!(page_reads(&abs), BOOKS.div_ceil(500), "no book page read again within ten minutes");
     plugin.event(Event::Quit);
+}
+
+/// Typing in the Library's search over 5,000 books: each query, from the key to its sections read
+/// by the player, takes no longer than a frame.
+#[test]
+fn each_search_key_is_answered_within_a_frame_with_5000_books() {
+    let abs = FakeAbs::start();
+    big_library(&abs);
+    let test = signed_in(&abs);
+    let _ = answer_as_services(&test);
+    let mut plugin = plugin_with(&test, Config::standard());
+    let _budget = budget_lock();
+    plugin.event(Event::ModeOpened);
+    wait_shown(&test, "Home", is_home);
+    plugin.event(tab('2'));
+    wait_shown(&test, "the library", is_library);
+    let mut worst = Duration::ZERO;
+    for round in 0..3 {
+        // The queries of someone typing, and ones that match nearly everything.
+        for query in ["b", "bo", "boo", "book", "book 4", "book 49", "o", "a", "series 1", "series 12", "author 3", "author 39", "zzz", ""] {
+            let search = Event::Search { list: "library".into(), query: query.into() };
+            let took = key_to_screen(&test, &mut plugin, search, query, |s| is_library(s) && s.header.as_deref().is_some_and(|h| !h.is_empty())) + read_back(&test);
+            if round > 0 {
+                worst = worst.max(took);
+            }
+        }
+    }
+    println!("worst of 28 search keys over 5,000 books, read by the player: {worst:?} (budget {KEY:?})");
+    assert!(worst < KEY, "{worst:?}");
 }

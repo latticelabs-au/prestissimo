@@ -32,13 +32,10 @@ impl Settings {
         Settings { speed, device_id, library }
     }
 
-    /// Keeps both. A setting the host could not keep is used anyway.
+    /// Keeps the speed and the device id (the library chosen is kept as it is chosen). A setting the host could not keep is used anyway.
     pub fn save(&self, host: &Host) {
         host.set_setting("speed", json!(self.speed));
         host.set_setting("device_id", json!(self.device_id));
-        if let Some(library) = &self.library {
-            host.set_setting("library", json!(library));
-        }
     }
 }
 
@@ -85,9 +82,7 @@ mod tests {
         let test = TestHost::new();
         let host = test.host();
         assert_eq!(Settings::load(&host).library, None);
-        let mut chosen = Settings::load(&host);
-        chosen.library = Some("lib-2".into());
-        chosen.save(&host);
+        host.set_setting("library", json!("lib-2"));
         assert_eq!(Settings::load(&host).library.as_deref(), Some("lib-2"));
     }
 

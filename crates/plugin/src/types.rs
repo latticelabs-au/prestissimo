@@ -192,6 +192,10 @@ pub struct List {
     /// "Nothing here yet", as Apple Music's own empty lists do. Empty for no next step.
     #[serde(default)]
     pub empty: Vec<String>,
+    /// What an empty result of a search says, in place of "Nothing found" ("No books match").
+    /// Optional (API 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub none_found: Option<String>,
 }
 
 /// One column of a table.

@@ -240,7 +240,7 @@ pub struct Screen {
 - **`loading`.** While a screen's books or rows are on their way, publish it with `loading: true`
   (the title row and tabs as they will be): Prestissimo draws "Loading..." once, centred in the
   body, as it does for its own views, and draws no body.
-- **`Body::List(List)`**: rows in sections. `List { id, sections, search, cursor, columns, empty }`. Each
+- **`Body::List(List)`**: rows in sections. `List { id, sections, search, cursor, columns, empty, none_found }`. Each
   `Section { title, rows }` has an optional heading ("Continue Listening"). Each
   `Row { id, text, detail, mark, dim, search }` has an id sent back in events, a right-hand
   `detail`, a short `mark` before the text (`▶`, `‖`, `↓`), a `dim` style, and `search`, the text a
@@ -258,7 +258,10 @@ pub struct Screen {
   - `search`: `Search::Off` (no search box), `Search::Local` (Prestissimo keeps the rows in which
     every word of the query appears, case and accents aside) or `Search::Remote` (Prestissimo
     sends each query as `Event::Search`, and the plugin publishes the results in a list with the
-    same id).
+    same id). A remote search may publish sections, as Apple Music's search does ("Books",
+    "Series", "Authors"), and say how many in the title row. `none_found` is what an empty
+    result says in place of "Nothing found" ("No books match"). Publish at most a few hundred
+    rows a section: a one-letter query matches nearly everything.
   - **Tables.** With `List::columns` (`Column { title, width, align }`, `width` `Width::Fill` or
     `Width::Fixed(cells)`, `align` `Align::Left` or `Align::Right`), a list is a table: a header
     row is drawn, as in Apple Music's song lists, and each `Row::cells` (one per column) is

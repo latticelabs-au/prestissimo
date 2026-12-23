@@ -33,7 +33,7 @@ fn rows(ids: &[&str]) -> Vec<Row> {
 }
 
 fn list(id: &str, sections: Vec<Section>, search: Search, cursor: Option<&str>) -> List {
-    List { id: id.into(), sections, search, cursor: cursor.map(str::to_owned), columns: Vec::new(), empty: Vec::new() }
+    List { id: id.into(), sections, search, cursor: cursor.map(str::to_owned), columns: Vec::new(), empty: Vec::new(), none_found: None }
 }
 
 fn list_screen(list: List) -> Screen {

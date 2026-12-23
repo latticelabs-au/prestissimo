@@ -195,7 +195,9 @@ shelves (Continue Listening with a progress line and the time left, Continue Ser
 Added, Listen Again, Discover): Left and Right move along a shelf, Up and Down between shelves.
 Library is a table of every book (title, author, series, length and time left, or "finished"):
 `s` goes through the sorts (title, author, series, recently added, length) and `/` searches titles,
-authors and series as you type. Series and Authors list theirs, and `Enter` opens a series' page
+authors and series as you type, in sections as Apple Music's search has them: Books (title
+matches), Series (a matching series in reading order, as `#1 Title`) and Authors (a matching author's
+books), with the counts in the title row. Series and Authors list theirs, and `Enter` opens a series' page
 (its books in order, numbered) or an author's (a shelf for each series, then the other books).
 Downloads lists the books on this PC, downloading or stopped, with sizes and progress.
 A server with two or more book libraries names the one shown in the title row, and `L` moves to the next

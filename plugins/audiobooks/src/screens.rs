@@ -404,25 +404,96 @@ fn library_actions(sort: Sort) -> Vec<Action> {
 /// The Library tab: every book, in the order of `sort`. A row is the book's id, searched by its
 /// cells (title, author and series): a row carries no search text of its own, so 5,000 of them
 /// are no larger on the wire than they must be.
+///
+/// The search is the plugin's (`Search::Remote`): with a query, [`library_search`] answers it.
 pub fn library_table(ctx: &Ctx, lib: &Library, sort: Sort) -> Screen {
-    let rows = lib
-        .order(sort)
-        .iter()
-        .map(|&i| {
-            let (b, f) = (&lib.books[i as usize], &lib.facts[i as usize]);
-            Row {
-                id: b.id.clone(),
-                mark: ctx.mark(&b.id),
-                cells: vec![b.title.clone(), f.author.clone(), f.series.clone(), f.length.clone(), left_text(b, ctx.place(&b.id).as_deref())],
-                ..Row::default()
-            }
-        })
-        .collect();
-    let columns = vec![fill("Title"), fill("Author"), fill("Series"), right("Length", 11), right("Left", 15)];
+    let rows = lib.order(sort).iter().map(|&i| book_row(ctx, lib, i)).collect();
     Screen {
         tabs: tab_bar(Tab::Library),
         header: ctx.title("Library", &counted(lib.books.len(), "book", "books")),
-        body: Body::List(List { id: LIBRARY.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: vec!["Books added on the server".into(), "show here after r".into()] }),
+        body: Body::List(List { id: LIBRARY.into(), sections: vec![Section { title: None, rows }], search: Search::Remote, cursor: None, columns: library_columns(), none_found: None, empty: vec!["Books added on the server".into(), "show here after r".into()] }),
+        actions: ctx.with_library(library_actions(sort)),
+        back: None,
+        loading: false,
+    }
+}
+
+fn library_columns() -> Vec<Column> {
+    vec![fill("Title"), fill("Author"), fill("Series"), right("Length", 11), right("Left", 15)]
+}
+
+/// A book's row in the Library's table.
+fn book_row(ctx: &Ctx, lib: &Library, i: u32) -> Row {
+    let (b, f) = (&lib.books[i as usize], &lib.facts[i as usize]);
+    Row {
+        id: b.id.clone(),
+        mark: ctx.mark(&b.id),
+        cells: vec![b.title.clone(), f.author.clone(), f.series.clone(), f.length.clone(), left_text(b, ctx.place(&b.id).as_deref())],
+        ..Row::default()
+    }
+}
+
+/// The most rows a section of a search shows: a one-letter query matches nearly every book, and
+/// three sections of 5,000 rows are never sent for a key.
+pub const SEARCH_ROWS: usize = 500;
+
+/// The Library tab while its search box holds `query`: "Books" (title matches, in the sort's
+/// order), "Series" (each matching series' books in reading order, as "#n Title") and "Authors"
+/// (each matching author's books, by series and then title), each of at most [`SEARCH_ROWS`]
+/// rows. The title row counts them ("3 books · 1 series · 1 author", or "no matches").
+pub fn library_search(ctx: &Ctx, lib: &Library, sort: Sort, query: &str) -> Screen {
+    let found = lib.search(sort, query);
+    let books: Vec<Row> = found.books.iter().take(SEARCH_ROWS).map(|&i| book_row(ctx, lib, i)).collect();
+    let mut in_series = Vec::new();
+    'series: for &s in &found.series {
+        let group = &lib.series[s as usize];
+        for &i in &group.books {
+            if in_series.len() >= SEARCH_ROWS {
+                break 'series;
+            }
+            let mut row = book_row(ctx, lib, i);
+            let title = std::mem::take(&mut row.cells[0]);
+            row.cells[0] = match lib.number_in(i, &group.name) {
+                Some(n) => format!("#{n} {title}"),
+                None => title,
+            };
+            if let Some(position) = lib.books[i as usize].series.iter().find(|p| p.name == group.name) {
+                row.cells[2] = crate::library::series_text(position);
+            }
+            in_series.push(row);
+        }
+    }
+    let mut by_author = Vec::new();
+    // A book is listed once under an author, whatever number of that author's series it is in.
+    let mut stamp = vec![0u32; lib.books.len()];
+    'authors: for (n, &a) in found.authors.iter().enumerate() {
+        let group = &lib.authors[a as usize];
+        for &i in group.shelves.iter().flat_map(|(_, books)| books).chain(&group.other) {
+            if by_author.len() >= SEARCH_ROWS {
+                break 'authors;
+            }
+            if std::mem::replace(&mut stamp[i as usize], n as u32 + 1) == n as u32 + 1 {
+                continue;
+            }
+            by_author.push(book_row(ctx, lib, i));
+        }
+    }
+    let mut parts = Vec::new();
+    for (n, one, many) in [(found.books.len(), "book", "books"), (found.series.len(), "series", "series"), (found.authors.len(), "author", "authors")] {
+        if n > 0 {
+            parts.push(counted(n, one, many));
+        }
+    }
+    let count = if parts.is_empty() { "no matches".to_owned() } else { parts.join(" · ") };
+    let sections: Vec<Section> = [("Books", books), ("Series", in_series), ("Authors", by_author)]
+        .into_iter()
+        .filter(|(_, rows)| !rows.is_empty())
+        .map(|(title, rows)| Section { title: Some(title.into()), rows })
+        .collect();
+    Screen {
+        tabs: tab_bar(Tab::Library),
+        header: ctx.title("Library", &count),
+        body: Body::List(List { id: LIBRARY.into(), sections, search: Search::Remote, cursor: None, columns: library_columns(), none_found: Some("No books match".into()), empty: Vec::new() }),
         actions: ctx.with_library(library_actions(sort)),
         back: None,
         loading: false,
@@ -445,7 +516,7 @@ pub fn series_table(ctx: &Ctx, lib: &Library) -> Screen {
     Screen {
         tabs: tab_bar(Tab::Series),
         header: ctx.title("Series", &counted(lib.series.len(), "series", "series")),
-        body: Body::List(List { id: SERIES.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: vec!["Books in a series on the server".into(), "show here after r".into()] }),
+        body: Body::List(List { id: SERIES.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, none_found: None, empty: vec!["Books in a series on the server".into(), "show here after r".into()] }),
         actions: ctx.with_library(vec![action('r', "refresh", false), action('X', "sign out", false)]),
         back: None,
         loading: false,
@@ -469,7 +540,7 @@ pub fn series_page(ctx: &Ctx, lib: &Library, name: &str, back: &str) -> Screen {
         .collect();
     let columns = vec![right("#", 6), fill("Title"), fill("Author"), right("Length", 11), right("Left", 15)];
     let done = finished(lib, &group.books, ctx);
-    let list = List { id: SERIES_PAGE.into(), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: None, columns, empty: Vec::new() };
+    let list = List { id: SERIES_PAGE.into(), sections: vec![Section { title: None, rows }], search: Search::Off, cursor: None, columns, none_found: None, empty: Vec::new() };
     Screen {
         tabs: tab_bar(Tab::Series),
         header: ctx.title(&format!("Series › {name}"), &counted(group.books.len(), "book", "books")),
@@ -487,7 +558,7 @@ pub fn authors_table(ctx: &Ctx, lib: &Library) -> Screen {
     Screen {
         tabs: tab_bar(Tab::Authors),
         header: ctx.title("Authors", &counted(lib.authors.len(), "author", "authors")),
-        body: Body::List(List { id: AUTHORS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: vec!["Books added on the server".into(), "show their authors here after r".into()] }),
+        body: Body::List(List { id: AUTHORS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, none_found: None, empty: vec!["Books added on the server".into(), "show their authors here after r".into()] }),
         actions: ctx.with_library(vec![action('r', "refresh", false), action('X', "sign out", false)]),
         back: None,
         loading: false,
@@ -559,7 +630,7 @@ pub fn downloads_table(ctx: &Ctx, jobs: &[prestissimo_plugin::DownloadStatus], l
     let columns = vec![fill("Book"), fill("Author"), right("Size", 9), right("State", state_width)];
     let count = rows.len();
     let next_step = vec!["D on a book's page".to_owned(), "downloads it".to_owned()];
-    let list = List { id: DOWNLOADS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, empty: next_step };
+    let list = List { id: DOWNLOADS.into(), sections: vec![Section { title: None, rows }], search: Search::Local, cursor: None, columns, none_found: None, empty: next_step };
     Screen {
         tabs: tab_bar(Tab::Downloads),
         header: ctx.title("Downloads", &counted(count, "book", "books")),
@@ -755,7 +826,7 @@ pub fn book_page(page: &BookPage) -> Screen {
     };
     let list_cursor = book.map(|b| if b.chapters.is_empty() { WHOLE.to_owned() } else { cursor.unwrap_or(0).to_string() });
     let columns = vec![right("#", 5), fill("Chapter"), right("Length", 9)];
-    let list = List { id: format!("{BOOK_LIST}{}", s.id), sections, search: Search::Off, cursor: list_cursor, columns, empty: Vec::new() };
+    let list = List { id: format!("{BOOK_LIST}{}", s.id), sections, search: Search::Off, cursor: list_cursor, columns, none_found: None, empty: Vec::new() };
     let mut actions: Vec<Action> = keys.iter().map(|k| action(k.0, k.1, false)).collect();
     if failure.is_some() {
         actions.push(action('r', "try again", false));
