@@ -7,8 +7,9 @@
 //!   header. Each file's length in seconds is kept in the setting `lengths`, so a file replaced on
 //!   the server since (another length) streams rather than playing the old one.
 //! - What is on this PC comes from the service: its list at start, then its events. Progress
-//!   changes the page's line and the small Downloads table only: the library's marks say
-//!   `↓ now` without a percentage, so a library of 5,000 books is never sent four times a second.
+//!   changes the page's line and the small Downloads table, and the library's mark only when its
+//!   step of ten per cent changes (`↓ 30%`), so a library of 5,000 books is sent at most ten
+//!   times a download, never four times a second.
 //! - A download refused as not signed in (the token ran out partway) is renewed and started
 //!   again. Refused again before any bytes came with the renewed token, the plugin asks to sign
 //!   in. Once bytes came, that token may run out in turn (a long download outlasts it), and it is
@@ -17,7 +18,7 @@
 //!   behind another book until the token ran out.
 
 use crate::abs::{AudioFile, Book, PlaybackSession};
-use crate::screens::OnThisPc;
+use crate::screens::{tens, OnThisPc};
 use crate::worker::{spawn, Question, Work, Worker};
 use prestissimo_plugin::serde_json::{json, Map, Value};
 use prestissimo_plugin::{DownloadEvent, DownloadFile, DownloadJob, DownloadState, DownloadStatus, TrackSpec};
@@ -44,6 +45,15 @@ impl DownloadsView {
         DownloadsView { jobs: list.into_iter().map(|s| (s.job.clone(), s)).collect(), order: Default::default() }
     }
 
+    /// Adds a stopped job with nothing on disk for each of `jobs` the service does not list, so a
+    /// download that failed before it wrote anything still has its row to say why.
+    pub fn with_missing<'a>(mut self, jobs: impl Iterator<Item = &'a String>) -> DownloadsView {
+        for job in jobs {
+            self.jobs.entry(job.clone()).or_insert_with(|| DownloadStatus { job: job.clone(), state: DownloadState::Partial, done: 0, total: 0, waiting: false });
+        }
+        self
+    }
+
     /// What of book `id` is on this PC.
     pub fn here(&self, id: &str) -> OnThisPc {
         match self.jobs.get(id) {
@@ -52,20 +62,21 @@ impl DownloadsView {
                 DownloadState::Whole => OnThisPc::Whole,
                 DownloadState::Partial if s.done == 0 => OnThisPc::Nothing,
                 DownloadState::Partial => OnThisPc::Partial(s.done),
-                DownloadState::Active => OnThisPc::Downloading { done: s.done, total: s.total },
+                DownloadState::Active => OnThisPc::Downloading { done: s.done, total: s.total, waiting: s.waiting },
                 DownloadState::Waiting => OnThisPc::Waiting,
             },
         }
     }
 
-    /// Bytes arrived for a job under way. True when it was not shown as under way before (its
-    /// mark in the library changes).
-    pub fn progress(&mut self, job: &str, done: u64, total: u64) -> bool {
-        let before = self.jobs.insert(job.to_owned(), DownloadStatus { job: job.to_owned(), state: DownloadState::Active, done, total });
+    /// Bytes arrived for a job under way. True when its mark in the library changes: it was not
+    /// shown as under way before, or its tens step is another one. Whether it waits on the
+    /// server is the page's and the Downloads tab's, not the library's.
+    pub fn progress(&mut self, job: &str, done: u64, total: u64, waiting: bool) -> bool {
+        let before = self.jobs.insert(job.to_owned(), DownloadStatus { job: job.to_owned(), state: DownloadState::Active, done, total, waiting });
         if before.is_none() {
             self.forget_order();
         }
-        before.is_none_or(|s| s.state != DownloadState::Active)
+        before.is_none_or(|s| s.state != DownloadState::Active || tens(s.done, s.total) != tens(done, total))
     }
 
     /// Makes the order again the next time it is asked for: the jobs or the titles changed.
@@ -158,13 +169,55 @@ pub fn tracks(session: &PlaybackSession, local: impl Fn(&str) -> Option<(PathBuf
 
 /// Whether a download's failure is the server refusing its sign-in.
 fn not_signed_in(message: &str) -> bool {
-    message.contains("answered 401")
+    message.contains("not signed in")
+}
+
+/// Why a download failed, from the service's sentence, to follow a colon: lower case, no full
+/// stop, one clause.
+fn reason(message: &str) -> String {
+    if message.starts_with("The download stalled") {
+        return "nothing came from the server for a while".to_owned();
+    }
+    let first = message.split(". ").next().unwrap_or(message).trim().trim_end_matches('.');
+    let mut chars = first.chars();
+    let text = match (chars.next(), chars.next()) {
+        (Some(a), Some(b)) if a.is_uppercase() && !b.is_uppercase() => format!("{}{}", a.to_lowercase(), &first[a.len_utf8()..]),
+        _ => first.to_owned(),
+    };
+    if text.is_empty() || text.chars().count() > 50 || text.contains("://") {
+        "something went wrong".to_owned()
+    } else {
+        text
+    }
+}
+
+/// The few words the Downloads tab shows after "failed:".
+fn short_reason(why: &str) -> String {
+    match why {
+        "the server did not have the file" => "no file on the server".to_owned(),
+        "this account may not have that file" => "not allowed".to_owned(),
+        "nothing came from the server for a while" => "stalled".to_owned(),
+        other => other.chars().take(25).collect(),
+    }
+}
+
+/// The one sentence for a download that failed, within 80 columns: one that never began says so,
+/// and one that was under way says it stopped.
+fn failure_notice(title: Option<&str>, why: &str, bytes_came: bool) -> String {
+    let (before, after) = if bytes_came { ("The download of ", " stopped: ") } else { ("Could not start downloading ", ": ") };
+    let room = 80usize.saturating_sub(before.chars().count() + after.chars().count() + why.chars().count() + 1);
+    let title = match title {
+        Some(t) if t.chars().count() <= room => t.to_owned(),
+        Some(t) if room >= 8 => format!("{}…", t.chars().take(room - 1).collect::<String>()),
+        _ => "this book".to_owned(),
+    };
+    format!("{before}{title}{after}{why}.")
 }
 
 impl Worker {
     /// The service's list, again: after a job ended, stopped or went.
     pub(crate) fn refresh_downloads(&mut self) {
-        self.downloads = DownloadsView::new(self.host.downloads());
+        self.downloads = DownloadsView::new(self.host.downloads()).with_missing(self.download_failed.keys());
     }
 
     /// The tracks to play a session with: from this PC for a book downloaded whole.
@@ -177,11 +230,12 @@ impl Worker {
         tracks(session, |ino| self.host.local_file(book, ino).map(|path| (path, kept.get(ino).and_then(Value::as_f64).unwrap_or(0.0))), remote)
     }
 
-    /// `D` on a book's page: a whole download is removed (asked first), one under way or waiting
-    /// stops, and anything else starts or carries on.
+    /// `D` on a book's page: one under way or waiting stops, and anything else starts or carries
+    /// on. It never removes: a whole download has nothing for `D` to do, and `x` removes
+    /// (asked first).
     pub(crate) fn download_key(&mut self, id: &str) {
         match self.downloads.here(id) {
-            OnThisPc::Whole => self.ask_remove(id),
+            OnThisPc::Whole => {}
             OnThisPc::Downloading { .. } | OnThisPc::Waiting => self.host.stop_download(id),
             OnThisPc::Nothing | OnThisPc::Partial(_) => self.start_download(id),
         }
@@ -218,6 +272,8 @@ impl Worker {
     /// Hands a job to the service, kept to start it again should its sign-in run out.
     fn start_job(&mut self, job: DownloadJob) {
         let id = job.id.clone();
+        self.download_failed.remove(&id);
+        self.bytes_from.remove(&id);
         self.jobs.insert(id.clone(), job.clone());
         self.handed.insert(id.clone(), Instant::now());
         if let Err(message) = self.host.download(job) {
@@ -230,20 +286,29 @@ impl Worker {
     /// What the download service did.
     pub(crate) fn download_event(&mut self, event: DownloadEvent) {
         match event {
-            DownloadEvent::Progress { job, done, total } => {
+            DownloadEvent::Progress { job, done, total, waiting } => {
                 self.arrived(&job, done);
-                let marked = self.downloads.progress(&job, done, total);
+                let seen = self.bytes_from.entry(job.clone()).or_insert((done, false));
+                seen.1 |= done > seen.0;
+                self.download_failed.remove(&job);
+                let marked = self.downloads.progress(&job, done, total, waiting);
                 self.show_downloads(&job, marked);
             }
             DownloadEvent::Done { job } | DownloadEvent::Stopped { job } => {
                 self.renewed.remove(&job);
+                self.bytes_from.remove(&job);
+                self.download_failed.remove(&job);
                 self.refresh_downloads();
                 self.show_downloads(&job, true);
             }
             DownloadEvent::Failed { job, message } if not_signed_in(&message) => self.renew_download(&job),
             DownloadEvent::Failed { job, message } => {
                 self.refresh_downloads();
-                self.host.notice(&format!("The download stopped: {message}"));
+                let bytes_came = self.bytes_from.remove(&job).is_some_and(|(_, grew)| grew);
+                let title = self.library.as_ref().and_then(|l| l.book(&job)).map(|b| b.title.clone());
+                let why = reason(&message);
+                self.download_failed.insert(job.clone(), short_reason(&why));
+                self.host.notice(&failure_notice(title.as_deref(), &why, bytes_came));
                 self.show_downloads(&job, true);
             }
         }
@@ -317,6 +382,8 @@ impl Worker {
         }
         self.jobs.remove(id);
         self.handed.remove(id);
+        self.download_failed.remove(id);
+        self.bytes_from.remove(id);
         if let Some(Value::Object(mut all)) = self.host.setting(LENGTHS) {
             if all.remove(id).is_some() {
                 self.host.set_setting(LENGTHS, Value::Object(all));
@@ -368,15 +435,17 @@ mod tests {
 
     #[test]
     fn the_view_reads_the_services_list() {
-        let status = |job: &str, state, done| DownloadStatus { job: job.into(), state, done, total: 100 };
+        let status = |job: &str, state, done| DownloadStatus { job: job.into(), state, done, total: 100, waiting: false };
         let mut view = DownloadsView::new(vec![status("a", DownloadState::Whole, 100), status("b", DownloadState::Partial, 40), status("c", DownloadState::Partial, 0), status("d", DownloadState::Waiting, 0)]);
         assert_eq!(view.here("a"), OnThisPc::Whole);
         assert_eq!(view.here("b"), OnThisPc::Partial(40));
         assert_eq!(view.here("c"), OnThisPc::Nothing, "nothing arrived yet");
         assert_eq!(view.here("e"), OnThisPc::Nothing);
-        assert!(view.progress("d", 10, 100), "waiting, then under way: its mark changes");
-        assert!(!view.progress("d", 20, 100), "under way still: only its bytes");
-        assert_eq!(view.here("d"), OnThisPc::Downloading { done: 20, total: 100 });
+        assert!(view.progress("d", 10, 100, false), "waiting, then under way: its mark changes");
+        assert!(!view.progress("d", 19, 100, false), "under way still, in the same step of ten: only its bytes");
+        assert!(view.progress("d", 20, 100, false), "the next step of ten changes the mark");
+        assert!(!view.progress("d", 20, 100, true), "waiting on the server is not the library's");
+        assert_eq!(view.here("d"), OnThisPc::Downloading { done: 20, total: 100, waiting: true });
         assert_eq!(view.busy().collect::<Vec<_>>(), ["d"]);
     }
 }

@@ -208,18 +208,18 @@ fn transport_error(e: ureq::Error) -> String {
 
 /// A plain description of an HTTP status the download cannot use.
 fn status_text(status: u16) -> String {
-    let what = match status {
-        300..=399 => "it moved elsewhere, and a download follows no redirect",
-        400 => "the request was refused as malformed",
-        401 => "not signed in",
-        403 => "this account may not have it",
-        404 => "not found",
-        429 => "too many requests: wait a little and try again",
-        500 => "the server failed",
-        502..=504 => "the server is not reachable behind its proxy",
-        _ => "the request failed",
-    };
-    format!("The server answered {status}: {what}.")
+    match status {
+        300..=399 => "The server moved the file, and a download follows no redirect.",
+        400 => "The server did not understand the request.",
+        401 => "The server says you are not signed in.",
+        403 => "This account may not have that file.",
+        404 => "The server did not have the file.",
+        429 => "The server had too many requests; wait a little and try again.",
+        500 => "The server had a problem.",
+        502..=504 => "The server could not be reached behind its proxy.",
+        _ => "The server refused the request.",
+    }
+    .to_owned()
 }
 
 /// Downloads `file` (blocking) to `dest` with the job's `agent`, holding the job's files through
@@ -405,7 +405,12 @@ mod tests {
 
     #[test]
     fn a_status_the_download_cannot_use_is_one_sentence_without_an_address() {
-        assert_eq!(status_text(404), "The server answered 404: not found.");
+        assert_eq!(status_text(404), "The server did not have the file.");
         assert!(status_text(302).contains("follows no redirect"));
+        for status in [302, 400, 401, 403, 404, 429, 500, 503, 418] {
+            let text = status_text(status);
+            assert!(text.starts_with(char::is_uppercase) && text.ends_with('.') && text.chars().count() <= 80, "{text}");
+            assert!(!text.chars().any(|c| c.is_ascii_digit()), "a plain sentence has no status code: {text}");
+        }
     }
 }

@@ -62,6 +62,7 @@ fn list() -> List {
         columns: vec![Column { title: "Title".into(), width: Width::Fill, align: Align::Left }, Column { title: "Length".into(), width: Width::Fixed(10), align: Align::Right }],
         empty: vec!["D on a book's page".into(), "downloads it".into()],
         mark_width: Some(6),
+        none_found: Some("No books match".into()),
     }
 }
 
@@ -182,7 +183,7 @@ fn every_type_round_trips_as_json() {
         Event::Player(PlayerEvent::Stopped { at: 5.5 }),
         Event::Player(PlayerEvent::Speed { speed: 1.5 }),
         Event::Player(PlayerEvent::Volume { volume: 40 }),
-        Event::Download(DownloadEvent::Progress { job: "b1".into(), done: 10, total: 20 }),
+        Event::Download(DownloadEvent::Progress { job: "b1".into(), done: 10, total: 20, waiting: true }),
         Event::Download(DownloadEvent::Done { job: "b1".into() }),
         Event::Download(DownloadEvent::Stopped { job: "b1".into() }),
         Event::Download(DownloadEvent::Failed { job: "b1".into(), message: "disk full".into() }),
@@ -267,10 +268,10 @@ fn every_type_round_trips_as_json() {
         HostAnswer::Position(Some(12.5)),
         HostAnswer::Position(None),
         HostAnswer::Downloads(vec![
-            DownloadStatus { job: "b1".into(), state: DownloadState::Whole, done: 20, total: 20 },
-            DownloadStatus { job: "b2".into(), state: DownloadState::Partial, done: 5, total: 20 },
-            DownloadStatus { job: "b3".into(), state: DownloadState::Active, done: 6, total: 20 },
-            DownloadStatus { job: "b4".into(), state: DownloadState::Waiting, done: 0, total: 20 },
+            DownloadStatus { job: "b1".into(), state: DownloadState::Whole, done: 20, total: 20, waiting: false },
+            DownloadStatus { job: "b2".into(), state: DownloadState::Partial, done: 5, total: 20, waiting: false },
+            DownloadStatus { job: "b3".into(), state: DownloadState::Active, done: 6, total: 20, waiting: false },
+            DownloadStatus { job: "b4".into(), state: DownloadState::Waiting, done: 0, total: 20, waiting: false },
         ]),
         HostAnswer::LocalFile(Some(PathBuf::from("C:\\data\\b1\\01.mp3"))),
         HostAnswer::LocalFile(None),

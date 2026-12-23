@@ -245,8 +245,8 @@ fn empty_list(buf: &mut Buffer, area: Rect) {
 
 fn state_symbol(state: PlayState) -> &'static str {
     match state {
-        PlayState::Playing => "▶",
-        PlayState::Paused => "‖",
+        PlayState::Playing => crate::look::PLAYING_MARK,
+        PlayState::Paused => crate::look::PAUSED_MARK,
         PlayState::Loading => "…",
         PlayState::Stopped => "■",
     }

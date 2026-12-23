@@ -460,7 +460,25 @@ fn chapter(c: WireChapter) -> Chapter {
 fn chapters(list: Vec<WireChapter>) -> Vec<Chapter> {
     let mut out: Vec<Chapter> = list.into_iter().map(chapter).collect();
     out.sort_by(|a, b| a.start.total_cmp(&b.start));
+    // Named once, here, so the page, the play request and the bar all say the same: a title that
+    // is only digits is "Chapter 15" (no leading zeros), an empty one "Chapter <its position>".
+    for (i, c) in out.iter_mut().enumerate() {
+        c.title = chapter_title(&c.title, i + 1);
+    }
     out
+}
+
+/// A chapter's name as shown: see [`chapters`]. Every other title is kept as the server sent it.
+pub(crate) fn chapter_title(title: &str, position: usize) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        format!("Chapter {position}")
+    } else if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let number = trimmed.trim_start_matches('0');
+        format!("Chapter {}", if number.is_empty() { "0" } else { number })
+    } else {
+        title.to_owned()
+    }
 }
 
 fn progress(p: WireProgress, item_id: Option<&str>) -> Option<Progress> {

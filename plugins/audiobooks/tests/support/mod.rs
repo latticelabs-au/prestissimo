@@ -303,6 +303,8 @@ pub struct AbsState {
     pub libraries: Value,
     /// Book list items, oldest first.
     pub items: Vec<Value>,
+    /// The list items of a library (by id) that has books of its own; the others have `items`.
+    pub library_items: HashMap<String, Vec<Value>>,
     pub shelves: Value,
     pub books: HashMap<String, Value>,
     pub progress: Vec<Value>,
@@ -421,6 +423,7 @@ impl FakeAbs {
             refresh_calls: 0,
             libraries: json!({ "libraries": [] }),
             items: Vec::new(),
+            library_items: HashMap::new(),
             shelves: json!([]),
             books: HashMap::new(),
             progress: Vec::new(),
@@ -621,13 +624,14 @@ fn route(state: &Mutex<AbsState>, req: &Request) -> Response {
             Some(to) => Response::text(301, "Moved").with_header("Location", &format!("{to}/api/libraries")),
             None => Response::json(200, &s.libraries),
         },
-        ("GET", ["libraries", _, "items"]) => {
+        ("GET", ["libraries", library, "items"]) => {
             let limit: usize = req.query("limit").and_then(|v| v.parse().ok()).unwrap_or(0);
             let page: usize = req.query("page").and_then(|v| v.parse().ok()).unwrap_or(0);
-            let total = s.items.len();
+            let items = s.library_items.get(*library).unwrap_or(&s.items);
+            let total = items.len();
             // The real server ignores a sort it has no order for (`updatedAt` is one): the books
             // come in the order it stores them, whatever `sort` says.
-            let ordered: Vec<Value> = s.items.clone();
+            let ordered: Vec<Value> = items.clone();
             let results: Vec<Value> =
                 if limit == 0 { ordered } else { ordered.iter().skip(page * limit).take(limit).cloned().collect() };
             Response::json(

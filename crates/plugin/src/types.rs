@@ -198,6 +198,10 @@ pub struct List {
     /// its id. A one-cell mark ("▶") needs no width.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark_width: Option<u16>,
+    /// What an empty result of a search says, in place of "Nothing found" ("No books match").
+    /// Optional (API 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub none_found: Option<String>,
 }
 
 /// One column of a table.
@@ -603,8 +607,16 @@ impl std::fmt::Debug for DownloadFile {
 pub enum DownloadEvent {
     /// Bytes so far of the whole job, and its total as far as it is known: a file without a size
     /// given counts at the size its server gives, once it answers. At most four a second, and
-    /// one at the end of each file.
-    Progress { job: String, done: u64, total: u64 },
+    /// one at the end of each file. `waiting` is true once nothing has arrived for a few seconds
+    /// (the server is slow); the next progress that moves clears it. It is also sent after a
+    /// pause in the bytes, so the last value always arrives.
+    Progress {
+        job: String,
+        done: u64,
+        total: u64,
+        #[serde(default)]
+        waiting: bool,
+    },
     Done { job: String },
     Stopped { job: String },
     Failed { job: String, message: String },
@@ -616,6 +628,9 @@ pub struct DownloadStatus {
     pub state: DownloadState,
     pub done: u64,
     pub total: u64,
+    /// An active job that has had nothing from its server for a few seconds.
+    #[serde(default)]
+    pub waiting: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

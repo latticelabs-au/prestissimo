@@ -88,7 +88,8 @@ impl TestHost {
         self.vtable
     }
 
-    /// Every call so far, in order.
+    /// Every call so far, in order. A call is recorded once it is answered, so whatever its answer
+    /// did is done by the time a call is seen here.
     pub fn calls(&self) -> Vec<HostCall> {
         lock(&self.inner.calls).clone()
     }
@@ -109,7 +110,8 @@ impl TestHost {
     }
 
     /// Waits until the calls so far meet `done`, for up to `limit`. It checks at once, then again
-    /// at each call recorded, never on a timer. False when `limit` passed first.
+    /// at each call recorded, never on a timer. False when `limit` passed first. A call counts as
+    /// recorded only once it is answered, so what its answer did is done when `done` sees it.
     ///
     /// `done` runs while the calls are locked, so it must not call the host itself.
     pub fn wait_until(&self, limit: Duration, done: impl Fn(&[HostCall]) -> bool) -> bool {
@@ -318,8 +320,11 @@ unsafe fn answer(ctx: *const c_void, req: *const u8, len: usize) -> HostAnswer {
         Ok(call) => call,
         Err(e) => return HostAnswer::Refused(format!("The call could not be read: {e}")),
     };
-    lock(&inner.calls).push(call.clone());
-    inner.called.notify_all();
+    // The answer is worked out first and the call recorded after it, so whatever an answer does
+    // is done when a wait sees the call.
     let custom = inner.answer.read().unwrap_or_else(|e| e.into_inner()).clone();
-    custom.and_then(|answer| answer(&call)).unwrap_or_else(|| inner.default_answer(&call))
+    let answered = custom.and_then(|answer| answer(&call)).unwrap_or_else(|| inner.default_answer(&call));
+    lock(&inner.calls).push(call);
+    inner.called.notify_all();
+    answered
 }

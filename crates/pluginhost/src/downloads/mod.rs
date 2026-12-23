@@ -6,7 +6,9 @@
 //!   order. A job's files share one connection ([`fetch::agent`], made once per job).
 //! - Each file resumes where an earlier try left off, while the server's file is the same
 //!   version (see [`fetch`]). A job is whole once its `job.json` is written, last (see [`store`]).
-//! - Progress goes to the plugin at most four times a second, and at the end of each file. Its
+//! - Progress goes to the plugin at most four times a second, and at the end of each file. A
+//!   value held back inside that window is sent by the watchdog within 250 ms if the bytes stop,
+//!   and after [`WAITING_AFTER`] with nothing arriving one more says `waiting`. Its
 //!   total counts a file without a size given at the size its server gives. Then
 //!   [`DownloadEvent::Done`], [`DownloadEvent::Stopped`] (the plugin stopped it) or
 //!   [`DownloadEvent::Failed`] with one sentence that never names an address.
@@ -32,7 +34,7 @@ use prestissimo_plugin::{DownloadEvent, DownloadJob, DownloadState, DownloadStat
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use store::{LocalJob, Store};
@@ -42,6 +44,9 @@ pub const STALL_AFTER: Duration = Duration::from_secs(90);
 
 /// Progress goes to the plugin at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+/// A job with nothing arriving for this long is said to be waiting on the server.
+pub const WAITING_AFTER: Duration = Duration::from_secs(5);
 
 /// One plugin's downloads. See the module's documentation.
 pub struct Downloads {
@@ -54,6 +59,7 @@ struct Shared {
     /// must return at once and never call the service.
     events: Box<dyn Fn(usize, DownloadEvent) + Send + Sync>,
     stall_after: Duration,
+    waiting_after: Duration,
     /// How long removing a job waits for a file of it still open elsewhere.
     in_use_wait: Duration,
     state: Mutex<State>,
@@ -94,11 +100,27 @@ struct Progress {
     /// Milliseconds since `since` when bytes last arrived, or the job last asked the server.
     heard: AtomicU64,
     since: Instant,
+    /// What the plugin was last told. Locked after the service's state, never before.
+    sent: Mutex<Sent>,
+    /// Wakes the watchdog when a value is first held back after a send, so it can plan to send it.
+    nudge: Mutex<Sender<()>>,
+}
+
+/// The last progress sent to the plugin.
+#[derive(Default)]
+struct Sent {
+    done: u64,
+    total: u64,
+    /// When it was sent; none before the first.
+    at: Option<Instant>,
+    waiting: bool,
+    /// The watchdog was woken for the value held back since this was sent.
+    nudged: bool,
 }
 
 impl Progress {
-    fn new(total: u64) -> Progress {
-        Progress { done: AtomicU64::new(0), total: AtomicU64::new(total), heard: AtomicU64::new(0), since: Instant::now() }
+    fn new(total: u64, nudge: Sender<()>) -> Progress {
+        Progress { done: AtomicU64::new(0), total: AtomicU64::new(total), heard: AtomicU64::new(0), since: Instant::now(), sent: Mutex::new(Sent::default()), nudge: Mutex::new(nudge) }
     }
 
     fn note(&self) {
@@ -107,6 +129,12 @@ impl Progress {
 
     fn heard(&self) -> Instant {
         self.since + Duration::from_millis(self.heard.load(Ordering::Acquire))
+    }
+
+    /// Whether a newer value than the one sent is held back.
+    fn held_back(&self, sent: &Sent) -> bool {
+        let done = self.done.load(Ordering::Acquire);
+        sent.at.is_some() && (done, self.total.load(Ordering::Acquire)) != (sent.done, sent.total) && done >= sent.done
     }
 }
 
@@ -148,10 +176,10 @@ impl Shared {
         let serial = st.serial;
         let total = total_of(&job);
         let stop = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Progress::new(total));
+        let (alive, watched) = channel::<()>();
+        let progress = Arc::new(Progress::new(total, alive.clone()));
         self.forget_local(&job.id);
         st.queues.entry(plugin).or_default().active = Some(Active { job: job.id.clone(), serial, total, stop: Arc::clone(&stop), progress: Arc::clone(&progress) });
-        let (alive, watched) = channel::<()>();
         let shared = Arc::clone(self);
         let files = self.files(&job.id);
         let started = std::thread::Builder::new().name("plugin-download".into()).spawn(move || {
@@ -177,9 +205,9 @@ impl Shared {
         // the middle of a write.
         let mut hold = fetch::Hold::new(files);
         let stopped = || stop.load(Ordering::Acquire);
-        let mut last: Option<(Instant, u64, u64)> = None;
         // The first, then at most one each PROGRESS_EVERY, and the end of each file at once:
-        // never once a read, whatever the sizes known.
+        // never once a read, whatever the sizes known. A value held back is the watchdog's to
+        // send if the bytes stop.
         let mut report = |done: u64, total: u64, end: bool| -> bool {
             if stopped() {
                 return false;
@@ -187,15 +215,26 @@ impl Shared {
             progress.note();
             progress.done.store(done, Ordering::Release);
             progress.total.store(total, Ordering::Release);
-            let due = match last {
-                None => true,
-                Some((at, d, t)) => (d, t) != (done, total) && (end || at.elapsed() >= PROGRESS_EVERY),
+            let due = {
+                let sent = lock(&progress.sent);
+                match sent.at {
+                    None => true,
+                    // A job said to be waiting hears at once that bytes came again.
+                    Some(at) => (sent.done, sent.total) != (done, total) && (end || sent.waiting || at.elapsed() >= PROGRESS_EVERY),
+                }
             };
             if due {
-                last = Some((Instant::now(), done, total));
                 let st = self.lock();
                 if Self::current(&st, plugin, serial) {
-                    (self.events)(plugin, DownloadEvent::Progress { job: job.id.clone(), done, total });
+                    *lock(&progress.sent) = Sent { done, total, at: Some(Instant::now()), waiting: false, nudged: false };
+                    (self.events)(plugin, DownloadEvent::Progress { job: job.id.clone(), done, total, waiting: false });
+                }
+            } else {
+                // Held back: the watchdog sends it if no more bytes come. Told once per send.
+                let mut sent = lock(&progress.sent);
+                if !sent.nudged && (sent.done, sent.total) != (done, total) {
+                    sent.nudged = true;
+                    let _ = lock(&progress.nudge).send(());
                 }
             }
             !stopped()
@@ -224,30 +263,64 @@ impl Shared {
         self.next(&mut st, plugin);
     }
 
-    /// Lets a job go when nothing arrives for the stall limit. Wakes at each deadline while the
-    /// job runs, and ends with it.
+    /// Keeps an eye on the job while it runs. It wakes at the earliest of: the stall limit; a
+    /// quarter of a second after the last progress sent, when a newer value is held back (the
+    /// bytes may have stopped, and the last value must arrive); and the waiting limit, when the
+    /// plugin has not been told the server is slow. It has no wake when none is pending, and
+    /// ends with the job.
     fn watch(self: &Arc<Self>, plugin: usize, serial: u64, alive: Receiver<()>) {
         loop {
             let deadline = {
                 let st = self.lock();
                 let Some(active) = st.queues.get(&plugin).and_then(|q| q.active.as_ref()).filter(|a| a.serial == serial) else { return };
-                active.progress.heard() + self.stall_after
+                let progress = &active.progress;
+                let heard = progress.heard();
+                let sent = lock(&progress.sent);
+                let mut deadline = heard + self.stall_after;
+                if let (Some(at), true) = (sent.at, progress.held_back(&sent)) {
+                    deadline = deadline.min(at + PROGRESS_EVERY);
+                }
+                if !sent.waiting {
+                    deadline = deadline.min(heard + self.waiting_after);
+                }
+                deadline
             };
             match alive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
                     let mut st = self.lock();
                     let Some(queue) = st.queues.get_mut(&plugin) else { return };
-                    let Some(active) = queue.active.take_if(|a| a.serial == serial && a.progress.heard() + self.stall_after <= Instant::now()) else { continue };
-                    active.stop.store(true, Ordering::Release);
-                    let secs = self.stall_after.as_secs().max(1);
-                    let message = format!("The download stalled: nothing arrived for {secs} second{}. Start it again to carry on.", if secs == 1 { "" } else { "s" });
-                    (self.events)(plugin, DownloadEvent::Failed { job: active.job, message });
-                    self.next(&mut st, plugin);
-                    return;
+                    let Some(active) = queue.active.as_ref().filter(|a| a.serial == serial) else { return };
+                    if active.progress.heard() + self.stall_after <= Instant::now() {
+                        let Some(active) = queue.active.take() else { return };
+                        active.stop.store(true, Ordering::Release);
+                        let secs = self.stall_after.as_secs().max(1);
+                        let message = format!("The download stalled: nothing arrived for {secs} second{}. Start it again to carry on.", if secs == 1 { "" } else { "s" });
+                        (self.events)(plugin, DownloadEvent::Failed { job: active.job, message });
+                        self.next(&mut st, plugin);
+                        return;
+                    }
+                    self.say_pending(plugin, active);
                 }
                 Err(RecvTimeoutError::Timeout) | Ok(()) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+        }
+    }
+
+    /// Sends what the watchdog holds for the plugin: the value held back, then, when the server
+    /// has been quiet for the waiting limit, that it is waiting. Never a smaller `done` than the
+    /// one sent. Called with the state locked and `active` checked current.
+    fn say_pending(&self, plugin: usize, active: &Active) {
+        let progress = &active.progress;
+        let mut sent = lock(&progress.sent);
+        let done = progress.done.load(Ordering::Acquire).max(sent.done);
+        let total = progress.total.load(Ordering::Acquire).max(active.total);
+        let quiet = progress.heard() + self.waiting_after <= Instant::now();
+        let held = progress.held_back(&sent) && Instant::now() >= sent.at.map_or(Instant::now(), |at| at + PROGRESS_EVERY);
+        let waiting = !sent.waiting && quiet;
+        if held || waiting {
+            *sent = Sent { done, total, at: Some(Instant::now()), waiting: sent.waiting || waiting, nudged: false };
+            (self.events)(plugin, DownloadEvent::Progress { job: active.job.clone(), done, total, waiting: sent.waiting });
         }
     }
 }
@@ -262,6 +335,7 @@ impl Downloads {
             store: Store::at(root),
             events: Box::new(events),
             stall_after: STALL_AFTER,
+            waiting_after: WAITING_AFTER,
             in_use_wait: store::IN_USE_WAIT,
             state: Mutex::new(State::default()),
             local: Mutex::new(HashMap::new()),
@@ -274,6 +348,16 @@ impl Downloads {
     pub fn stall_after(mut self, limit: Duration) -> Downloads {
         match Arc::get_mut(&mut self.shared) {
             Some(shared) => shared.stall_after = limit,
+            None => unreachable!("no job runs before the service is built"),
+        }
+        self
+    }
+
+    /// Says a job is waiting on its server after `limit` with nothing arriving rather than
+    /// [`WAITING_AFTER`], for tests.
+    pub fn waiting_after(mut self, limit: Duration) -> Downloads {
+        match Arc::get_mut(&mut self.shared) {
+            Some(shared) => shared.waiting_after = limit,
             None => unreachable!("no job runs before the service is built"),
         }
         self
@@ -360,21 +444,22 @@ impl Downloads {
         let found = self.shared.store.scan();
         let mut list: HashMap<String, DownloadStatus> = HashMap::new();
         for (job, bytes) in found.whole {
-            list.insert(job.clone(), DownloadStatus { job, state: DownloadState::Whole, done: bytes, total: bytes });
+            list.insert(job.clone(), DownloadStatus { job, state: DownloadState::Whole, done: bytes, total: bytes, waiting: false });
         }
         for (job, (bytes, total)) in found.partial {
-            list.insert(job.clone(), DownloadStatus { job, state: DownloadState::Partial, done: bytes, total: total.max(bytes) });
+            list.insert(job.clone(), DownloadStatus { job, state: DownloadState::Partial, done: bytes, total: total.max(bytes), waiting: false });
         }
         let st = self.shared.lock();
         if let Some(queue) = st.queues.get(&plugin) {
             for waiting in &queue.waiting {
                 let done = list.get(&waiting.id).map_or(0, |s| s.done);
-                list.insert(waiting.id.clone(), DownloadStatus { job: waiting.id.clone(), state: DownloadState::Waiting, done, total: total_of(waiting) });
+                list.insert(waiting.id.clone(), DownloadStatus { job: waiting.id.clone(), state: DownloadState::Waiting, done, total: total_of(waiting), waiting: false });
             }
             if let Some(active) = &queue.active {
                 let done = active.progress.done.load(Ordering::Acquire);
                 let total = active.progress.total.load(Ordering::Acquire).max(active.total);
-                list.insert(active.job.clone(), DownloadStatus { job: active.job.clone(), state: DownloadState::Active, done, total });
+                let waiting = lock(&active.progress.sent).waiting;
+                list.insert(active.job.clone(), DownloadStatus { job: active.job.clone(), state: DownloadState::Active, done, total, waiting });
             }
         }
         let mut list: Vec<DownloadStatus> = list.into_values().collect();

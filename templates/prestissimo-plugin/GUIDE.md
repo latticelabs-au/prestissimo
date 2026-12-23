@@ -170,7 +170,10 @@ Screens:
 
 - `show(screen)`: publishes its screen. Prestissimo draws the latest one it has.
 - `notice(text)`: a one-line notice on the player's status line, until the next key. While
-  another mode is on screen, it shows there after the plugin's name.
+  another mode is on screen, it shows there after the plugin's name. A notice is one sentence
+  that fits 80 columns: a capital, plain words, a full stop, and no status code or address.
+  State that lasts (a server that cannot be reached) belongs on the plugin's own screen, in the
+  title row or the rows it concerns, until it clears. A notice is for what passes.
 - `ask(id, question)`: a yes or no question in its mode, answered as `Event::Answer`.
 - `settings_form(form)`: its page under Settings › Plugins, answered as `Event::Settings`.
 
@@ -233,14 +236,14 @@ pub struct Screen {
   the first two spaces is the view's title (bold), the rest is its count or state (muted, and
   "Updating..." while it refreshes). A tab character in it puts what follows at the right edge, dim:
   the account or route. A list draws a scrollbar when its rows do not all fit, and a row whose
-  `mark` is `▶` is lit as Apple Music lights its playing song.
+  `mark` is `▶` (playing) or `‖` (held and paused) is lit as Apple Music lights its playing song.
 - **`loading`.** While a screen's books or rows are on their way, publish it with `loading: true`
   (the title row and tabs as they will be): Prestissimo draws "Loading..." once, centred in the
   body, as it does for its own views, and draws no body.
-- **`Body::List(List)`**: rows in sections. `List { id, sections, search, cursor, columns, empty, mark_width }`. Each
+- **`Body::List(List)`**: rows in sections. `List { id, sections, search, cursor, columns, empty, mark_width, none_found }`. Each
   `Section { title, rows }` has an optional heading ("Continue Listening"). Each
   `Row { id, text, detail, mark, dim, search }` has an id sent back in events, a right-hand
-  `detail`, a short `mark` before the text (`▶`, `↓`), a `dim` style, and `search`, the text a
+  `detail`, a short `mark` before the text (`▶`, `‖`, `↓`), a `dim` style, and `search`, the text a
   local search matches when it differs from `text`. A one-cell mark has Apple Music's mark slot and
   moves nothing. A wider mark ("↓ now") needs `mark_width` (at most 8): the rows' text then starts
   in the same column whatever marks the rows carry. A list that does not say it keeps the widest
@@ -248,10 +251,20 @@ pub struct Screen {
   - While each new screen has a list with the same `id`, the cursor stays on its row and a
     search box stays open. A list with another id starts afresh: the cursor on its first row, or
     on `cursor` (a row's id), and the search box closed.
+  - Going back returns to what was left. When Esc or Backspace sent `Event::Back` and the next
+    screen has the id of a list (or shelves) Prestissimo left before, the cursor is on the row it
+    was on, the scroll is as it was, and a local search box is open with its query, as in Apple
+    Music's Albums view. Shelves return to the shelf and the card. Prestissimo keeps the last 16.
+    So the plugin's back screen needs no cursor of its own. A tab key or Enter on a row is not a
+    going back: there the plugin's `cursor` wins. A remote search's query is not kept: publish
+    the plain list.
   - `search`: `Search::Off` (no search box), `Search::Local` (Prestissimo keeps the rows in which
     every word of the query appears, case and accents aside) or `Search::Remote` (Prestissimo
     sends each query as `Event::Search`, and the plugin publishes the results in a list with the
-    same id).
+    same id). A remote search may publish sections, as Apple Music's search does ("Books",
+    "Series", "Authors"), and say how many in the title row. `none_found` is what an empty
+    result says in place of "Nothing found" ("No books match"). Publish at most a few hundred
+    rows a section: a one-letter query matches nearly everything.
   - **Tables.** With `List::columns` (`Column { title, width, align }`, `width` `Width::Fill` or
     `Width::Fixed(cells)`, `align` `Align::Left` or `Align::Right`), a list is a table: a header
     row is drawn, as in Apple Music's song lists, and each `Row::cells` (one per column) is
@@ -263,6 +276,11 @@ pub struct Screen {
     do. `List::empty` is the next step: short parts ("D on a book's page", "downloads it"), kept
     whole and shared over as many lines as the width needs, drawn under the message. It is not
     shown for "Nothing found".
+  - **The search box.** `/` opens it. It shows no count until a character is typed; then it says
+    "N found", or "no matches" when none. The count is made once as the query changes.
+  - **Actions with nothing to act on.** An action with `on_row` is neither hinted nor sent while
+    no row or card is under the cursor (an empty list, empty shelves, a search that found
+    nothing).
 - **`Body::Shelves(Shelves)`**: `Shelves { id, shelves }`, with `Shelf { id, title, cards }` and
   `Card { id, title, subtitle, detail, progress, mark }`. They are drawn as Apple Music's pages
   are: each shelf is its title with a rule and "n of N", then its cards in a row with `‹` and `›`
@@ -279,7 +297,9 @@ pub struct Screen {
 - **`Body::Page(Page)`**: `Page { title, byline, info, actions, status, list }`. A title, a byline,
   a few info lines, an optional `actions` line (drawn in the accent colour as Apple Music draws an
   album's "▶ Play (P)   ⤮ Shuffle (S)"; the keys are the screen's `actions`) and a status line,
-  then a list (a book's chapters, as a table).
+  then a list (a book's chapters, as a table). While the list's rows are still being read, publish
+  the page with no sections at all: no list is drawn, not even "Nothing here yet". A section with
+  no rows does draw it.
 - **`Body::Form(Form)`**: `Form { id, title, fields, submit, message, busy }`, with
   `Field { id, label, value, secret, hint }`. A secret field draws as dots, and its Debug form never
   shows its value. `hint` is an optional example shown dim in an empty field ("https://abs.example.com"):
@@ -453,9 +473,12 @@ pub struct DownloadFile {
 - A job is whole once every file is there at its size. `local_file(job_id, file_id)` gives a
   file's path only then, and only while the file on disk still has that size. It looks the file
   up by its `id`, not its `name`: for `{ id: "ino-123", name: "01.mp3" }`, ask for `"ino-123"`.
-- Events come as `Event::Download`: `Progress { job, done, total }` (at most four a second, and at
-  the end of each file; a file without a size counts at the size its server gives), then
-  `Done { job }`, `Stopped { job }` or `Failed { job, message }`.
+- Events come as `Event::Download`: `Progress { job, done, total, waiting }` (at most four a
+  second, and at the end of each file; a file without a size counts at the size its server gives),
+  then `Done { job }`, `Stopped { job }` or `Failed { job, message }`. The last value before a
+  pause in the bytes is sent within 250 ms, so a page never stays behind. After 5 seconds with
+  nothing arriving, one more `Progress` comes with `waiting: true`; the next progress that moves
+  clears it. `DownloadStatus` carries the same `waiting`.
 - A job with nothing arriving for 90 seconds has stalled: it fails, saying so, and can be started
   again.
 - A stopped download never touches the disk again, not even to trim its partial file.

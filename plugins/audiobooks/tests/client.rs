@@ -446,6 +446,38 @@ fn the_personalized_shelves_are_the_books_shelves_in_the_servers_order() {
     assert_eq!(abs.requests_to("/api/libraries/lib-books/personalized")[0].query("limit").as_deref(), Some("30"));
 }
 
+/// A chapter named only by its number reads "Chapter 15" (no leading zeros), an unnamed one
+/// "Chapter <position>", and any other title as the server sent it. The rule is in the parse, so
+/// the page, the play request and the bar all say the same.
+#[test]
+fn chapter_titles_that_are_only_numbers_or_empty_are_named_once_in_the_parse() {
+    let abs = FakeAbs::start();
+    let titled = |chapters: serde_json::Value| {
+        let mut book = expanded_book("li-00001");
+        book["media"]["chapters"] = chapters;
+        book
+    };
+    let list = json!([
+        { "id": 0, "start": 0.0, "end": 100.0, "title": "001" },
+        { "id": 1, "start": 100.0, "end": 200.0, "title": " 015 " },
+        { "id": 2, "start": 200.0, "end": 300.0, "title": "" },
+        { "id": 3, "start": 300.0, "end": 400.0, "title": "Prologue" },
+        { "id": 4, "start": 400.0, "end": 500.0, "title": "000" },
+        { "id": 5, "start": 500.0, "end": 600.0, "title": "Chapter 7: 2" }
+    ]);
+    abs.with(|s| {
+        s.books.insert("li-00001".into(), titled(list.clone()));
+        s.session_answer = session_answer("ses-1");
+        s.session_answer["chapters"] = list.clone();
+    });
+    let client = signed_in(&abs);
+    let want = ["Chapter 1", "Chapter 15", "Chapter 3", "Prologue", "Chapter 0", "Chapter 7: 2"];
+    let book = client.book("li-00001").unwrap();
+    assert_eq!(book.chapters.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), want);
+    let session = client.play("li-00001", "pc-7f3a").unwrap();
+    assert_eq!(session.chapters.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), want);
+}
+
 #[test]
 fn one_book_in_full_has_its_chapters_files_and_place() {
     let abs = FakeAbs::start();
@@ -660,7 +692,8 @@ fn a_redirect_is_reported_with_the_new_address_not_followed() {
     abs.with(|s| s.redirect_to = Some("https://abs.example.com".into()));
     let err = signed_in(&abs).libraries().unwrap_err();
     match cause(&err) {
-        AbsError::Server { status: 301, message } => assert!(message.contains("https://abs.example.com/api/libraries"), "{message}"),
+        // The host only: never the path, a port or an address of this PC.
+        AbsError::Server { status: 301, message } => assert_eq!(message, "abs.example.com"),
         other => panic!("{other:?}"),
     }
 }

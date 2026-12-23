@@ -14,6 +14,9 @@ pub(crate) const MAX_SPEED: f64 = 3.0;
 pub(crate) struct Settings {
     pub speed: f64,
     pub device_id: String,
+    /// The book library shown, by the server's id, when the server has more than one. A kept id
+    /// the server no longer has is not used.
+    pub library: Option<String>,
 }
 
 impl Settings {
@@ -25,10 +28,11 @@ impl Settings {
             device_id = new_device_id();
             host.set_setting("device_id", json!(device_id));
         }
-        Settings { speed, device_id }
+        let library = host.setting("library").and_then(|v| v.as_str().map(str::to_owned)).filter(|id| !id.is_empty());
+        Settings { speed, device_id, library }
     }
 
-    /// Keeps both. A setting the host could not keep is used anyway.
+    /// Keeps the speed and the device id (the library chosen is kept as it is chosen). A setting the host could not keep is used anyway.
     pub fn save(&self, host: &Host) {
         host.set_setting("speed", json!(self.speed));
         host.set_setting("device_id", json!(self.device_id));
@@ -71,6 +75,15 @@ mod tests {
         assert_eq!(Settings::load(&host), changed, "the same device id comes back");
         let made = test.calls().iter().filter(|c| matches!(c, HostCall::SetSetting { key, .. } if key == "device_id")).count();
         assert_eq!(made, 2, "made once at the first load, then kept again by the save");
+    }
+
+    #[test]
+    fn the_library_chosen_is_kept_by_its_id() {
+        let test = TestHost::new();
+        let host = test.host();
+        assert_eq!(Settings::load(&host).library, None);
+        host.set_setting("library", json!("lib-2"));
+        assert_eq!(Settings::load(&host).library.as_deref(), Some("lib-2"));
     }
 
     #[test]

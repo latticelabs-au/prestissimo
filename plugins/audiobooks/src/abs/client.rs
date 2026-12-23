@@ -197,16 +197,25 @@ fn status_text(status: u16) -> &'static str {
     }
 }
 
+/// The host of the address a redirect names: no scheme, port or path, and none for a loopback
+/// address, which means nothing to the user.
+fn moved_host(to: &str) -> Option<String> {
+    let rest = to.split_once("://").map_or(to, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    let host = if let Some(v6) = authority.strip_prefix('[') { v6.split(']').next()? } else { authority.split(':').next()? };
+    let host = host.trim().to_ascii_lowercase();
+    let loopback = host.is_empty() || host == "localhost" || host.starts_with("127.") || host == "::1" || host == "0.0.0.0" || host.ends_with(".localhost");
+    (!loopback).then_some(host)
+}
+
 /// `Ok` for a 2xx answer, otherwise the error it means.
 fn check(reply: &Reply) -> Result<(), AbsError> {
     match reply.status {
         200..=299 => Ok(()),
         300..=399 => Err(AbsError::Server {
             status: reply.status,
-            message: match &reply.location {
-                Some(to) => format!("the server sends this address on to {}: use that address instead", to.split('?').next().unwrap_or(to)),
-                None => "the server sends this address somewhere else".into(),
-            },
+            message: reply.location.as_deref().and_then(moved_host).unwrap_or_default(),
         }),
         status => Err(AbsError::Server { status, message: wire::error_message(&reply.body).unwrap_or_else(|| status_text(status).into()) }),
     }
@@ -804,6 +813,15 @@ fn play_body(device_id: &str) -> Value {
 #[cfg(test)]
 mod transport_tests {
     use super::*;
+
+    #[test]
+    fn a_redirect_names_its_host_only_and_never_a_loopback_address() {
+        assert_eq!(moved_host("https://abs.example.com/api/libraries?x=1").as_deref(), Some("abs.example.com"));
+        assert_eq!(moved_host("https://User:pw@Abs.Example.com:8443/a").as_deref(), Some("abs.example.com"));
+        for loopback in ["http://127.0.0.1:13378/x", "http://localhost/x", "http://[::1]:80/", "/relative/path", ""] {
+            assert_eq!(moved_host(loopback), None, "{loopback}");
+        }
+    }
 
     #[test]
     fn a_refused_certificate_reads_as_untrusted_not_unreachable() {

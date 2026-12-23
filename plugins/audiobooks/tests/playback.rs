@@ -11,6 +11,7 @@ mod support;
 
 use audiobooks::Config;
 use kit::*;
+use prestissimo_plugin::serde_json::json;
 use prestissimo_plugin::testkit::TestHost;
 use prestissimo_plugin::{Event, HostCall, PlaybackState, PlayerCommand, PlayerEvent, Playing, Plugin};
 use std::sync::{Arc, Mutex};
@@ -63,7 +64,6 @@ fn requests(abs: &FakeAbs, path: &str, n: usize) {
 fn pause_reported(abs: &FakeAbs, at: f64) {
     eventually("the pause's place on the server", || abs.with(|s| s.place_of(A)).map(|p| p.0) == Some(at));
     eventually("the server's time read back", || abs.requests_to(&format!("/api/me/progress/{A}")).len() >= 2);
-    std::thread::sleep(Duration::from_millis(50));
 }
 
 /// What the event thread may wait for: Quit, measured.
@@ -395,7 +395,9 @@ fn the_page_of_the_book_playing_follows_its_chapter_and_time_left() {
     plugin.event(Event::Action { key: 'P', row: None });
     wait_call(&test, "the play", |c| matches!(c, HostCall::Play(_)));
     // Chapters: One to 1000 s, Two to 2000 s, Three to 3000.5 s.
-    let place_shown = |s: &prestissimo_plugin::Screen| page_of(s).map(|p| (p.list.sections[0].rows.iter().position(|r| r.mark.is_some()), format!("{}, {}", p.status.clone().unwrap_or_default(), p.info[0].rsplit(" · ").next().unwrap_or(""))));
+    let place_shown = |s: &prestissimo_plugin::Screen| {
+        page_of(s).and_then(|p| Some((p.list.sections.first()?.rows.iter().position(|r| r.mark.is_some()), format!("{}, {}", p.status.clone().unwrap_or_default(), p.info[0].rsplit(" · ").next().unwrap_or("")))))
+    };
     player(&mut plugin, PlayerEvent::Playing { at: 1830.0 });
     wait_shown(&test, "chapter two", |s| place_shown(s) == Some((Some(1), "Chapter 2 of 3, 19 min left".into())));
     // Playing on within the chapter and the minute: the page is not sent again.
@@ -415,14 +417,113 @@ fn the_page_of_the_book_playing_follows_its_chapter_and_time_left() {
     play_on(&mut plugin, &place, 2041.0, 4);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(kit::shown(&test.calls()).len(), shows);
-    // In the library, nothing is sent for the place.
+    // Back to the library shows a screen at once.
     plugin.event(Event::Back);
     wait_shown(&test, "the library", is_library);
+}
+
+/// The row of the book playing says the page's time left, and follows it by the minute: a place
+/// within the same minute sends no screen, a place a minute on sends one.
+#[test]
+fn the_row_of_the_book_playing_says_the_pages_time_left_and_moves_with_the_minute() {
+    let abs = FakeAbs::start();
+    with_books_to_play(&abs);
+    // The library, the shelves and the book's own page agree on its length.
+    abs.with(|s| {
+        s.items[1]["media"]["duration"] = json!(3000.5);
+        s.progress[0]["duration"] = json!(3000.5);
+    });
+    let test = signed_in(&abs);
+    let place = answer_as_player(&test);
+    let mut plugin = plugin_with(&test, config(Duration::from_secs(15), Duration::from_secs(60)));
+    plugin.event(Event::ModeOpened);
+    open_library(&test, &mut plugin);
+    press_play(&test, &mut plugin, A);
+    set(&place, 1830.0);
+    player(&mut plugin, PlayerEvent::Playing { at: 1830.0 });
+    let left_of = |s: &prestissimo_plugin::Screen| rows_of(s).iter().find(|r| r.id == A).map(|r| r.cells[4].clone());
+    // The place the server holds is 1,800 s; the row says where the player is.
+    wait_shown(&test, "the row at the player's place", |s| is_library(s) && left_of(s).as_deref() == Some("19 min left"));
     let shows = kit::shown(&test.calls()).len();
-    set(&place, 2500.0);
-    player(&mut plugin, PlayerEvent::Position { at: 2500.0 });
+    set(&place, 1850.0);
+    player(&mut plugin, PlayerEvent::Position { at: 1850.0 });
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(kit::shown(&test.calls()).len(), shows, "the same minute sends nothing");
+    // Skipped on: one library screen, and its row says what the page will.
+    set(&place, 2041.0);
+    player(&mut plugin, PlayerEvent::Position { at: 2041.0 });
+    wait_shown(&test, "a minute on", |s| is_library(s) && left_of(s).as_deref() == Some("15 min left"));
     std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(kit::shown(&test.calls()).len(), shows);
+    assert_eq!(kit::shown(&test.calls()).len(), shows + 1, "one screen for the minute");
+    // And on the book's page and back again, before any report need have landed.
+    plugin.event(Event::Row { list: "library".into(), row: A.into() });
+    let page = wait_shown(&test, "the page", |s| page_of(s).is_some_and(|p| p.list.id == format!("book/{A}") && !p.list.sections.is_empty()));
+    assert!(page_of(&page).unwrap().info[0].ends_with("15 min left"), "{:?}", page_of(&page).unwrap().info);
+    plugin.event(Event::Back);
+    let library = wait_shown(&test, "the library again", is_library);
+    assert_eq!(left_of(&library).as_deref(), Some("15 min left"), "the row says what the page said");
+}
+
+/// `▶` marks the chapter playing, `‖` while the book is held and paused; `P` is offered while it
+/// is not playing here; the library marks the book the same way.
+#[test]
+fn the_page_marks_the_chapter_heard_and_offers_p_only_when_it_does_something() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, place) = ready(&abs, config(Duration::from_secs(15), Duration::from_secs(60)));
+    plugin.event(Event::Row { list: "library".into(), row: A.into() });
+    let page = wait_shown(&test, "the page", |s| page_of(s).is_some_and(|p| p.list.id == format!("book/{A}") && !p.list.sections.is_empty()));
+    // Started, not playing: the cursor at the place, no mark, P offered.
+    assert_eq!(page_of(&page).unwrap().list.cursor.as_deref(), Some("1"));
+    assert!(page_of(&page).unwrap().list.sections[0].rows.iter().all(|r| r.mark.is_none()));
+    assert!(page.actions.iter().any(|a| (a.key, a.label.as_str()) == ('P', "resume")));
+    plugin.event(Event::Action { key: 'P', row: None });
+    wait_call(&test, "the play", |c| matches!(c, HostCall::Play(_)));
+    set(&place, 1800.0);
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    let marks = |s: &prestissimo_plugin::Screen| page_of(s).and_then(|p| Some(p.list.sections.first()?.rows.iter().map(|r| r.mark.clone()).collect::<Vec<_>>()));
+    let playing = wait_shown(&test, "playing", |s| marks(s) == Some(vec![None, Some("▶".into()), None]));
+    assert!(!playing.actions.iter().any(|a| a.key == 'P'), "{:?}", playing.actions);
+    assert!(!page_of(&playing).unwrap().actions.clone().unwrap_or_default().contains("(P)"));
+    // P while it plays does nothing, as before.
+    let plays_before = plays(&test).len();
+    plugin.event(Event::Action { key: 'P', row: None });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(plays(&test).len(), plays_before);
+    // Paused: ‖ on the chapter, and P resumes.
+    player(&mut plugin, PlayerEvent::Paused { at: 1800.0 });
+    let paused = wait_shown(&test, "paused", |s| marks(s) == Some(vec![None, Some("‖".into()), None]));
+    assert!(paused.actions.iter().any(|a| (a.key, a.label.as_str()) == ('P', "resume")), "{:?}", paused.actions);
+    assert!(page_of(&paused).unwrap().actions.clone().unwrap_or_default().starts_with("▶ Resume (P)"));
+    // The library marks the held book the same way.
+    plugin.event(Event::Back);
+    let library = wait_shown(&test, "the library", is_library);
+    assert_eq!(rows_of(&library).iter().find(|r| r.id == A).and_then(|r| r.mark.clone()).as_deref(), Some("‖"));
+    plugin.event(Event::Action { key: 'P', row: Some(A.into()) });
+    wait_call(&test, "playing on", |c| matches!(c, HostCall::Player(PlayerCommand::Resume)));
+    player(&mut plugin, PlayerEvent::Playing { at: 1800.0 });
+    let library = wait_shown(&test, "playing again", |s| is_library(s) && rows_of(s).iter().find(|r| r.id == A).and_then(|r| r.mark.clone()).as_deref() == Some("▶"));
+    assert!(is_library(&library));
+}
+
+/// A book held reads the same on every screen that marks it: its chapters in the play request
+/// carry the names the page shows.
+#[test]
+fn chapter_names_reach_the_player_as_the_page_shows_them() {
+    let abs = FakeAbs::start();
+    with_books_to_play(&abs);
+    abs.with(|s| {
+        s.session_answer["chapters"] = json!([
+            { "id": 0, "start": 0, "end": 1500.25, "title": "001" },
+            { "id": 1, "start": 1500.25, "end": 3000.5, "title": "" }
+        ])
+    });
+    let test = signed_in(&abs);
+    answer_as_player(&test);
+    let mut plugin = plugin_with(&test, config(Duration::from_secs(15), Duration::from_secs(60)));
+    plugin.event(Event::ModeOpened);
+    open_library(&test, &mut plugin);
+    let request = press_play(&test, &mut plugin, A);
+    assert_eq!(request.chapters.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Chapter 1", "Chapter 2"]);
 }
 
 /// Another plugin takes the player service while the worker is busy, and its `P` on the next
@@ -595,6 +696,9 @@ fn a_lost_session_opens_a_new_one_when_the_book_plays_on() {
     set(&place, 1810.0);
     player(&mut plugin, PlayerEvent::Position { at: 1810.0 });
     requests(&abs, "/api/session/ses-1/sync", 1);
+    // The fake records a request before it answers: wait until the plugin knows the session is
+    // gone, or the pause and the play on below could come first.
+    eventually("the plugin knowing the session is gone", || logs(&test).iter().any(|l| l.contains("no longer has this listening session")));
     set(&place, 1840.0);
     player(&mut plugin, PlayerEvent::Paused { at: 1840.0 });
     // Played on (Space): a new session, from here.

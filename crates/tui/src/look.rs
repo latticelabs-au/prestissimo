@@ -27,6 +27,13 @@ pub const FIELD_BG: Color = Color::Rgb(30, 30, 40);
 pub const MARK_W: u16 = 3;
 /// The mark of the row playing, which lights the row.
 pub const PLAYING_MARK: &str = "▶";
+/// The mark of the row held and paused: it lights the row too.
+pub const PAUSED_MARK: &str = "‖";
+
+/// Whether `mark` is the playing or the paused mark: the row or card that carries it is lit.
+pub fn lights(mark: &str) -> bool {
+    mark == PLAYING_MARK || mark == PAUSED_MARK
+}
 
 /// Where the length goes on the progress bar of a live broadcast.
 pub const LIVE: &str = "LIVE";

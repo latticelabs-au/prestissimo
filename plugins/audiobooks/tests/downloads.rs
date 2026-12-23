@@ -95,7 +95,7 @@ fn d_downloads_a_book_with_its_sign_in_header_and_d_again_stops_it() {
     }
     assert_eq!(value_of(&test, "lengths"), Some(json!({ A: { "111": 1500.25, "222": 1500.25 } })), "each file's length kept");
     let page = wait_shown(&test, "downloading", |s| download_line(s).starts_with("downloading"));
-    assert_eq!(page.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('P', "resume"), ('D', "stop"), ('x', "remove")]);
+    assert_eq!(page.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('P', "resume"), ('D', "stop download"), ('x', "remove download")]);
 
     // D again stops it; the service says so, and what arrived stays.
     key(&mut plugin, 'D');
@@ -104,10 +104,41 @@ fn d_downloads_a_book_with_its_sign_in_header_and_d_again_stops_it() {
     download(&mut plugin, DownloadEvent::Stopped { job: A.into() });
     let page = wait_shown(&test, "stopped", |s| download_line(s).starts_with("download stopped"));
     assert_eq!(download_line(&page), "download stopped at 0 MB of 0 MB");
-    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Carry on (D)   ✕ Remove (x)");
+    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Carry on (D)   ✕ Remove download (x)");
     // And D carries on.
     key(&mut plugin, 'D');
     assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Download(_))).count() == 2));
+}
+
+/// The mark of book `id` on a screen of books.
+fn mark_of(screen: &prestissimo_plugin::Screen, id: &str) -> Option<String> {
+    rows_of(screen).iter().find(|r| r.id == id).and_then(|r| r.mark.clone())
+}
+
+/// A hundred progress events of one download send the library at most ten times, and the page and
+/// the Downloads tab say when the server has gone quiet.
+#[test]
+fn a_hundred_progress_events_send_at_most_ten_library_screens_and_a_quiet_server_is_said() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, _place, store) = ready(&abs);
+    store.lock().unwrap().set(A, DownloadState::Active, 0, 100_000_000);
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 0, total: 100_000_000, waiting: false });
+    wait_shown(&test, "the first mark", |s| is_library(s) && mark_of(s, A).as_deref() == Some("↓ 0%"));
+    let before = kit::shown(&test.calls()).iter().filter(|s| is_library(s)).count();
+    for step in 1..=100u64 {
+        download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: step * 1_000_000, total: 100_000_000, waiting: false });
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let sent = kit::shown(&test.calls()).iter().filter(|s| is_library(s)).count() - before;
+    assert!(sent <= 10, "{sent} library screens for 100 progress events");
+    assert!(sent >= 9, "each step of ten shows: {sent}");
+    // The page says the server is quiet, and clears it when bytes come.
+    let page = open_page(&test, &mut plugin, A);
+    assert!(download_line(&page).starts_with("downloading 100%"), "{}", download_line(&page));
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 35_000_000, total: 100_000_000, waiting: true });
+    wait_shown(&test, "waiting", |s| download_line(s) == "downloading 35% (35 MB of 100 MB), waiting for the server");
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 36_000_000, total: 100_000_000, waiting: false });
+    wait_shown(&test, "no longer waiting", |s| download_line(s) == "downloading 36% (36 MB of 100 MB)");
 }
 
 #[test]
@@ -122,21 +153,26 @@ fn the_library_and_the_page_show_whole_partial_waiting_and_downloading() {
     let marks: Vec<(String, String, String)> = rows_of(&library).iter().map(|r| (r.id.clone(), r.mark.clone().unwrap_or_default(), r.cells[4].clone())).collect();
     assert_eq!(marks, [
         ("li-00000".to_owned(), "↓".to_owned(), "".to_owned()),
-        (A.to_owned(), "↓ now".to_owned(), "9 h 30 min left".to_owned()),
+        (A.to_owned(), "↓ 50%".to_owned(), "9 h 30 min left".to_owned()),
         ("li-00002".to_owned(), "↓ wait".to_owned(), "finished".to_owned())
     ]);
-    // Progress four times a second never sends the library again.
+    // Progress within the same step of ten never sends the library again.
     let shows = kit::shown(&test.calls()).len();
     for done in 1..=8 {
-        download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 150_000_000 + done * 1_000_000, total: 300_000_000 });
+        download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 150_000_000 + done * 1_000_000, total: 300_000_000, waiting: false });
     }
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(kit::shown(&test.calls()).len(), shows, "the library's mark did not change");
+    // ... and the next step of ten does.
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 180_000_000, total: 300_000_000, waiting: false });
+    wait_shown(&test, "the next step", |s| is_library(s) && mark_of(s, A).as_deref() == Some("↓ 60%"));
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 158_000_000, total: 300_000_000, waiting: false });
+    wait_shown(&test, "back to the page's step", |s| is_library(s) && mark_of(s, A).as_deref() == Some("↓ 50%"));
     // The page shows the bytes.
     let page = open_page(&test, &mut plugin, A);
     assert_eq!(download_line(&page), "downloading 52% (158 MB of 300 MB)");
-    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Stop download (D)");
-    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 225_000_000, total: 300_000_000 });
+    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Stop download (D)   ✕ Remove download (x)");
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 225_000_000, total: 300_000_000, waiting: false });
     wait_shown(&test, "the progress", |s| download_line(s) == "downloading 75% (225 MB of 300 MB)");
     // Done: whole.
     store.lock().unwrap().set(A, DownloadState::Whole, 3000, 3000);
@@ -144,8 +180,8 @@ fn the_library_and_the_page_show_whole_partial_waiting_and_downloading() {
     download(&mut plugin, DownloadEvent::Done { job: A.into() });
     let page = wait_shown(&test, "whole", |s| download_line(s).starts_with("downloaded"));
     assert_eq!(download_line(&page), "downloaded");
-    assert_eq!(action_line(&page), "▶ Resume (P)   ↓ Remove download (D)");
-    assert_eq!(page.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('P', "resume"), ('D', "remove"), ('x', "remove")]);
+    assert_eq!(action_line(&page), "▶ Resume (P)   ✕ Remove download (x)");
+    assert_eq!(page.actions.iter().map(|a| (a.key, a.label.as_str())).collect::<Vec<_>>(), [('P', "resume"), ('x', "remove download")]);
     // A part left stopped.
     plugin.event(Event::Back);
     store.lock().unwrap().set("li-00002", DownloadState::Partial, 1000, 3000);
@@ -165,13 +201,33 @@ fn the_library_and_the_page_show_whole_partial_waiting_and_downloading() {
     ]);
     let before = kit::shown(&test.calls()).len();
     store.lock().unwrap().set("li-00002", DownloadState::Active, 2000, 3000);
-    download(&mut plugin, DownloadEvent::Progress { job: "li-00002".into(), done: 2000, total: 3000 });
+    download(&mut plugin, DownloadEvent::Progress { job: "li-00002".into(), done: 2000, total: 3000, waiting: false });
     let downloads = wait_shown(&test, "the progress", |s| matches!(&s.body, Body::List(l) if l.id == "downloads") && rows_of(s)[2].cells[3] == "66%");
     assert!(kit::shown(&test.calls()).len() > before);
     assert_eq!(downloads.actions.iter().map(|a| (a.key, a.on_row)).collect::<Vec<_>>(), [('D', true), ('x', true), ('X', false)]);
     // D on a row stops it, with no book page open.
     plugin.event(Event::Action { key: 'D', row: Some("li-00002".into()) });
     wait_call(&test, "the stop", |c| matches!(c, HostCall::StopDownload { job } if job == "li-00002"));
+}
+
+/// `D` never removes: on a book that is all here it does nothing, and `x` asks first.
+#[test]
+fn d_on_a_whole_book_does_nothing_and_x_asks_before_removing() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, _place, store) = ready_with(&abs, |store| store.set(A, DownloadState::Whole, 3000, 3000));
+    open_page(&test, &mut plugin, A);
+    key(&mut plugin, 'D');
+    std::thread::sleep(Duration::from_millis(150));
+    let removals = |test: &TestHost| test.calls().iter().filter(|c| matches!(c, HostCall::RemoveDownload { .. })).count();
+    assert!(test.calls().iter().all(|c| !matches!(c, HostCall::Ask { .. })), "D asks nothing");
+    assert_eq!(removals(&test), 0);
+    assert!(downloads_asked(&test).is_empty(), "and starts nothing");
+    key(&mut plugin, 'x');
+    wait_call(&test, "the question", |c| matches!(c, HostCall::Ask { id, .. } if id == "remove"));
+    assert_eq!(removals(&test), 0, "asked first");
+    plugin.event(Event::Answer { id: "remove".into(), yes: true });
+    wait_call(&test, "the removal", |c| matches!(c, HostCall::RemoveDownload { job } if job == A));
+    assert_eq!(store.lock().unwrap().state(A), None);
 }
 
 #[test]
@@ -205,7 +261,7 @@ fn a_download_refused_as_not_signed_in_renews_once_then_asks_to_sign_in() {
     wait_call(&test, "the download", |c| matches!(c, HostCall::Download(_)));
     download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The server answered 401: not signed in.".into() });
     assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Download(_))).count() == 2), "{:#?}", test.calls());
-    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 1000, total: 3000 });
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 1000, total: 3000, waiting: false });
     download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The server answered 401: not signed in.".into() });
     wait_shown(&test, "the sign-in form", |s| matches!(&s.body, Body::Form(f) if f.message.as_deref() == Some("Sign in again.")));
     std::thread::sleep(Duration::from_millis(100));
@@ -217,9 +273,44 @@ fn a_download_refused_as_not_signed_in_renews_once_then_asks_to_sign_in() {
     open_page(&test, &mut plugin, A);
     key(&mut plugin, 'D');
     wait_call(&test, "the download", |c| matches!(c, HostCall::Download(_)));
-    download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The server answered 404: not found.".into() });
-    wait_call(&test, "the notice", |c| matches!(c, HostCall::Notice { text } if text == "The download stopped: The server answered 404: not found."));
+    download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The server did not have the file.".into() });
+    wait_call(&test, "the notice", |c| matches!(c, HostCall::Notice { text } if text == "Could not start downloading Book 1: the server did not have the file."));
     assert_eq!(downloads_asked(&test).len(), 1);
+}
+
+/// A download that failed says so in plain words, one sentence of at most 80 columns: one that
+/// never began says it could not start, one that was under way says it stopped. The Downloads row
+/// keeps "failed: ..." until it starts again, and Enter on it tries again.
+#[test]
+fn a_failed_download_says_why_in_one_plain_sentence_and_its_row_says_failed_until_enter_tries_again() {
+    let abs = FakeAbs::start();
+    let (test, mut plugin, _place, store) = ready(&abs);
+    open_page(&test, &mut plugin, A);
+    key(&mut plugin, 'D');
+    wait_call(&test, "the download", |c| matches!(c, HostCall::Download(_)));
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 0, total: 3000, waiting: false });
+    store.lock().unwrap().set(A, DownloadState::Partial, 0, 3000);
+    download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The server did not have the file.".into() });
+    wait_call(&test, "the notice", |c| matches!(c, HostCall::Notice { text } if text == "Could not start downloading Book 1: the server did not have the file."));
+
+    // The Downloads tab keeps the state, and Enter on the row starts the download again.
+    plugin.event(Event::Action { key: '5', row: None });
+    let tab = wait_shown(&test, "the downloads", |s| matches!(&s.body, Body::List(l) if l.id == "downloads"));
+    let state = |s: &prestissimo_plugin::Screen| rows_of(s).iter().find(|r| r.id == A).map(|r| r.cells[3].clone());
+    assert_eq!(state(&tab).as_deref(), Some("failed: no file on the server"));
+    plugin.event(Event::Row { list: "downloads".into(), row: A.into() });
+    assert!(test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Download(_))).count() == 2), "Enter tried it again");
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 1000, total: 3000, waiting: false });
+    wait_shown(&test, "no longer failed", |s| matches!(&s.body, Body::List(l) if l.id == "downloads") && state(s).is_some_and(|t| !t.starts_with("failed")));
+
+    // Under way, then stopped by the server: "stopped", and long titles are cut to fit.
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 2000, total: 3000, waiting: false });
+    store.lock().unwrap().set(A, DownloadState::Partial, 2000, 3000);
+    download(&mut plugin, DownloadEvent::Failed { job: A.into(), message: "The download stalled: nothing arrived for 90 seconds. Start it again to carry on.".into() });
+    wait_call(&test, "the notice", |c| matches!(c, HostCall::Notice { text } if text == "The download of Book 1 stopped: nothing came from the server for a while."));
+    for text in notices(&test) {
+        assert!(text.chars().count() <= 80 && text.ends_with('.') && text.starts_with(char::is_uppercase), "{text}");
+    }
 }
 
 /// A long download: the first token runs out partway and is renewed, bytes come with the renewed
@@ -233,13 +324,13 @@ fn a_renewed_token_that_worked_is_renewed_again_when_it_runs_out_in_turn() {
     wait_call(&test, "the download", |c| matches!(c, HostCall::Download(_)));
     let refused = || DownloadEvent::Failed { job: A.into(), message: "The server answered 401: not signed in.".into() };
     let started = |n: usize| test.wait_until(WAIT, |calls| calls.iter().filter(|c| matches!(c, HostCall::Download(_))).count() == n);
-    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 0, total: 3000 });
-    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 1000, total: 3000 });
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 0, total: 3000, waiting: false });
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 1000, total: 3000, waiting: false });
     download(&mut plugin, refused());
     assert!(started(2), "{:#?}", test.calls());
     // Where it starts again (said before the server is asked), then bytes with the renewed token.
-    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 1000, total: 3000 });
-    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 2000, total: 3000 });
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 1000, total: 3000, waiting: false });
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 2000, total: 3000, waiting: false });
     download(&mut plugin, refused());
     assert!(started(3), "renewed again: {:#?}", test.calls());
     let tokens: Vec<String> = downloads_asked(&test).iter().map(|j| j.files[0].headers[0].1.clone()).collect();
@@ -248,7 +339,7 @@ fn a_renewed_token_that_worked_is_renewed_again_when_it_runs_out_in_turn() {
     assert!(abs.with(|s| s.access.contains(tokens[2].strip_prefix("Bearer ").unwrap())), "a token the server knows");
 
     // The third refused before any bytes came with it: no endless retries, the sign-in instead.
-    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 2000, total: 3000 });
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 2000, total: 3000, waiting: false });
     download(&mut plugin, refused());
     wait_shown(&test, "the sign-in form", |s| matches!(&s.body, Body::Form(f) if f.message.as_deref() == Some("Sign in again.")));
     std::thread::sleep(Duration::from_millis(100));
@@ -279,7 +370,7 @@ fn a_renewed_download_that_waited_in_the_queue_until_its_token_ran_out_is_renewe
     // The renewed job waits behind another book's download for longer than its token lasts, then
     // starts (said before the server is asked) and is refused with no bytes.
     std::thread::sleep(waited + Duration::from_millis(200));
-    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 0, total: 3000 });
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 0, total: 3000, waiting: false });
     download(&mut plugin, refused());
     assert!(started(3), "renewed again: {:#?}", test.calls());
     let tokens: Vec<String> = downloads_asked(&test).iter().map(|j| j.files[0].headers[0].1.clone()).collect();
@@ -288,7 +379,7 @@ fn a_renewed_download_that_waited_in_the_queue_until_its_token_ran_out_is_renewe
     assert!(!kit::shown(&test.calls()).iter().any(is_sign_in), "the sign-in is kept");
 
     // Refused at once with that fresh token: the sign-in form, and no more tries.
-    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 0, total: 3000 });
+    download(&mut plugin, DownloadEvent::Progress { job: A.into(), done: 0, total: 3000, waiting: false });
     download(&mut plugin, refused());
     wait_shown(&test, "the sign-in form", |s| matches!(&s.body, Body::Form(f) if f.message.as_deref() == Some("Sign in again.")));
     std::thread::sleep(Duration::from_millis(100));

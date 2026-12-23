@@ -20,7 +20,8 @@ pub enum AbsError {
     /// disabled.
     LoginRefused,
     /// The server answered with an error status. `message` is the server's own text, clipped, or
-    /// a plain description when it sent none. 404 from `sync` or `close` means the server no
+    /// a plain description when it sent none. For a redirect (3xx) it is the host the server
+    /// sends the address on to, or empty when none is given or it is a loopback address. 404 from `sync` or `close` means the server no
     /// longer has that listening session open (it restarted, or another session started on the
     /// same device): start a new one.
     Server { status: u16, message: String },
@@ -51,6 +52,15 @@ impl AbsError {
         matches!(self, AbsError::Offline(_))
     }
 
+    /// The host an address moved to, for a redirect ([`AbsError::Server`] 3xx) that named a public
+    /// one. Never a path, and never a loopback address.
+    pub fn moved_to(&self) -> Option<&str> {
+        match self {
+            AbsError::Server { status: 300..=399, message } if !message.is_empty() => Some(message),
+            _ => None,
+        }
+    }
+
     /// The HTTP status of a [`AbsError::Server`] error.
     pub fn status(&self) -> Option<u16> {
         match self {
@@ -66,6 +76,8 @@ impl fmt::Display for AbsError {
             AbsError::Offline(why) => write!(f, "the Audiobookshelf server cannot be reached: {why}"),
             AbsError::SignInNeeded => f.write_str("the Audiobookshelf sign-in has expired: sign in again"),
             AbsError::LoginRefused => f.write_str("Audiobookshelf refused the sign-in: check the username and password"),
+            AbsError::Server { status: 300..=399, message } if message.is_empty() => f.write_str("the Audiobookshelf server has moved to another address"),
+            AbsError::Server { status: 300..=399, message } => write!(f, "the Audiobookshelf server has moved to {message}"),
             AbsError::Server { status, message } => write!(f, "the Audiobookshelf server answered {status}: {message}"),
             AbsError::BadAnswer(why) => write!(f, "the server's answer is not what Audiobookshelf sends: {why}"),
             AbsError::BadAddress(why) => write!(f, "the server address is not usable: {why}"),
