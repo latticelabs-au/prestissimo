@@ -156,6 +156,9 @@ where
 {
     let wiring = wire(&mut app, &parts.link);
     let result = pass_loop(&mut app, &mut terminal, &wiring, &mut parts, idle_exit).map(|stats| stats.exit);
+    // The icon by the clock goes as the loop ends, not after the plugins have quit and the engine
+    // has exited (which can take a few seconds): a player that quit shows no icon to click.
+    drop(parts.media_keys.take());
     if let Some(due) = app.hand_over_due() {
         // It handed over to another player: its answer reaches the asker whole before the player
         // goes, at most until its limit. Its plugins quit meanwhile.

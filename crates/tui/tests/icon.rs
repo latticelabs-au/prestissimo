@@ -9,17 +9,13 @@
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 
+use prestissimo_tui::tray::{ICON_DARK_BG, ICON_LIGHT_BG};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{FreeLibrary, HINSTANCE, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, LoadImageW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR};
-
-/// Resource id of the mark for a dark taskbar.
-const ICON_DARK_BG: usize = 1;
-/// Resource id of the mark for a light taskbar.
-const ICON_LIGHT_BG: usize = 2;
 
 /// The built `prestissimo.exe`: it sits in the folder above the test program's `deps` folder, as
 /// `prestissimo-engine.exe` does for `e2e_real_engine.rs`.
@@ -35,9 +31,9 @@ fn program() -> PathBuf {
 }
 
 /// The icon with this resource id, at 16 by 16, if the module carries it.
-fn icon_16(module: HMODULE, id: usize) -> Option<HICON> {
+fn icon_16(module: HMODULE, id: u16) -> Option<HICON> {
     // MAKEINTRESOURCE: a small integer in the place of a name.
-    let name = PCWSTR(id as *const u16);
+    let name = PCWSTR(id as usize as *const u16);
     // SAFETY: `module` is loaded and stays loaded for the call, and `name` is a resource id.
     let image = unsafe {
         LoadImageW(Some(HINSTANCE::from(module)), name, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR)

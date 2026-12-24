@@ -111,10 +111,20 @@ fn plugin_places(state_path: &Path) -> PluginPlaces {
 /// `handed`: a window that attaches before the first pass must not warm the engine with the
 /// library's first song, as the song handed over is what the warm-up starts with. The plugins load
 /// after the first frame ([`launch`]), so what was handed over comes back for the player to take in
-/// then.
-fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: bool) {
+/// then. The icon by the clock opens a window: found and started off the loop's thread, and a
+/// failure is logged, since nobody may be attached to read a status line, and shown too.
+fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: bool, notifier: &Notifier) {
     app.set_headless();
     app.set_build(prestissimo_tui::build::id());
+    let n = notifier.clone();
+    app.set_window_opener(move || {
+        let n = n.clone();
+        prestissimo_tui::launch::open_window_in_background(move |e| {
+            let what = format!("Could not open a window: {e}");
+            log_headless(&what);
+            n.send(Update::Status(what));
+        });
+    });
     if handed {
         app.hold_warm_up_for_hand_over();
     }
@@ -151,13 +161,19 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         PlayerStart::OlderWindow => std::process::exit(control::EXIT_OLDER_WINDOW),
         PlayerStart::Failed(why) => return Err(anyhow::anyhow!(why)),
     };
-    // Media keys and the Windows media overlay: the player has no terminal of its own, so the
-    // keyboard's play/pause and next keys are the only local control when no window is open. The
-    // loop starts them with the first song, not now: a prestissimo media session with nothing in
-    // it could take the play/pause key from the app the user paused (prestissimo-mcp starts a
-    // player to answer a player request such as what is playing or the queue, with nothing
-    // playing). Nobody reads a player's status line, so a failure goes to headless.log.
+    // The message window, with the media keys and the Windows media overlay: the player has no
+    // terminal of its own, so the keyboard's play/pause and next keys are the only local control
+    // when no window is open. SMTC comes up with the first song, not now: a prestissimo media
+    // session with nothing in it could take the play/pause key from the app the user paused
+    // (prestissimo-mcp starts a player to answer a player request such as what is playing or the
+    // queue, with nothing playing). Nobody reads a player's status line, so a failure goes to
+    // headless.log.
+    //
+    // The player's message window starts now, off this thread, and the icon by the clock is added
+    // as it is up: the pipe is served and the ready signal is out, so a window may attach already.
+    // The loop learns that the icon shows from the inbox (`Update::TrayShown`).
     let media_keys = LazyMediaKeys::logging(notifier.clone(), log_headless);
+    media_keys.add_tray();
     let engine = ProcessEngine::new()?;
     let state_path = prestissimo_tui::state::state_path();
     let demo = cfg!(feature = "demo") || std::env::var_os("PRESTISSIMO_DEMO").is_some_and(|v| v == "1");
@@ -168,7 +184,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         app.set_inbox(inbox);
         // The demo's songs are not Apple Music's: no warm-up and no prefetch for them.
         app.set_demo();
-        begin(&mut app, handed.is_some());
+        begin(&mut app, handed.is_some(), &notifier);
         return launch(app, Launch { state_path, media_keys, link, notifier, handed, start_on: open });
     }
 
@@ -187,7 +203,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     app.set_inbox(inbox);
     // The player loads its plugins after its first frame, and takes in what a player of another
     // build handed over then.
-    begin(&mut app, handed.is_some());
+    begin(&mut app, handed.is_some(), &notifier);
     // Started for a window that opens in a plugin's mode: Apple Music's sign-in and library sync
     // wait for its own mode. The plugin loads after the first frame ([`launch`]); should it not,
     // Apple Music's mode is what is on screen, and the sync is let go then.

@@ -48,6 +48,8 @@ pub mod sidebar;
 pub mod signin;
 pub mod launch;
 pub mod state;
+/// The icon by the clock: its menu, tooltip and theme.
+pub mod tray;
 pub mod ui;
 /// The player's one volume and mute.
 pub mod volume;

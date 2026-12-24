@@ -1,30 +1,36 @@
-//! Media keys and the Windows media overlay (System Media Transport Controls, SMTC).
+//! The player's one message window, and what lives on its thread: media keys with the Windows
+//! media overlay (System Media Transport Controls, SMTC), and the icon by the clock
+//! ([`crate::tray`]).
 //!
 //! Keyboard media keys, Bluetooth headset buttons and the media controls of the Windows volume
 //! flyout reach a desktop app only through SMTC, which Windows ties to a window. The console
 //! window belongs to the terminal, not to prestissimo, so [`start`] gives prestissimo a window of its own:
-//! an invisible top-level tool window (never shown, no taskbar or Alt+Tab entry) on a thread of
-//! its own. Button presses reach the UI loop through the inbox as
+//! an invisible top-level tool window (never shown, no taskbar or Alt+Tab entry) of a class of
+//! our own, `prestissimo-message-window`, on a thread of its own. The icon by the clock sends its
+//! messages to the same window, and so does Explorer when it restarts (`TaskbarCreated`, which
+//! only a top-level window hears), so there is one window and one thread for both. Button presses
+//! reach the UI loop through the inbox as
 //! [`Update::MediaKey`](crate::inbox::Update::MediaKey), whichever window has the focus (a game,
-//! say).
+//! say), and what the icon's menu asks for as [`Update::Tray`](crate::inbox::Update::Tray).
 //!
-//! The other way, [`MediaKeys::update`] tells the overlay what is playing. It is meant to be
-//! called on every pass of the UI loop and forwards only real changes (see [`Dedup`]): a new
-//! song, a new state, or a position jump. While the status says playing, the overlay moves the
-//! position along by itself. Between changes the thread sleeps in `GetMessageW`: no polling, and
-//! no CPU while idle.
+//! The other way, [`MediaKeys::update`] tells the overlay what is playing, and the icon's
+//! tooltip with it. It is meant to be called on every pass of the UI loop and forwards only real
+//! changes (see [`Dedup`]): a new song, a new state, or a position jump. While the status says
+//! playing, the overlay moves the position along by itself. Between changes the thread sleeps in
+//! `GetMessageW`: no polling, and no CPU while idle.
 //!
-//! The loops hold them as [`LazyMediaKeys`], which start them with the first song rather than at
-//! launch: Windows may send the keyboard's play/pause key to any registered media session, and
-//! a prestissimo session with nothing in it (the TUI before its first song, or the headless player
-//! prestissimo-mcp starts to answer a player request such as what is playing or the queue) must not take
-//! that key from the app the user paused.
+//! The window and its thread start as the player starts ([`LazyMediaKeys::logging`]), but SMTC
+//! does not: it comes up on the thread with the first song, so that a prestissimo session with
+//! nothing in it (the TUI before its first song, or the headless player prestissimo-mcp starts to
+//! answer a player request such as what is playing or the queue) never takes the keyboard's
+//! play/pause key from the app the user paused. The icon is added when the player asks
+//! ([`MediaKeys::add_tray`]); keys that nobody asks for one (a test's) put none up.
 //!
 //! Two failures are possible. The window cannot be created: [`start`] returns the error. SMTC
 //! does not come up on the thread afterwards ([`start`] has returned by then, so the first song
-//! never waits for SMTC): the thread hands the reason on. [`LazyMediaKeys::on`] (the TUI) shows
-//! either on the status line; [`LazyMediaKeys::logging`] (`prestissimo --headless`, which has none) logs
-//! either.
+//! never waits for SMTC): the thread hands the reason on, and goes on with the icon.
+//! [`LazyMediaKeys::on`] (the TUI) shows either on the status line;
+//! [`LazyMediaKeys::logging`] (`prestissimo --headless`, which has none) logs either.
 
 use crate::inbox::{Notifier, Update};
 use prestissimo_protocol::control::{NowPlaying, SongInfo};
@@ -159,7 +165,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What the UI side and the window thread share.
 #[derive(Debug, Default)]
-struct Shared {
+pub(crate) struct Shared {
     /// The window's raw handle while its thread runs it; None once it goes away, so that no
     /// message is ever posted to a handle Windows may have handed to another window since.
     window: Mutex<Option<isize>>,
@@ -171,12 +177,39 @@ struct Shared {
     resync: AtomicBool,
     /// Changes the overlay took (for tests and diagnostics).
     applied: AtomicU64,
+    /// SMTC did not come up on the thread: nothing more is forwarded for it.
+    overlay_off: AtomicBool,
+    /// The player asked for the icon by the clock ([`MediaKeys::add_tray`]), maybe before the
+    /// window existed: the thread adds it as soon as it can, and again when Explorer restarts.
+    tray_wanted: AtomicBool,
+    /// The icon shows. Changes of the tooltip are forwarded for it even while SMTC is off.
+    tray_up: AtomicBool,
+    /// Explorer's side of the icon; None is the real one. The tests give their own, so that none
+    /// of them puts an icon in the real notification area.
+    #[cfg(windows)]
+    shell: Option<Arc<dyn crate::tray::Shell>>,
     /// For tests: SMTC "fails to come up" with this reason, before anything registers with it.
     #[cfg(test)]
     fail_overlay: Option<String>,
 }
 
 impl Shared {
+    /// For tests of the icon: the shell of the test, and no SMTC (a test never registers a media
+    /// session).
+    #[cfg(all(test, windows))]
+    pub(crate) fn for_test(shell: Arc<dyn crate::tray::Shell>) -> Shared {
+        Shared { shell: Some(shell), fail_overlay: Some("SMTC is not used by this test".into()), ..Shared::default() }
+    }
+
+    /// Asks for the icon by the clock. It never waits: the window thread adds it, now if the
+    /// window is up and as soon as it is otherwise.
+    pub(crate) fn add_tray(&self) {
+        // The order matters: the thread sets its window and then looks at this flag, so one of
+        // the two sees the other (the window is set under the lock `post` takes).
+        self.tray_wanted.store(true, Ordering::Release);
+        self.post(platform::WM_TRAY_ADD);
+    }
+
     /// Why SMTC must fail to come up (tests only); None: bring it up.
     #[cfg(test)]
     fn overlay_fails(&self) -> Option<String> {
@@ -196,8 +229,9 @@ impl Shared {
     }
 }
 
-/// Media keys and the media overlay, for as long as this lives. Dropping it takes prestissimo off the
-/// overlay and ends the thread.
+/// The message window with the media keys, the media overlay and the icon by the clock, for as
+/// long as this lives. Dropping it takes the icon away, takes prestissimo off the overlay and ends
+/// the thread.
 #[derive(Debug)]
 pub struct MediaKeys {
     dedup: Mutex<Dedup>,
@@ -209,34 +243,48 @@ pub struct MediaKeys {
 }
 
 /// Where the thread sends why SMTC did not come up (called at most once, on that thread).
-type Report = Box<dyn FnOnce(String) + Send>;
+pub(crate) type Report = Box<dyn FnOnce(String) + Send>;
 
-/// Starts the media keys thread: presses arrive through `notifier` as
+/// Starts the message window's thread: presses arrive through `notifier` as
 /// [`Update::MediaKey`](crate::inbox::Update::MediaKey). Returns once the window exists (a few
-/// milliseconds: about 5 ms measured for a process's first window); SMTC comes up on the thread
-/// right after, and should it fail, the reason arrives
-/// as an [`Update::Status`](crate::inbox::Update::Status) message (media keys then do nothing,
+/// milliseconds: about 5 ms measured for a process's first window). SMTC comes up on the thread
+/// with the first song [`MediaKeys::update`] is given, and should it fail, the reason arrives as
+/// an [`Update::Status`](crate::inbox::Update::Status) message (media keys then do nothing,
 /// and [`MediaKeys::update`] costs next to nothing). The UI loops start them through
-/// [`LazyMediaKeys`], with the first song.
+/// [`LazyMediaKeys`].
 pub fn start(notifier: Notifier) -> anyhow::Result<MediaKeys> {
     let report = status_report(notifier.clone());
     start_in(notifier, report, Shared::default())
 }
 
 /// What [`start`] does with the reason: the status line.
-fn status_report(notifier: Notifier) -> Report {
+pub(crate) fn status_report(notifier: Notifier) -> Report {
     Box::new(move |why| notifier.send(Update::Status(format!("Media keys are unavailable: {why}"))))
 }
 
-fn start_in(notifier: Notifier, report: Report, shared: Shared) -> anyhow::Result<MediaKeys> {
-    let (tx, rx) = mpsc::channel();
-    let (done_tx, done) = mpsc::channel();
-    let shared = Arc::new(shared);
-    let thread = platform::spawn(notifier, rx, shared.clone(), done_tx, report)?;
-    Ok(MediaKeys { dedup: Mutex::default(), tx, shared, thread: Some(thread), done: Mutex::new(done) })
+pub(crate) fn start_in(notifier: Notifier, report: Report, shared: Shared) -> anyhow::Result<MediaKeys> {
+    start_in_shared(notifier, report, Arc::new(shared))
+}
+
+/// [`start_in`] with the shared state made first, so that something can be asked of the window
+/// ([`Shared::add_tray`]) before it exists.
+pub(crate) fn start_in_shared(notifier: Notifier, report: Report, shared: Arc<Shared>) -> anyhow::Result<MediaKeys> {
+    let (mut keys, rx, done) = MediaKeys::unstarted(shared);
+    keys.thread = Some(platform::spawn(notifier, rx, keys.shared.clone(), done, report)?);
+    Ok(keys)
 }
 
 impl MediaKeys {
+    /// The UI loop's side of the keys, with no thread yet: [`update`](MediaKeys::update) already
+    /// forwards into the channel, and the thread, once it is made from the channel's other end and
+    /// the sender that marks its end, shows what waits there as its window comes up. What a loop
+    /// has to say before that is therefore never waited for.
+    fn unstarted(shared: Arc<Shared>) -> (MediaKeys, Receiver<Option<Shown>>, Sender<()>) {
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        (MediaKeys { dedup: Mutex::default(), tx, shared, thread: None, done: Mutex::new(done) }, rx, done_tx)
+    }
+
     /// Media keys without a thread or a window, for tests of the loops: what
     /// [`update`](MediaKeys::update) forwards stays in the returned channel.
     #[cfg(test)]
@@ -247,10 +295,33 @@ impl MediaKeys {
         (keys, rx)
     }
 
-    /// Tells the overlay what is playing (None: nothing). Cheap enough for every pass of the UI
-    /// loop: it forwards only real changes (see [`Dedup`]), and a burst of them costs one
-    /// wake-up of the window thread.
+    /// The window's handle while its thread runs it (tests).
+    #[cfg(all(test, windows))]
+    pub(crate) fn window(&self) -> Option<isize> {
+        *lock(&self.shared.window)
+    }
+
+    /// The next [`update`](MediaKeys::update) forwards the current state, changed or not (tests).
+    #[cfg(all(test, windows))]
+    pub(crate) fn resync_pending(&self) -> bool {
+        self.shared.resync.load(Ordering::Acquire)
+    }
+
+    /// Asks for the icon by the clock, for the player's one message window (see
+    /// [`Shared::add_tray`]). It never waits, and the loop is told when the icon shows
+    /// ([`Update::TrayShown`](crate::inbox::Update::TrayShown)).
+    pub fn add_tray(&self) {
+        self.shared.add_tray();
+    }
+
+    /// Tells the overlay, and the icon's tooltip, what is playing (None: nothing). Cheap enough
+    /// for every pass of the UI loop: it forwards only real changes (see [`Dedup`]), and a burst
+    /// of them costs one wake-up of the window thread.
     pub fn update(&self, now: Option<&NowPlaying>) {
+        // SMTC is off and no icon shows a tooltip: nothing here could be shown.
+        if self.shared.overlay_off.load(Ordering::Relaxed) && !self.shared.tray_up.load(Ordering::Relaxed) {
+            return;
+        }
         let change = {
             let mut dedup = lock(&self.dedup);
             // A plain load first: the usual pass costs no read-modify-write.
@@ -261,12 +332,13 @@ impl MediaKeys {
         };
         let Some(change) = change else { return };
         if self.tx.send(change).is_err() {
-            return; // the thread is gone (SMTC failed to come up)
+            return; // the thread is gone
         }
         if !self.shared.pending.swap(true, Ordering::AcqRel) && !self.shared.post(platform::WM_SHOW) {
             self.shared.pending.store(false, Ordering::Release);
-            // Without a window the thread is gone and nothing can show this. A window whose
-            // queue refused the wake-up gets the current state again on the next call.
+            // Without a window the thread is gone, or has not made it yet and then shows what
+            // waits in the channel as its window comes up: nothing to do either way. A window
+            // whose queue refused the wake-up gets the current state again on the next call.
             if lock(&self.shared.window).is_some() {
                 self.shared.resync.store(true, Ordering::Release);
             }
@@ -292,10 +364,14 @@ impl Drop for MediaKeys {
     }
 }
 
-/// [`MediaKeys`] that start the first time something is in the player (a song loading, playing,
-/// paused or stopped: [`App::now_playing`](crate::App::now_playing) is Some), not before: until
-/// then prestissimo registers no media session that could take the play/pause key from another app
-/// (see the module docs). Once started they stay up until dropped.
+/// [`MediaKeys`] for a UI loop to call on every pass. The TUI's ([`on`](LazyMediaKeys::on)) start
+/// the first time something is in the player (a song loading, playing, paused or stopped:
+/// [`App::now_playing`](crate::App::now_playing) is Some), not before. The player's
+/// ([`logging`](LazyMediaKeys::logging)) start with the player, window and all. Either way, SMTC
+/// comes up with the first song, not before: until then prestissimo registers no media session
+/// that could take the play/pause key from another app (see the module docs). Once started they
+/// stay up until dropped. A pass never waits for the window's thread: what it says while the
+/// thread starts is kept for the window, which shows it as it comes up.
 pub struct LazyMediaKeys {
     state: Lazy,
 }
@@ -303,15 +379,35 @@ pub struct LazyMediaKeys {
 enum Lazy {
     /// Not needed yet: how to start them.
     Waiting(Box<dyn FnOnce() -> anyhow::Result<MediaKeys>>),
+    /// Starting on a thread of its own, so that the player does not wait for its window. The
+    /// loop's side of the keys is made already: what [`MediaKeys::update`] and
+    /// [`MediaKeys::add_tray`] are told meanwhile waits for the window as it comes up, and
+    /// nothing waits for the thread, which gives its handle when the window exists. It says why
+    /// a failed start failed, to the log.
+    Starting { keys: MediaKeys, ready: Receiver<anyhow::Result<JoinHandle<()>>> },
     Running(MediaKeys),
     /// Starting failed: not tried again.
     Off,
+}
+
+impl Drop for LazyMediaKeys {
+    fn drop(&mut self) {
+        // Keys still starting end here, with their thread, and not on the thread that is starting
+        // them: the end of the process may not wait for that one, and the icon must be taken away.
+        // The thread is given to the keys, which end it as they drop.
+        if let Lazy::Starting { keys, ready } = &mut self.state {
+            if let Ok(Ok(thread)) = ready.recv_timeout(STOP_WAIT) {
+                keys.thread = Some(thread);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for LazyMediaKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.state {
             Lazy::Waiting(_) => f.write_str("LazyMediaKeys(waiting)"),
+            Lazy::Starting { .. } => f.write_str("LazyMediaKeys(starting)"),
             Lazy::Running(keys) => f.debug_tuple("LazyMediaKeys").field(keys).finish(),
             Lazy::Off => f.write_str("LazyMediaKeys(off)"),
         }
@@ -331,30 +427,78 @@ impl LazyMediaKeys {
         LazyMediaKeys::new(move || start(notifier))
     }
 
-    /// [`on`](LazyMediaKeys::on) for a player with no status line (`prestissimo --headless`): `log` gets
-    /// one line for either failure, a failed start or SMTC not coming up on the thread
-    /// afterwards, and the status line gets nothing.
+    /// The player's (`prestissimo --headless`, which has no status line): the message window
+    /// starts now, on a thread of its own so that nothing waits for it, and `log` gets one line
+    /// for either failure, a failed start or SMTC not coming up on the thread with the first song,
+    /// and the status line gets nothing. The icon by the clock is added when asked
+    /// ([`add_tray`](LazyMediaKeys::add_tray)).
     pub fn logging(notifier: Notifier, log: impl Fn(&str) + Clone + Send + 'static) -> LazyMediaKeys {
         LazyMediaKeys::logging_in(notifier, log, Shared::default)
     }
 
     fn logging_in(notifier: Notifier, log: impl Fn(&str) + Clone + Send + 'static, shared: fn() -> Shared) -> LazyMediaKeys {
-        LazyMediaKeys::new(move || {
+        LazyMediaKeys::starting(notifier, log, Arc::new(shared()))
+    }
+
+    /// [`logging`](LazyMediaKeys::logging) with the shared state made by the caller (the tests').
+    pub(crate) fn starting(notifier: Notifier, log: impl Fn(&str) + Clone + Send + 'static, shared: Arc<Shared>) -> LazyMediaKeys {
+        let (tx, ready) = mpsc::channel();
+        let (keys, rx, done) = MediaKeys::unstarted(shared.clone());
+        let start = move || {
             let report = {
                 let log = log.clone();
                 move |why: String| log(&format!("media keys are off: SMTC did not come up: {why}"))
             };
-            start_in(notifier, Box::new(report), shared()).inspect_err(|e| log(&format!("media keys are off: {e:#}")))
-        })
+            let started = platform::spawn(notifier, rx, shared.clone(), done, Box::new(report)).inspect_err(|e| log(&format!("media keys are off: {e:#}")));
+            // Nobody left to take it (the loop ended first): the window's thread ends here, with
+            // its icon, and not with the end of the process.
+            if let Err(mpsc::SendError(Ok(thread))) = tx.send(started) {
+                shared.post(platform::WM_QUIT);
+                let _ = thread.join();
+            }
+        };
+        match std::thread::Builder::new().name("media-keys-start".into()).spawn(start) {
+            Ok(_) => LazyMediaKeys { state: Lazy::Starting { keys, ready } },
+            Err(_) => LazyMediaKeys { state: Lazy::Off },
+        }
+    }
+
+    /// Asks for the icon by the clock (see [`MediaKeys::add_tray`]); it never waits. Media keys
+    /// that start with the first song ([`on`](LazyMediaKeys::on), [`new`](LazyMediaKeys::new)) are
+    /// not asked, and have no icon.
+    pub fn add_tray(&self) {
+        match &self.state {
+            Lazy::Running(keys) | Lazy::Starting { keys, .. } => keys.add_tray(),
+            Lazy::Waiting(_) | Lazy::Off => {}
+        }
+    }
+
+    /// Takes the keys that were starting on their thread, if they are up now. Never waits: what
+    /// the loop has to say meanwhile goes to the keys' channel, and the window shows it as it
+    /// comes up.
+    fn settle(&mut self) {
+        let Lazy::Starting { ready, .. } = &self.state else { return };
+        let started = match ready.try_recv() {
+            Ok(started) => Some(started),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => None,
+        };
+        let Lazy::Starting { mut keys, .. } = std::mem::replace(&mut self.state, Lazy::Off) else { return };
+        // A failed start was logged by the thread that made it: the keys stay off.
+        if let Some(Ok(thread)) = started {
+            keys.thread = Some(thread);
+            self.state = Lazy::Running(keys);
+        }
     }
 
     /// [`MediaKeys::update`], for every pass of a UI loop. While nothing is in the player and
-    /// nothing has been, it does nothing at all (no thread, no window, no media session); the
-    /// first time something is, it starts the media keys and shows it. Returns why starting
-    /// failed, once: the media keys then stay off.
+    /// nothing has been, it does nothing at all (no media session, and for the TUI's no thread and
+    /// no window); the first time something is, it starts the media keys and shows it. Returns
+    /// why starting failed, once: the media keys then stay off.
     pub fn update(&mut self, now: Option<&NowPlaying>) -> Option<anyhow::Error> {
+        self.settle();
         match &self.state {
-            Lazy::Running(keys) => {
+            Lazy::Running(keys) | Lazy::Starting { keys, .. } => {
                 keys.update(now);
                 return None;
             }
@@ -372,11 +516,12 @@ impl LazyMediaKeys {
         }
     }
 
-    /// The media keys once started; None before the first song and after a failed start.
+    /// The media keys once started; None before the first song (the TUI's), while they start, and
+    /// after a failed start.
     pub fn running(&self) -> Option<&MediaKeys> {
         match &self.state {
             Lazy::Running(keys) => Some(keys),
-            Lazy::Waiting(_) | Lazy::Off => None,
+            Lazy::Waiting(_) | Lazy::Starting { .. } | Lazy::Off => None,
         }
     }
 }
@@ -385,26 +530,39 @@ impl LazyMediaKeys {
 mod platform {
     use super::{lock, Report, Shared, Shown, Status};
     use crate::inbox::{MediaKey, Notifier, Update};
+    use crate::tray::{self, Click, Clicks, Icon, Shell};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
     use std::thread::JoinHandle;
+    use std::time::Instant;
     use windows::core::{w, HSTRING};
     use windows::Foundation::{TimeSpan, TypedEventHandler};
     use windows::Media::{
         MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls, SystemMediaTransportControlsButton,
         SystemMediaTransportControlsButtonPressedEventArgs, SystemMediaTransportControlsTimelineProperties,
     };
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::WinRT::{ISystemMediaTransportControlsInterop, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+    use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW, TranslateMessage, MSG, WM_APP,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
+        TranslateMessage, MSG, WM_APP, WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
 
     pub(super) use windows::Win32::UI::WindowsAndMessaging::WM_QUIT;
     /// "Changes are waiting in the channel."
     pub(super) const WM_SHOW: u32 = WM_APP + 1;
+    /// "The player asked for the icon."
+    pub(super) const WM_TRAY_ADD: u32 = WM_APP + 2;
+    /// What the shell sends the window for what happens to the icon (a click, the menu key).
+    const WM_TRAY: u32 = WM_APP + 3;
+    /// "Show the icon's menu now": a right click that came while the icon was in use, posted back
+    /// to the window with the click's `wParam` (see [`State::show_menu`]).
+    const WM_TRAY_MENU: u32 = WM_APP + 4;
 
     pub(super) fn post(window: isize, msg: u32) -> bool {
         unsafe { PostMessageW(Some(HWND(window as *mut core::ffi::c_void)), msg, WPARAM(0), LPARAM(0)) }.is_ok()
@@ -437,28 +595,36 @@ mod platform {
         }
     }
 
-    fn run(notifier: Notifier, rx: Receiver<Option<Shown>>, shared: &Shared, ready: SyncSender<Result<(), String>>, report: Report) {
+    fn run(notifier: Notifier, rx: Receiver<Option<Shown>>, shared: &Arc<Shared>, ready: SyncSender<Result<(), String>>, report: Report) {
         // A multithreaded apartment: SMTC calls the button handler on a thread of its choosing,
         // and nothing here needs a single-threaded one.
         let com = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+        // This thread's window, menu and icon are made for the display's real scaling: the icon
+        // gets the size its display asks for, and the menu is drawn sharp. Only this thread is
+        // affected, and an older Windows that does not know the setting just ignores it.
+        unsafe {
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
         match create_window() {
             Ok(hwnd) => {
+                let state = Rc::new(State::new(hwnd, notifier, rx, shared.clone(), report));
+                STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
                 *lock(&shared.window) = Some(hwnd.0 as isize);
                 let _ = ready.send(Ok(()));
                 drop(ready);
-                let overlay = match shared.overlay_fails() {
-                    Some(why) => Err(why),
-                    None => Overlay::new(hwnd, notifier).map_err(|e| e.to_string()),
-                };
-                match overlay {
-                    // The overlay is left (and the handler removed) when it drops, at the end of
-                    // this arm: before the window goes.
-                    Ok(mut overlay) => pump(&mut overlay, &rx, shared),
-                    // To the status line, or to the headless player's log (see super::start).
-                    Err(why) => report(why),
+                // What was asked before the window existed: the channel's changes, and the icon.
+                // (A request made after the window was set posts a message; one made before it was
+                // set is seen here, as the flag is set before the window is looked at.)
+                state.show();
+                if shared.tray_wanted.load(Ordering::Acquire) {
+                    state.add_tray();
                 }
+                pump();
                 // No message may reach the handle from now on.
                 *lock(&shared.window) = None;
+                STATE.with(|slot| slot.borrow_mut().take());
+                // The icon goes and SMTC is left (and its handler removed) before the window does.
+                drop(state);
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -472,34 +638,338 @@ mod platform {
         }
     }
 
-    /// The window SMTC is tied to. A system class, so nothing to register: the window only
-    /// stands for prestissimo and carries our wake-ups, which the loop handles before dispatching. It
-    /// is never shown (no WS_VISIBLE, no ShowWindow), and as a tool window that cannot be
-    /// activated it would stay out of the taskbar and Alt+Tab even if something showed it.
-    fn create_window() -> windows::core::Result<HWND> {
-        unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!("prestissimo"), WS_POPUP, 0, 0, 0, 0, None, None, None, None) }
+    /// The class of the message window, registered once for the process (a later start finds it).
+    fn register_class() -> bool {
+        static REGISTERED: OnceLock<bool> = OnceLock::new();
+        *REGISTERED.get_or_init(|| unsafe {
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(window_proc),
+                hInstance: GetModuleHandleW(None).map(HINSTANCE::from).unwrap_or_default(),
+                lpszClassName: w!("prestissimo-message-window"),
+                ..Default::default()
+            };
+            RegisterClassExW(&class) != 0
+        })
     }
 
-    /// The thread's message loop. Blocks until a message comes: a change to show, WM_QUIT, or
-    /// system traffic. GetMessageW returns 0 for WM_QUIT and -1 on failure; both end it.
-    fn pump(overlay: &mut Overlay, rx: &Receiver<Option<Shown>>, shared: &Shared) {
-        let mut msg = MSG::default();
-        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-            if msg.message == WM_SHOW {
-                // Cleared before draining (and a swap, so the drain sees every change sent before
-                // the flag was last set): a change sent after the drain posts a new wake-up.
-                shared.pending.swap(false, Ordering::AcqRel);
-                if let Some(latest) = rx.try_iter().last() {
-                    if overlay.show(latest.as_ref()).is_ok() {
-                        shared.applied.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        // The overlay may now show anything: the UI side sends the current state
-                        // again on its next update, changed or not.
-                        shared.resync.store(true, Ordering::Release);
+    /// The window SMTC is tied to and the icon talks to, of a class of our own. It is never shown
+    /// (no WS_VISIBLE, no ShowWindow), and as a tool window that cannot be activated it would
+    /// stay out of the taskbar and Alt+Tab even if something showed it. It is a top-level window
+    /// and not a message-only one: only top-level windows are told `TaskbarCreated`.
+    fn create_window() -> windows::core::Result<HWND> {
+        if !register_class() {
+            return Err(windows::core::Error::from_thread());
+        }
+        unsafe {
+            let instance = GetModuleHandleW(None).map(HINSTANCE::from).ok();
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("prestissimo-message-window"),
+                w!("prestissimo"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                instance,
+                None,
+            )
+        }
+    }
+
+    thread_local! {
+        /// The thread's window's state, for its window procedure: one window per thread, and a
+        /// window's messages are handled on its own thread.
+        static STATE: RefCell<Option<Rc<State>>> = const { RefCell::new(None) };
+    }
+
+    /// Everything the window thread keeps. The window procedure takes a shared hold of it, and
+    /// each part is behind its own cell, so that a handler that waits (the menu runs a message
+    /// loop of its own) holds nothing another message needs.
+    struct State {
+        hwnd: HWND,
+        notifier: Notifier,
+        rx: Receiver<Option<Shown>>,
+        shared: Arc<Shared>,
+        /// SMTC's way of saying it did not come up: called at most once.
+        report: RefCell<Option<Report>>,
+        smtc: RefCell<Smtc>,
+        /// Explorer's side: the icon's menu is shown through it (the tests choose without one).
+        shell: Arc<dyn Shell>,
+        icon: RefCell<Icon>,
+        /// What the icon's menu offers for Play or Pause: what was last forwarded, if it plays.
+        playing: Cell<bool>,
+        /// The icon shows, as the loop was last told.
+        told: Cell<bool>,
+        /// What came while the icon was in the shell's hands.
+        later: Later,
+        clicks: RefCell<Clicks>,
+        /// The menu is open: its own loop dispatches messages meanwhile, and none may open another.
+        menu_open: Cell<bool>,
+        /// The message Explorer broadcasts when its taskbar is made again.
+        taskbar_created: u32,
+    }
+
+    /// Messages about the icon that Windows sends (not posts) can arrive while the thread waits
+    /// for Explorer inside a call that changes the icon: Windows hands them to the window
+    /// procedure then. Each is noted here and done as soon as the icon is free again
+    /// ([`State::catch_up`]), so that none is lost and none meets an icon that is in use.
+    #[derive(Default)]
+    struct Later {
+        /// Explorer was restarted: add the icon again.
+        restarted: Cell<bool>,
+        /// The colours changed: the theme is read again.
+        colours: Cell<bool>,
+        /// The display's scaling changed: the image is loaded again.
+        scale: Cell<bool>,
+    }
+
+    /// SMTC on the thread: not before the first song, and not again once it failed.
+    enum Smtc {
+        Waiting,
+        Up(Overlay),
+        Failed,
+    }
+
+    impl State {
+        fn new(hwnd: HWND, notifier: Notifier, rx: Receiver<Option<Shown>>, shared: Arc<Shared>, report: Report) -> State {
+            let shell = shell_of(&shared);
+            let icon = Icon::new(hwnd, shell.clone(), WM_TRAY);
+            State {
+                hwnd,
+                notifier,
+                rx,
+                shared,
+                report: RefCell::new(Some(report)),
+                smtc: RefCell::new(Smtc::Waiting),
+                shell,
+                icon: RefCell::new(icon),
+                playing: Cell::new(false),
+                told: Cell::new(false),
+                later: Later::default(),
+                clicks: RefCell::new(Clicks::default()),
+                menu_open: Cell::new(false),
+                taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+            }
+        }
+
+        /// What the window's messages do. None leaves a message to the system.
+        fn message(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+            match msg {
+                WM_SHOW => self.show(),
+                WM_TRAY_ADD => self.add_tray(),
+                WM_TRAY => self.on_tray(wparam, lparam),
+                WM_TRAY_MENU => self.show_menu(wparam, true),
+                // Windows changed a setting: only the colours matter, and only for the icon.
+                WM_SETTINGCHANGE => {
+                    if names_colours(lparam) {
+                        self.later.colours.set(true);
+                        self.catch_up();
+                    }
+                    return None;
+                }
+                // The display's scaling changed: the icon is loaded again at the new size.
+                WM_DPICHANGED => {
+                    self.later.scale.set(true);
+                    self.catch_up();
+                    return None;
+                }
+                // Explorer was restarted and knows none of its icons: the icon comes back (if the
+                // player wanted one, and also when its first add found no taskbar).
+                m if m != 0 && m == self.taskbar_created => {
+                    if self.shared.tray_wanted.load(Ordering::Acquire) {
+                        self.later.restarted.set(true);
+                        self.catch_up();
                     }
                 }
-                continue;
+                _ => return None,
             }
+            Some(LRESULT(0))
+        }
+
+        /// Does what came while the icon was busy, if it is free now. Whoever holds the icon calls
+        /// this when it is done, so a message that found it busy is not left.
+        fn catch_up(&self) {
+            loop {
+                let Ok(mut icon) = self.icon.try_borrow_mut() else { return };
+                let (restarted, colours, scale) = (self.later.restarted.take(), self.later.colours.take(), self.later.scale.take());
+                if !(restarted || colours || scale) {
+                    return;
+                }
+                if colours {
+                    icon.theme_changed();
+                }
+                if scale {
+                    icon.reload();
+                }
+                let added = restarted.then(|| icon.add_again());
+                drop(icon);
+                if let Some(added) = added {
+                    self.tell(added);
+                }
+            }
+        }
+
+        /// Takes what waits in the channel: the latest change is what the icon's tooltip and the
+        /// menu show, and what SMTC shows, which comes up with the first song.
+        fn show(&self) {
+            // Cleared before draining (and a swap, so the drain sees every change sent before
+            // the flag was last set): a change sent after the drain posts a new wake-up.
+            self.shared.pending.swap(false, Ordering::AcqRel);
+            let Some(latest) = self.rx.try_iter().last() else { return };
+            let tip = latest.as_ref().map_or_else(|| tray::tooltip(None), |s| tray::tooltip_of(&s.title, &s.artist));
+            self.icon.borrow_mut().set_tip(&tip);
+            self.catch_up();
+            self.playing.set(latest.as_ref().is_some_and(|s| s.status == Status::Playing));
+            let mut smtc = self.smtc.borrow_mut();
+            if matches!(*smtc, Smtc::Waiting) && latest.is_some() {
+                let made = match self.shared.overlay_fails() {
+                    Some(why) => Err(why),
+                    None => Overlay::new(self.hwnd, self.notifier.clone()).map_err(|e| e.to_string()),
+                };
+                *smtc = match made {
+                    Ok(overlay) => Smtc::Up(overlay),
+                    Err(why) => {
+                        // Before the report, so that whoever hears it finds the flag set.
+                        self.shared.overlay_off.store(true, Ordering::Release);
+                        // To the status line, or to the headless player's log (see super::start).
+                        if let Some(report) = self.report.borrow_mut().take() {
+                            report(why);
+                        }
+                        Smtc::Failed
+                    }
+                };
+            }
+            if let Smtc::Up(overlay) = &mut *smtc {
+                if overlay.show(latest.as_ref()).is_ok() {
+                    self.shared.applied.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    // The overlay may now show anything: the UI side sends the current state
+                    // again on its next update, changed or not.
+                    self.shared.resync.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        /// The player asked for the icon.
+        fn add_tray(&self) {
+            let added = self.icon.borrow_mut().add();
+            self.tell(added);
+            self.catch_up();
+        }
+
+        /// Tells the loop whether the icon shows, when that is not what it last heard.
+        fn tell(&self, shown: bool) {
+            // With SMTC off, a pass forwarded nothing while no icon showed (see
+            // [`MediaKeys::update`]): as the icon comes up the next pass tells the window what is
+            // heard, changed or not. Set before the flag the passes look at.
+            if shown && !self.shared.tray_up.load(Ordering::Acquire) && self.shared.overlay_off.load(Ordering::Acquire) {
+                self.shared.resync.store(true, Ordering::Release);
+            }
+            self.shared.tray_up.store(shown, Ordering::Release);
+            if self.told.replace(shown) != shown {
+                self.notifier.send(Update::TrayShown(shown));
+            }
+        }
+
+        /// What the shell says happened to the icon (version 4: the event is the low word of
+        /// `lParam`, and `wParam` is where it happened).
+        fn on_tray(&self, wparam: WPARAM, lparam: LPARAM) {
+            let Some(click) = tray::click((lparam.0 as u32) & 0xFFFF) else { return };
+            if self.menu_open.get() || !self.clicks.borrow_mut().accept(click, Instant::now()) {
+                return;
+            }
+            match click {
+                Click::Open => self.notifier.send(Update::Tray(tray::TrayAction::Open)),
+                Click::Menu => self.show_menu(wparam, false),
+            }
+        }
+
+        /// Shows the icon's menu where the icon is, and tells the loop what was chosen. The menu
+        /// runs a message loop of its own, so nothing is borrowed while it does.
+        ///
+        /// The shell may hand this thread a click while a call that changes the icon waits for
+        /// Explorer (see [`Later`]), with the icon in use. The menu's loop would then run other
+        /// handlers inside that call, so the click is posted back to the window instead
+        /// (`deferred` says it was), and the menu opens as soon as the icon is free.
+        fn show_menu(&self, wparam: WPARAM, deferred: bool) {
+            if self.menu_open.get() {
+                return;
+            }
+            let Ok(icon) = self.icon.try_borrow() else {
+                if !deferred {
+                    // SAFETY: a plain post to our own window.
+                    unsafe {
+                        let _ = PostMessageW(Some(self.hwnd), WM_TRAY_MENU, wparam, LPARAM(0));
+                    }
+                }
+                return;
+            };
+            let at = icon.anchor(wparam.0);
+            drop(icon);
+            self.menu_open.set(true);
+            let chosen = self.shell.choose(self.hwnd, self.playing.get(), at);
+            self.menu_open.set(false);
+            self.clicks.borrow_mut().menu_closed(Instant::now());
+            if let Some(action) = chosen {
+                self.notifier.send(Update::Tray(action));
+            }
+        }
+    }
+
+    impl Drop for State {
+        fn drop(&mut self) {
+            // As a player goes the icon must be taken away: the shell does not notice that a
+            // process ended until the pointer passes over its icon.
+            self.icon.get_mut().delete();
+            self.shared.tray_up.store(false, Ordering::Release);
+            // `smtc` drops after this: the overlay is left, and its handler removed.
+        }
+    }
+
+    /// Explorer's side of the icon: the test's, or the real one.
+    fn shell_of(shared: &Shared) -> Arc<dyn Shell> {
+        shared.shell.clone().unwrap_or_else(tray::explorer)
+    }
+
+    /// Whether Windows' "a setting changed" message says the colours did: its `lParam` names the
+    /// area, as a string ("ImmersiveColorSet" is the light or dark choice).
+    fn names_colours(lparam: LPARAM) -> bool {
+        const NAME: &str = "ImmersiveColorSet";
+        if lparam.0 == 0 {
+            return false;
+        }
+        let at = lparam.0 as *const u16;
+        // SAFETY: for this message `lParam` is NULL or a string that ends with a NUL and lives
+        // for the call; at most one unit past the name is read.
+        let name: Vec<u16> = (0..=NAME.len()).map(|i| unsafe { *at.add(i) }).take_while(|&unit| unit != 0).collect();
+        name == NAME.encode_utf16().collect::<Vec<_>>()
+    }
+
+    /// The window procedure. Everything is on the thread's own state; messages that come before
+    /// it is set (the window's creation) and those it does not handle go to the system.
+    unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let state = STATE.try_with(|slot| slot.borrow().clone()).ok().flatten();
+        if let Some(state) = state {
+            // A panic must not unwind into Windows: it ends the message instead.
+            let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.message(msg, wparam, lparam)));
+            if let Ok(Some(result)) = handled {
+                return result;
+            }
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// The thread's message loop. Blocks until a message comes: a change to show, the icon, WM_QUIT,
+    /// or system traffic. GetMessageW returns 0 for WM_QUIT and -1 on failure; both end it. Every
+    /// message, ours too, goes to the window procedure: a message loop of its own (the icon's menu
+    /// runs one) dispatches them the same way.
+    fn pump() {
+        let mut msg = MSG::default();
+        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -620,6 +1090,7 @@ mod platform {
 
     pub(super) const WM_QUIT: u32 = 0x0012;
     pub(super) const WM_SHOW: u32 = 0x8001;
+    pub(super) const WM_TRAY_ADD: u32 = 0x8002;
 
     pub(super) fn post(_window: isize, _msg: u32) -> bool {
         false
@@ -854,6 +1325,40 @@ mod tests {
     }
 
     #[test]
+    fn a_song_given_while_the_keys_are_starting_is_forwarded_at_once_and_never_waited_for() {
+        let (keys, rx) = detached();
+        let (starter, ready) = mpsc::channel();
+        let mut lazy = LazyMediaKeys { state: Lazy::Starting { keys, ready } };
+        let now = np(&song(1), "playing", 0.0);
+        // The starter says nothing until the end of the test: no pass may wait for it, however
+        // early the first song comes (a hand-over has one on the first pass).
+        let t = Instant::now();
+        assert!(lazy.update(Some(&now)).is_none());
+        let first = t.elapsed();
+        assert!(first < Duration::from_millis(250), "the first song waited {first:?}");
+        assert_eq!(rx.try_iter().map(|s| s.map(|s| s.title)).collect::<Vec<_>>(), [Some("Song 1".to_string())], "it waits in the channel for the window");
+        assert!(lazy.running().is_none(), "still starting");
+        lazy.update(Some(&now));
+        assert_eq!(rx.try_iter().count(), 0, "and is not forwarded twice");
+        // The thread says it is up: the next pass takes the keys over, with nothing sent again.
+        starter.send(Ok(std::thread::spawn(|| {}))).unwrap();
+        assert!(lazy.update(Some(&now)).is_none());
+        assert!(lazy.running().is_some(), "the keys are up");
+        assert_eq!(rx.try_iter().count(), 0, "nothing was lost or doubled by the change over");
+        lazy.update(None);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [None], "from then on every change, as before");
+
+        // A start that failed leaves the keys off, and a pass says nothing (the thread logged it).
+        let (keys, _rx) = detached();
+        let (starter, ready) = mpsc::channel();
+        let mut failing = LazyMediaKeys { state: Lazy::Starting { keys, ready } };
+        starter.send(Err(anyhow::anyhow!("no window today"))).unwrap();
+        assert!(failing.update(Some(&now)).is_none());
+        assert!(failing.running().is_none());
+        assert!(failing.update(Some(&now)).is_none(), "not tried again");
+    }
+
+    #[test]
     fn update_on_every_loop_pass_forwards_only_changes_and_stays_cheap() {
         let (keys, rx) = detached();
         let songs: Vec<SongInfo> = (0..6).map(song).collect();
@@ -875,6 +1380,25 @@ mod tests {
         assert!(!keys.shared.pending.load(Ordering::Acquire), "no window to wake: the next change retries");
         assert!(took < Duration::from_millis(250), "50,000 updates took {took:?}");
         drop(keys); // no thread: returns at once
+    }
+
+    #[test]
+    fn with_smtc_off_changes_still_go_on_for_an_icon_that_shows_and_for_nothing_else() {
+        let (keys, rx) = detached();
+        let now = np(&song(1), "playing", 0.0);
+        // SMTC failed to come up and no icon shows a tooltip: there is nothing to show a change on.
+        keys.shared.overlay_off.store(true, Ordering::Release);
+        keys.update(Some(&now));
+        keys.update(None);
+        assert_eq!(rx.try_iter().count(), 0);
+        // The icon shows: its tooltip follows what is heard, SMTC or not.
+        keys.shared.tray_up.store(true, Ordering::Release);
+        keys.update(Some(&now));
+        assert_eq!(rx.try_iter().map(|s| s.map(|s| s.title)).collect::<Vec<_>>(), [Some("Song 1".to_string())]);
+        // The icon is gone: nothing again.
+        keys.shared.tray_up.store(false, Ordering::Release);
+        keys.update(None);
+        assert_eq!(rx.try_iter().count(), 0);
     }
 
     #[test]
@@ -924,11 +1448,17 @@ mod tests {
         };
         let mut lazy = LazyMediaKeys::logging_in(n, log, smtc_fails);
         let t = Instant::now();
-        assert!(lazy.update(Some(&np(&song(1), "paused", 0.0))).is_none(), "the window came up: start itself succeeded");
+        assert!(lazy.update(Some(&np(&song(1), "paused", 0.0))).is_none(), "the first song is given at once: nothing waits for the window");
         let started = t.elapsed();
-        assert!(lazy.running().is_some());
         let line = logged.recv_timeout(Duration::from_secs(5)).expect("the SMTC failure reaches the log");
         assert_eq!(line, "media keys are off: SMTC did not come up: SMTC is not there today");
+        // The window came up, so start itself succeeded: a later pass takes the keys over.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lazy.running().is_none() && Instant::now() < deadline {
+            assert!(lazy.update(Some(&np(&song(1), "paused", 0.0))).is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lazy.running().is_some());
         // Largest plausible run after that: 50,000 loop passes, every one a change, each costing
         // next to nothing with the thread gone, and none reported again.
         let t = Instant::now();
@@ -953,7 +1483,14 @@ mod tests {
     fn smtc_failing_after_start_shows_on_the_status_line_through_start() {
         let (n, inbox) = crate::inbox::inbox();
         let keys = start_in(n.clone(), status_report(n), smtc_fails()).expect("the window came up");
-        // Waits for the thread (it ends by itself once SMTC failed), so the report is in.
+        // SMTC comes up with the first song. The thread goes on after it failed (the icon lives
+        // on it), so what is waited for is the report: dropping then waits for the thread to end,
+        // which it does only after it has said why.
+        keys.update(Some(&np(&song(1), "paused", 0.0)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !keys.shared.overlay_off.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         drop(keys);
         let updates: Vec<String> = std::iter::from_fn(|| inbox.try_recv())
             .map(|u| match u {
@@ -962,6 +1499,39 @@ mod tests {
             })
             .collect();
         assert_eq!(updates, ["Media keys are unavailable: SMTC is not there today"]);
+    }
+
+    /// The message window starts with the player, and SMTC does not: with no song there is no
+    /// media session, so nothing could take the play/pause key from another app.
+    #[cfg(windows)]
+    #[test]
+    fn the_window_starts_with_no_song_and_smtc_waits_for_the_first_one() {
+        let (n, inbox) = crate::inbox::inbox();
+        let (log, logged) = mpsc::channel::<String>();
+        let log = move |line: &str| {
+            let _ = log.send(line.to_string());
+        };
+        let mut lazy = LazyMediaKeys::logging_in(n, log, smtc_fails);
+        // Passes with nothing playing, the loop's first ones: the keys come up on their thread
+        // without anything waiting for them, and SMTC (which here would fail loudly) is not tried.
+        let t = Instant::now();
+        for _ in 0..1_000 {
+            assert!(lazy.update(None).is_none());
+        }
+        let passes = t.elapsed();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lazy.running().is_none() && Instant::now() < deadline {
+            assert!(lazy.update(None).is_none());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let keys = lazy.running().expect("the window came up with no song");
+        assert!(lock(&keys.shared.window).is_some());
+        assert!(!keys.shared.overlay_off.load(Ordering::Acquire), "SMTC was not tried");
+        assert!(logged.recv_timeout(Duration::from_millis(100)).is_err(), "and nothing was said about it");
+        assert!(passes < Duration::from_millis(250), "1,000 idle passes took {passes:?}");
+        drop(lazy);
+        assert!(inbox.try_recv().is_none());
+        assert!(logged.try_recv().is_err());
     }
 
     #[cfg(windows)]
