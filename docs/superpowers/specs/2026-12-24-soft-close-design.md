@@ -69,7 +69,16 @@ process, and a headless player hands its queue to a window that opens and exits
 Prestissimo exists to be the fastest Apple Music player there is. This change may not make
 anything slower, by any amount beyond measurement noise. No figure below is a trade-off.
 
-The baseline is the figures the repo already records:
+The figures are measured fresh on today's build, before any change. The README's figures
+predate the plugin system. The harnesses that produced them do the measuring:
+- `crates/tui/tests/e2e_real_engine.rs`: the playback figures;
+- `crates/tui/tests/ui.rs`: the first frame and the other budgets.
+
+They are extended with cases for the new paths: opening the real program, opening with a player
+running, and a key through the window. The same tests then produce the after figures, the same
+way. `docs/speed.md` records how each figure is measured, and the numbers.
+
+What they measure:
 - the README's published latencies: the table, a library opening in about 2 ms, the first frame
   in about 1 ms, search in under 2 ms, 0% CPU idle;
 - the wall-clock budgets the test suites hold, at 50,000 songs and listed in CLAUDE.md:
@@ -228,13 +237,17 @@ Two further checks:
 
 Today a player restarts each time its window closes. From now on it runs until Quit. So after `install.ps1` replaces the programs (it renames running ones aside), the player
 still running is the older version, and that is the normal case, not a rare one. The rule: a
-newer player takes over from an older one, and a window only ever pairs with a player of its own
-version.
+player started by a window or by the installer takes over from a player of any other build, and
+a window only ever pairs with a player of its own build.
 
-- **Attach carries the program's version from its first release.** A window and a player of
-  different versions never pair. This keeps the window's input format free to change between
+A build is the program's version plus its file's size and write time. `prs.exe` is a hard link to
+the same file, so it has the same build. The version alone is not enough: it stays the same
+across many builds, every development install included.
+
+- **Attach carries the window's build from its first release.** A window and a player of
+  different builds never pair. This keeps the window's input format free to change between
   releases.
-- **A newer player takes over from an older one** through today's `HandOver` (`control::take_over`,
+- **The newer player takes over from the older one** through today's `HandOver` (`control::take_over`,
   `hand_over.rs`): the older one hands over its queue, place, volume and the plugin playing, then
   exits, and the newer one plays on from that place.
   - The aim is a switch as short as starting a prepared song (the README's 63 ms).
@@ -245,13 +258,14 @@ version.
   - `install.ps1`, straight after replacing the programs, when a player was running. The new
     player starts and takes over, so the old player never runs for long beside newer programs.
     That includes starting a newer engine after its own engine's idle exit.
-  - A window that finds an older player: by Attach's version, or because the player doesn't know
-    Attach. The window starts a newer player, which takes over, then attaches. This covers a
+  - A window that finds a player of another build: by Attach's build, or because the player
+    doesn't know Attach. The window starts a newer player, which takes over, then attaches. This covers a
     build run straight from `target`.
-- **A player starts while one of its own version serves the pipe.** It exits at once, and the
+- **A player starts while one of its own build serves the pipe.** It exits at once, and the
   window attaches to the one running.
-- **A player hands over only to a newer version.** `HandOver` gains the asker's version as an
-  added optional field. Players from before this change ignore it and hand over as they do today.
+- **A player hands over only to another build.** `HandOver` gains the asker's build as an
+  added optional field. A player refuses an asker with no build (a window from before this
+  change) with the words such a window already knows. Players from before this change ignore it and hand over as they do today.
 - **An older window holds the pipe** (it refuses `HandOver`). The new player cannot serve the pipe
   and exits. The new window says an older Prestissimo window is open, and to close it and open
   again.
@@ -279,10 +293,11 @@ version.
   - SMTC still starts with the first song.
   - The thread needs a window class of our own for the icon's messages and for Explorer's
     `TaskbarCreated`: the icon comes back after Explorer restarts.
-- The icon image is built into the program in a way that works under `cargo xwin` (for example
-  `include_bytes!` and `CreateIconFromResourceEx`). The installer's Start menu shortcut gets the
-  same image as an `.ico` beside the exe: the exe has no icon resource, and `include_bytes!` does
-  not give it one.
+- The icon images are icon resources in `prestissimo.exe`, compiled with `embed-resource`. That
+  uses `llvm-rc` under `cargo xwin` on the build machine and `rc.exe` on Windows. This means:
+  - the Start menu shortcut, which already points at `prestissimo.exe,0`, shows the mark;
+  - the release package does not change;
+  - the icon is loaded at the right size for each display scaling with `LoadIconMetric`.
 - **The image is the Lattice Labs mark**, from `latticelabs-au/lattice-brand-assets`, as a
   product of its own in that family.
   - Every product there uses the same hexagon lattice and LL monogram in its own accent colour,
@@ -351,8 +366,8 @@ version.
     tests move here);
   - it prepares the song before asking: the engine has the song prepared before the hand-over
     request goes;
-  - a player finding one of its own version exits;
-  - a window never pairs with a player of another version;
+  - a player finding one of its own build exits;
+  - a window never pairs with a player of another build;
   - `install.ps1` starts the new player after replacing the programs when one was running
     (`tests\install.tests.ps1`).
 - **First frame before plugins:** the first frame is drawn before any plugin loads, and a plugin
