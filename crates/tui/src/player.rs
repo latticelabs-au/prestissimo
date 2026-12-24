@@ -881,7 +881,7 @@ mod tests {
         let answers = client.join().unwrap();
         let on_disk = state::load(&path);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(answers, [ControlResponse::Ok, ControlResponse::Ok, ControlResponse::Ok, ControlResponse::NowPlaying { now: None }]);
+        assert_eq!(answers, [ControlResponse::Ok, ControlResponse::Ok, ControlResponse::Ok, ControlResponse::NowPlaying { now: None, build: None }]);
         assert_eq!(app.volume_percent(), 70);
         assert_eq!(on_disk.volume, 0.7, "the volume is written when the player exits");
         assert_eq!(stats.exit, Exit::Idle);

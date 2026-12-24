@@ -40,6 +40,7 @@ impl Player for FakePlayer {
                     duration: 354.0,
                     volume_percent: 40,
                 }),
+                build: None,
             },
             ControlRequest::Queue { limit } => ControlResponse::Queue {
                 current: Some(0),

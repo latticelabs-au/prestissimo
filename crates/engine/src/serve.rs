@@ -7,7 +7,10 @@
 //!
 //! While a track plays, the next one (the first id of the last Prefetch) is built paused with
 //! preload, so skipping to it is just "start", and when a track ends the engine starts it at
-//! once without waiting for the TUI (near-gapless).
+//! once without waiting for the TUI (near-gapless). The same goes for an idle engine and the song
+//! under the cursor. A Play of such a song at a place further in (a new player taking over from
+//! one that plays it) seeks the built track there when the audio at that place is downloaded
+//! already, and otherwise prepares the song at that place (see [`starts_built`]).
 //!
 //! Warm: Windows pays a protected-path warm-up of seconds on the first protected pipeline of a
 //! process. A Warm command runs one at volume 0 until it plays, then tears it down; the warmth
@@ -122,6 +125,18 @@ impl Timers {
 /// night.
 fn waits_for_speakers(prepared: bool, inflight: bool) -> bool {
     prepared || !inflight
+}
+
+/// Whether a Play of `catalog_id` at `position` starts the track `built` ahead (the pre-built next
+/// track, or the warm-up) instead of preparing the song again: it is that song, and either it plays
+/// from the start (a place under a second in, where the track is built to start), or the audio at
+/// `position` is downloaded already (`holds_position`, asked only then), so that a seek there
+/// starts at once. This is how a new player takes over from one that plays a song: it has the song
+/// built ahead, and plays it on from the place it is told. A song whose audio at `position` is
+/// still to come is prepared at that place as before, as a seek into it would wait for the
+/// download to reach it, and that must never be slower than preparing it.
+fn starts_built(built: Option<&str>, catalog_id: &str, position: f64, holds_position: impl FnOnce() -> bool) -> bool {
+    built == Some(catalog_id) && (position < 1.0 || holds_position())
 }
 
 /// Whether the pre-built next track starts by itself as the current one goes: only after it
@@ -374,7 +389,9 @@ pub fn serve() -> Result<()> {
                         if !seed_warming {
                             warming = None;
                         }
-                        let adopt = warm_track.as_ref().is_some_and(|w| w.catalog_id == catalog_id) && position < 1.0;
+                        let adopt = warm_track
+                            .as_ref()
+                            .is_some_and(|w| starts_built(Some(w.catalog_id.as_str()), &catalog_id, position, || w.has_audio_at(position)));
                         if adopt {
                             if let Some(old) = track.take() {
                                 retire(old);
@@ -383,7 +400,8 @@ pub fn serve() -> Result<()> {
                             play_asked = Instant::now();
                             let mut w = warm_track.take().expect("checked above");
                             let _ = w.set_volume(volume);
-                            let _ = w.seek(0.0);
+                            // From the start, or from the place a new player takes over at.
+                            let _ = w.seek(if position < 1.0 { 0.0 } else { position });
                             if !w.is_playing() {
                                 let _ = w.resume();
                             }
@@ -410,8 +428,9 @@ pub fn serve() -> Result<()> {
                                     out.emit(Event::Error { catalog_id: Some(t.catalog_id.clone()), message: format!("resume: {e:#}"), fatal: false });
                                 }
                             }
-                        } else if next.as_ref().is_some_and(|n| n.catalog_id == catalog_id) && position < 1.0 {
-                            // Skipping to the pre-built next track: just start it.
+                        } else if next.as_ref().is_some_and(|n| starts_built(Some(n.catalog_id.as_str()), &catalog_id, position, || n.has_audio_at(position))) {
+                            // Skipping to the pre-built next track: just start it, seeking to the
+                            // place first when it starts mid-song (a new player taking over).
                             out.emit(Event::Loading { catalog_id: catalog_id.clone() });
                             play_asked = Instant::now();
                             // Start the new track first; the old one is silenced and torn down
@@ -421,7 +440,12 @@ pub fn serve() -> Result<()> {
                                 let _ = o.set_volume(0.0);
                             }
                             track = next.take();
-                            let resumed = track.as_mut().map_or(Ok(()), |t| t.resume());
+                            let resumed = track.as_mut().map_or(Ok(()), |t| {
+                                if position >= 1.0 {
+                                    t.seek(position)?;
+                                }
+                                t.resume()
+                            });
                             if let Some(o) = old {
                                 retire(o);
                             }
@@ -819,6 +843,42 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_play_starts_the_song_built_ahead_from_the_start_or_from_audio_already_downloaded() {
+        // Not that song, or none built: never.
+        assert!(!starts_built(Some("a"), "b", 0.0, || true));
+        assert!(!starts_built(None, "a", 0.0, || true));
+        assert!(!starts_built(None, "a", 42.0, || true));
+        // From the start it is just started.
+        assert!(starts_built(Some("a"), "a", 0.0, || false));
+        assert!(starts_built(Some("a"), "a", 0.99, || false));
+        // Further in (a new player taking over mid-song): by a seek, only when the audio there is
+        // downloaded, as a seek to audio still to come would wait for the download to reach it. Else
+        // the song is prepared at that place, as it always was.
+        assert!(starts_built(Some("a"), "a", 42.0, || true));
+        assert!(!starts_built(Some("a"), "a", 42.0, || false));
+        assert!(starts_built(Some("a"), "a", 1.0, || true));
+        assert!(!starts_built(Some("a"), "a", 1.0, || false));
+    }
+
+    #[test]
+    fn what_is_downloaded_is_asked_only_when_a_start_needs_to_know() {
+        let asked = std::cell::Cell::new(0);
+        let held = |yes: bool| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                yes
+            }
+        };
+        assert!(starts_built(Some("a"), "a", 0.5, held(true)));
+        assert!(!starts_built(Some("a"), "b", 42.0, held(true)));
+        assert!(!starts_built(None, "a", 42.0, held(true)));
+        assert_eq!(asked.get(), 0, "from the start, or another song, it is not asked");
+        assert!(starts_built(Some("a"), "a", 42.0, held(true)));
+        assert_eq!(asked.get(), 1);
     }
 
     #[test]

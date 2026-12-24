@@ -25,7 +25,8 @@
 //! The asking player takes over like a prepared song: before it asks, it warms its engine and
 //! prepares the song that plays here, while this player plays on
 //! ([`crate::control::start_player_prepared`]). Its engine then has the song ready when the answer
-//! gives the exact place.
+//! gives the exact place. It knows this player will hand over from the build that a `NowPlaying`
+//! answer carries ([`crate::control::peek`]): a player that would refuse is not prepared for.
 //!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's private state the way app.rs itself does.
@@ -34,7 +35,7 @@
 
 use super::{song_info, App, Hold, PlayState};
 use crate::catalog::Catalog;
-use crate::control::{HandOverClaim, HandedOver, HANDING_OVER, HAS_A_WINDOW, NOT_HANDED_OVER, SAME_BUILD};
+use crate::control::{hands_over_to, HandOverClaim, HandedOver, HANDING_OVER, HAS_A_WINDOW, NOT_HANDED_OVER, SAME_BUILD};
 use crate::engine::EngineLink;
 use crate::inbox::Update;
 use prestissimo_apple::Song;
@@ -92,10 +93,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// [`HAS_A_WINDOW`] and one of this player's own build with [`SAME_BUILD`]: this player plays
     /// on and keeps the pipe.
     pub(super) fn hand_over(&mut self, asker: Option<&str>) -> ControlResponse {
-        match asker {
-            None => return ControlResponse::Error { message: HAS_A_WINDOW.into() },
-            Some(build) if self.build.as_deref() == Some(build) => return ControlResponse::Error { message: SAME_BUILD.into() },
-            Some(_) => {}
+        if asker.is_none() {
+            return ControlResponse::Error { message: HAS_A_WINDOW.into() };
+        }
+        // The one rule, which a look at this player follows too ([`crate::control::peek`]).
+        if !hands_over_to(self.build.as_deref(), asker) {
+            return ControlResponse::Error { message: SAME_BUILD.into() };
         }
         let entries = self.queue.entries();
         let pos = self.queue.pos();

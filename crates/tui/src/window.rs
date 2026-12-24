@@ -707,6 +707,6 @@ mod tests {
         }
         assert!(matches!(classify(error(BUSY_MESSAGE)), Err(Attach::Busy)));
         assert!(matches!(classify(error(control::NO_SCREEN)), Err(Attach::Refused(why)) if why == control::NO_SCREEN));
-        assert!(matches!(classify(ControlResponse::NowPlaying { now: None }), Err(Attach::Refused(_))));
+        assert!(matches!(classify(ControlResponse::NowPlaying { now: None, build: None }), Err(Attach::Refused(_))));
     }
 }

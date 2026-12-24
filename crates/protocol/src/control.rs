@@ -97,7 +97,16 @@ pub enum ControlRequest {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ControlResponse {
     Ok,
-    NowPlaying { now: Option<NowPlaying> },
+    /// What plays, if anything. `build` is the answering player's own build (the one it says in
+    /// [`ControlRequest::Attach`]): a player that means to take over from it looks first, and
+    /// prepares the song that plays only for a player of another build, which hands over. Missing
+    /// from a player from before it existed (or a window of its own, which refuses): nothing is
+    /// prepared for it.
+    NowPlaying {
+        now: Option<NowPlaying>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build: Option<String>,
+    },
     /// `current` indexes `songs` (the queue from the current song on starts at 0).
     Queue { current: Option<usize>, songs: Vec<SongInfo> },
     Error { message: String },
@@ -174,6 +183,29 @@ mod tests {
         let line = serde_json::to_string(&h).unwrap();
         assert_eq!(line, r#"{"op":"hand_over","build":"0.2.2+1-2"}"#);
         assert_eq!(serde_json::from_str::<ControlRequest>(&line).unwrap(), h);
+    }
+
+    #[test]
+    fn a_now_playing_answer_says_the_players_build_and_an_older_answer_says_none() {
+        let line = serde_json::to_string(&ControlResponse::NowPlaying { now: None, build: Some("0.2.2+1-2".into()) }).unwrap();
+        assert_eq!(line, r#"{"kind":"now_playing","now":null,"build":"0.2.2+1-2"}"#);
+        assert_eq!(serde_json::from_str::<ControlResponse>(&line).unwrap(), ControlResponse::NowPlaying { now: None, build: Some("0.2.2+1-2".into()) });
+        // From a player from before it existed: no build in the answer, and none is written for a
+        // player that has none.
+        let older = r#"{"kind":"now_playing","now":null}"#;
+        assert_eq!(serde_json::from_str::<ControlResponse>(older).unwrap(), ControlResponse::NowPlaying { now: None, build: None });
+        assert_eq!(serde_json::to_string(&ControlResponse::NowPlaying { now: None, build: None }).unwrap(), older);
+    }
+
+    #[test]
+    fn an_older_asker_reads_a_now_playing_answer_that_carries_a_build() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Old {
+            NowPlaying { now: Option<NowPlaying> },
+        }
+        let line = serde_json::to_string(&ControlResponse::NowPlaying { now: None, build: Some("0.2.2+1-2".into()) }).unwrap();
+        assert_eq!(serde_json::from_str::<Old>(&line).unwrap(), Old::NowPlaying { now: None });
     }
 
     #[test]

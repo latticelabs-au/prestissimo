@@ -314,7 +314,7 @@ impl<P: Player, L: Library, C: Catalogue> Tools<P, L, C> {
     /// `done`, followed by what plays now (when the player can say).
     fn then_now(&self, done: &str) -> String {
         match self.ask(ControlRequest::NowPlaying) {
-            Ok(ControlResponse::NowPlaying { now: Some(np) }) => format!("{done} {}", describe_now(&np)),
+            Ok(ControlResponse::NowPlaying { now: Some(np), .. }) => format!("{done} {}", describe_now(&np)),
             _ => done.to_string(),
         }
     }
@@ -323,9 +323,9 @@ impl<P: Player, L: Library, C: Catalogue> Tools<P, L, C> {
 
     pub fn now_playing(&self) -> Result<String, String> {
         match self.ask(ControlRequest::NowPlaying)? {
-            ControlResponse::NowPlaying { now: Some(np) } => Ok(describe_now(&np)),
+            ControlResponse::NowPlaying { now: Some(np), .. } => Ok(describe_now(&np)),
             // No current song, but songs may be queued (add_to_queue on an idle player).
-            ControlResponse::NowPlaying { now: None } => Ok(match self.ask(ControlRequest::Queue { limit: QUEUE_MAX }) {
+            ControlResponse::NowPlaying { now: None, .. } => Ok(match self.ask(ControlRequest::Queue { limit: QUEUE_MAX }) {
                 Ok(ControlResponse::Queue { songs, .. }) if songs.is_empty() => "Nothing is playing, and the queue is empty.".into(),
                 Ok(ControlResponse::Queue { songs, .. }) => {
                     let n = if songs.len() >= QUEUE_MAX { format!("{QUEUE_MAX} or more songs") } else { plural(songs.len(), "song", "songs") };
@@ -566,7 +566,7 @@ mod tests {
             self.seen.lock().unwrap().push(request.clone());
             if let Some(n) = self.idle_queue {
                 return Ok(match request {
-                    ControlRequest::NowPlaying => ControlResponse::NowPlaying { now: None },
+                    ControlRequest::NowPlaying => ControlResponse::NowPlaying { now: None, build: None },
                     ControlRequest::Queue { limit } => ControlResponse::Queue { current: None, songs: vec![SongInfo::default(); n.min(limit)] },
                     _ => ControlResponse::Ok,
                 });
@@ -580,6 +580,7 @@ mod tests {
                         duration: 200.0,
                         volume_percent: 40,
                     }),
+                    build: None,
                 },
                 (_, Some(message)) => ControlResponse::Error { message: message.into() },
                 (ControlRequest::Queue { limit }, _) => ControlResponse::Queue {

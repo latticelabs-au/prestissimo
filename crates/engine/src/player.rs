@@ -684,6 +684,17 @@ impl Track {
         Ok(unsafe { self.engine.SetVolume(volume.clamp(0.0, 1.0)) }?)
     }
 
+    /// Whether the audio at `position` seconds is downloaded already, so that a [`Track::seek`]
+    /// there starts at once instead of waiting for the download to reach it. Never for a live
+    /// station.
+    pub fn has_audio_at(&self, position: f64) -> bool {
+        if self.live {
+            return false;
+        }
+        let k = self.playlist.segment_at(position.clamp(0.0, self.duration.max(0.0)));
+        self.download.lock().segs.get(k).is_some_and(|s| s.is_some())
+    }
+
     /// Seeks to `position` seconds. A far seek (over [`SEEK_REFILL_OVER`]) whose target segment
     /// is downloaded re-fills the source from that segment, so the decoder starts right at the
     /// target instead of decoding and discarding everything in between.

@@ -19,10 +19,12 @@
 //! the player goes: the server tells its loop with [`Update::HandOverSent`].
 //!
 //! A new build takes over like a prepared song ([`start_player_prepared`]). Before it asks, it
-//! looks at what the player it takes over from plays ([`peek`]), and when a song plays, warms its
-//! own engine and prepares that song ([`prepare_song`]), while the other player plays on. The
-//! answer to its hand-over then gives the exact place, and the song starts from it in an engine
-//! that has it ready.
+//! looks at what the player it takes over from plays ([`peek`]), and when a song plays and that
+//! player will hand over, warms its own engine and prepares that song
+//! ([`prepare_song`](crate::engine::prepare_song)), while the other player plays on. The answer to
+//! its hand-over then gives the exact place, and the song starts from it in an engine that has it
+//! ready. A player that would refuse (the same build, or a window of its own) is not prepared for:
+//! its refusal comes as fast as it ever did.
 //!
 //! An `Attach` that the player answers `Ok` turns its connection into a window's screen, when the
 //! pipe is served with a [`WindowLink`] ([`serve_player`]): the connection's thread attaches the
@@ -39,12 +41,12 @@
 //! server gave up on (the loop was busy for [`REPLY_TIMEOUT`]) is dropped, and the player plays
 //! on and keeps the pipe, as the asker was told.
 
-use crate::engine::EngineLink;
+use crate::engine::{prepare_song, EngineLink};
 use crate::inbox::{Notifier, Update};
 use crate::screen::WindowLink;
 use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
 use prestissimo_protocol::window::WindowInput;
-use prestissimo_protocol::{Command, Event};
+use prestissimo_protocol::Event;
 use anyhow::{anyhow, Context, Result};
 use std::ffi::c_void;
 use std::fs::File;
@@ -104,9 +106,9 @@ pub const HAND_OVER_WAIT: Duration = crate::plugins_dll::QUIT_LIMIT
     .saturating_add(Duration::from_secs(1));
 /// How long a starting player keeps trying to reach the pipe while every instance of it is busy.
 const CONNECT_WAIT: Duration = Duration::from_secs(2);
-/// How long [`peek`] waits for the answer to its question. A player's loop answers in a few
-/// milliseconds; one that takes longer is too busy to be worth waiting for, and the start goes on
-/// without preparing a song.
+/// How long [`peek`] takes in all, connecting to the pipe and the answer to its question. A player's
+/// loop answers in a few milliseconds; one that takes longer is too busy to be worth waiting for,
+/// and the start goes on without preparing a song.
 pub const PEEK_WAIT: Duration = Duration::from_secs(1);
 /// The longest answer to a peek that is read: a song's names are far shorter.
 const PEEK_LINE: u64 = 1 << 20;
@@ -299,7 +301,12 @@ pub(crate) fn open_screen(name: &str) -> io::Result<Pipe> {
 /// until an instance is listening, then it tries again. A window and a starting player ask for the
 /// pipe this way. A pipe nobody serves is `NotFound` at once.
 fn open_when_free(name: &str, flags: u32) -> io::Result<File> {
-    let deadline = Instant::now() + CONNECT_WAIT;
+    open_when_free_for(name, flags, CONNECT_WAIT)
+}
+
+/// [`open_when_free`], waiting at most `wait` (a look at a player, which is given less).
+fn open_when_free_for(name: &str, flags: u32, wait: Duration) -> io::Result<File> {
+    let deadline = Instant::now() + wait;
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     loop {
         let busy = match open_pipe(name, flags) {
@@ -460,74 +467,46 @@ fn start_player_with(name: &str, notifier: &Notifier, build: &str, link: WindowL
     }
 }
 
-/// What the player serving `name` plays, when it plays a song: the song and the place in it, in
-/// seconds. None when nobody serves the pipe (a first start asks nothing and starts no thread), when
-/// the player plays nothing (it is paused, loading or stopped), when it does not answer within
-/// [`PEEK_WAIT`], or when it cannot be read. A look and nothing more: it changes nothing there.
-pub fn peek(name: &str) -> Option<(SongInfo, f64)> {
-    let pipe = open_when_free(name, 0).ok()?;
-    match ask_within("peek", PEEK_WAIT, move || exchange(&pipe, &ControlRequest::NowPlaying, PEEK_LINE)).ok()? {
-        ControlResponse::NowPlaying { now: Some(now) } if now.state == "playing" => Some((now.song, now.position)),
+/// Whether a player of build `own` hands over to a player of build `asker`: only to one of another
+/// build. An asker with no build is no player of this kind (a window from before builds), and
+/// refused; a player that has none (a stand-in in the tests) hands over to any asker that has.
+/// The one rule: the player's answer to a hand-over ([`crate::app::App`]) and a look at it
+/// ([`peek`]) both follow it.
+pub fn hands_over_to(own: Option<&str>, asker: Option<&str>) -> bool {
+    asker.is_some() && own != asker
+}
+
+/// What the player serving `name` plays, when it plays a song and will hand over to a player of
+/// `build`: the song and the place in it, in seconds. None when nobody serves the pipe (a first
+/// start asks nothing and starts no thread), when the player plays nothing (it is paused, loading or
+/// stopped), when it would refuse the hand-over (it is of the same build, or does not say its build:
+/// one from before this look, or a window of its own), or when it does not answer or cannot be read.
+/// The whole look, connecting included, takes at most [`PEEK_WAIT`]. A look and nothing more: it
+/// changes nothing there.
+pub fn peek(name: &str, build: &str) -> Option<(SongInfo, f64)> {
+    let deadline = Instant::now() + PEEK_WAIT;
+    let pipe = open_when_free_for(name, 0, PEEK_WAIT).ok()?;
+    let left = deadline.saturating_duration_since(Instant::now());
+    match ask_within("peek", left, move || exchange(&pipe, &ControlRequest::NowPlaying, PEEK_LINE)).ok()? {
+        ControlResponse::NowPlaying { now: Some(now), build: Some(theirs) } if now.state == "playing" && hands_over_to(Some(&theirs), Some(build)) => {
+            Some((now.song, now.position))
+        }
         _ => None,
     }
 }
 
-/// Gets `engine` ready to play `catalog_id` at once: sends it `Warm` (the protected path's warm-up,
-/// at volume 0, which starts a stopped engine) and `Prefetch` (the stream, its license and its first
-/// bytes), then reads what it says until it reports the song prepared, or says it cannot, or `wait`
-/// is up. Returns the events read, in order, for the app that takes the engine over to hear
-/// ([`crate::app::App::on_engine_event`]).
-///
-/// The wait sleeps until the engine's waker says an event is ready. An engine with no waker (the
-/// tests' stand-ins) is looked at every few milliseconds instead, for the same bounded time.
-pub fn prepare_song<E: EngineLink + ?Sized>(engine: &mut E, catalog_id: &str, wait: Duration) -> Vec<Event> {
-    let deadline = Instant::now() + wait;
-    let (wake, woken) = mpsc::channel::<()>();
-    let wakes = engine.set_waker(Arc::new(move || {
-        let _ = wake.send(());
-    }));
-    let mut heard = Vec::new();
-    for command in [Command::Warm { catalog_id: catalog_id.to_owned() }, Command::Prefetch { catalog_ids: vec![catalog_id.to_owned()] }] {
-        if engine.send(command).is_err() {
-            return heard;
-        }
-    }
-    loop {
-        while let Some(event) = engine.try_recv() {
-            let done = match &event {
-                Event::Prefetched { catalog_id: id } => id == catalog_id,
-                // It cannot prepare this song, or any song, or has gone: waiting longer changes nothing.
-                Event::Error { catalog_id: id, fatal, .. } => *fatal || id.as_deref().is_none_or(|id| id == catalog_id),
-                Event::Exiting { .. } => true,
-                _ => false,
-            };
-            heard.push(event);
-            if done {
-                return heard;
-            }
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return heard;
-        }
-        if wakes {
-            let _ = woken.recv_timeout(left);
-        } else {
-            std::thread::sleep(left.min(Duration::from_millis(5)));
-        }
-    }
-}
-
 /// A player's start as a new build takes over from a player that plays: [`peek`] at what plays
-/// there, prepare that song in `engine` ([`prepare_song`], for at most [`PREPARE_WAIT`], the other
-/// player playing on meanwhile, so nothing is heard to stop), and only then [`start_player`], whose
-/// hand-over answer carries the exact place. The events the engine said come back with it, for the
-/// app that takes `engine` over to hear.
+/// there, prepare that song in `engine` ([`crate::engine::prepare_song`], for at most
+/// [`PREPARE_WAIT`], the other player playing on meanwhile, so nothing is heard to stop), and only
+/// then [`start_player`], whose hand-over answer carries the exact place. The events the engine said
+/// come back with it, for the app that takes `engine` over to hear.
 ///
 /// Nothing is prepared when nothing plays there, when what plays has no catalogue id (a plugin's
-/// book) or is a station (radio is prepared by its Play only), or when no player serves the pipe.
+/// book) or is a station (radio is prepared by its Play only), when no player serves the pipe, or
+/// when the player there would refuse to hand over (see [`peek`]): a refusal comes as fast as it did
+/// before, and no engine starts for it.
 pub fn start_player_prepared<E: EngineLink + ?Sized>(name: &str, notifier: &Notifier, build: &str, link: WindowLink, engine: &mut E) -> (PlayerStart, Vec<Event>) {
-    let playing = peek(name).and_then(|(song, _)| song.catalog_id).filter(|id| !id.trim().is_empty() && !prestissimo_apple::radio::is_radio_id(id));
+    let playing = peek(name, build).and_then(|(song, _)| song.catalog_id).filter(|id| !id.trim().is_empty() && !prestissimo_apple::radio::is_radio_id(id));
     let heard = playing.map(|id| prepare_song(engine, &id, PREPARE_WAIT)).unwrap_or_default();
     (start_player(name, notifier, build, link), heard)
 }
@@ -1028,6 +1007,7 @@ mod tests {
     use crate::screen::{WindowBackend, WindowLink, OTHER_BUILD};
     use prestissimo_protocol::control::{NowPlaying, SongInfo};
     use prestissimo_protocol::window::{read_output, Bye, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
+    use prestissimo_protocol::Command;
     use ratatui::widgets::Paragraph;
     use ratatui::Terminal;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1076,6 +1056,7 @@ mod tests {
                     duration: 200.0,
                     volume_percent: 50,
                 }),
+                build: None,
             },
             ControlRequest::Queue { limit } => ControlResponse::Queue { current: Some(0), songs: vec![SongInfo::default(); limit] },
             ControlRequest::Seek { seconds } if seconds < 0.0 => ControlResponse::Error { message: "nope".into() },
@@ -1125,7 +1106,7 @@ mod tests {
         let looper = fake_loop(inbox);
         serve_on(&name, n).unwrap();
         let mut c = Client::new(&name);
-        assert!(matches!(c.ask(&ControlRequest::NowPlaying), ControlResponse::NowPlaying { now: Some(_) }));
+        assert!(matches!(c.ask(&ControlRequest::NowPlaying), ControlResponse::NowPlaying { now: Some(_), .. }));
         let play = ControlRequest::Play { songs: vec![SongInfo { catalog_id: Some("7".into()), ..Default::default() }], start: 0 };
         assert_eq!(c.ask(&play), ControlResponse::Ok);
         assert_eq!(c.ask(&ControlRequest::Queue { limit: 3 }), ControlResponse::Queue { current: Some(0), songs: vec![SongInfo::default(); 3] });
@@ -1735,9 +1716,9 @@ mod tests {
         drop(looper);
     }
 
-    /// Stands in for a player's loop that answers a `NowPlaying` with `now` (as the player says it)
-    /// and a hand-over with `no`, which keeps the pipe.
-    fn playing_loop(inbox: Inbox, now: Option<NowPlaying>, no: &'static str) -> std::thread::JoinHandle<()> {
+    /// Stands in for a player's loop of build `build` (None: one that does not say it) that answers a
+    /// `NowPlaying` with `now` (as the player says it) and a hand-over with `no`, which keeps the pipe.
+    fn playing_loop(inbox: Inbox, now: Option<NowPlaying>, build: Option<&'static str>, no: &'static str) -> std::thread::JoinHandle<()> {
         let (wake_tx, wake_rx) = mpsc::channel::<()>();
         inbox.set_waker(Arc::new(move || {
             let _ = wake_tx.send(());
@@ -1747,7 +1728,7 @@ mod tests {
                 while let Some(u) = inbox.try_recv() {
                     match u {
                         Update::Control { request: ControlRequest::NowPlaying, reply } => {
-                            let _ = reply.send(ControlResponse::NowPlaying { now: now.clone() });
+                            let _ = reply.send(ControlResponse::NowPlaying { now: now.clone(), build: build.map(str::to_owned) });
                         }
                         Update::Control { reply, .. } => {
                             let _ = reply.send(ControlResponse::Ok);
@@ -1777,14 +1758,14 @@ mod tests {
     #[test]
     fn a_peek_reads_the_song_that_plays_and_a_missing_pipe_is_not_waited_for() {
         let t = Instant::now();
-        assert_eq!(peek(&unique_name()), None);
+        assert_eq!(peek(&unique_name(), "b"), None);
         assert!(t.elapsed() < Duration::from_millis(500), "a pipe nobody serves was waited for: {:?}", t.elapsed());
 
         let name = unique_name();
         let (n, its) = inbox();
-        let _looper = playing_loop(its, Some(now(Some("c3"), "playing")), SAME_BUILD);
+        let _looper = playing_loop(its, Some(now(Some("c3"), "playing")), Some("a"), SAME_BUILD);
         let _serving = serve_on(&name, n).unwrap();
-        let (song, place) = peek(&name).expect("it plays a song");
+        let (song, place) = peek(&name, "b").expect("it plays a song");
         assert_eq!((song.catalog_id.as_deref(), song.name.as_str(), place), (Some("c3"), "Song", 42.5));
     }
 
@@ -1795,15 +1776,35 @@ mod tests {
         for state in ["paused", "loading", "stopped"] {
             let name = unique_name();
             let (n, its) = inbox();
-            let _looper = playing_loop(its, Some(now(Some("c3"), state)), SAME_BUILD);
+            let _looper = playing_loop(its, Some(now(Some("c3"), state)), Some("a"), SAME_BUILD);
             let _serving = serve_on(&name, n).unwrap();
-            assert_eq!(peek(&name), None, "{state}");
+            assert_eq!(peek(&name, "b"), None, "{state}");
         }
         let name = unique_name();
         let (n, its) = inbox();
-        let _looper = playing_loop(its, None, SAME_BUILD);
+        let _looper = playing_loop(its, None, Some("a"), SAME_BUILD);
         let _serving = serve_on(&name, n).unwrap();
-        assert_eq!(peek(&name), None, "no song");
+        assert_eq!(peek(&name, "b"), None, "no song");
+    }
+
+    /// A player that would refuse to hand over is not looked into: one of the asker's own build,
+    /// and one that does not say its build (from before this look, or a window of its own, which
+    /// refuses a hand-over whoever asks). Its song plays on, and nothing is prepared for it.
+    #[test]
+    fn a_peek_finds_nothing_at_a_player_that_would_refuse() {
+        for (build, why) in [(Some("b"), "the same build"), (None, "no build said")] {
+            let name = unique_name();
+            let (n, its) = inbox();
+            let _looper = playing_loop(its, Some(now(Some("c3"), "playing")), build, SAME_BUILD);
+            let _serving = serve_on(&name, n).unwrap();
+            assert_eq!(peek(&name, "b"), None, "{why}");
+        }
+        // The one rule, as the player's own answer to a hand-over follows it.
+        assert!(hands_over_to(Some("a"), Some("b")));
+        assert!(hands_over_to(None, Some("b")), "a player with no build hands over to a player that has one");
+        assert!(!hands_over_to(Some("b"), Some("b")));
+        assert!(!hands_over_to(Some("a"), None), "an asker with no build is refused");
+        assert!(!hands_over_to(None, None));
     }
 
     /// A player whose loop does not come to the question is given [`PEEK_WAIT`] and no more: the
@@ -1814,157 +1815,104 @@ mod tests {
         let (n, _its) = inbox(); // read by hand: never
         let _serving = serve_with(&name, n, REPLY_TIMEOUT, None).unwrap();
         let t = Instant::now();
-        assert_eq!(peek(&name), None);
+        assert_eq!(peek(&name, "b"), None);
         let took = t.elapsed();
         assert!(took >= PEEK_WAIT && took < PEEK_WAIT + Duration::from_secs(1), "{took:?}");
     }
 
-    fn warm_and_prefetch(id: &str) -> Vec<Command> {
-        vec![Command::Warm { catalog_id: id.into() }, Command::Prefetch { catalog_ids: vec![id.into()] }]
-    }
-
-    /// The song is prepared when the engine says it is: Warm and Prefetch go, in that order, and
-    /// what the engine said up to its word on the song is handed back, the rest left in its queue.
+    /// The whole look is given [`PEEK_WAIT`], connecting included: a pipe whose every instance stays
+    /// busy is not waited for the longer [`CONNECT_WAIT`] before the look's own time begins.
     #[test]
-    fn a_song_is_prepared_when_the_engine_says_so() {
-        use crate::engine::RecordingEngine;
-        let mut engine = RecordingEngine::default();
-        let warmed = Event::Warmed { catalog_id: "7".into(), ms: 3000 };
-        engine.events.extend([
-            Event::Ready { startup_ms: 5 },
-            // Another song's preparation is not this one's.
-            Event::Prefetched { catalog_id: "8".into() },
-            Event::Prefetched { catalog_id: "7".into() },
-            warmed.clone(),
-        ]);
+    fn a_peek_at_a_pipe_that_stays_busy_takes_peek_wait_in_all() {
+        let name = unique_name();
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // A pipe with one instance only, which a client takes and keeps.
+        let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT;
+        // SAFETY: `wide` is NUL-terminated and outlives the call; the pipe has the default security.
+        let server = unsafe { CreateNamedPipeW(PCWSTR(wide.as_ptr()), PIPE_ACCESS_DUPLEX, mode, 1, 4096, 4096, 0, None) };
+        assert!(!server.is_invalid(), "{}", io::Error::last_os_error());
+        // SAFETY: a valid handle we own from here on.
+        let _server = unsafe { OwnedHandle::from_raw_handle(server.0) };
+        let _taken = open_pipe(&name, 0).expect("the first client connects");
+        assert_eq!(open_pipe(&name, 0).unwrap_err().raw_os_error(), Some(ERROR_PIPE_BUSY), "the only instance is taken");
         let t = Instant::now();
-        let heard = prepare_song(&mut engine, "7", Duration::from_secs(5));
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
-        assert_eq!(engine.sent, warm_and_prefetch("7"));
-        assert_eq!(heard, [Event::Ready { startup_ms: 5 }, Event::Prefetched { catalog_id: "8".into() }, Event::Prefetched { catalog_id: "7".into() }]);
-        assert_eq!(engine.events, [warmed], "what came after is left for the app's loop");
-    }
-
-    /// An engine that cannot prepare the song, or has gone, is not waited on: nothing more would come.
-    /// An error about another song is not about this one.
-    #[test]
-    fn a_song_the_engine_cannot_prepare_does_not_hold_the_wait_up() {
-        use crate::engine::RecordingEngine;
-        let error = |catalog_id: Option<&str>, fatal: bool| Event::Error { catalog_id: catalog_id.map(str::to_owned), message: "no".into(), fatal };
-        let ends = [error(Some("7"), false), error(None, false), error(Some("8"), true), Event::Exiting { reason: "idle".into() }];
-        for event in ends {
-            let mut engine = RecordingEngine::default();
-            engine.events.push_back(event.clone());
-            let t = Instant::now();
-            let heard = prepare_song(&mut engine, "7", Duration::from_secs(5));
-            assert!(t.elapsed() < Duration::from_secs(1), "{event:?}: {:?}", t.elapsed());
-            assert_eq!(heard, [event]);
-        }
-        let mut engine = RecordingEngine::default();
-        engine.events.push_back(error(Some("8"), false));
-        let t = Instant::now();
-        let heard = prepare_song(&mut engine, "7", Duration::from_millis(200));
-        assert!(t.elapsed() >= Duration::from_millis(200), "an error about another song is no answer: {:?}", t.elapsed());
-        assert_eq!(heard, [error(Some("8"), false)]);
-    }
-
-    /// An engine that says nothing is given the time and no more; one that cannot be sent to is
-    /// not waited on at all.
-    #[test]
-    fn a_song_the_engine_never_answers_is_given_the_wait_and_no_more() {
-        use crate::engine::RecordingEngine;
-        let mut engine = RecordingEngine::default();
-        let t = Instant::now();
-        let heard = prepare_song(&mut engine, "7", Duration::from_millis(200));
+        assert_eq!(peek(&name, "b"), None);
         let took = t.elapsed();
-        assert!(heard.is_empty());
-        assert_eq!(engine.sent, warm_and_prefetch("7"));
-        assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(2), "{took:?}");
-
-        let mut engine = RecordingEngine { fail_with: Some("gone".into()), ..Default::default() };
-        let t = Instant::now();
-        assert!(prepare_song(&mut engine, "7", Duration::from_secs(5)).is_empty());
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
-    }
-
-    /// An engine that wakes the app as an event comes is slept on until then: the wait neither
-    /// polls nor outlasts the event.
-    #[test]
-    fn the_wait_for_a_song_sleeps_until_the_engine_wakes_it() {
-        use crate::engine::Waker;
-        use std::collections::VecDeque;
-        use std::sync::Mutex;
-
-        struct Waking {
-            queue: Arc<Mutex<VecDeque<Event>>>,
-            waker: Arc<Mutex<Option<Waker>>>,
-            looks: Arc<AtomicUsize>,
-        }
-        impl EngineLink for Waking {
-            fn send(&mut self, _: Command) -> Result<()> {
-                Ok(())
-            }
-            fn try_recv(&mut self) -> Option<Event> {
-                self.looks.fetch_add(1, Ordering::SeqCst);
-                self.queue.lock().unwrap().pop_front()
-            }
-            fn set_waker(&mut self, waker: Waker) -> bool {
-                *self.waker.lock().unwrap() = Some(waker);
-                true
-            }
-        }
-        let (queue, waker, looks) = (Arc::new(Mutex::new(VecDeque::new())), Arc::new(Mutex::new(None)), Arc::new(AtomicUsize::new(0)));
-        let mut engine = Waking { queue: queue.clone(), waker: waker.clone(), looks: looks.clone() };
-        let says = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            queue.lock().unwrap().push_back(Event::Prefetched { catalog_id: "7".into() });
-            let wake = waker.lock().unwrap().clone().expect("the wait set its waker");
-            wake();
-        });
-        let t = Instant::now();
-        let heard = prepare_song(&mut engine, "7", Duration::from_secs(10));
-        let took = t.elapsed();
-        says.join().unwrap();
-        assert_eq!(heard, [Event::Prefetched { catalog_id: "7".into() }]);
-        assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(2), "{took:?}");
-        assert!(looks.load(Ordering::SeqCst) <= 4, "it slept until woken, not polled: {} looks", looks.load(Ordering::SeqCst));
+        assert!(took >= PEEK_WAIT - Duration::from_millis(50) && took < PEEK_WAIT + Duration::from_millis(500), "{took:?}");
+        assert!(took < CONNECT_WAIT, "{took:?}");
     }
 
     /// The start order: look at what plays, prepare that song, and only then ask. A player that keeps
-    /// the pipe (here: one of the same build) is asked after the song was prepared, and what the engine
-    /// said comes back.
+    /// the pipe is asked after the song was prepared, and what the engine said comes back. (The
+    /// integration tests stamp the order against a player that hands over.)
     #[test]
-    fn a_player_that_plays_is_asked_only_after_its_song_is_prepared() {
-        use crate::engine::RecordingEngine;
+    fn a_player_that_plays_is_prepared_for_and_then_asked_and_what_the_engine_said_comes_back() {
+        use crate::engine::{RecordingEngine, Waker};
+        // A link that wakes the caller, as the real one does, and has the song prepared at once.
+        struct Prepares {
+            inner: RecordingEngine,
+            waker: Option<Waker>,
+        }
+        impl EngineLink for Prepares {
+            fn send(&mut self, cmd: Command) -> Result<()> {
+                if let Command::Prefetch { catalog_ids } = &cmd {
+                    self.inner.events.extend(catalog_ids.iter().map(|id| Event::Prefetched { catalog_id: id.clone() }));
+                    if let Some(wake) = &self.waker {
+                        wake();
+                    }
+                }
+                self.inner.send(cmd)
+            }
+            fn try_recv(&mut self) -> Option<Event> {
+                self.inner.try_recv()
+            }
+            fn set_waker(&mut self, waker: Waker) -> bool {
+                self.waker = Some(waker);
+                true
+            }
+        }
         let name = unique_name();
         let (n, its) = inbox();
-        let _looper = playing_loop(its, Some(now(Some("c3"), "playing")), SAME_BUILD);
+        // A player of another build, that keeps the pipe all the same (it is "busy").
+        let _looper = playing_loop(its, Some(now(Some("c3"), "playing")), Some("a"), NOT_HANDED_OVER);
         let _serving = serve_on(&name, n).unwrap();
-        let mut engine = RecordingEngine::default();
-        engine.events.push_back(Event::Prefetched { catalog_id: "c3".into() });
+        let mut engine = Prepares { inner: RecordingEngine::default(), waker: None };
         let (n, _starting) = inbox();
         let (started, heard) = start_player_prepared(&name, &n, "b", WindowLink::new(), &mut engine);
-        assert!(matches!(started, PlayerStart::SameBuild), "{started:?}");
-        assert_eq!(engine.sent, warm_and_prefetch("c3"));
+        assert!(matches!(started, PlayerStart::Failed(_)), "it kept the pipe: {started:?}");
+        assert_eq!(engine.inner.sent, [Command::Warm { catalog_id: "c3".into() }, Command::Prefetch { catalog_ids: vec!["c3".into()] }]);
         assert_eq!(heard, [Event::Prefetched { catalog_id: "c3".into() }]);
     }
 
     /// What plays there is prepared only when it is a song with a catalogue id that the engine
-    /// prepares ahead: a plugin's book has none, a station is prepared by its Play, and a song that
-    /// waits paused plays on no engine.
+    /// prepares ahead, at a player that will hand over: a plugin's book has no id, a station is
+    /// prepared by its Play, a song that waits paused plays on no engine, and a player that would
+    /// refuse (the same build, or one that does not say its build) keeps its song and answers
+    /// as fast as it ever did, with no engine started for it.
     #[test]
-    fn nothing_is_prepared_for_what_the_engine_does_not_prepare_ahead() {
+    fn nothing_is_prepared_for_what_the_engine_does_not_prepare_ahead_or_a_player_that_would_refuse() {
         use crate::engine::RecordingEngine;
-        for (id, state) in [(None, "playing"), (Some(""), "playing"), (Some("  "), "playing"), (Some("ra.1234"), "playing"), (Some("c3"), "paused")] {
+        let cases = [
+            (None, "playing", Some("a")),
+            (Some(""), "playing", Some("a")),
+            (Some("  "), "playing", Some("a")),
+            (Some("ra.1234"), "playing", Some("a")),
+            (Some("c3"), "paused", Some("a")),
+            (Some("c3"), "playing", Some("b")),
+            (Some("c3"), "playing", None),
+        ];
+        for (id, state, build) in cases {
             let name = unique_name();
             let (n, its) = inbox();
-            let _looper = playing_loop(its, Some(now(id, state)), SAME_BUILD);
+            let _looper = playing_loop(its, Some(now(id, state)), build, SAME_BUILD);
             let _serving = serve_on(&name, n).unwrap();
             let mut engine = RecordingEngine::default();
             let (n, _starting) = inbox();
+            let t = Instant::now();
             let (started, heard) = start_player_prepared(&name, &n, "b", WindowLink::new(), &mut engine);
-            assert!(matches!(started, PlayerStart::SameBuild), "{id:?} {state}: {started:?}");
-            assert!(engine.sent.is_empty() && heard.is_empty(), "{id:?} {state}: {:?}", engine.sent);
+            assert!(t.elapsed() < Duration::from_secs(2), "{id:?} {state} {build:?}: {:?}", t.elapsed());
+            assert!(matches!(started, PlayerStart::SameBuild), "{id:?} {state} {build:?}: {started:?}");
+            assert!(engine.sent.is_empty() && heard.is_empty(), "{id:?} {state} {build:?}: {:?}", engine.sent);
         }
     }
 }

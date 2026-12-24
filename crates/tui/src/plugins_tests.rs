@@ -452,7 +452,7 @@ fn media_keys_and_ai_clients_reach_what_is_heard_in_any_mode() {
     assert_eq!(seen.lock().unwrap().commands[2..], [Command::Pause, Command::Seek(90.0)]);
     assert_eq!(app.handle_control(ControlRequest::Queue { limit: 10 }), queue, "the queue is still Apple Music's");
     match app.handle_control(ControlRequest::NowPlaying) {
-        ControlResponse::NowPlaying { now: Some(now) } => assert_eq!(now.song.name, "Chapter 11"),
+        ControlResponse::NowPlaying { now: Some(now), .. } => assert_eq!(now.song.name, "Chapter 11"),
         other => panic!("{other:?}"),
     }
     seen.lock().unwrap().refuse = Some("Not that.".into());

@@ -1233,7 +1233,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // As before a key: a long list queued by Enter is completed first.
         self.run_deferred();
         match request {
-            Req::NowPlaying => return Resp::NowPlaying { now: self.now_playing() },
+            Req::NowPlaying => return Resp::NowPlaying { now: self.now_playing(), build: self.build.clone() },
             Req::Queue { limit } => return self.control_queue(limit),
             Req::HandOver { build } => return self.hand_over(build.as_deref()),
             Req::Attach { build, .. } => return self.attach_answer(&build),
@@ -4205,14 +4205,14 @@ mod tests {
         #[test]
         fn now_playing_and_queue_report_without_touching_anything() {
             let mut a = app(10);
-            assert_eq!(a.handle_control(Req::NowPlaying), Resp::NowPlaying { now: None });
+            assert_eq!(a.handle_control(Req::NowPlaying), Resp::NowPlaying { now: None, build: None });
             assert_eq!(a.handle_control(Req::Queue { limit: 10 }), Resp::Queue { current: None, songs: Vec::new() });
             play_songs_from(&mut a, 2);
             a.handle_control(Req::Next);
             a.set_status("keep me");
             sent(&mut a);
             match a.handle_control(Req::NowPlaying) {
-                Resp::NowPlaying { now: Some(np) } => {
+                Resp::NowPlaying { now: Some(np), .. } => {
                     assert_eq!(np.song.catalog_id.as_deref(), Some("c3"));
                     assert_eq!(np.state, "loading");
                 }
@@ -4260,7 +4260,7 @@ mod tests {
             let t = Instant::now();
             assert_eq!(a.handle_control(Req::Enqueue { songs: more, next: false }), Resp::Ok);
             for _ in 0..1_000 {
-                assert!(matches!(a.handle_control(Req::NowPlaying), Resp::NowPlaying { now: Some(_) }));
+                assert!(matches!(a.handle_control(Req::NowPlaying), Resp::NowPlaying { now: Some(_), .. }));
             }
             match a.handle_control(Req::Queue { limit: 500 }) {
                 Resp::Queue { songs, .. } => assert_eq!(songs.len(), 500),

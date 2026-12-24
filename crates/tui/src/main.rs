@@ -18,7 +18,8 @@
 //! there, except that the player takes over from a player of another build: that player hands
 //! over what it plays and exits, and this one serves the pipe, loads the plugins and plays on from
 //! where it was. It takes over like a prepared song: while that player plays on, this one warms its
-//! engine and prepares the song, and only then asks (see [`control::start_player_prepared`]). With no
+//! engine and prepares the song, and only then asks (see [`control::start_player_prepared`]); it prepares
+//! only for a player that will hand over, so a refusal comes as fast as ever. With no
 //! icon by the clock it exits after 15 minutes with no window, nothing playing and no request. Its
 //! failures go to `%LOCALAPPDATA%\prestissimo\headless.log`, since nobody sees its stderr.
 //!
@@ -155,8 +156,10 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     let link = WindowLink::new();
     // The link to the playback engine starts nothing until a command needs it. It is made first
     // because a player that takes over from one that plays warms it and prepares that song before
-    // it asks: [`control::start_player_prepared`] hands back what it said. The demo's songs are not
-    // Apple Music's, so nothing is prepared for them.
+    // it asks: [`control::start_player_prepared`] hands back what it said. The app itself is built
+    // after the start, not before it: the library opens only once the pipe is served and the ready
+    // signal is out, so no start waits on it. What the engine said comes to the app in [`begin`].
+    // The demo's songs are not Apple Music's, so nothing is prepared for them.
     let mut engine = ProcessEngine::new()?;
     let demo = cfg!(feature = "demo") || std::env::var_os("PRESTISSIMO_DEMO").is_some_and(|v| v == "1");
     let build = prestissimo_tui::build::id();

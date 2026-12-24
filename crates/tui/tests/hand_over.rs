@@ -13,9 +13,10 @@
 
 use prestissimo_plugin::{HostAnswer, HostCall, PlaybackState, Playing};
 use prestissimo_pluginhost::{AudioOutput, NullOutput, Services};
-use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
+use prestissimo_protocol::control::{ControlRequest, ControlResponse, NowPlaying, SongInfo};
 use prestissimo_protocol::{Command, Event as EngineEvent};
 use prestissimo_tui::control::{self, HandedOver, PlayerStart, Serving, COULD_NOT_HAND_OVER, HAS_A_WINDOW, SAME_BUILD};
+use prestissimo_tui::engine::Waker;
 use prestissimo_tui::plugin_bridge::TuiBridge;
 use prestissimo_tui::player::{self, Parts};
 use prestissimo_tui::plugins_dll::{add_dll_plugins, load_plugins, start_window_plugins, PluginLog, PluginPlaces};
@@ -489,7 +490,7 @@ fn a_hand_over_the_headless_player_comes_to_too_late_is_dropped_and_it_plays_on(
     // The loop runs now and comes to the request: it drops it and plays on.
     go.send(()).unwrap();
     match ask(&name, &ControlRequest::NowPlaying) {
-        ControlResponse::NowPlaying { now: Some(now) } => {
+        ControlResponse::NowPlaying { now: Some(now), .. } => {
             assert_eq!((now.song.name.as_str(), now.state.as_str()), (songs[3].name.as_str(), "playing"));
         }
         other => panic!("{other:?}"),
@@ -728,7 +729,7 @@ fn a_starting_player_that_finds_its_own_build_says_so_at_once() {
     assert!(matches!(started, PlayerStart::SameBuild), "{started:?}");
     assert!(said_for < Duration::from_secs(1), "{said_for:?}");
     match ask(&name, &ControlRequest::NowPlaying) {
-        ControlResponse::NowPlaying { now: Some(now) } => assert_eq!((now.song.name.as_str(), now.state.as_str()), (songs[3].name.as_str(), "playing")),
+        ControlResponse::NowPlaying { now: Some(now), .. } => assert_eq!((now.song.name.as_str(), now.state.as_str()), (songs[3].name.as_str(), "playing")),
         other => panic!("{other:?}"),
     }
     let quit = r#" fixture: event {"kind":"quit"}"#;
@@ -880,16 +881,19 @@ type Stamps = Arc<Mutex<Vec<(Instant, Command)>>>;
 
 /// An engine as these tests have it: it keeps what it is sent, stamped with the time, and (unless
 /// it is silent) answers as the real one does: `Ready` when a `Warm` starts it, and `Prefetched` for
-/// each song a `Prefetch` names.
+/// each song a `Prefetch` names. Like the real link, it wakes whoever asked to be woken as it
+/// queues an answer, so a wait on it sleeps until then, and a silent one is slept on for the whole
+/// wait.
 struct StampedEngine {
     inner: RecordingEngine,
     stamps: Stamps,
     silent: bool,
+    waker: Option<Waker>,
 }
 
 impl StampedEngine {
     fn new(stamps: &Stamps) -> StampedEngine {
-        StampedEngine { inner: RecordingEngine::default(), stamps: Arc::clone(stamps), silent: false }
+        StampedEngine { inner: RecordingEngine::default(), stamps: Arc::clone(stamps), silent: false, waker: None }
     }
 
     /// One that never says a word back.
@@ -907,12 +911,20 @@ impl EngineLink for StampedEngine {
                 Command::Prefetch { catalog_ids } => self.inner.events.extend(catalog_ids.iter().map(|id| EngineEvent::Prefetched { catalog_id: id.clone() })),
                 _ => {}
             }
+            if let Some(wake) = &self.waker {
+                wake();
+            }
         }
         self.inner.send(cmd)
     }
 
     fn try_recv(&mut self) -> Option<EngineEvent> {
         self.inner.try_recv()
+    }
+
+    fn set_waker(&mut self, waker: Waker) -> bool {
+        self.waker = Some(waker);
+        true
     }
 }
 
@@ -1057,4 +1069,90 @@ fn a_new_build_that_finds_the_pipe_free_prepares_nothing() {
     assert!(commands(&new).is_empty(), "{:?}", commands(&new));
     assert!(took < Duration::from_secs(1), "{took:?}");
     serving.stop();
+}
+
+/// A player of the new build's own build is not prepared for: the same build is told so as fast as it
+/// ever was, with no engine started, and a player of another build is then prepared for as before.
+#[test]
+fn a_new_build_prepares_nothing_for_a_player_of_its_own_build() {
+    let name = unique_name();
+    let songs = ten_songs();
+    let id = songs[3].catalog_id.clone().unwrap();
+    let old = Stamps::default();
+    let headless = stand_in(&name, &songs, false, &old);
+
+    let same = Stamps::default();
+    let mut engine = StampedEngine::new(&same);
+    let (n, _its) = inbox();
+    let t = Instant::now();
+    let (started, heard) = control::start_player_prepared(&name, &n, SERVING, WindowLink::new(), &mut engine);
+    let took = t.elapsed();
+    assert!(matches!(started, PlayerStart::SameBuild), "{started:?}");
+    assert!(heard.is_empty() && commands(&same).is_empty(), "nothing was prepared: {heard:?} {:?}", commands(&same));
+    assert!(took < Duration::from_secs(1), "the refusal came after {took:?}");
+
+    // A player of another build is prepared for, and takes over.
+    let other = Stamps::default();
+    let mut engine = StampedEngine::new(&other);
+    let (started, _) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let PlayerStart::Serving { serving, handed } = started else { panic!("the starting player serves the pipe: {started:?}") };
+    assert!(handed.is_some());
+    assert_eq!(commands(&other)[..2], [Command::Warm { catalog_id: id.clone() }, Command::Prefetch { catalog_ids: vec![id] }]);
+    headless.join().unwrap().unwrap();
+    serving.stop();
+}
+
+/// A player that says no build in its `NowPlaying` (one from before it was said, or a window of its
+/// own, which refuses a hand-over whoever asks) is not prepared for either: its refusal comes as
+/// fast as it ever did, and no engine starts for it.
+#[test]
+fn a_new_build_prepares_nothing_for_a_player_that_does_not_say_its_build() {
+    let name = unique_name();
+    let (n, its) = inbox();
+    let _serving = control::serve_player_on(&name, n, WindowLink::new()).unwrap();
+    let (wake, woken) = channel::<()>();
+    its.set_waker(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Such a window plays a song, says nothing of a build, and answers a hand-over in the words it has
+    // always used.
+    let window = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let (mut looked, mut asked) = (0, 0);
+            while !stop.load(Ordering::Acquire) {
+                if woken.recv_timeout(Duration::from_millis(10)).is_ok() {
+                    while let Some(update) = its.try_recv() {
+                        match update {
+                            Update::Control { request: ControlRequest::NowPlaying, reply } => {
+                                looked += 1;
+                                let song = SongInfo { catalog_id: Some("c3".into()), name: "Song".into(), ..Default::default() };
+                                let now = NowPlaying { song, state: "playing".into(), position: 42.0, duration: 200.0, volume_percent: 50 };
+                                let _ = reply.send(ControlResponse::NowPlaying { now: Some(now), build: None });
+                            }
+                            Update::HandOver { claim, reply, .. } => {
+                                assert!(claim.take());
+                                asked += 1;
+                                let _ = reply.send(ControlResponse::Error { message: HAS_A_WINDOW.into() });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (looked, asked)
+        })
+    };
+    let (n, _starting) = inbox();
+    let new = Stamps::default();
+    let mut engine = StampedEngine::new(&new);
+    let t = Instant::now();
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let took = t.elapsed();
+    stop.store(true, Ordering::Release);
+    assert_eq!(window.join().unwrap(), (1, 1), "it was looked at once and asked once, and played on");
+    assert!(matches!(started, PlayerStart::OlderWindow), "{started:?}");
+    assert!(heard.is_empty() && commands(&new).is_empty(), "nothing was prepared: {heard:?} {:?}", commands(&new));
+    assert!(took < Duration::from_secs(1), "the refusal came after {took:?}");
 }
