@@ -20,13 +20,13 @@ use prestissimo_tui::plugin_bridge::TuiBridge;
 use prestissimo_tui::player::{self, Parts};
 use prestissimo_tui::plugins_dll::{add_dll_plugins, load_plugins, start_window_plugins, PluginLog, PluginPlaces};
 use prestissimo_tui::screen::{WindowBackend, WindowLink, OTHER_BUILD};
-use prestissimo_tui::{inbox, App, FakeCatalog, Inbox, Notifier, RecordingEngine, Saved, Update};
+use prestissimo_tui::{inbox, App, EngineLink, FakeCatalog, Inbox, Notifier, RecordingEngine, Saved, Update};
 use ratatui::Terminal;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type TestApp = App<FakeCatalog, RecordingEngine>;
@@ -94,7 +94,7 @@ fn heard_at(lines: &[String], kind: &str) -> Vec<usize> {
 
 /// The player's loop, as `--headless` runs it: with a terminal on a link no window attaches to, so
 /// that nothing is drawn.
-fn run_player(app: TestApp) -> anyhow::Result<player::Exit> {
+fn run_player<E: EngineLink>(app: App<FakeCatalog, E>) -> anyhow::Result<player::Exit> {
     let link = WindowLink::new();
     let terminal = Terminal::new(WindowBackend::new(link.clone()))?;
     player::run(app, terminal, Parts { link, state_path: None, media_keys: None, after_first_pass: None })
@@ -873,4 +873,188 @@ fn a_paused_song_handed_over_waits_paused_and_space_plays_it_from_its_place() {
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
     let id = songs[2].catalog_id.clone().unwrap();
     assert!(app.engine().sent.contains(&Command::Play { catalog_id: id, position: Some(30.5) }), "{:?}", app.engine().sent);
+}
+
+/// What an engine was sent, each command with when it came.
+type Stamps = Arc<Mutex<Vec<(Instant, Command)>>>;
+
+/// An engine as these tests have it: it keeps what it is sent, stamped with the time, and (unless
+/// it is silent) answers as the real one does: `Ready` when a `Warm` starts it, and `Prefetched` for
+/// each song a `Prefetch` names.
+struct StampedEngine {
+    inner: RecordingEngine,
+    stamps: Stamps,
+    silent: bool,
+}
+
+impl StampedEngine {
+    fn new(stamps: &Stamps) -> StampedEngine {
+        StampedEngine { inner: RecordingEngine::default(), stamps: Arc::clone(stamps), silent: false }
+    }
+
+    /// One that never says a word back.
+    fn silent(stamps: &Stamps) -> StampedEngine {
+        StampedEngine { silent: true, ..StampedEngine::new(stamps) }
+    }
+}
+
+impl EngineLink for StampedEngine {
+    fn send(&mut self, cmd: Command) -> anyhow::Result<()> {
+        self.stamps.lock().unwrap().push((Instant::now(), cmd.clone()));
+        if !self.silent {
+            match &cmd {
+                Command::Warm { .. } => self.inner.events.push_back(EngineEvent::Ready { startup_ms: 1 }),
+                Command::Prefetch { catalog_ids } => self.inner.events.extend(catalog_ids.iter().map(|id| EngineEvent::Prefetched { catalog_id: id.clone() })),
+                _ => {}
+            }
+        }
+        self.inner.send(cmd)
+    }
+
+    fn try_recv(&mut self) -> Option<EngineEvent> {
+        self.inner.try_recv()
+    }
+}
+
+/// The commands an engine was sent, without the times.
+fn commands(stamps: &Stamps) -> Vec<Command> {
+    stamps.lock().unwrap().iter().map(|(_, c)| c.clone()).collect()
+}
+
+/// A headless player of build [`SERVING`] on the pipe `name`: its real loop, on a thread of its own,
+/// with the fourth of `songs` at 42 s (paused there when `paused`). Its engine is stamped, and is
+/// sent `Shutdown` the moment the player carries out a hand-over, so that stamp is when it
+/// received the request.
+fn stand_in(name: &str, songs: &[SongInfo], paused: bool, stamps: &Stamps) -> std::thread::JoinHandle<anyhow::Result<player::Exit>> {
+    let (ready, is_ready) = channel();
+    let (name, songs, stamps) = (name.to_owned(), songs.to_vec(), Arc::clone(stamps));
+    let headless = std::thread::spawn(move || {
+        let (n, inbox) = inbox();
+        let serving = control::serve_player_on(&name, n, WindowLink::new()).unwrap();
+        let mut app = App::new(FakeCatalog::demo(100), StampedEngine::new(&stamps), Saved::default());
+        app.set_inbox(inbox);
+        app.set_headless();
+        app.set_build(SERVING);
+        assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
+        let id = songs[3].catalog_id.clone().unwrap();
+        app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
+        if paused {
+            assert_eq!(app.handle_control(ControlRequest::Pause), ControlResponse::Ok);
+        }
+        assert_eq!(app.now_playing().map(|n| n.state), Some(if paused { "paused" } else { "playing" }.to_owned()));
+        ready.send(()).unwrap();
+        let result = run_player(app);
+        // Its process would exit now, and the pipe with it.
+        serving.stop();
+        result
+    });
+    is_ready.recv_timeout(Duration::from_secs(5)).expect("the headless player started");
+    headless
+}
+
+/// A new build takes over like a prepared song. The player it takes over from plays the fourth
+/// song at 42 s. Before it asks to take over, the new build warms its engine and prepares that song:
+/// its engine is sent `Warm` and `Prefetch` for it, and the other player receives the hand-over
+/// after (both stamped), so the engine has the song ready when the new build plays it on from the
+/// place the answer gives.
+#[test]
+fn a_new_build_prepares_the_song_before_it_asks_to_take_over() {
+    let name = unique_name();
+    let songs = ten_songs();
+    let id = songs[3].catalog_id.clone().unwrap();
+    let old = Stamps::default();
+    let headless = stand_in(&name, &songs, false, &old);
+
+    let new = Stamps::default();
+    let mut engine = StampedEngine::new(&new);
+    let (n, its) = inbox();
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
+    let handed = handed.expect("the player handed over");
+    assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
+
+    // Warm, then Prefetch, for the song that plays there: the first two things its engine heard.
+    let sent = new.lock().unwrap().clone();
+    assert_eq!(sent[..2].iter().map(|(_, c)| c.clone()).collect::<Vec<_>>(), [Command::Warm { catalog_id: id.clone() }, Command::Prefetch { catalog_ids: vec![id.clone()] }]);
+    // Both before the other player received the hand-over: it is sent Shutdown as it carries it out.
+    let received = old.lock().unwrap().iter().find(|(_, c)| *c == Command::Shutdown).map(|(at, _)| *at).expect("the other player carried out the hand-over");
+    assert!(sent[0].0 < received && sent[1].0 < received, "prepared at {:?} and {:?}, the hand-over received at {received:?}", sent[0].0, sent[1].0);
+    assert_eq!(heard, [EngineEvent::Ready { startup_ms: 1 }, EngineEvent::Prefetched { catalog_id: id.clone() }], "what the engine said while it prepared");
+
+    // The app takes the engine and what it said, and plays on from the place the answer carries.
+    let mut app = App::new(FakeCatalog::demo(100), engine, Saved::default());
+    app.set_inbox(its);
+    for event in heard {
+        app.on_engine_event(event);
+    }
+    // It heard that its engine is up, so its own warm-up has nothing to send.
+    app.enable_auto_warm();
+    assert_eq!(commands(&new).iter().filter(|c| matches!(c, Command::Warm { .. })).count(), 1, "the engine is warm already: {:?}", commands(&new));
+    app.take_handed_over(handed);
+    let sent = commands(&new);
+    let played = sent.iter().position(|c| matches!(c, Command::Play { catalog_id, position: Some(p) } if *catalog_id == id && *p >= 42.0)).expect("the song plays on from its place");
+    assert!(played >= 2, "it plays after it was prepared: {sent:?}");
+    serving.stop();
+}
+
+/// A song that waits, paused, is not prepared: the new build takes over as it did, and its engine
+/// hears nothing before the Play.
+#[test]
+fn a_new_build_prepares_nothing_when_nothing_plays_there() {
+    let name = unique_name();
+    let songs = ten_songs();
+    let old = Stamps::default();
+    let headless = stand_in(&name, &songs, true, &old);
+
+    let new = Stamps::default();
+    let mut engine = StampedEngine::new(&new);
+    let (n, _its) = inbox();
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
+    assert_eq!(handed.map(|h| (h.current, h.playing)), Some((Some(3), false)), "it took over all the same");
+    assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
+    assert!(heard.is_empty(), "{heard:?}");
+    assert!(commands(&new).is_empty(), "nothing was sent to the engine: {:?}", commands(&new));
+    serving.stop();
+}
+
+/// An engine that does not say the song is prepared does not hold the take-over up for ever: the
+/// new build gives up on it after [`control::PREPARE_WAIT`] and asks all the same.
+#[test]
+fn a_new_build_whose_engine_does_not_answer_takes_over_after_the_wait() {
+    let name = unique_name();
+    let songs = ten_songs();
+    let old = Stamps::default();
+    let headless = stand_in(&name, &songs, false, &old);
+
+    let new = Stamps::default();
+    let mut engine = StampedEngine::silent(&new);
+    let (n, _its) = inbox();
+    let t = Instant::now();
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let took = t.elapsed();
+    let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
+    assert!(handed.is_some(), "it took over all the same");
+    assert!(heard.is_empty(), "{heard:?}");
+    assert_eq!(commands(&new).len(), 2, "Warm and Prefetch went: {:?}", commands(&new));
+    assert!(took >= control::PREPARE_WAIT && took < control::PREPARE_WAIT + Duration::from_secs(2), "{took:?}");
+    assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
+    serving.stop();
+}
+
+/// With no player to take over from, a new build serves the pipe at once and prepares nothing.
+#[test]
+fn a_new_build_that_finds_the_pipe_free_prepares_nothing() {
+    let name = unique_name();
+    let new = Stamps::default();
+    let mut engine = StampedEngine::new(&new);
+    let (n, _its) = inbox();
+    let t = Instant::now();
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let took = t.elapsed();
+    let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
+    assert!(handed.is_none() && heard.is_empty());
+    assert!(commands(&new).is_empty(), "{:?}", commands(&new));
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    serving.stop();
 }

@@ -22,6 +22,11 @@
 //! noted its place at Quit, hears `PlayOn` there right after `Started`, and plays on itself.
 //! Nothing else a plugin played crosses over.
 //!
+//! The asking player takes over like a prepared song: before it asks, it warms its engine and
+//! prepares the song that plays here, while this player plays on
+//! ([`crate::control::start_player_prepared`]). Its engine then has the song ready when the answer
+//! gives the exact place.
+//!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's private state the way app.rs itself does.
 //!

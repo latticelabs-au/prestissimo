@@ -17,9 +17,10 @@
 //! The player serves remote control (prestissimo-mcp) on its control pipe. A taken pipe is fatal
 //! there, except that the player takes over from a player of another build: that player hands
 //! over what it plays and exits, and this one serves the pipe, loads the plugins and plays on from
-//! where it was. With no icon by the clock it exits after 15 minutes with no window, nothing
-//! playing and no request. Its failures go to `%LOCALAPPDATA%\prestissimo\headless.log`, since
-//! nobody sees its stderr.
+//! where it was. It takes over like a prepared song: while that player plays on, this one warms its
+//! engine and prepares the song, and only then asks (see [`control::start_player_prepared`]). With no
+//! icon by the clock it exits after 15 minutes with no window, nothing playing and no request. Its
+//! failures go to `%LOCALAPPDATA%\prestissimo\headless.log`, since nobody sees its stderr.
 //!
 //! `--headless --ready <event name> [--open <plugin id>]` is how a window starts a player and waits
 //! for it: once the player serves the pipe (before it opens the library) it sets that named event.
@@ -39,6 +40,7 @@
 //! `prestissimo plugin install, update, remove and list` manage that folder (see
 //! [`prestissimo_tui::plugin_cli`]).
 
+use prestissimo_protocol::Event;
 use prestissimo_tui::control::{self, HandedOver, PlayerStart};
 use prestissimo_tui::media_keys::LazyMediaKeys;
 use prestissimo_tui::player::{self, Parts};
@@ -113,7 +115,11 @@ fn plugin_places(state_path: &Path) -> PluginPlaces {
 /// after the first frame ([`launch`]), so what was handed over comes back for the player to take in
 /// then. The icon by the clock opens a window: found and started off the loop's thread, and a
 /// failure is logged, since nobody may be attached to read a status line, and shown too.
-fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: bool, notifier: &Notifier) {
+///
+/// `prepared` is what the engine said as this player prepared the song it takes over (see
+/// [`control::start_player_prepared`]): the app hears it now, as it would have heard it from its
+/// loop, so it knows its engine is up and has nothing to warm again.
+fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: bool, notifier: &Notifier, prepared: Vec<Event>) {
     app.set_headless();
     app.set_build(prestissimo_tui::build::id());
     let n = notifier.clone();
@@ -127,6 +133,9 @@ fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: bool, notifier:
     });
     if handed {
         app.hold_warm_up_for_hand_over();
+    }
+    for event in prepared {
+        app.on_engine_event(event);
     }
 }
 
@@ -144,7 +153,19 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     let pipe = prestissimo_protocol::control::pipe_name();
     // What a window attaches to: the player's one loop draws into it while one is attached.
     let link = WindowLink::new();
-    let handed = match control::start_player(&pipe, &notifier, prestissimo_tui::build::id(), link.clone()) {
+    // The link to the playback engine starts nothing until a command needs it. It is made first
+    // because a player that takes over from one that plays warms it and prepares that song before
+    // it asks: [`control::start_player_prepared`] hands back what it said. The demo's songs are not
+    // Apple Music's, so nothing is prepared for them.
+    let mut engine = ProcessEngine::new()?;
+    let demo = cfg!(feature = "demo") || std::env::var_os("PRESTISSIMO_DEMO").is_some_and(|v| v == "1");
+    let build = prestissimo_tui::build::id();
+    let (started, prepared) = if demo {
+        (control::start_player(&pipe, &notifier, build, link.clone()), Vec::new())
+    } else {
+        control::start_player_prepared(&pipe, &notifier, build, link.clone(), &mut engine)
+    };
+    let handed = match started {
         PlayerStart::Serving { handed, .. } => {
             // The pipe is served: a window that started this player may attach now, while the
             // library opens and the plugins load.
@@ -156,9 +177,16 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
             handed
         }
         // Another player of this build serves the pipe, or a window of its own holds it: a
-        // starter that waits on this process reads why from the exit code.
-        PlayerStart::SameBuild => std::process::exit(control::EXIT_SAME_BUILD),
-        PlayerStart::OlderWindow => std::process::exit(control::EXIT_OLDER_WINDOW),
+        // starter that waits on this process reads why from the exit code. An engine that was
+        // warmed for a take-over that did not come is shut down first.
+        PlayerStart::SameBuild => {
+            drop(engine);
+            std::process::exit(control::EXIT_SAME_BUILD)
+        }
+        PlayerStart::OlderWindow => {
+            drop(engine);
+            std::process::exit(control::EXIT_OLDER_WINDOW)
+        }
         PlayerStart::Failed(why) => return Err(anyhow::anyhow!(why)),
     };
     // The message window, with the media keys and the Windows media overlay: the player has no
@@ -174,9 +202,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     // The loop learns that the icon shows from the inbox (`Update::TrayShown`).
     let media_keys = LazyMediaKeys::logging(notifier.clone(), log_headless);
     media_keys.add_tray();
-    let engine = ProcessEngine::new()?;
     let state_path = prestissimo_tui::state::state_path();
-    let demo = cfg!(feature = "demo") || std::env::var_os("PRESTISSIMO_DEMO").is_some_and(|v| v == "1");
     if demo {
         // The demo has no Apple Music, so no Home: it starts on its songs.
         let saved = prestissimo_tui::Saved { view: prestissimo_tui::View::Songs, ..start_state(&state_path) };
@@ -184,7 +210,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         app.set_inbox(inbox);
         // The demo's songs are not Apple Music's: no warm-up and no prefetch for them.
         app.set_demo();
-        begin(&mut app, handed.is_some(), &notifier);
+        begin(&mut app, handed.is_some(), &notifier, prepared);
         return launch(app, Launch { state_path, media_keys, link, notifier, handed, start_on: open });
     }
 
@@ -203,7 +229,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     app.set_inbox(inbox);
     // The player loads its plugins after its first frame, and takes in what a player of another
     // build handed over then.
-    begin(&mut app, handed.is_some(), &notifier);
+    begin(&mut app, handed.is_some(), &notifier, prepared);
     // Started for a window that opens in a plugin's mode: Apple Music's sign-in and library sync
     // wait for its own mode. The plugin loads after the first frame ([`launch`]); should it not,
     // Apple Music's mode is what is on screen, and the sync is let go then.

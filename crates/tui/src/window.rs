@@ -20,7 +20,7 @@
 //! synchronous I/O would hold every key back while the window waits for the next frame.
 
 use crate::build;
-use crate::control::{self, BUSY_MESSAGE, EXIT_OLDER_WINDOW, EXIT_SAME_BUILD, HANDING_OVER, HAND_OVER_WAIT, SHUTTING_DOWN};
+use crate::control::{self, BUSY_MESSAGE, EXIT_OLDER_WINDOW, EXIT_SAME_BUILD, HANDING_OVER, HAND_OVER_WAIT, PEEK_WAIT, PREPARE_WAIT, SHUTTING_DOWN};
 use crate::control::Pipe;
 use crate::screen::OTHER_BUILD;
 use crossterm::event::{Event as TermEvent, KeyCode as TermKeyCode, KeyEvent, KeyEventKind};
@@ -38,9 +38,11 @@ use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{CreateEventW, GetExitCodeProcess, WaitForMultipleObjects};
 
 /// How long the window waits for a player it started to serve the pipe: as long as the slowest
-/// player that has to wait for another to exit and let the pipe go ([`HAND_OVER_WAIT`]), with two
-/// seconds to spare. A player that is not ready by then is given up on.
-pub const PLAYER_READY_WAIT: Duration = HAND_OVER_WAIT.saturating_add(Duration::from_secs(2));
+/// player, one that takes over from a player that plays. It looks at what that player plays
+/// ([`PEEK_WAIT`]), prepares the song ([`PREPARE_WAIT`]) and waits for the other player to exit and
+/// let the pipe go ([`HAND_OVER_WAIT`]). Two seconds are left to spare. A player that is not ready by
+/// then is given up on.
+pub const PLAYER_READY_WAIT: Duration = PEEK_WAIT.saturating_add(PREPARE_WAIT).saturating_add(HAND_OVER_WAIT).saturating_add(Duration::from_secs(2));
 /// What the window says when another window took the screen.
 pub const OPENED_ELSEWHERE: &str = "Prestissimo opened in another window.";
 /// What the window says when the player's end of the connection went with no goodbye.
