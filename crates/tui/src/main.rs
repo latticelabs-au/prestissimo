@@ -49,7 +49,11 @@ use prestissimo_tui::plugins_dll::{start_window_plugins, PluginPlaces, Runs};
 use prestissimo_tui::screen::{WindowBackend, WindowLink};
 use prestissimo_tui::signin::{Finished, Kept, Trigger};
 use prestissimo_tui::{inbox, App, Catalog, EngineLink, Notifier, ProcessEngine, Update};
+use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
+use ratatui::buffer::Cell;
+use ratatui::layout::{Position, Size};
 use ratatui::Terminal;
+use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -137,6 +141,11 @@ fn begin<C: Catalog, E: EngineLink>(
     if headless {
         app.set_headless();
         app.set_build(prestissimo_tui::build::id());
+        if handed.is_some() {
+            // A window that attaches before the first pass must not warm the engine with the
+            // library's first song: the song handed over is what the warm-up starts with.
+            app.hold_warm_up_for_hand_over();
+        }
         handed
     } else {
         add_all_plugins(app, notifier, state_path, serving, start_on, handed);
@@ -197,6 +206,8 @@ fn run(headless: bool, ready: Option<String>, start_on: Option<String>) -> anyho
         let saved = prestissimo_tui::Saved { view: prestissimo_tui::View::Songs, ..start_state(&state_path) };
         let mut app = App::new(prestissimo_tui::FakeCatalog::demo(DEMO_SONGS), engine, saved);
         app.set_inbox(inbox);
+        // The demo's songs are not Apple Music's: no warm-up and no prefetch for them.
+        app.set_demo();
         let handed = begin(&mut app, headless, &notifier, &state_path, remote_off.is_none(), start_on.as_deref(), handed);
         return launch(app, Launch { state_path, headless, remote_off, media_keys, link, notifier, handed });
     }
@@ -369,11 +380,80 @@ fn launch<C: Catalog + 'static, E: EngineLink + 'static>(mut app: App<C, E>, sta
     run_in_window(app, &state_path, notifier, media_keys)
 }
 
+/// This process's console as the loop's terminal: ratatui's crossterm backend, which gives the
+/// console back as it drops. The loop drops its terminal before the app, so the console is
+/// restored at once as the player quits, not after the plugins have quit and the engine has
+/// exited (which can take a few seconds), and on every way out after it was taken.
+struct Console(CrosstermBackend<Stdout>);
+
+impl Console {
+    /// Takes the console: raw mode and the alternate screen, with ratatui's panic hook that gives
+    /// them back.
+    fn take() -> io::Result<Terminal<Console>> {
+        // Its own terminal is dropped at once: that only shows the cursor again. Raw mode, the
+        // alternate screen and the hook stay, and this one's backend gives them back.
+        drop(ratatui::try_init()?);
+        Terminal::new(Console(CrosstermBackend::new(io::stdout())))
+    }
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        ratatui::restore();
+    }
+}
+
+impl Backend for Console {
+    type Error = io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        self.0.draw(content)
+    }
+    fn append_lines(&mut self, n: u16) -> io::Result<()> {
+        self.0.append_lines(n)
+    }
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        self.0.hide_cursor()
+    }
+    fn show_cursor(&mut self) -> io::Result<()> {
+        self.0.show_cursor()
+    }
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        self.0.get_cursor_position()
+    }
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        self.0.set_cursor_position(position)
+    }
+    fn clear(&mut self) -> io::Result<()> {
+        self.0.clear()
+    }
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        self.0.clear_region(clear_type)
+    }
+    fn size(&self) -> io::Result<Size> {
+        self.0.size()
+    }
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        self.0.window_size()
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// Runs the app in this process's own terminal, the one window, attached for good. Until the
 /// window is only a screen for a player of its own, this process is the player: the terminal's
 /// events reach the loop as the window's input does, through the inbox.
+///
+/// Task 8 removes all of this with the in-process path: this function, the [`Console`], the input
+/// thread and the link made by `attached_for_tests`.
 fn run_in_window<C: Catalog, E: EngineLink>(app: App<C, E>, state_path: &Path, notifier: Notifier, media_keys: LazyMediaKeys) -> anyhow::Result<()> {
-    let terminal = ratatui::try_init()?;
+    // The console is given back as the terminal drops, on every way out from here, and before the
+    // app drops (see [`Console`]).
+    let terminal = Console::take()?;
     let size = terminal.size()?;
     // The terminal draws for itself: the link only says a window is attached, at its size, and
     // discards what is sent through it.
@@ -381,11 +461,7 @@ fn run_in_window<C: Catalog, E: EngineLink>(app: App<C, E>, state_path: &Path, n
     notifier.send(Update::WindowAttached { open: None });
     std::thread::Builder::new().name("input".into()).spawn(move || read_input(&notifier))?;
     let parts = Parts { link, state_path: Some(state_path.to_path_buf()), media_keys: Some(media_keys), after_first_pass: None };
-    let result = player::run(app, terminal, parts).map(|_| ());
-    // The media keys (once the first song started them) went with the loop; the terminal is
-    // restored now.
-    ratatui::restore();
-    result
+    player::run(app, terminal, parts).map(|_| ())
 }
 
 /// Sends the terminal's events to the loop as a window's input.

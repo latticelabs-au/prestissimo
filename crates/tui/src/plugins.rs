@@ -223,10 +223,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         true
     }
 
-    /// Opens the mode of the plugin a window asked to start in as it attached
-    /// ([`App::window_attached`]), now that the plugins have loaded. False when none was asked
-    /// for, or the plugin did not load (the mode on screen stays).
+    /// The plugins have loaded: opens the mode of the plugin a window asked to start in as it
+    /// attached ([`App::window_attached`]). False when none was asked for, or the plugin did not
+    /// load (the mode on screen stays). A plugin a window names from now on is not waited for.
     pub fn open_wanted_plugin(&mut self) -> bool {
+        self.plugins_loaded = true;
         let Some(id) = self.open_wanted.take() else { return false };
         self.open_plugin_by_id(&id)
     }

@@ -139,9 +139,9 @@ fn wire<C: Catalog, E: EngineLink>(app: &mut App<C, E>, link: &WindowLink) -> Wi
 /// the matching notifier with [`crate::control::serve_player`].
 ///
 /// As it goes, the window attached is told ([`Bye::Quit`]), the state is written (unless the
-/// player handed over: the player that took over keeps it), the app drops (its engine shuts down
-/// and each plugin hears Quit and gets its limit to finish) and the goodbye is let reach the
-/// window.
+/// player handed over: the player that took over keeps it), the terminal drops (a backend that
+/// owns a console gives it back then, at once), the app drops (its engine shuts down and each
+/// plugin hears Quit and gets its limit to finish) and the goodbye is let reach the window.
 pub fn run<C: Catalog, E: EngineLink, B: Backend>(app: App<C, E>, terminal: Terminal<B>, parts: Parts<C, E>) -> Result<Exit>
 where
     B::Error: std::error::Error + Send + Sync + 'static,
@@ -1244,10 +1244,13 @@ mod tests {
         assert_eq!(app.engine().sent.last(), Some(&Command::Shutdown));
     }
 
+    /// The warm-up is the attach's own: no key is typed (a key warms a stopped engine too), and
+    /// the window going is what ends the loop, so the Warm in what was sent can only be from the
+    /// attach, in the pass that took it.
     #[test]
     fn a_window_attaching_warms_an_engine_that_exited() {
         for (warm_up, warms) in [(true, true), (false, false)] {
-            let (mut app, n) = app_saved(10, Saved { warm_up, ..Saved::default() });
+            let (mut app, n) = app_saved(10, Saved { warm_up, keep_playing: false, ..Saved::default() });
             app.set_headless();
             assert!(!app.engine_alive(), "the engine has exited");
             app.engine_mut().take_sent();
@@ -1256,20 +1259,21 @@ mod tests {
             let client = {
                 let link = link.clone();
                 std::thread::spawn(move || {
-                    attach(&link, &n, std::io::sink(), (200, 60), None);
+                    let id = attach(&link, &n, std::io::sink(), (200, 60), None);
                     std::thread::sleep(Duration::from_millis(100));
-                    press(&n, KeyCode::Esc);
-                    press(&n, KeyCode::Char('q'));
+                    detach(&link, &n, id);
                 })
             };
-            drive(&mut app, &mut term, parts(&link), NEVER);
+            let stats = drive(&mut app, &mut term, parts(&link), NEVER);
             client.join().unwrap();
+            assert_eq!(stats.exit, Exit::Quit, "the window going quit it, with Keep playing off");
             let sent = &app.engine().sent;
             let warm = sent.iter().position(|c| matches!(c, Command::Warm { .. }));
             let shutdown = sent.iter().position(|c| matches!(c, Command::Shutdown)).expect("it quit");
             assert_eq!(warm.is_some(), warms, "warm-up {warm_up}: {sent:?}");
             if let Some(warm) = warm {
-                assert!(warm < shutdown, "warmed as the window attached, before anything was typed: {sent:?}");
+                assert!(warm < shutdown, "warmed as the window attached: {sent:?}");
+                assert_eq!(sent[warm], Command::Warm { catalog_id: "c0".into() });
             }
         }
     }

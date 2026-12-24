@@ -56,6 +56,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.window = false;
     }
 
+    /// What a player of another build handed over is still to be taken in
+    /// ([`App::take_handed_over`], after the first frame). Until it is, nothing warms the engine:
+    /// a window that attaches first would warm it with the library's first song, and the warm-up
+    /// the song handed over needs would then wait out [`crate::app::WARM_RETRY`]. The warm-up
+    /// starts once it has been taken in (see [`App::enable_auto_warm`]).
+    pub fn hold_warm_up_for_hand_over(&mut self) {
+        self.hand_over_waiting = true;
+    }
+
     /// Whether this player handed over to another player.
     pub fn handed_over(&self) -> bool {
         self.handing_over.is_some()
@@ -151,6 +160,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// otherwise it waits there, paused, and Space plays it from there. A plugin that was playing
     /// there instead hears `PlayOn` here, so it is called once this player's plugins are loaded.
     pub fn take_handed_over(&mut self, handed: HandedOver) {
+        self.hand_over_waiting = false;
         let HandedOver { songs, current, position, playing, volume, plugin } = handed;
         if let Some(id) = plugin {
             self.play_on(&id);

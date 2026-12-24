@@ -173,7 +173,7 @@ fn a_starting_player_takes_over_from_another_build_and_plays_on() {
             let id = songs[3].catalog_id.clone().unwrap();
             app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
             ready.send(()).unwrap();
-            let result = run_player(app).map(|_| ());
+            let result = run_player(app);
             // Its process would exit now, and the pipe with it.
             serving.stop();
             result
@@ -203,8 +203,9 @@ fn a_starting_player_takes_over_from_another_build_and_plays_on() {
     assert_eq!(handed.plugin, None, "Apple Music was playing, not a plugin");
     let position = handed.position;
     assert!(took_for < Duration::from_secs(3), "{took_for:?}");
-    // The headless player has exited, and its plugin quit before the window's loads.
-    headless.join().unwrap().unwrap();
+    // The headless player has exited, saying it handed over (not that it quit), and its plugin quit
+    // before the window's loads.
+    assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
     let before = log(&root);
     assert_eq!(before.iter().filter(|l| l.ends_with(r#" fixture: event {"kind":"quit"}"#)).count(), 1, "{before:?}");
 

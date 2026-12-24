@@ -466,6 +466,14 @@ pub struct App<C, E> {
     /// The plugin mode a window asked to start in, kept until that plugin has loaded (the plugins
     /// load after the first frame).
     open_wanted: Option<String>,
+    /// The plugins have loaded ([`App::open_wanted_plugin`]): a plugin a window names after that
+    /// either has its mode or is not there, and is not waited for.
+    plugins_loaded: bool,
+    /// What a player of another build handed over is waiting to be taken in
+    /// ([`App::hold_warm_up_for_hand_over`]).
+    hand_over_waiting: bool,
+    /// The songs are generated ([`App::set_demo`]): Apple Music has none of them.
+    demo: bool,
     /// The icon by the clock shows ([`App::set_icon_shown`]): nobody can see or quit a player
     /// without one, so only a player without it exits when idle.
     icon_shown: bool,
@@ -584,6 +592,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             headless: false,
             window: true,
             open_wanted: None,
+            plugins_loaded: false,
+            hand_over_waiting: false,
+            demo: false,
             icon_shown: false,
             build: None,
             handing_over: None,
@@ -635,6 +646,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.maybe_warm();
     }
 
+    /// The songs are generated, as in the demo: Apple Music has none of them, so nothing warms
+    /// the engine or prepares the song under the cursor for them. The engine starts on Play.
+    pub fn set_demo(&mut self) {
+        self.demo = true;
+    }
+
     /// Prefetches the song under the cursor too, so Enter on it plays like a skip to the next
     /// track. The engine waits until a song has stayed under the cursor a moment before
     /// preparing it, so scrolling costs nothing.
@@ -667,9 +684,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// Warms a stopped engine, at most once per [`WARM_RETRY`], unless it reported that no song
-    /// can play.
+    /// can play. Not while a hand-over waits to be taken in (the song handed over is what to
+    /// warm with), and never for the demo's songs.
     fn maybe_warm(&mut self) {
-        if !self.auto_warm || self.player.engine_alive || self.player.halted || self.plugin_open() {
+        if !self.auto_warm || self.player.engine_alive || self.player.halted || self.plugin_open() || self.hand_over_waiting || self.demo {
             return;
         }
         if self.last_warm.is_some_and(|t| t.elapsed() < WARM_RETRY) {
@@ -723,8 +741,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// A window attached and has the screen: the whole screen is drawn for it, in the mode it is
-    /// in, or in the mode of plugin `open` (`prestissimo <plugin id>`), once that plugin has
-    /// loaded.
+    /// in, or in the mode of plugin `open` (`prestissimo <plugin id>`). A plugin that has not
+    /// loaded yet is waited for: its mode opens once it has. One named after the plugins have
+    /// loaded either opens at once or is not there, and is not waited for.
     ///
     /// Opening a window says playing is likely next, so a stopped engine starts warming now (when
     /// Settings has the warm-up on), as it does as the player starts. The song under the cursor is
@@ -733,15 +752,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub fn window_attached(&mut self, open: Option<String>) {
         self.window = true;
         self.dirty = true;
-        // A plugin that has not loaded yet is opened by [`App::open_wanted_plugin`] once it has.
-        let waiting = open.as_deref().is_some_and(|id| !self.open_plugin_by_id(id));
+        let opened = open.as_deref().is_some_and(|id| self.open_plugin_by_id(id));
+        let waiting = open.is_some() && !opened && !self.plugins_loaded;
+        // Opened by [`App::open_wanted_plugin`] once the plugins have loaded.
         self.open_wanted = open.filter(|_| waiting);
         // A start in a plugin's mode asks nothing of Apple Music (as at the start of a window).
         if !waiting && self.settings.warm_up {
             self.auto_warm = true;
             self.maybe_warm();
         }
-        self.enable_highlight_prefetch();
+        if !self.demo {
+            self.enable_highlight_prefetch();
+        }
     }
 
     /// The window that had the screen is gone, for any reason but another window taking the
@@ -3852,6 +3874,82 @@ mod tests {
             Command::Prefetch { catalog_ids } => !catalog_ids.iter().any(|id| id == "c1"),
             _ => true,
         }));
+    }
+
+    /// A window names a plugin's mode as it attaches. Before the plugins have loaded the mode is
+    /// waited for (and nothing warms: a start in a plugin's mode asks nothing of Apple Music).
+    /// Once they have, a plugin that is not among them is not waited for, so the window warms the
+    /// engine as any window does and nothing is kept for a plugin that never comes.
+    #[test]
+    fn a_window_naming_a_plugin_that_is_not_there_once_the_plugins_have_loaded_is_not_waited_for() {
+        let mut a = app(3);
+        a.set_headless();
+        a.window_attached(Some("nope".into()));
+        assert_eq!(a.open_wanted.as_deref(), Some("nope"), "the plugins have not loaded: it is waited for");
+        assert!(sent(&mut a).iter().all(|c| !matches!(c, Command::Warm { .. })), "nothing warms while a mode is waited for");
+        // The plugins load, and it is not among them.
+        assert!(!a.open_wanted_plugin());
+        assert_eq!(a.open_wanted, None);
+        a.window_gone();
+        a.window_attached(Some("nope".into()));
+        assert_eq!(a.open_wanted, None, "not kept for a plugin that never comes");
+        assert_eq!(sent(&mut a), vec![warm("c0")], "warmed as any window warms it");
+    }
+
+    /// A player of another build handed songs over, and a window attaches before they are taken
+    /// in: nothing warms the engine with the library's first song. The warm-up that follows the
+    /// hand-over uses the song handed over.
+    #[test]
+    fn a_window_attaching_before_a_hand_over_is_taken_in_warms_nothing_until_it_is() {
+        use crate::control::HandedOver;
+        use prestissimo_protocol::control::SongInfo;
+        let mut a = app(5);
+        a.set_headless();
+        a.hold_warm_up_for_hand_over();
+        a.window_attached(None);
+        ch(&mut a, 'x');
+        assert!(sent(&mut a).iter().all(|c| !matches!(c, Command::Warm { .. })), "held while a hand-over waits");
+        let handed = HandedOver {
+            songs: vec![SongInfo { catalog_id: Some("c4".into()), name: "Song 004".into(), duration_ms: 200_000, ..Default::default() }],
+            current: Some(0),
+            position: 0.0,
+            playing: false,
+            volume: 50,
+            plugin: None,
+        };
+        a.take_handed_over(handed);
+        a.enable_auto_warm();
+        let warms: Vec<Command> = sent(&mut a).into_iter().filter(|c| matches!(c, Command::Warm { .. })).collect();
+        assert_eq!(warms, vec![warm("c4")], "one warm-up, with the song handed over");
+    }
+
+    /// The demo's songs are generated: nothing warms the engine or prepares the song under the
+    /// cursor for them, as before a window could attach to the player (the engine starts on Play).
+    #[test]
+    fn the_demos_songs_are_never_warmed_or_prefetched() {
+        for (demo, warms) in [(false, true), (true, false)] {
+            let mut a = app(5);
+            if demo {
+                a.set_demo();
+            }
+            a.window_attached(None);
+            a.enable_auto_warm();
+            let cmds = sent(&mut a);
+            assert_eq!(cmds.contains(&warm("c0")), warms, "demo {demo}: {cmds:?}");
+        }
+        for (demo, prefetches) in [(false, true), (true, false)] {
+            let mut a = app(5);
+            if demo {
+                a.set_demo();
+            }
+            a.on_engine_event(Event::Ready { startup_ms: 1 });
+            key(&mut a, KeyCode::Esc);
+            key(&mut a, KeyCode::Char('5')); // the songs view, cursor on song 000
+            sent(&mut a);
+            a.window_attached(None);
+            let cmds = sent(&mut a);
+            assert_eq!(cmds.iter().any(|c| matches!(c, Command::Prefetch { .. })), prefetches, "demo {demo}: {cmds:?}");
+        }
     }
 
     // ---- remote control (handle_control) ----
