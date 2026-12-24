@@ -5,13 +5,51 @@
 //!   .\build.ps1 build --release -p prestissimo-engine
 //!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine -- --ignored --nocapture
 //!
+//! Three cases open the real program, `prestissimo.exe`, in a pseudo console and time
+//! what a person would see: the first frame from a cold start, the first frame while a player is
+//! already running, and a key to its redraw. They need no token, network or audio output, but
+//! they use the control pipe, which is per Windows user, so they run one at a time with no other
+//! Prestissimo running (they stop and say so if one is):
+//!
+//!   .\build.ps1 build --release --workspace
+//!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine '--' --ignored --nocapture --test-threads=1
+//!
+//! One more test here is not ignored: the check of the pseudo console driver itself (the one with
+//! `pseudo_console_driver` in its name). It starts `cmd.exe`, not Prestissimo, needs no token, network,
+//! audio output or control pipe, and runs with the normal suite.
+//!
 //! Prints timings only (never lyrics or library contents beyond the queried word).
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use prestissimo_protocol::control::{pipe_name, ControlRequest, ControlResponse};
 use prestissimo_tui::app::search::Section;
 use prestissimo_tui::app::{CatalogState, PlayState};
-use prestissimo_tui::{App, ProcessEngine, Saved, View};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use prestissimo_tui::{App, FakeCatalog, ProcessEngine, Saved, View};
+use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Pipes::WaitNamedPipeW;
+use windows::Win32::System::Threading::WaitForSingleObject;
+
+#[path = "support/conpty.rs"]
+mod conpty;
+
+/// A program built beside this test program: `target\release`, or `target\<triple>\release` from
+/// a remote build, where the test program sits in their `deps` folder.
+fn built_program(file: &str) -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent()?.parent().map(|dir| dir.join(file)))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release").join(file))
+}
 
 fn press<C: prestissimo_tui::Catalog, E: prestissimo_tui::EngineLink>(app: &mut App<C, E>, code: KeyCode) {
     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
@@ -41,13 +79,7 @@ fn pump<C: prestissimo_tui::Catalog, E: prestissimo_tui::EngineLink>(
 #[test]
 #[ignore = "real engine, network, token and audio output: run by hand"]
 fn launch_search_play_next_quit_with_the_real_engine() {
-    // Beside the programs this test was built with (target\release, or target\<triple>\release from a
-    // remote build): the test program sits in their `deps` folder.
-    let engine_exe = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent()?.parent().map(|dir| dir.join("prestissimo-engine.exe")))
-        .filter(|path| path.exists())
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/prestissimo-engine.exe"));
+    let engine_exe = built_program("prestissimo-engine.exe");
     assert!(engine_exe.exists(), "build prestissimo-engine first: {}", engine_exe.display());
     std::env::set_var("PRESTISSIMO_ENGINE", &engine_exe);
     let library = prestissimo_library::open(&prestissimo_library::default_path()).expect("library");
@@ -136,13 +168,7 @@ fn launch_search_play_next_quit_with_the_real_engine() {
 #[test]
 #[ignore = "real engine, network, token and audio output: run by hand"]
 fn catalogue_search_finds_and_plays_a_song_from_apple_music() {
-    // Beside the programs this test was built with (target\release, or target\<triple>\release from a
-    // remote build): the test program sits in their `deps` folder.
-    let engine_exe = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent()?.parent().map(|dir| dir.join("prestissimo-engine.exe")))
-        .filter(|path| path.exists())
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/release/prestissimo-engine.exe"));
+    let engine_exe = built_program("prestissimo-engine.exe");
     assert!(engine_exe.exists(), "build prestissimo-engine first: {}", engine_exe.display());
     std::env::set_var("PRESTISSIMO_ENGINE", &engine_exe);
     let library = prestissimo_library::open(&prestissimo_library::default_path()).expect("library");
@@ -200,4 +226,331 @@ fn catalogue_search_finds_and_plays_a_song_from_apple_music() {
     println!("Enter on an Apple Music song (cursor rested on it) -> playing: {} ms", played.as_millis());
     press(&mut app, KeyCode::Char('q'));
     assert!(app.should_quit());
+}
+
+// ---- opening the real program ----
+//
+// What a person sees when they open Prestissimo, timed at the process level: `prestissimo.exe`
+// runs in a pseudo console (see `support/conpty.rs`) and the clock stops when the first song's
+// name, which the Songs view draws in its first frame, comes out of it. Each case runs the
+// program 20 times and prints the median and the 95th percentile, so the figures before and
+// after a change are measured the same way.
+
+/// How many times each case opens the program, or presses its key.
+const RUNS: usize = 20;
+/// The window's size in the pseudo console, in columns and rows.
+const COLS: i16 = 120;
+const ROWS: i16 = 40;
+/// How long a first frame may take before the case fails.
+const OPEN_LIMIT: Duration = Duration::from_secs(10);
+/// How long the window rests after its first frame before a key is sent: whatever it still draws
+/// must be out, so the key's own redraw is the next output.
+const SETTLE: Duration = Duration::from_secs(1);
+/// How long a headless player may take to exit after the window it handed over to drew its first
+/// frame. The window serves the pipe only once the player has let it go, so it is already gone.
+const HAND_OVER_LIMIT: Duration = Duration::from_secs(5);
+/// The time between one key and the next, and how long a key may take to redraw.
+const KEY_GAP: Duration = Duration::from_millis(300);
+const KEY_LIMIT: Duration = Duration::from_secs(2);
+/// The Down arrow, as a terminal sends it.
+const DOWN: &[u8] = b"\x1b[B";
+
+/// Folders of the test's own standing in for `%APPDATA%` and `%LOCALAPPDATA%`, so nothing of the
+/// user's is read or written. The plugins folder holds one copy of the stand-in plugin's DLL,
+/// with a mode, as `hand_over.rs` sets one up. The folders go when this does.
+struct Home {
+    root: PathBuf,
+}
+
+impl Home {
+    fn new(case: &str) -> Home {
+        let root = std::env::temp_dir().join(format!("prestissimo-e2e-open-{case}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let plugin = root.join("local").join("prestissimo").join("plugins").join("fixture");
+        std::fs::create_dir_all(&plugin).expect("a folder for the stand-in plugin");
+        let manifest = "id = \"fixture\"\nname = \"Stand-in fixture\"\nversion = \"1.0.0\"\napi = 1\nauthor = \"latticelabs-au\"\ndescription = \"A stand-in\"\nrepository = \"https://github.com/latticelabs-au/prestissimo\"\nmode = true\n";
+        std::fs::write(plugin.join("manifest.toml"), manifest).unwrap();
+        // Built with this test program (a dev-dependency), in the `deps` folder it sits in.
+        let dll = std::env::current_exe().unwrap().parent().unwrap().join("prestissimo_plugin_fixture.dll");
+        assert!(dll.exists(), "the stand-in plugin's DLL is built with this test program, beside it: {}", dll.display());
+        std::fs::copy(&dll, plugin.join("fixture.dll")).expect("the stand-in plugin's DLL in the plugins folder");
+        let home = Home { root };
+        home.reset();
+        home
+    }
+
+    /// No saved state and no logs, as for a program that was never run. The plugin stays.
+    fn reset(&self) {
+        let _ = std::fs::remove_dir_all(self.root.join("roaming"));
+        std::fs::create_dir_all(self.root.join("roaming")).expect("a folder for the saved state");
+        if let Ok(entries) = std::fs::read_dir(self.root.join("local").join("prestissimo")) {
+            for entry in entries.flatten().filter(|e| e.path().is_file()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// The program's environment on top of this one's: the demo library (50,000 generated songs,
+    /// the same the Songs view draws in `ui.rs`), no hand-over to Windows Terminal (the program
+    /// is the only one on its console here, which it would take for a double-click), and the
+    /// folders above.
+    fn env(&self) -> Vec<(&'static str, OsString)> {
+        vec![
+            ("APPDATA", self.root.join("roaming").into_os_string()),
+            ("LOCALAPPDATA", self.root.join("local").into_os_string()),
+            ("PRESTISSIMO_DEMO", "1".into()),
+            ("PRESTISSIMO_NO_WT", "1".into()),
+        ]
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The program's environment as `conpty::launch` takes it.
+fn env_of<'a>(vars: &'a [(&'static str, OsString)]) -> Vec<(&'static str, &'a OsStr)> {
+    vars.iter().map(|(name, value)| (*name, value.as_os_str())).collect()
+}
+
+/// The first song of the demo library: the Songs view draws it on its first list row, in the
+/// window's first frame.
+fn first_frame_marker() -> String {
+    FakeCatalog::demo(50_000).all_songs()[0].name.clone()
+}
+
+/// Whether anything serves the control pipe, which is per Windows user and not per folder. It asks
+/// without connecting, so a player that runs is not disturbed.
+fn pipe_is_served() -> bool {
+    let name: Vec<u16> = OsStr::new(&pipe_name()).encode_wide().chain([0]).collect();
+    // SAFETY: `name` is a NUL-ended string that lives through the call.
+    let free = unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), 1) };
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    // Failing with anything but "no such pipe" (every instance busy, say) still means one exists.
+    free.as_bool() || std::io::Error::last_os_error().raw_os_error() != Some(ERROR_FILE_NOT_FOUND)
+}
+
+fn require_nothing_serves_the_pipe() {
+    assert!(
+        !pipe_is_served(),
+        "Something already serves Prestissimo's control pipe, so a run here would measure that player: quit Prestissimo first (its window, a player started for an AI client, an installed prs), then run this again"
+    );
+}
+
+/// After a program was killed, its pipe goes with it: the next run starts from nothing.
+fn wait_until_the_pipe_is_free() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pipe_is_served() {
+        assert!(Instant::now() < deadline, "the control pipe is still served 5 s after the program was killed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The window, in a pseudo console.
+fn start_window(exe: &Path, vars: &[(&'static str, OsString)]) -> conpty::Pty {
+    conpty::launch(exe, &[], &env_of(vars), COLS, ROWS).unwrap_or_else(|e| panic!("could not start {} in a pseudo console: {e}", exe.display()))
+}
+
+/// The time to the first frame, or a failure that says what was waited for.
+fn first_frame(window: &mut conpty::Pty, marker: &str, run: usize) -> Duration {
+    window
+        .wait_for(marker.as_bytes(), OPEN_LIMIT)
+        .unwrap_or_else(|| panic!("run {run}: the window drew no first frame (a song named {marker:?}) within {OPEN_LIMIT:?}"))
+}
+
+/// A player with no window, started as an AI client's server starts one.
+struct Headless(Child);
+
+impl Headless {
+    fn start(exe: &Path, vars: &[(&'static str, OsString)]) -> Headless {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let child = Command::new(exe)
+            .arg("--headless")
+            .envs(vars.iter().map(|(name, value)| (*name, value)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap_or_else(|e| panic!("could not start {} --headless: {e}", exe.display()));
+        Headless(child)
+    }
+
+    /// Whether the player has exited within `limit`, as a headless player does once it has handed
+    /// over to a window. It waits on the process handle, so it returns the moment the player is gone.
+    fn exits_within(&mut self, limit: Duration) -> bool {
+        // SAFETY: the handle is the child's own, and stays open as long as `self.0` does.
+        unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), u32::try_from(limit.as_millis()).unwrap_or(u32::MAX)) == WAIT_OBJECT_0 }
+    }
+
+    /// Returns once its control pipe answers a request (the pipe is served before its loop runs,
+    /// and a request waits for the loop).
+    fn wait_until_it_answers(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if matches!(ask(&ControlRequest::NowPlaying), Ok(ControlResponse::NowPlaying { .. })) {
+                return;
+            }
+            assert!(self.0.try_wait().ok().flatten().is_none(), "the headless player ended before its control pipe answered");
+            assert!(Instant::now() < deadline, "the headless player's control pipe did not answer NowPlaying within 15 s");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+impl Drop for Headless {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// One request through the control pipe, as prestissimo-mcp sends it, and its answer.
+fn ask(request: &ControlRequest) -> std::io::Result<ControlResponse> {
+    let pipe = std::fs::OpenOptions::new().read(true).write(true).open(pipe_name())?;
+    let mut line = serde_json::to_string(request).map_err(std::io::Error::other)?;
+    line.push('\n');
+    (&pipe).write_all(line.as_bytes())?;
+    let mut answer = String::new();
+    BufReader::new(&pipe).read_line(&mut answer)?;
+    serde_json::from_str(&answer).map_err(std::io::Error::other)
+}
+
+/// Prints the median and the 95th percentile of `times`, in milliseconds (the percentile as
+/// `ui.rs` takes it: the value that 95 in 100 are at or under).
+fn report(label: &str, times: &[Duration]) {
+    let mut sorted = times.to_vec();
+    sorted.sort_unstable();
+    let n = sorted.len();
+    let median = if n % 2 == 1 { sorted[n / 2] } else { (sorted[n / 2 - 1] + sorted[n / 2]) / 2 };
+    let p95 = sorted[(n * 95).div_ceil(100) - 1];
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    println!("{label}: median {:.1} ms, p95 {:.1} ms", ms(median), ms(p95));
+}
+
+#[test]
+#[ignore = "the real program in a pseudo console: run by hand"]
+fn opening_the_window_cold_draws_its_first_frame() {
+    let exe = built_program("prestissimo.exe");
+    assert!(exe.exists(), "build prestissimo first (.\\build.ps1 build --release --workspace): {}", exe.display());
+    let home = Home::new("cold");
+    let (vars, marker) = (home.env(), first_frame_marker());
+    let mut times = Vec::new();
+    for run in 0..RUNS {
+        home.reset();
+        require_nothing_serves_the_pipe();
+        let mut window = start_window(&exe, &vars);
+        let first = first_frame(&mut window, &marker, run);
+        window.kill();
+        wait_until_the_pipe_is_free();
+        times.push(first);
+    }
+    report("cold open -> first frame", &times);
+}
+
+#[test]
+#[ignore = "the real program in a pseudo console: run by hand"]
+fn opening_the_window_with_a_player_running_draws_its_first_frame() {
+    let exe = built_program("prestissimo.exe");
+    assert!(exe.exists(), "build prestissimo first (.\\build.ps1 build --release --workspace): {}", exe.display());
+    let home = Home::new("player");
+    let (vars, marker) = (home.env(), first_frame_marker());
+    let mut times = Vec::new();
+    for run in 0..RUNS {
+        home.reset();
+        require_nothing_serves_the_pipe();
+        // The player answers before the window opens, so the window finds it serving the pipe.
+        let mut player = Headless::start(&exe, &vars);
+        player.wait_until_it_answers();
+        let mut window = start_window(&exe, &vars);
+        let first = first_frame(&mut window, &marker, run);
+        // The figure counts only if the window took over: the player handed over and exited, and
+        // the window serves the pipe. Otherwise the window ran without the pipe or its plugins,
+        // which is a different path from the one measured. This is checked after the time was taken.
+        assert!(
+            player.exits_within(HAND_OVER_LIMIT),
+            "run {run}: the headless player did not hand over: it was still running {HAND_OVER_LIMIT:?} after the window's first frame, so this run did not measure a take-over"
+        );
+        assert!(pipe_is_served(), "run {run}: the window does not serve the control pipe after the take-over, so this run did not measure a take-over");
+        window.kill();
+        drop(player);
+        wait_until_the_pipe_is_free();
+        times.push(first);
+    }
+    report("open with a player running -> first frame", &times);
+}
+
+#[test]
+#[ignore = "the real program in a pseudo console: run by hand"]
+fn a_key_in_the_window_redraws() {
+    let exe = built_program("prestissimo.exe");
+    assert!(exe.exists(), "build prestissimo first (.\\build.ps1 build --release --workspace): {}", exe.display());
+    let home = Home::new("key");
+    let (vars, marker) = (home.env(), first_frame_marker());
+    require_nothing_serves_the_pipe();
+    let mut window = start_window(&exe, &vars);
+    first_frame(&mut window, &marker, 0);
+    std::thread::sleep(SETTLE);
+    // Down moves the cursor row in the Songs view, so the screen changes and the program draws.
+    let mut times = Vec::new();
+    for key in 0..RUNS {
+        let sent = Instant::now();
+        window.send(DOWN).expect("a key into the pseudo console");
+        let drawn = window
+            .wait_for(b"", KEY_LIMIT)
+            .unwrap_or_else(|| panic!("key {key}: the window drew nothing within {KEY_LIMIT:?} of the Down arrow"));
+        times.push(drawn);
+        std::thread::sleep(KEY_GAP.saturating_sub(sent.elapsed()));
+    }
+    window.kill();
+    wait_until_the_pipe_is_free();
+    report("key -> frame", &times);
+}
+
+/// The driver itself, on `cmd.exe`, with no Prestissimo and no control pipe. It runs with the
+/// normal suite. Output is timed from the launch or from the last key (never from earlier), a
+/// needle that never comes gives `None` when its limit is up, the environment given reaches the
+/// program, and a key typed in reaches it.
+#[test]
+fn the_pseudo_console_driver_times_output_and_takes_keys() {
+    let system = std::env::var_os("SystemRoot").expect("Windows sets SystemRoot");
+    let cmd = Path::new(&system).join("System32").join("cmd.exe");
+    let open = |args: &[&str], env: &[(&str, &OsStr)]| {
+        conpty::launch(&cmd, args, env, 80, 25).unwrap_or_else(|e| panic!("could not start {} in a pseudo console: {e}", cmd.display()))
+    };
+    let limit = Duration::from_secs(10);
+
+    // The environment on top of this one's reaches the program, and the time counts from the launch.
+    let launched = Instant::now();
+    let mut pty = open(&["/Q", "/C", "echo", "%PRESTISSIMO_PTY_CHECK%-seen"], &[("PRESTISSIMO_PTY_CHECK", OsStr::new("env"))]);
+    let took = pty.wait_for(b"env-seen", limit).expect("cmd.exe printed the word its environment gave it");
+    assert!(took <= launched.elapsed(), "the time is from the launch, so it cannot be longer than the time since it: {took:?}");
+    pty.kill();
+
+    // A key typed in, and the output it causes. This one keeps cmd.exe's echo on: `/Q` turns it
+    // off, and cmd.exe then shows no prompt to wait for.
+    let mut pty = open(&[], &[]);
+    pty.wait_for(b">", limit).expect("cmd.exe showed its prompt");
+    let sent = Instant::now();
+    pty.send(b"echo typed-here\r").unwrap();
+    let echoed = pty.wait_for(b"typed-here", limit).expect("the typed line came back");
+    assert!(echoed <= sent.elapsed(), "the time is from the send, not from the launch: {echoed:?} against {:?} since the send", sent.elapsed());
+
+    // A needle that never comes is None when its limit is up: not at once, because the limit
+    // counts from the send and not from the launch, and not a hang.
+    let sent = Instant::now();
+    pty.send(b"\r").unwrap();
+    assert!(pty.wait_for(b"never printed", Duration::from_millis(300)).is_none(), "a needle that never comes is None");
+    let waited = sent.elapsed();
+    assert!(waited >= Duration::from_millis(250), "the limit counts from the send, so the wait runs about 300 ms: {waited:?}");
+    assert!(waited < Duration::from_secs(5), "a limit is not a hang: {waited:?}");
+
+    // With no needle, the first output of any kind: a bare Enter makes cmd.exe draw a new prompt.
+    let sent = Instant::now();
+    pty.send(b"\r").unwrap();
+    let redrawn = pty.wait_for(b"", limit).expect("the program drew after a key");
+    assert!(redrawn <= sent.elapsed(), "the time is from the send: {redrawn:?}");
+    pty.kill();
 }
