@@ -1,8 +1,7 @@
 //! Settings' Plugins section (see crate::app::settings): each plugin found in the plugins folder
 //! with its version and author, on or off, and why one did not load (a dim row, with the whole
 //! reason on the line under the page). A plugin that stopped after an error says so until the
-//! next start. In a player that does not run plugins (another Prestissimo has remote control),
-//! each says it does not run here. Turning one on or off is saved at once in the state file
+//! next start. Turning one on or off is saved at once in the state file
 //! ([`App::set_plugins_state`]) and takes effect at the next start, since plugins load once, as
 //! Prestissimo starts; the section says so. Each change is made to the list as the file holds it
 //! then, so two windows never undo each other's changes. Then the plugins folder, which Enter
@@ -341,7 +340,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             (false, LoadState::Loaded) if e.stopped.is_some() => (with_details("Stopped"), Tone::Warn),
             (false, LoadState::Loaded) => (with_details("On"), Tone::On),
             (false, LoadState::Off) => ("On at the next start".into(), Tone::On),
-            (false, LoadState::NotHere) => (with_details("Not running here"), Tone::Muted),
             (false, LoadState::NextStart) => (with_details("From the next start"), Tone::Warn),
         };
         if let Some(version) = self.plugin_update(i) {
@@ -350,8 +348,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         (text, tone)
     }
 
-    /// The line under the page for plugin `i`: why it did not load, why it stopped, why it does
-    /// not run here, or what it is.
+    /// The line under the page for plugin `i`: why it did not load, why it stopped, or what it is.
     pub(super) fn plugin_about(&self, i: usize) -> String {
         let Some(e) = self.plugin_entry(i) else { return String::new() };
         if e.removed {
@@ -370,9 +367,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             (LoadState::NextStart, _) if !off => "Installed or updated here: it runs from the next time Prestissimo starts. x removes it (asked first).".into(),
             (LoadState::Failed(why), _) if !off => format!("{} Enter turns it off.", super::sentence(why)),
             (LoadState::Loaded, Some(why)) if !off => format!("{} It starts again the next time Prestissimo starts. Enter turns it off.", super::sentence(why)),
-            (LoadState::NotHere, _) => {
-                "Plugins run in the Prestissimo that has remote control, and another one has it. Enter turns this one on or off from the next start".into()
-            }
             _ if self.plugin_form(i).is_some() => {
                 let keys = "Enter opens its settings; Space turns it on or off from the next start";
                 match e.description.trim().trim_end_matches('.') {

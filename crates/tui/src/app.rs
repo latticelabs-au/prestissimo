@@ -455,13 +455,9 @@ pub struct App<C, E> {
     quit: bool,
     /// The first Ctrl+C was pressed: a second one before this instant quits ([`QUIT_CONFIRM`]).
     quit_armed: Option<Instant>,
-    /// This player runs headless: a player of another build that starts may take over from it
-    /// ([`hand_over`]).
-    headless: bool,
-    /// A window has the screen. It is true from the start (the tests and the in-process window
-    /// always have one); a headless player ([`App::set_headless`]) has none until one attaches
-    /// ([`App::window_attached`]). With none, no question can be answered, so a plugin's is
-    /// answered no at once.
+    /// A window has the screen. It is true from the start (the tests always have one); the
+    /// player ([`App::set_headless`]) has none until one attaches ([`App::window_attached`]).
+    /// With none, no question can be answered, so a plugin's is answered no at once.
     window: bool,
     /// The plugin mode a window asked to start in, kept until that plugin has loaded (the plugins
     /// load after the first frame).
@@ -589,7 +585,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             dirty: true,
             quit: false,
             quit_armed: None,
-            headless: false,
             window: true,
             open_wanted: None,
             plugins_loaded: false,
@@ -1272,15 +1267,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// What this player answers a window that asks to attach (see
     /// [`prestissimo_protocol::control::ControlRequest::Attach`]), whose build is `build`: `Ok`
-    /// when it is of this player's build, and an error otherwise. The in-process window answers
-    /// [`crate::control::HAS_A_WINDOW`], as a window of its own does until the window is only a
-    /// screen for the player. A window of another build is answered [`crate::screen::OTHER_BUILD`],
-    /// and starts a player of its own.
+    /// when it is of this player's build, and an error otherwise. A window of another build is
+    /// answered [`crate::screen::OTHER_BUILD`], and starts a player of its own.
     fn attach_answer(&self, build: &str) -> prestissimo_protocol::control::ControlResponse {
         use prestissimo_protocol::control::ControlResponse as Resp;
-        if !self.headless {
-            return Resp::Error { message: crate::control::HAS_A_WINDOW.into() };
-        }
         if self.build.as_deref() != Some(build) {
             return Resp::Error { message: crate::screen::OTHER_BUILD.into() };
         }

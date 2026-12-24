@@ -9,10 +9,10 @@
 //! the player quits) and its loop ends. Before the player exits, its answer reaches the asker
 //! whole ([`App::hand_over_sent`]); a request that comes meanwhile is refused, saying why.
 //!
-//! A headless player hands over only to a player of another build. The asker says its build with
-//! the request. An asker with none (a window from before this change) is refused with
+//! The player hands over only to a player of another build. The asker says its build with the
+//! request. An asker with none (a window from before this change) is refused with
 //! [`HAS_A_WINDOW`], the words such a window already knows as a refusal; one of this player's own
-//! build is refused with [`SAME_BUILD`]. A player with a window of its own never hands over.
+//! build is refused with [`SAME_BUILD`].
 //!
 //! A hand-over through the pipe comes with a claim ([`App::hand_over_asked`]): the player hands
 //! over only while the pipe server still waits for its answer, so an asker that was told the
@@ -49,10 +49,9 @@ const HAND_OVER_BEFORE: usize = 1_000;
 const HAND_OVER_SEND: Duration = crate::plugins_dll::QUIT_LIMIT;
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
-    /// This player runs headless: a player of another build that starts may take over from it,
-    /// and it has no window until one attaches ([`App::window_attached`]).
+    /// This is the player, which runs with no terminal of its own: it has no window until one
+    /// attaches ([`App::window_attached`]).
     pub fn set_headless(&mut self) {
-        self.headless = true;
         self.window = false;
     }
 
@@ -83,15 +82,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// A player asks to take over ([`App::handle_control`] calls this), saying its build as
-    /// `asker`. A headless player answers an asker of another build with what Apple Music plays,
-    /// then goes quiet, lets its plugins quit, and quits. An asker with no build is refused with
+    /// `asker`. The player answers an asker of another build with what Apple Music plays, then
+    /// goes quiet, lets its plugins quit, and quits. An asker with no build is refused with
     /// [`HAS_A_WINDOW`] and one of this player's own build with [`SAME_BUILD`]: this player plays
-    /// on and keeps the pipe. A player with a window of its own refuses any asker with
-    /// [`HAS_A_WINDOW`].
+    /// on and keeps the pipe.
     pub(super) fn hand_over(&mut self, asker: Option<&str>) -> ControlResponse {
-        if !self.headless {
-            return ControlResponse::Error { message: HAS_A_WINDOW.into() };
-        }
         match asker {
             None => return ControlResponse::Error { message: HAS_A_WINDOW.into() },
             Some(build) if self.build.as_deref() == Some(build) => return ControlResponse::Error { message: SAME_BUILD.into() },

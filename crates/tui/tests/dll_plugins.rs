@@ -13,7 +13,7 @@ use prestissimo_pluginhost::{AudioOutput, Bridge, Found, NullOutput, Services};
 use prestissimo_protocol::{Command, Event as EngineEvent};
 use prestissimo_tui::app::settings::Item;
 use prestissimo_tui::plugin_bridge::TuiBridge;
-use prestissimo_tui::plugins_dll::{load_plugins, plugins_not_here, start_window_plugins, LoadState, PluginPlaces, Runs};
+use prestissimo_tui::plugins_dll::{load_plugins, start_window_plugins, LoadState, PluginPlaces};
 use prestissimo_tui::inbox::MediaKey;
 use prestissimo_tui::{inbox, state, ui, App, FakeCatalog, Notifier, RecordingEngine, Saved, View};
 use ratatui::buffer::Buffer;
@@ -1166,7 +1166,7 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
     let empty = Folder::new("start_note_none");
 
     let mut p = player(&empty.plugins(), &[]);
-    start_window_plugins(&mut p.app, &p._notifier.clone(), &places, Runs::Window, Some("fixture"), None);
+    start_window_plugins(&mut p.app, &p._notifier.clone(), &places, Some("fixture"), None);
     assert_eq!(p.app.open_plugin_screen().map(|s| s.title()), Some("Stand-in fixture"));
     p.until_shown("Row 3", Duration::from_secs(2));
     assert!(p.hints().contains("A plugin could not load: see Settings › Plugins."), "{}", p.hints());
@@ -1175,7 +1175,7 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
 
     // Started in Apple Music's mode: on its status line.
     let mut q = player(&empty.plugins(), &[]);
-    start_window_plugins(&mut q.app, &q._notifier.clone(), &places, Runs::Window, None, None);
+    start_window_plugins(&mut q.app, &q._notifier.clone(), &places, None, None);
     assert!(q.app.open_plugin_screen().is_none());
     q.line_with("A plugin could not load: see Settings › Plugins.");
 
@@ -1183,14 +1183,14 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
     let mut r = player(&empty.plugins(), &[]);
     r.app.add_plugin(Box::new(Moded), &r._notifier.clone());
     let nowhere = PluginPlaces { folder: None, ..places };
-    start_window_plugins(&mut r.app, &r._notifier.clone(), &nowhere, Runs::Window, Some("moded"), None);
+    start_window_plugins(&mut r.app, &r._notifier.clone(), &nowhere, Some("moded"), None);
     assert_eq!(r.app.open_plugin_screen().map(|s| s.title()), Some("Moded"));
     // It is the player's status line, which every mode draws.
     assert_eq!(r.app.status(), Some("Plugins are off: %LOCALAPPDATA% is not set to a full path."));
 }
 
 #[test]
-fn the_player_that_runs_the_plugins_tidies_their_folder_first_and_another_leaves_it() {
+fn the_player_tidies_the_plugins_folder_before_it_loads_them() {
     let folder = Folder::new("tidy");
     folder.plugin("fixture", true);
     let dir = folder.plugins().join("fixture");
@@ -1200,14 +1200,9 @@ fn the_player_that_runs_the_plugins_tidies_their_folder_first_and_another_leaves
     let places = PluginPlaces { folder: Some(folder.plugins()), state: folder.state(), log: folder.0.join("plugins.log") };
     let empty = Folder::new("tidy_none");
 
-    // A window without the pipe leaves the folder as it is.
-    let mut p = player(&empty.plugins(), &[]);
-    start_window_plugins(&mut p.app, &p._notifier.clone(), &places, Runs::Elsewhere, None, None);
-    assert!(dir.join("manifest.toml.new").exists() && dir.join("fixture.dll.old").exists());
-
-    // The window that runs them finishes the update before it loads it.
+    // The player finishes the update before it loads it.
     let mut q = player(&empty.plugins(), &[]);
-    start_window_plugins(&mut q.app, &q._notifier.clone(), &places, Runs::Window, None, None);
+    start_window_plugins(&mut q.app, &q._notifier.clone(), &places, None, None);
     assert!(!dir.join("manifest.toml.new").exists() && !dir.join("fixture.dll.old").exists());
     q.select(Item::Plugin(0));
     let row = q.line_with("Stand-in fixture");
@@ -1307,27 +1302,6 @@ fn a_folder_skipped_for_an_in_process_plugins_id_shows_off_once_turned_off() {
     next.select(Item::Plugin(0));
     let row = next.line_with("Stand-in fixture");
     assert!(row.contains("Off · 1.0.0") && !row.contains("next start"), "{row}");
-}
-
-#[test]
-fn a_player_that_does_not_run_plugins_still_lists_them_and_saves_on_and_off() {
-    let folder = Folder::new("not_here");
-    folder.plugin("fixture", true);
-    folder.plugin("other", false);
-    let path = folder.state();
-    let mut p = player(&folder.plugins(), &[]);
-    // As main.rs does when another Prestissimo has remote control: found, and nothing loaded.
-    p.app.set_plugin_status(plugins_not_here(&folder.plugins()));
-    p.app.set_plugins_state(path.clone());
-    p.select(Item::Plugin(0));
-    let row = p.line_with("Stand-in fixture");
-    assert!(row.contains("Not running here · 1.0.0 · latticelabs-au"), "{row}");
-    p.line_with("another one has it");
-    assert!(p.line_with("Stand-in other").contains("Not running here"));
-    // Turning one off is saved, for the next start.
-    p.key(KeyCode::Enter);
-    assert_eq!(state::load_plugins_off(&path), ["fixture"]);
-    assert!(p.line_with("Stand-in fixture").contains("Off · 1.0.0"));
 }
 
 #[test]

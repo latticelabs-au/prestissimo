@@ -25,7 +25,8 @@
 //! ([`Update::WindowGone`]). The frames go the other way, written by the link's writer thread, while
 //! this thread waits for input: a synchronous pipe handle would serialize the two and hold every
 //! frame up until the next key, so the pipe's instances are opened for overlapped I/O (`Pipe`).
-//! A player served without a link answers an `Attach` with [`NO_SCREEN`] at once.
+//! (Only a test's stand-in is served without a link: it answers an `Attach` with [`NO_SCREEN`] at
+//! once.)
 //!
 //! A hand-over goes to the loop as [`Update::HandOver`], with a [`HandOverClaim`]: the loop
 //! carries it out only if it comes to it while the server still waits for the answer. One the
@@ -103,13 +104,16 @@ const HAND_OVER_ANSWER: Duration = CONNECT_WAIT.saturating_add(REPLY_TIMEOUT).sa
 /// The longest answer to a hand-over a starting player reads: a queue of 50,000 songs with long
 /// names fits.
 const HAND_OVER_LINE: u64 = 64 << 20;
-/// What the window says when another player has the pipe and did not hand it over.
+/// What a starting player says (in `headless.log`) when another player has the pipe and did not
+/// hand it over.
 pub const COULD_NOT_HAND_OVER: &str = "Another Prestissimo is running and could not hand over, so plugins are off.";
-/// What the window says when a headless player handed over its music but its pipe never freed.
+/// What a starting player says (in `headless.log`) when a headless player handed over its music but
+/// its pipe never freed.
 pub const TOOK_OVER_WITHOUT_PIPE: &str = "Took over from the other Prestissimo, but it kept remote control, so plugins are off.";
-/// What a player with a window of its own answers a hand-over, whoever asks, and what a headless
-/// player answers one that comes with no build (a window from before builds). These are the exact
-/// words such a window classifies as a refusal, so they never change.
+/// What a player with a window of its own (a release from before the window became a view of the
+/// player) answers a hand-over, whoever asks, and what a headless player answers one that comes
+/// with no build (a window from before builds). These are the exact words such a window
+/// classifies as a refusal, so they never change.
 pub const HAS_A_WINDOW: &str = "This Prestissimo has a window of its own, so it keeps remote control and its plugins.";
 /// What a headless player answers a hand-over from a player of its own build: that build is
 /// already running, so the asker has nothing to take over.
@@ -141,9 +145,9 @@ impl std::fmt::Display for Taken {
 
 impl std::error::Error for Taken {}
 
-/// The other player said no to a hand-over, and keeps the pipe: it has a window of its own, it is
-/// of the same build, another player is taking over from it, or its loop did not come to the
-/// request in time.
+/// The other player said no to a hand-over, and keeps the pipe: it has a window of its own (a
+/// release from before the window became a view of the player), it is of the same build, another
+/// player is taking over from it, or its loop did not come to the request in time.
 #[derive(Debug)]
 pub struct Refused(pub String);
 
@@ -218,19 +222,10 @@ impl Serving {
     }
 }
 
-/// Starts serving remote control on [`prestissimo_protocol::control::pipe_name`] for this player. Fails
-/// at once when another player (the TUI or `prestissimo --headless`) already serves it, with
-/// [`Taken`]. It serves no screen: an `Attach` is answered [`NO_SCREEN`].
-pub fn serve(notifier: Notifier) -> Result<Serving> {
-    serve_on(&prestissimo_protocol::control::pipe_name(), notifier)
-}
-
-/// [`serve`] on any pipe name (tests use names of their own).
-pub fn serve_on(name: &str, notifier: Notifier) -> Result<Serving> {
-    serve_with(name, notifier, REPLY_TIMEOUT, None)
-}
-
-/// [`serve`] for the player: a window that attaches is shown the screen drawn into `link`.
+/// Starts serving remote control on [`prestissimo_protocol::control::pipe_name`] for this player: a
+/// window that attaches is shown the screen drawn into `link`. Fails at once when another player
+/// already serves the pipe, with [`Taken`]. A player takes the pipe only through here and
+/// [`start_player`], which asks a player of another build to hand over first.
 pub fn serve_player(notifier: Notifier, link: WindowLink) -> Result<Serving> {
     serve_player_on(&prestissimo_protocol::control::pipe_name(), notifier, link)
 }
@@ -259,12 +254,33 @@ fn serve_with(name: &str, notifier: Notifier, timeout: Duration, link: Option<Wi
 }
 
 /// The pipe opened as a client, at the identification level only (as prestissimo-mcp opens it):
-/// the name is predictable, so another account could serve it first.
-fn open_client(name: &str) -> io::Result<File> {
+/// the name is predictable, so another account could serve it first. `flags` are the file flags
+/// to add (`FILE_FLAG_OVERLAPPED`, for a connection that reads and writes at once).
+fn open_pipe(name: &str, flags: u32) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     /// `SECURITY_IDENTIFICATION` (std adds `SECURITY_SQOS_PRESENT`).
     const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
-    std::fs::OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION).open(name)
+    std::fs::OpenOptions::new().read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION).custom_flags(flags).open(name)
+}
+
+/// The pipe opened for one request and its answer (see [`open_pipe`]).
+fn open_client(name: &str) -> io::Result<File> {
+    open_pipe(name, 0)
+}
+
+/// The pipe opened as a window's connection: for overlapped I/O, so that reading the player's
+/// frames and writing the window's keys never wait on each other (see [`Pipe`]). It waits up to
+/// [`CONNECT_WAIT`] while every instance is busy, as the server opens the next one right after
+/// each connection. The error of a pipe nobody serves is `NotFound`.
+pub(crate) fn open_screen(name: &str) -> io::Result<Pipe> {
+    let deadline = Instant::now() + CONNECT_WAIT;
+    loop {
+        match open_pipe(name, FILE_FLAG_OVERLAPPED.0) {
+            Ok(file) => return Pipe::new(OwnedHandle::from(file)),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// What a headless player played as it handed over (see [`ControlRequest::HandOver`]).
@@ -339,8 +355,8 @@ pub enum PlayerStart {
     Serving { serving: Serving, handed: Option<HandedOver> },
     /// A player of this build serves the pipe: this one has nothing to take over.
     SameBuild,
-    /// A player with a window of its own holds the pipe and refuses to hand over: an older
-    /// window, which cannot pair with this player, or the in-process window.
+    /// A player with a window of its own holds the pipe and refuses to hand over: a window from
+    /// before the window became a view of the player. It cannot pair with this player.
     OlderWindow,
     /// Remote control is off in this player, with the sentence that says why (for its status
     /// line, or for `headless.log`).
@@ -417,31 +433,6 @@ pub fn signal_ready(event_name: &str) -> io::Result<()> {
     // SAFETY: the handle is valid for the call.
     unsafe { SetEvent(HANDLE(event.as_raw_handle())) }?;
     Ok(())
-}
-
-/// How the in-process window's start went with remote control: [`PlayerStart`] as the window
-/// shows it, until the window is only a screen for a player of its own.
-pub struct TakeOver {
-    /// Why remote control, and so plugins, are off in this window: a sentence for its status
-    /// line. None when it serves the pipe.
-    pub off: Option<String>,
-    /// What a headless player played as it handed over, for this window to play on.
-    pub handed: Option<HandedOver>,
-    /// The pipe, when this window serves it.
-    pub serving: Option<Serving>,
-}
-
-impl From<PlayerStart> for TakeOver {
-    /// A player of this build, or a window, that holds the pipe is one that "could not hand over"
-    /// to this window.
-    fn from(start: PlayerStart) -> TakeOver {
-        let off = |why: &str| TakeOver { off: Some(why.to_owned()), handed: None, serving: None };
-        match start {
-            PlayerStart::Serving { serving, handed } => TakeOver { off: None, handed, serving: Some(serving) },
-            PlayerStart::SameBuild | PlayerStart::OlderWindow => off(COULD_NOT_HAND_OVER),
-            PlayerStart::Failed(why) => off(&why),
-        }
-    }
 }
 
 /// A new instance of the pipe, waiting for its client. It is opened for overlapped I/O (see
@@ -899,6 +890,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
+
+    /// Serves `name` with no screen: an `Attach` is answered [`NO_SCREEN`] without troubling the loop.
+    /// No player is served this way, so it is a test's alone.
+    fn serve_on(name: &str, notifier: Notifier) -> Result<Serving> {
+        serve_with(name, notifier, REPLY_TIMEOUT, None)
+    }
 
     fn unique_name() -> String {
         static N: AtomicUsize = AtomicUsize::new(0);
@@ -1495,21 +1492,6 @@ mod tests {
         let started = start_player_with(&name, &n, "b", WindowLink::new(), Duration::from_millis(300));
         assert!(t.elapsed() >= Duration::from_millis(300), "{:?}", t.elapsed());
         assert!(matches!(&started, PlayerStart::Failed(why) if why == TOOK_OVER_WITHOUT_PIPE), "{started:?}");
-    }
-
-    /// The in-process window sees a start as it always saw a take-over: why remote control is off,
-    /// what was handed over, and the pipe when it serves it.
-    #[test]
-    fn the_window_sees_how_the_start_went() {
-        let off = |start: PlayerStart| TakeOver::from(start).off;
-        assert_eq!(off(PlayerStart::SameBuild).as_deref(), Some(COULD_NOT_HAND_OVER));
-        assert_eq!(off(PlayerStart::OlderWindow).as_deref(), Some(COULD_NOT_HAND_OVER));
-        assert_eq!(off(PlayerStart::Failed("why".into())).as_deref(), Some("why"));
-        let (n, _starting) = inbox();
-        let took = TakeOver::from(start_player_with(&unique_name(), &n, "b", WindowLink::new(), Duration::ZERO));
-        assert_eq!(took.off, None);
-        assert!(took.handed.is_none());
-        took.serving.unwrap().stop();
     }
 
     #[test]

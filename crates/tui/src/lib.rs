@@ -1,6 +1,10 @@
 //! prestissimo's terminal UI: a native Apple Music player front end (ratatui + crossterm, no browser
 //! engine). Playback runs in the `prestissimo-engine` child process, driven over [`engine::EngineLink`].
 //!
+//! The window ([`window`]) is a view of the player and nothing more: it attaches to the player over
+//! the control pipe, starting one when none runs, sends it the terminal's keys and writes what it
+//! draws.
+//!
 //! The player's loop ([`player`]) sleeps until something happens: the engine, or the inbox, which
 //! carries remote control, background results and, from the window attached, its keys and size.
 //! While a song plays it also ticks at 4 Hz for the progress bar, and a second after the volume or
@@ -47,6 +51,8 @@ pub mod state;
 pub mod ui;
 /// The player's one volume and mute.
 pub mod volume;
+/// The window: a view of the player, attached over the control pipe.
+pub mod window;
 
 pub use app::{App, View};
 /// The "more" menus, ratings and mute (a child module of `app`).

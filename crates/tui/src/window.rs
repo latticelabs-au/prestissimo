@@ -1,0 +1,686 @@
+//! The window: `prestissimo` started with no subcommand. It is a view of the player and nothing
+//! more. It opens no library, starts no engine and loads no plugin.
+//!
+//! [`run`] attaches to the player serving the control pipe ([`connect`]), starting one when none
+//! runs: `prestissimo --headless --ready <event>`, detached, which sets the named event once it
+//! serves the pipe. The window starts it first thing and takes the terminal (raw mode, the
+//! alternate screen, no cursor) while it starts, then waits on the event and on the process, so
+//! that a player that ends tells the window why. Nothing polls.
+//!
+//! Attached, the connection carries the screen. Two threads, each asleep until there is work:
+//! [`to_input`] turns the console's events into lines of JSON for the player, and the player's
+//! frames are written to the terminal as they come. The window ends on the player's goodbye
+//! ([`Bye`]) or when the connection ends, and gives the terminal back on every way out: a
+//! [`RawScreen`] does it as it drops, and a panic hook does it before the panic's message is
+//! printed.
+//!
+//! The connection is opened for overlapped I/O ([`crate::control`]'s `Pipe`): a handle opened for
+//! synchronous I/O would hold every key back while the window waits for the next frame.
+
+use crate::build;
+use crate::control::{self, BUSY_MESSAGE, EXIT_OLDER_WINDOW, EXIT_SAME_BUILD, HANDING_OVER, HAND_OVER_WAIT, SHUTTING_DOWN};
+use crate::control::Pipe;
+use crate::screen::OTHER_BUILD;
+use crossterm::event::{Event as TermEvent, KeyCode as TermKeyCode, KeyEvent, KeyEventKind};
+use prestissimo_protocol::control::{ControlRequest, ControlResponse};
+use prestissimo_protocol::spawn;
+use prestissimo_protocol::window::{read_output, Bye, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
+use std::io::{self, BufReader, Cursor, Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::System::Threading::{CreateEventW, GetExitCodeProcess, WaitForMultipleObjects};
+
+/// How long the window waits for a player it started to serve the pipe: as long as the slowest
+/// player that has to wait for another to exit and let the pipe go ([`HAND_OVER_WAIT`]), with two
+/// seconds to spare. A player that is not ready by then is given up on.
+pub const PLAYER_READY_WAIT: Duration = HAND_OVER_WAIT.saturating_add(Duration::from_secs(2));
+/// What the window says when another window took the screen.
+pub const OPENED_ELSEWHERE: &str = "Prestissimo opened in another window.";
+/// What the window says when the player's end of the connection went with no goodbye.
+pub const STOPPED_UNEXPECTEDLY: &str = r"Prestissimo stopped unexpectedly. See %LOCALAPPDATA%\prestissimo\headless.log.";
+/// What the window says when a window from before this one holds the pipe.
+pub const OLDER_WINDOW: &str = "An older Prestissimo window is open. Close it and open Prestissimo again.";
+/// What the window says when the player it started was not ready in time.
+pub const DID_NOT_START: &str = r"Prestissimo did not start in time. See %LOCALAPPDATA%\prestissimo\headless.log.";
+
+/// The longest answer to an `Attach` the window reads: the player's answers are far shorter.
+const MAX_ANSWER: usize = 1 << 20;
+
+/// A player the window started: what it waits on.
+#[derive(Debug)]
+pub struct Started {
+    /// A manual-reset event the player sets once it serves the pipe.
+    pub ready: OwnedHandle,
+    /// The player's process, from the spawn itself: it is signalled when the player exits, and its
+    /// exit code says why ([`EXIT_SAME_BUILD`], [`EXIT_OLDER_WINDOW`]).
+    pub process: OwnedHandle,
+}
+
+/// The window's end of an attached connection: what the player sends, and what the window sends.
+pub struct Attached {
+    pub reader: Box<dyn Read + Send>,
+    pub writer: Box<dyn Write + Send>,
+}
+
+impl std::fmt::Debug for Attached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Attached { .. }")
+    }
+}
+
+/// How [`connect`] ended.
+#[derive(Debug)]
+pub enum Outcome {
+    /// The player showed its screen to this window: the connection is its screen now.
+    Attached(Attached),
+    /// A window from before the window became a view of the player holds the pipe, and refuses to
+    /// hand over.
+    OlderWindow,
+    /// The player the window started did not serve the pipe in time, or ended without saying why.
+    DidNotStart,
+    /// Anything else, as a sentence.
+    Failed(String),
+}
+
+/// What one try at attaching came to.
+enum Attach {
+    Attached(Attached),
+    /// No player to attach to: none serves the pipe, it is of another build, it cannot read the
+    /// request (a player from before windows were views), or it is on its way out. A new player
+    /// is what the window needs.
+    Start,
+    /// The player's loop did not come to the request in time.
+    Busy,
+    /// The player said no, or could not be reached: why, as a sentence.
+    Refused(String),
+}
+
+/// What the player's answer to an `Attach` means for the window.
+fn classify(answer: ControlResponse) -> Result<(), Attach> {
+    match answer {
+        ControlResponse::Ok => Ok(()),
+        ControlResponse::Error { message } => Err(match message.as_str() {
+            m if m == OTHER_BUILD || m == SHUTTING_DOWN || m == HANDING_OVER || m.starts_with("malformed request") => Attach::Start,
+            m if m == BUSY_MESSAGE => Attach::Busy,
+            _ => Attach::Refused(message),
+        }),
+        other => Err(Attach::Refused(format!("Prestissimo's player answered something unexpected: {other:?}"))),
+    }
+}
+
+/// The player serving `name` is asked to show its screen to this window (`build`, `size`, and the
+/// plugin mode to open, if any).
+fn attach(name: &str, build: &str, (width, height): (u16, u16), open: Option<&str>) -> Attach {
+    let pipe = match control::open_screen(name) {
+        Ok(pipe) => pipe,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Attach::Start,
+        Err(e) => return Attach::Refused(format!("Prestissimo could not reach its player: {e}.")),
+    };
+    let request = ControlRequest::Attach { build: build.to_owned(), width, height, open: open.map(str::to_owned) };
+    let mut line = serde_json::to_string(&request).expect("a request always encodes");
+    line.push('\n');
+    if let Err(e) = (&pipe).write_all(line.as_bytes()) {
+        return Attach::Refused(format!("Prestissimo could not reach its player: {e}."));
+    }
+    let (answer, early) = match read_line(&pipe) {
+        Ok(read) => read,
+        Err(e) => return Attach::Refused(format!("Prestissimo could not read its player's answer: {e}.")),
+    };
+    let answer = std::str::from_utf8(&answer).map_err(io::Error::other).and_then(|text| prestissimo_protocol::decode::<ControlResponse>(text).map_err(io::Error::other));
+    match answer.map_err(|e| Attach::Refused(format!("Prestissimo could not read its player's answer: {e}."))).map(classify) {
+        Ok(Ok(())) => {
+            let pipe = Arc::new(pipe);
+            Attach::Attached(Attached { reader: Box::new(Reader { pipe: Arc::clone(&pipe), early: Cursor::new(early) }), writer: Box::new(Writer(pipe)) })
+        }
+        Ok(Err(not)) | Err(not) => not,
+    }
+}
+
+/// Reads up to the first newline: the line, and what came in the same reads after it (the start of
+/// the screen, which follows the answer at once).
+fn read_line(pipe: &Pipe) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut got = Vec::with_capacity(512);
+    let mut buf = [0u8; 4096];
+    loop {
+        if let Some(end) = got.iter().position(|&b| b == b'\n') {
+            let rest = got.split_off(end + 1);
+            got.pop();
+            return Ok((got, rest));
+        }
+        if got.len() > MAX_ANSWER {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "an answer longer than the longest allowed"));
+        }
+        match (&*pipe).read(&mut buf)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => got.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+/// What the player sends: what came in with its answer first, then the connection.
+struct Reader {
+    pipe: Arc<Pipe>,
+    early: Cursor<Vec<u8>>,
+}
+
+impl Read for Reader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.early.read(buf)? {
+            0 => (&*self.pipe).read(buf),
+            n => Ok(n),
+        }
+    }
+}
+
+/// What the window sends.
+struct Writer(Arc<Pipe>);
+
+impl Write for Writer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What the wait for a player ended on.
+enum Waited {
+    /// It serves the pipe.
+    Ready,
+    /// It ended with this exit code.
+    Exited(u32),
+    /// It did neither within the time.
+    TimedOut,
+    /// The wait itself failed.
+    Failed,
+}
+
+/// Waits for the player to say it serves the pipe, or to end, for at most `wait`. Asleep until one
+/// of them happens.
+fn wait_for(started: &Started, wait: Duration) -> Waited {
+    let handles = [HANDLE(started.ready.as_raw_handle()), HANDLE(started.process.as_raw_handle())];
+    // INFINITE is u32::MAX: a wait that long is capped just short of it.
+    let millis = wait.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+    // SAFETY: two handles that live as long as `started`; the call only waits.
+    let woke = unsafe { WaitForMultipleObjects(&handles, false, millis) };
+    if woke == WAIT_OBJECT_0 {
+        // Both can be signalled at once (a player that served and ended): the event wins.
+        Waited::Ready
+    } else if woke.0 == WAIT_OBJECT_0.0 + 1 {
+        let mut code = 0u32;
+        // SAFETY: a valid process handle and an out pointer to a local.
+        match unsafe { GetExitCodeProcess(handles[1], &mut code) } {
+            Ok(()) => Waited::Exited(code),
+            Err(_) => Waited::Failed,
+        }
+    } else if woke == WAIT_TIMEOUT {
+        Waited::TimedOut
+    } else {
+        Waited::Failed
+    }
+}
+
+/// Attaches to the player serving the pipe `name`, a player of `build`, showing a screen of `size`
+/// (and opening the plugin mode `open`, if given). With no player to attach to (none serves the
+/// pipe, it is of another build, or it cannot read an `Attach`), it calls `start` once, which
+/// starts a player and gives what to wait on, and waits at most `wait` for it:
+/// - the player is ready, or exited with [`EXIT_SAME_BUILD`] (another player of this build serves
+///   the pipe): it attaches again;
+/// - it exited with [`EXIT_OLDER_WINDOW`] ([`Outcome::OlderWindow`]), or any other code, or the
+///   time ran out ([`Outcome::DidNotStart`]).
+pub fn connect(name: &str, build: &str, size: (u16, u16), open: Option<&str>, start: &mut dyn FnMut() -> io::Result<Started>, wait: Duration) -> Outcome {
+    match attach(name, build, size, open) {
+        Attach::Attached(attached) => return Outcome::Attached(attached),
+        Attach::Start => {}
+        Attach::Busy => return Outcome::Failed(BUSY_MESSAGE.into()),
+        Attach::Refused(why) => return Outcome::Failed(why),
+    }
+    let started = match start() {
+        Ok(started) => started,
+        Err(e) => return Outcome::Failed(format!("Prestissimo could not start its player: {e}.")),
+    };
+    let deadline = Instant::now() + wait;
+    match wait_for(&started, wait) {
+        Waited::Ready => {}
+        Waited::Exited(code) if code == EXIT_SAME_BUILD as u32 => {}
+        Waited::Exited(code) if code == EXIT_OLDER_WINDOW as u32 => return Outcome::OlderWindow,
+        Waited::Exited(_) | Waited::TimedOut | Waited::Failed => return Outcome::DidNotStart,
+    }
+    // The player serves the pipe, but its loop may not be at it yet: an answer that says it is
+    // busy is asked again until the time is up.
+    loop {
+        match attach(name, build, size, open) {
+            Attach::Attached(attached) => return Outcome::Attached(attached),
+            Attach::Busy if Instant::now() < deadline => {}
+            Attach::Busy | Attach::Start => return Outcome::DidNotStart,
+            Attach::Refused(why) => return Outcome::Failed(why),
+        }
+    }
+}
+
+/// A named manual-reset event, not set. A player started with its name sets it
+/// ([`control::signal_ready`]).
+fn named_event(name: &str) -> io::Result<OwnedHandle> {
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the handle it returns is ours.
+    let event = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) }.map_err(io::Error::from)?;
+    // SAFETY: a valid handle we own from here on.
+    Ok(unsafe { OwnedHandle::from_raw_handle(event.0) })
+}
+
+/// A name for the event a player started now signals, which no other window's is.
+fn ready_event_name() -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("prestissimo-ready-{}-{}-{now}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Starts the player: this program with `--headless --ready <a new named event>`, through the one
+/// way the player is started ([`spawn::spawn_detached`]). It inherits this process's environment,
+/// so `PRESTISSIMO_DEMO` applies to a player started here. It runs from the program's own folder,
+/// so it never holds one of the user's open.
+pub fn start_player() -> io::Result<Started> {
+    let exe = std::env::current_exe()?;
+    let name = ready_event_name();
+    let ready = named_event(&name)?;
+    let spawned = spawn::spawn_detached(&exe, &["--headless", "--ready", &name], exe.parent())?;
+    Ok(Started { ready, process: spawned.process })
+}
+
+/// The terminal's mode, as the window takes it and gives it back. The real one is [`RealConsole`];
+/// a test's counts.
+pub trait Console: Send + Sync + 'static {
+    /// Takes the terminal: raw mode, the alternate screen, no cursor. On an error it has left the
+    /// terminal as it found it.
+    fn enter(&self) -> io::Result<()>;
+    /// Gives the terminal back as it was. Called once, and only after `enter` succeeded.
+    fn restore(&self);
+}
+
+/// This process's console.
+pub struct RealConsole;
+
+impl Console for RealConsole {
+    fn enter(&self) -> io::Result<()> {
+        use crossterm::cursor::Hide;
+        use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen};
+        enable_raw_mode()?;
+        // Writing a command to a console turns its escape sequences on: the player's frames are
+        // written as they are.
+        if let Err(e) = crossterm::execute!(io::stdout(), EnterAlternateScreen, Hide) {
+            let _ = disable_raw_mode();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn restore(&self) {
+        use crossterm::cursor::Show;
+        use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
+        let _ = crossterm::execute!(io::stdout(), Show, LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+    }
+}
+
+/// What a [`RawScreen`] and a panic hook share.
+struct Shared<C> {
+    console: C,
+    state: AtomicU8,
+}
+
+impl<C: Console> Shared<C> {
+    const FREE: u8 = 0;
+    const TAKEN: u8 = 1;
+    const GIVEN_BACK: u8 = 2;
+
+    fn enter(&self) -> io::Result<()> {
+        if self.state.load(Ordering::Acquire) != Self::FREE {
+            return Ok(());
+        }
+        self.console.enter()?;
+        self.state.store(Self::TAKEN, Ordering::Release);
+        Ok(())
+    }
+
+    /// Gives the terminal back if it was taken and not given back yet: exactly once, whichever
+    /// of the guard and the panic hook comes first.
+    fn restore(&self) {
+        if self.state.compare_exchange(Self::TAKEN, Self::GIVEN_BACK, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.console.restore();
+        }
+    }
+}
+
+/// The terminal, taken by the window and given back as this drops, on every way out (a panic
+/// unwinding included).
+pub struct RawScreen<C: Console> {
+    shared: Arc<Shared<C>>,
+}
+
+impl<C: Console> RawScreen<C> {
+    /// A guard over `console`, which it has not taken yet ([`RawScreen::enter`]).
+    pub fn new(console: C) -> RawScreen<C> {
+        RawScreen { shared: Arc::new(Shared { console, state: AtomicU8::new(Shared::<C>::FREE) }) }
+    }
+
+    /// Takes the terminal, once: taking it again does nothing.
+    pub fn enter(&self) -> io::Result<()> {
+        self.shared.enter()
+    }
+
+    /// Gives the terminal back now, if it was taken and not given back yet.
+    pub fn restore(&self) {
+        self.shared.restore();
+    }
+
+    /// What gives the terminal back, for a panic hook: it reaches the same once-only rule as this
+    /// guard, so the terminal is never given back twice.
+    pub fn restorer(&self) -> impl Fn() + Send + Sync + 'static {
+        let shared = Arc::clone(&self.shared);
+        move || shared.restore()
+    }
+}
+
+impl<C: Console> Drop for RawScreen<C> {
+    fn drop(&mut self) {
+        self.shared.restore();
+    }
+}
+
+/// The terminal's input: its events, one at a time.
+pub trait Keys: Send + 'static {
+    /// The next event; waits for one. An error means the console is gone.
+    fn next(&mut self) -> io::Result<TermEvent>;
+    /// Whether more input is already waiting behind the event just read.
+    fn more_waiting(&mut self) -> bool;
+}
+
+/// This process's console input.
+pub struct ConsoleKeys;
+
+impl Keys for ConsoleKeys {
+    fn next(&mut self) -> io::Result<TermEvent> {
+        crossterm::event::read()
+    }
+
+    fn more_waiting(&mut self) -> bool {
+        crossterm::event::poll(Duration::ZERO).unwrap_or(false)
+    }
+}
+
+/// What the window reads and writes besides the connection.
+pub struct Io {
+    /// Where the player's frames go: the terminal.
+    pub out: Box<dyn Write + Send>,
+    /// The console's events.
+    pub keys: Box<dyn Keys>,
+    /// Where a closing sentence goes, once the terminal is back.
+    pub said: Box<dyn Write + Send>,
+}
+
+/// How an attached window ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+    /// The player's last word.
+    Bye(Bye),
+    /// The connection ended with no goodbye.
+    Lost,
+    /// The terminal could not be written to.
+    ScreenGone,
+    /// The console could not be read.
+    InputGone,
+    /// A thread panicked.
+    Panicked,
+    /// A thread ended with nothing to say (the player went; the other thread says how).
+    Quiet,
+}
+
+/// Reports how a thread ended when it drops, a panic's unwinding included.
+struct Report {
+    to: Sender<Ending>,
+    ending: Ending,
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        let _ = self.to.send(self.ending);
+    }
+}
+
+/// Writes the player's frames to the terminal as they come, until its goodbye or the end of the
+/// connection.
+fn show(reader: Box<dyn Read + Send>, out: &mut dyn Write) -> Ending {
+    // One read takes a whole frame, header and all.
+    let mut reader = BufReader::with_capacity(64 << 10, reader);
+    loop {
+        match read_output(&mut reader) {
+            Ok(WindowOutput::Frame(bytes)) => {
+                if out.write_all(&bytes).and_then(|()| out.flush()).is_err() {
+                    return Ending::ScreenGone;
+                }
+            }
+            Ok(WindowOutput::Bye(why)) => return Ending::Bye(why),
+            Err(_) => return Ending::Lost,
+        }
+    }
+}
+
+/// Sends the console's events to the player, one line each, until the console is gone or the
+/// player is. A player that is gone says so on the other thread, which reads what it sent last
+/// (a goodbye, say): this one never decides that.
+fn send_keys(mut writer: Box<dyn Write + Send>, mut keys: Box<dyn Keys>) -> Ending {
+    loop {
+        let event = match keys.next() {
+            Ok(event) => event,
+            Err(_) => return Ending::InputGone,
+        };
+        let Some(input) = to_input(event, || keys.more_waiting()) else { continue };
+        let mut line = serde_json::to_string(&input).expect("an input always encodes");
+        line.push('\n');
+        if writer.write_all(line.as_bytes()).is_err() {
+            return Ending::Quiet;
+        }
+    }
+}
+
+/// An attached window: shows the player on the terminal until it ends.
+fn relay(attached: Attached, mut out: Box<dyn Write + Send>, keys: Box<dyn Keys>) -> Ending {
+    let Attached { reader, writer } = attached;
+    let (to, ends) = mpsc::channel();
+    let output = Report { to: to.clone(), ending: Ending::Panicked };
+    let input = Report { to, ending: Ending::Panicked };
+    let spawned = std::thread::Builder::new().name("window-output".into()).spawn(move || {
+        let mut report = output;
+        report.ending = show(reader, &mut out);
+    });
+    if spawned.is_err() {
+        return Ending::Panicked;
+    }
+    let spawned = std::thread::Builder::new().name("window-input".into()).spawn(move || {
+        let mut report = input;
+        report.ending = send_keys(writer, keys);
+    });
+    if spawned.is_err() {
+        return Ending::Panicked;
+    }
+    loop {
+        match ends.recv() {
+            Ok(Ending::Quiet) => {}
+            Ok(ending) => return ending,
+            // Every thread has ended and none had a word to say.
+            Err(_) => return Ending::Lost,
+        }
+    }
+}
+
+/// Says `text` on its own line, ignoring a terminal that cannot be written to.
+fn say(said: &mut dyn Write, text: &str) {
+    let _ = writeln!(said, "{text}");
+}
+
+/// The window, over what [`run`] gives it and a test replaces: `screen` (the terminal's mode),
+/// `io`, `start` (starts a player), and `connect`, which attaches (see [`connect`]), calling the
+/// `start` it is given when it needs a player. The terminal is taken as soon as the player has
+/// been started, while it starts, and given back before anything is said. Returns the exit code.
+pub fn run_on<C: Console>(
+    screen: RawScreen<C>,
+    io: Io,
+    mut start: impl FnMut() -> io::Result<Started>,
+    connect: impl FnOnce(&mut dyn FnMut() -> io::Result<Started>) -> Outcome,
+) -> i32 {
+    let Io { out, keys, mut said } = io;
+    let outcome = {
+        // The player first, then the terminal: the player takes its time while this does.
+        let mut starting = || {
+            let started = start()?;
+            // A terminal that cannot be taken is told of below, whatever the player does.
+            let _ = screen.enter();
+            Ok(started)
+        };
+        connect(&mut starting)
+    };
+    let attached = match outcome {
+        Outcome::Attached(attached) => match screen.enter() {
+            Ok(()) => attached,
+            Err(e) => {
+                drop(screen);
+                say(&mut *said, &format!("Prestissimo could not use this terminal: {e}."));
+                return 1;
+            }
+        },
+        Outcome::OlderWindow => return stop(screen, &mut *said, OLDER_WINDOW),
+        Outcome::DidNotStart => return stop(screen, &mut *said, DID_NOT_START),
+        Outcome::Failed(why) => return stop(screen, &mut *said, &why),
+    };
+    let ending = relay(attached, out, keys);
+    // The terminal is back before a word is said, so the words are seen.
+    drop(screen);
+    match ending {
+        Ending::Bye(Bye::Quit) => 0,
+        Ending::Bye(Bye::OpenedElsewhere) => {
+            say(&mut *said, OPENED_ELSEWHERE);
+            0
+        }
+        Ending::Lost => {
+            say(&mut *said, STOPPED_UNEXPECTEDLY);
+            1
+        }
+        // The terminal or the console is gone, or a panic said its piece: nobody to tell.
+        Ending::ScreenGone | Ending::InputGone | Ending::Panicked | Ending::Quiet => 1,
+    }
+}
+
+/// Gives the terminal back, says `text`, and the window's exit code for a start that came to
+/// nothing.
+fn stop<C: Console>(screen: RawScreen<C>, said: &mut dyn Write, text: &str) -> i32 {
+    drop(screen);
+    say(said, text);
+    1
+}
+
+/// The window: attaches to the player, starting one when none runs, and shows it on this
+/// terminal until it ends. Returns the exit code: 0 when the player quit or another window took
+/// the screen, 1 otherwise, so a terminal that closes its tab only on success leaves the sentence
+/// to be read.
+pub fn run(open: Option<String>) -> i32 {
+    let size = match crossterm::terminal::size() {
+        Ok(size) => size,
+        Err(e) => {
+            println!("Prestissimo needs a terminal to open in: {e}.");
+            return 1;
+        }
+    };
+    let screen = RawScreen::new(RealConsole);
+    // A panic gives the terminal back before it says what happened, or its words are lost with
+    // the alternate screen.
+    let restore = screen.restorer();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore();
+        previous(info);
+    }));
+    let io = Io { out: Box::new(io::stdout()), keys: Box::new(ConsoleKeys), said: Box::new(io::stdout()) };
+    let (name, build) = (prestissimo_protocol::control::pipe_name(), build::id());
+    run_on(screen, io, start_player, |start| connect(&name, build, size, open.as_deref(), start, PLAYER_READY_WAIT))
+}
+
+/// A terminal event as the player takes it, as a window's input. The Windows console delivers a
+/// paste as key events, all at once: a Tab with more input already waiting right behind it
+/// (`more_waiting`, asked only for a Tab) is part of a paste, not the user leaving the search box.
+/// A Tab typed alone has nothing behind it yet (not even its own key release). Only the window's
+/// console can tell, so the window works it out and sends it with the key.
+pub fn to_input(ev: TermEvent, more_waiting: impl FnOnce() -> bool) -> Option<WindowInput> {
+    match ev {
+        TermEvent::Key(k) => {
+            let pasted = k.code == TermKeyCode::Tab && k.kind != KeyEventKind::Release && more_waiting();
+            Some(WindowInput::Key(key(k, pasted)))
+        }
+        TermEvent::Resize(width, height) => Some(WindowInput::Resize { width, height }),
+        // Mouse, focus and the like were never the player's.
+        _ => None,
+    }
+}
+
+fn key(k: KeyEvent, pasted: bool) -> Key {
+    let code = match k.code {
+        TermKeyCode::Backspace => KeyCode::Backspace,
+        TermKeyCode::Enter => KeyCode::Enter,
+        TermKeyCode::Left => KeyCode::Left,
+        TermKeyCode::Right => KeyCode::Right,
+        TermKeyCode::Up => KeyCode::Up,
+        TermKeyCode::Down => KeyCode::Down,
+        TermKeyCode::Home => KeyCode::Home,
+        TermKeyCode::End => KeyCode::End,
+        TermKeyCode::PageUp => KeyCode::PageUp,
+        TermKeyCode::PageDown => KeyCode::PageDown,
+        TermKeyCode::Tab => KeyCode::Tab,
+        TermKeyCode::BackTab => KeyCode::BackTab,
+        TermKeyCode::Delete => KeyCode::Delete,
+        TermKeyCode::Insert => KeyCode::Insert,
+        TermKeyCode::F(n) => KeyCode::F(n),
+        TermKeyCode::Char(c) => KeyCode::Char(c),
+        TermKeyCode::Esc => KeyCode::Esc,
+        TermKeyCode::CapsLock => KeyCode::CapsLock,
+        TermKeyCode::ScrollLock => KeyCode::ScrollLock,
+        TermKeyCode::NumLock => KeyCode::NumLock,
+        TermKeyCode::PrintScreen => KeyCode::PrintScreen,
+        TermKeyCode::Pause => KeyCode::Pause,
+        TermKeyCode::Menu => KeyCode::Menu,
+        TermKeyCode::KeypadBegin => KeyCode::KeypadBegin,
+        // Media and modifier keys alone mean nothing to the player.
+        _ => KeyCode::Null,
+    };
+    let kind = match k.kind {
+        KeyEventKind::Press => KeyKind::Press,
+        KeyEventKind::Repeat => KeyKind::Repeat,
+        KeyEventKind::Release => KeyKind::Release,
+    };
+    Key { code, modifiers: k.modifiers.bits(), kind, pasted }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the player's answer to an `Attach` means for a window: a player of another build, one
+    /// that cannot read the request, and one on its way out are each replaced by a new player;
+    /// a busy one is asked again; anything else is the answer.
+    #[test]
+    fn the_answer_to_an_attach_says_whether_a_new_player_is_needed() {
+        let error = |message: &str| ControlResponse::Error { message: message.into() };
+        assert!(matches!(classify(ControlResponse::Ok), Ok(())));
+        for starts in [OTHER_BUILD, SHUTTING_DOWN, HANDING_OVER, "malformed request: unknown variant `attach`, expected one of `now_playing`"] {
+            assert!(matches!(classify(error(starts)), Err(Attach::Start)), "{starts}");
+        }
+        assert!(matches!(classify(error(BUSY_MESSAGE)), Err(Attach::Busy)));
+        assert!(matches!(classify(error(control::NO_SCREEN)), Err(Attach::Refused(why)) if why == control::NO_SCREEN));
+        assert!(matches!(classify(ControlResponse::NowPlaying { now: None }), Err(Attach::Refused(_))));
+    }
+}

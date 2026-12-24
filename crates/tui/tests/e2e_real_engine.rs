@@ -5,11 +5,13 @@
 //!   .\build.ps1 build --release -p prestissimo-engine
 //!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine -- --ignored --nocapture
 //!
-//! Three cases open the real program, `prestissimo.exe`, in a pseudo console and time
-//! what a person would see: the first frame from a cold start, the first frame while a player is
-//! already running, and a key to its redraw. They need no token, network or audio output, but
-//! they use the control pipe, which is per Windows user, so they run one at a time with no other
-//! Prestissimo running (they stop and say so if one is):
+//! Three cases open the real program, `prestissimo.exe` (the window), in a pseudo console and time
+//! what a person would see: the first frame from a cold start (the window starts the player), the
+//! first frame while a player is already running, and a key to its redraw. They need no token,
+//! network or audio output, but they use the control pipe, which is per Windows user, so they run
+//! one at a time with no other Prestissimo running (they stop and say so if one is). The player
+//! outlives its window, so each case ends by pressing `q`, which quits the player, and waits for
+//! its pipe to go:
 //!
 //!   .\build.ps1 build --release --workspace
 //!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine '--' --ignored --nocapture --test-threads=1
@@ -246,9 +248,8 @@ const OPEN_LIMIT: Duration = Duration::from_secs(10);
 /// How long the window rests after its first frame before a key is sent: whatever it still draws
 /// must be out, so the key's own redraw is the next output.
 const SETTLE: Duration = Duration::from_secs(1);
-/// How long a headless player may take to exit after the window it handed over to drew its first
-/// frame. The window serves the pipe only once the player has let it go, so it is already gone.
-const HAND_OVER_LIMIT: Duration = Duration::from_secs(5);
+/// How long the player may take to exit after `q` quits it: its plugins have a few seconds to quit.
+const QUIT_LIMIT: Duration = Duration::from_secs(10);
 /// The time between one key and the next, and how long a key may take to redraw.
 const KEY_GAP: Duration = Duration::from_millis(300);
 const KEY_LIMIT: Duration = Duration::from_secs(2);
@@ -339,13 +340,21 @@ fn require_nothing_serves_the_pipe() {
     );
 }
 
-/// After a program was killed, its pipe goes with it: the next run starts from nothing.
+/// After the player quit, its pipe goes with it: the next run starts from nothing.
 fn wait_until_the_pipe_is_free() {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + QUIT_LIMIT;
     while pipe_is_served() {
-        assert!(Instant::now() < deadline, "the control pipe is still served 5 s after the program was killed");
+        assert!(Instant::now() < deadline, "the control pipe is still served {QUIT_LIMIT:?} after the player was told to quit");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Ends a run: `q` in the window quits the player (the window only shows it, and closing the
+/// window stops nothing), the window ends with it, and the pipe goes.
+fn quit_the_player(mut window: conpty::Pty) {
+    window.send(b"q").expect("q into the pseudo console");
+    wait_until_the_pipe_is_free();
+    window.kill();
 }
 
 /// The window, in a pseudo console.
@@ -378,8 +387,13 @@ impl Headless {
         Headless(child)
     }
 
-    /// Whether the player has exited within `limit`, as a headless player does once it has handed
-    /// over to a window. It waits on the process handle, so it returns the moment the player is gone.
+    /// Whether the player still runs.
+    fn runs(&mut self) -> bool {
+        self.0.try_wait().ok().flatten().is_none()
+    }
+
+    /// Whether the player has exited within `limit`, as it does once it is told to quit. It waits
+    /// on the process handle, so it returns the moment the player is gone.
     fn exits_within(&mut self, limit: Duration) -> bool {
         // SAFETY: the handle is the child's own, and stays open as long as `self.0` does.
         unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), u32::try_from(limit.as_millis()).unwrap_or(u32::MAX)) == WAIT_OBJECT_0 }
@@ -443,8 +457,7 @@ fn opening_the_window_cold_draws_its_first_frame() {
         require_nothing_serves_the_pipe();
         let mut window = start_window(&exe, &vars);
         let first = first_frame(&mut window, &marker, run);
-        window.kill();
-        wait_until_the_pipe_is_free();
+        quit_the_player(window);
         times.push(first);
     }
     report("cold open -> first frame", &times);
@@ -466,17 +479,15 @@ fn opening_the_window_with_a_player_running_draws_its_first_frame() {
         player.wait_until_it_answers();
         let mut window = start_window(&exe, &vars);
         let first = first_frame(&mut window, &marker, run);
-        // The figure counts only if the window took over: the player handed over and exited, and
-        // the window serves the pipe. Otherwise the window ran without the pipe or its plugins,
-        // which is a different path from the one measured. This is checked after the time was taken.
+        // The figure counts only if the window attached to this player: it is the one that still
+        // runs and serves the pipe (a window starts a player of its own only when none serves it).
+        // This is checked after the time was taken.
         assert!(
-            player.exits_within(HAND_OVER_LIMIT),
-            "run {run}: the headless player did not hand over: it was still running {HAND_OVER_LIMIT:?} after the window's first frame, so this run did not measure a take-over"
+            player.runs() && pipe_is_served(),
+            "run {run}: the player that was started first no longer runs, so this run did not measure an attach to a running player"
         );
-        assert!(pipe_is_served(), "run {run}: the window does not serve the control pipe after the take-over, so this run did not measure a take-over");
-        window.kill();
-        drop(player);
-        wait_until_the_pipe_is_free();
+        quit_the_player(window);
+        assert!(player.exits_within(QUIT_LIMIT), "run {run}: the player that q quit was still running {QUIT_LIMIT:?} later");
         times.push(first);
     }
     report("open with a player running -> first frame", &times);
@@ -504,8 +515,7 @@ fn a_key_in_the_window_redraws() {
         times.push(drawn);
         std::thread::sleep(KEY_GAP.saturating_sub(sent.elapsed()));
     }
-    window.kill();
-    wait_until_the_pipe_is_free();
+    quit_the_player(window);
     report("key -> frame", &times);
 }
 

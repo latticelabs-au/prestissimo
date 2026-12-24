@@ -326,8 +326,6 @@ pub enum LoadState {
     Off,
     /// It could not load, and why.
     Failed(String),
-    /// Plugins do not run in this player: another Prestissimo has remote control.
-    NotHere,
     /// Installed, updated or removed in Settings since the player started: that takes effect
     /// at the next start.
     NextStart,
@@ -373,23 +371,6 @@ pub fn load_plugins(root: &Path, off: &[String], taken: &[String], first: usize,
     (plugins, status)
 }
 
-/// The plugins in `root`, for Settings, in a player that does not run them (another Prestissimo
-/// has remote control): found, and nothing loaded.
-pub fn plugins_not_here(root: &Path) -> Vec<(Found, LoadState)> {
-    discover(root).into_iter().map(|found| (found, LoadState::NotHere)).collect()
-}
-
-/// Which player is starting, for its plugins.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Runs {
-    /// The player serving the control pipe: it runs the plugins, with their modes. A mode opens
-    /// only while a window is attached, and a question asked with none is answered no at once.
-    Window,
-    /// A window without the pipe: another Prestissimo runs the plugins, and this one only lists
-    /// them in Settings.
-    Elsewhere,
-}
-
 /// Where the plugins folder's plugins come from, and where what is kept about them goes.
 pub struct PluginPlaces {
     /// The plugins folder. None when `%LOCALAPPDATA%` is not a full path: then none loads.
@@ -403,13 +384,13 @@ pub struct PluginPlaces {
 /// Starts the plugins in the plugins folder that are on, after the plugins the player has
 /// already, and tells Settings what was found. Only the player serving the control pipe runs
 /// them, so nothing loads a plugin twice for one user. That player first tidies the folder
-/// ([`prestissimo_pluginhost::market::tidy`]). Another window ([`Runs::Elsewhere`]) lists them in
-/// Settings, where they can still be turned on or off. A folder's plugin with the id of one the
-/// player has already is skipped.
+/// ([`prestissimo_pluginhost::market::tidy`]). A plugin's mode opens only while a window is
+/// attached, and a question asked with none is answered no at once. A folder's plugin with the id
+/// of one the player has already is skipped.
 ///
 /// Err when there is no plugins folder, with why. Otherwise each plugin that could not load, as
 /// its name and why.
-pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces, runs: Runs) -> Result<Vec<String>, String> {
+pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces) -> Result<Vec<String>, String> {
     // The audio output chosen applies to every player that plays, plugins or not.
     app.set_output_state(places.state.clone());
     let Some(root) = places.folder.clone() else {
@@ -418,11 +399,6 @@ pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier:
     };
     app.set_plugins_folder(root.clone());
     let off = crate::state::load_plugins_off(&places.state);
-    if runs == Runs::Elsewhere {
-        app.set_plugin_status(plugins_not_here(&root));
-        app.set_plugins_state(places.state.clone());
-        return Ok(Vec::new());
-    }
     // What an install, an update or a removal left for this start, finished before anything
     // loads: only here, in the one player that runs the plugins.
     prestissimo_pluginhost::market::tidy(&root);
@@ -486,11 +462,10 @@ pub fn start_window_plugins<C: Catalog, E: EngineLink>(
     app: &mut App<C, E>,
     notifier: &Notifier,
     places: &PluginPlaces,
-    runs: Runs,
     start_on: Option<&str>,
     handed: Option<crate::control::HandedOver>,
 ) -> Vec<String> {
-    let added = add_dll_plugins(app, notifier, places, runs);
+    let added = add_dll_plugins(app, notifier, places);
     let to_log = match &added {
         Err(note) => vec![note.clone()],
         Ok(failed) => failed.iter().map(|line| format!("a plugin could not load: {line}")).collect(),

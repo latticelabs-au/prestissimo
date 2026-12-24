@@ -409,7 +409,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             .collect();
         for e in old {
             let listed = entries.iter().any(|n| n.key == e.key);
-            let running = matches!(e.state, LoadState::Loaded | LoadState::NotHere | LoadState::NextStart);
+            let running = matches!(e.state, LoadState::Loaded | LoadState::NextStart);
             if !listed && (e.removed || (Some(e.key.as_str()) == changed && running)) {
                 entries.push(PluginEntry { state: LoadState::NextStart, removed: true, ..e });
             }

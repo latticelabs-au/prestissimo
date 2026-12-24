@@ -336,7 +336,7 @@ mod tests {
     use crate::inbox::{inbox, Notifier, Update};
     use crate::media_keys;
     use crate::pages::{BrowseRequest, HOME};
-    use crate::plugins_dll::{start_window_plugins, PluginPlaces, Runs};
+    use crate::plugins_dll::{start_window_plugins, PluginPlaces};
     use crate::screen::WindowBackend;
     use crate::state::Saved;
     use crate::{budget_lock, View};
@@ -1078,7 +1078,7 @@ mod tests {
         app.set_headless();
         // The player has a plugin with the id `slow` already.
         app.add_plugin(Box::new(SlowToQuit(Duration::ZERO)), &n);
-        let failed = add_dll_plugins(&mut app, &n, &places(&root), Runs::Window);
+        let failed = add_dll_plugins(&mut app, &n, &places(&root));
         assert_eq!(failed, Ok(vec!["Stand-in slow: Prestissimo already has a plugin with the id slow, so this one was skipped.".to_string()]));
         assert_eq!(app.plugin_ids().collect::<Vec<_>>(), ["slow", "fixture"]);
 
@@ -1125,7 +1125,7 @@ mod tests {
         let root = plugins_folder("asks", &["fixture"]);
         let (mut app, n) = app_with_inbox(10);
         app.set_headless();
-        assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Window), Ok(Vec::new()));
+        assert_eq!(add_dll_plugins(&mut app, &n, &places(&root)), Ok(Vec::new()));
         // The stand-in asks, as its call to the host does.
         TuiBridge::new(n.clone()).ask(0, "remove".into(), "Remove this book?".into());
         app.poll_inbox();
@@ -1153,7 +1153,7 @@ mod tests {
         let root = plugins_folder("waits", &["fixture"]);
         let (mut app, n) = app_with_inbox(10);
         app.set_headless();
-        assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Window), Ok(Vec::new()));
+        assert_eq!(add_dll_plugins(&mut app, &n, &places(&root)), Ok(Vec::new()));
         app.window_attached(None);
         TuiBridge::new(n.clone()).ask(0, "remove".into(), "Remove this book?".into());
         app.poll_inbox();
@@ -1483,7 +1483,7 @@ mod tests {
             let (n, root) = (n.clone(), root.clone());
             Box::new(move |app: &mut TestApp| {
                 assert!(app.open_plugin_screen().is_none(), "no plugin is loaded, so no mode is open yet");
-                start_window_plugins(app, &n, &places(&root), Runs::Window, None, None);
+                start_window_plugins(app, &n, &places(&root), None, None);
             })
         };
         let closer = std::thread::spawn(move || {

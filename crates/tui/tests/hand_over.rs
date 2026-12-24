@@ -15,10 +15,10 @@ use prestissimo_plugin::{HostAnswer, HostCall, PlaybackState, Playing};
 use prestissimo_pluginhost::{AudioOutput, NullOutput, Services};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
 use prestissimo_protocol::{Command, Event as EngineEvent};
-use prestissimo_tui::control::{self, HandedOver, PlayerStart, TakeOver, COULD_NOT_HAND_OVER, HAS_A_WINDOW, SAME_BUILD};
+use prestissimo_tui::control::{self, HandedOver, PlayerStart, Serving, COULD_NOT_HAND_OVER, HAS_A_WINDOW, SAME_BUILD};
 use prestissimo_tui::plugin_bridge::TuiBridge;
 use prestissimo_tui::player::{self, Parts};
-use prestissimo_tui::plugins_dll::{add_dll_plugins, load_plugins, start_window_plugins, PluginLog, PluginPlaces, Runs};
+use prestissimo_tui::plugins_dll::{add_dll_plugins, load_plugins, start_window_plugins, PluginLog, PluginPlaces};
 use prestissimo_tui::screen::{WindowBackend, WindowLink, OTHER_BUILD};
 use prestissimo_tui::{inbox, App, FakeCatalog, Inbox, Notifier, RecordingEngine, Saved, Update};
 use ratatui::Terminal;
@@ -129,24 +129,41 @@ fn book(state: PlaybackState) -> Playing {
     Playing { source: "fixture".into(), title: "A Book".into(), artist: "An Author".into(), album: "The Book".into(), length: 3600.0, position: 600.0, state, at_ms, speed: 1.0 }
 }
 
-/// A player of build [`STARTING`] starts on the pipe `name`, as the program's start does, and the
-/// in-process window's view of how it went.
+/// How a player's start went with the pipe, as these tests read it: why remote control is off in it
+/// (None when it serves the pipe), what was handed over, and the pipe when it serves it.
+struct TakeOver {
+    off: Option<String>,
+    handed: Option<HandedOver>,
+    serving: Option<Serving>,
+}
+
+impl From<PlayerStart> for TakeOver {
+    /// A player of this build, or a window of its own, that holds the pipe is one that "could not
+    /// hand over".
+    fn from(start: PlayerStart) -> TakeOver {
+        let off = |why: &str| TakeOver { off: Some(why.to_owned()), handed: None, serving: None };
+        match start {
+            PlayerStart::Serving { serving, handed } => TakeOver { off: None, handed, serving: Some(serving) },
+            PlayerStart::SameBuild | PlayerStart::OlderWindow => off(COULD_NOT_HAND_OVER),
+            PlayerStart::Failed(why) => off(&why),
+        }
+    }
+}
+
+/// A player of build [`STARTING`] starts on the pipe `name`, as the program's start does.
 fn start(name: &str, n: &Notifier) -> TakeOver {
     TakeOver::from(control::start_player(name, n, STARTING, WindowLink::new()))
 }
 
-/// A window, as `main.rs` builds one: with the folder's plugins when it serves the pipe, or only
-/// their list when it does not; then what was handed over, the mode it starts in (`start_on`), and
-/// why plugins are off when they are.
-fn window(root: &Path, notifier: &prestissimo_tui::Notifier, inbox: prestissimo_tui::Inbox, took: &mut control::TakeOver, start_on: Option<&str>) -> TestApp {
+/// The player that took over, as `main.rs` builds one once its first frame is up: the folder's
+/// plugins, then what was handed over, and the mode it starts in (`start_on`). Only a player that
+/// serves the pipe gets this far.
+fn window(root: &Path, notifier: &prestissimo_tui::Notifier, inbox: prestissimo_tui::Inbox, took: &mut TakeOver, start_on: Option<&str>) -> TestApp {
+    assert_eq!(took.off, None, "a player that does not serve the pipe starts nothing");
     let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
     app.resize(200, 60);
     app.set_inbox(inbox);
-    let runs = if took.off.is_none() { Runs::Window } else { Runs::Elsewhere };
-    start_window_plugins(&mut app, notifier, &places(root), runs, start_on, took.handed.take());
-    if let Some(off) = &took.off {
-        app.note(off.clone());
-    }
+    start_window_plugins(&mut app, notifier, &places(root), start_on, took.handed.take());
     app
 }
 
@@ -162,12 +179,12 @@ fn a_starting_player_takes_over_from_another_build_and_plays_on() {
         let (name, root, songs) = (name.clone(), root.clone(), songs.clone());
         std::thread::spawn(move || {
             let (n, inbox) = inbox();
-            let serving = control::serve_on(&name, n.clone()).unwrap();
+            let serving = control::serve_player_on(&name, n.clone(), WindowLink::new()).unwrap();
             let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
             app.set_inbox(inbox);
             app.set_headless();
             app.set_build(SERVING);
-            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Window), Ok(Vec::new()));
+            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root)), Ok(Vec::new()));
             assert_eq!(app.handle_control(ControlRequest::SetVolume { percent: 35 }), ControlResponse::Ok);
             assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
             let id = songs[3].catalog_id.clone().unwrap();
@@ -255,7 +272,7 @@ fn a_plugin_playing_in_the_headless_player_hears_play_on_in_the_window() {
         let (name, root, songs) = (name.clone(), root.clone(), songs.clone());
         std::thread::spawn(move || {
             let (n, inbox) = inbox();
-            let serving = control::serve_on(&name, n.clone()).unwrap();
+            let serving = control::serve_player_on(&name, n.clone(), WindowLink::new()).unwrap();
             let (mut app, services) = headless_with_host(&root, &n, inbox);
             // Apple Music plays, then the plugin starts audio of its own: Apple Music pauses.
             assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
@@ -319,7 +336,7 @@ fn a_window_started_in_a_plugins_mode_hears_play_on_before_its_mode_opens() {
         let (name, root, songs) = (name.clone(), root.clone(), songs.clone());
         std::thread::spawn(move || {
             let (n, inbox) = inbox();
-            let serving = control::serve_on(&name, n.clone()).unwrap();
+            let serving = control::serve_player_on(&name, n.clone(), WindowLink::new()).unwrap();
             let (mut app, services) = headless_with_host(&root, &n, inbox);
             assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
             assert_eq!(services.answer(0, HostCall::ReportPlaying(Some(book(PlaybackState::Playing)))), HostAnswer::Ok);
@@ -354,7 +371,7 @@ fn a_window_started_in_a_plugins_mode_hears_play_on_before_its_mode_opens() {
 }
 
 /// A plugin that paused in the headless player is not named in the hand-over: nothing plays on
-/// by itself in the window. Neither is one in a player that only lists the plugins.
+/// by itself in the window.
 #[test]
 fn a_plugin_paused_in_the_headless_player_is_not_told_to_play_on() {
     let root = folder("plugin_paused");
@@ -371,14 +388,6 @@ fn a_plugin_paused_in_the_headless_player_is_not_told_to_play_on() {
         other => panic!("{other:?}"),
     }
     drop(app);
-
-    // A window without the pipe runs no plugins, so a name handed over reaches nobody.
-    let (n, its) = inbox();
-    let mut took = control::TakeOver { off: Some(control::TOOK_OVER_WITHOUT_PIPE.into()), handed: Some(HandedOver { songs: ten_songs(), current: Some(0), position: 0.0, playing: false, volume: 50, plugin: Some("fixture".into()) }), serving: None };
-    let app = window(&root, &n, its, &mut took, None);
-    assert_eq!(app.plugin_ids().count(), 0);
-    drop(app);
-    assert!(heard_at(&log(&root), "play_on").is_empty(), "{:?}", log(&root));
 }
 
 /// Opens the pipe as a client, retrying while every instance is busy.
@@ -419,12 +428,12 @@ fn a_hand_over_the_headless_player_comes_to_too_late_is_dropped_and_it_plays_on(
         let (name, root, songs) = (name.clone(), root.clone(), songs.clone());
         std::thread::spawn(move || {
             let (n, inbox) = inbox();
-            let serving = control::serve_on(&name, n.clone()).unwrap();
+            let serving = control::serve_player_on(&name, n.clone(), WindowLink::new()).unwrap();
             let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
             app.set_inbox(inbox);
             app.set_headless();
             app.set_build(SERVING);
-            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Window), Ok(Vec::new()));
+            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root)), Ok(Vec::new()));
             assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
             let id = songs[3].catalog_id.clone().unwrap();
             app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
@@ -482,7 +491,7 @@ fn a_headless_player_that_handed_over_exits_only_once_the_window_has_read_its_an
         let name = name.clone();
         std::thread::spawn(move || {
             let (n, inbox) = inbox();
-            let serving = control::serve_on(&name, n).unwrap();
+            let serving = control::serve_player_on(&name, n, WindowLink::new()).unwrap();
             let mut app = App::new(FakeCatalog::demo(10), RecordingEngine::default(), Saved::default());
             app.set_inbox(inbox);
             app.set_headless();
@@ -536,12 +545,12 @@ enum OlderRequest {
 }
 
 #[test]
-fn a_player_that_does_not_know_hand_over_is_left_alone_and_the_window_runs_without_plugins() {
+fn a_player_that_does_not_know_hand_over_is_left_alone_and_the_starting_player_serves_nothing() {
     let root = folder("older");
     let name = unique_name();
     // The older player: its loop answers what it can; the hand-over it could not read.
     let (n, older) = inbox();
-    let _serving = control::serve_on(&name, n).unwrap();
+    let _serving = control::serve_player_on(&name, n, WindowLink::new()).unwrap();
     let words = prestissimo_protocol::decode::<OlderRequest>(&serde_json::to_string(&ControlRequest::HandOver { build: None }).unwrap()).unwrap_err().to_string();
     let answered = std::thread::spawn(move || {
         let (wake, woken) = channel::<()>();
@@ -568,37 +577,21 @@ fn a_player_that_does_not_know_hand_over_is_left_alone_and_the_window_runs_witho
         asked
     });
 
-    let (n, inbox) = inbox();
+    let (n, _starting) = inbox();
     let t = Instant::now();
-    let mut took = start(&name, &n);
+    let took = start(&name, &n);
     // A no is taken as it is: the starting player does not wait for the pipe.
     assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     assert_eq!(answered.join().unwrap(), [ControlRequest::HandOver { build: Some(STARTING.into()) }], "it was asked once, with the starter's build");
     assert_eq!(took.off.as_deref(), Some(COULD_NOT_HAND_OVER));
-    assert!(took.handed.is_none() && took.serving.is_none());
-    let app = window(&root, &n, inbox, &mut took, None);
-    assert_eq!(app.plugin_ids().count(), 0, "no plugin runs in the window");
-    assert_eq!(app.status(), Some(COULD_NOT_HAND_OVER), "the status line says why");
+    assert!(took.handed.is_none() && took.serving.is_none(), "it serves nothing, so it loads no plugin and plays nothing");
     assert!(log(&root).is_empty(), "nothing loaded the plugin: {:?}", log(&root));
-    assert!(app.queue().is_empty() && app.engine().sent.iter().all(|c| !matches!(c, Command::Play { .. })));
 }
 
-/// A player with a window of its own never hands over: it keeps remote control and its plugins,
-/// whatever build asks. A headless player that handed over refuses what comes after, saying why,
-/// and goes quiet at once.
+/// A player that handed over refuses what comes after, saying why, and goes quiet at once.
 #[test]
-fn only_a_headless_player_hands_over_and_once_it_has_it_takes_no_more_requests() {
+fn once_a_player_has_handed_over_it_takes_no_more_requests() {
     let songs = ten_songs();
-    let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
-    app.set_build(SERVING);
-    assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 0 }), ControlResponse::Ok);
-    for asker in [None, Some(SERVING), Some(STARTING)] {
-        let answer = app.handle_control(ControlRequest::HandOver { build: asker.map(str::to_owned) });
-        assert_eq!(answer, ControlResponse::Error { message: HAS_A_WINDOW.into() }, "asked by {asker:?}");
-    }
-    assert!(!app.should_quit());
-    assert!(!app.engine().sent.contains(&Command::Shutdown));
-
     let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
     app.set_headless();
     app.set_build(SERVING);
@@ -617,21 +610,6 @@ fn only_a_headless_player_hands_over_and_once_it_has_it_takes_no_more_requests()
             other => panic!("{other:?}"),
         }
     }
-}
-
-/// The in-process window (until the window is only a screen for the player) answers an `Attach` as
-/// a window of its own does: it keeps what it has and plays on.
-#[test]
-fn an_in_process_window_refuses_an_attach_and_changes_nothing() {
-    let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
-    assert_eq!(app.handle_control(ControlRequest::Play { songs: ten_songs(), start: 0 }), ControlResponse::Ok);
-    let sent = app.engine().sent.len();
-    for build in ["b", SERVING] {
-        let attach = ControlRequest::Attach { build: build.into(), width: 120, height: 40, open: None };
-        assert_eq!(app.handle_control(attach), ControlResponse::Error { message: HAS_A_WINDOW.into() }, "asked by a window of build {build}");
-    }
-    assert_eq!(app.engine().sent.len(), sent, "nothing went to the engine");
-    assert!(!app.should_quit());
 }
 
 /// A player pairs only with a window of its own build: another build is told so (and starts a
@@ -695,12 +673,12 @@ fn a_starting_player_that_finds_its_own_build_says_so_at_once() {
         let (name, root, songs) = (name.clone(), root.clone(), songs.clone());
         std::thread::spawn(move || {
             let (n, inbox) = inbox();
-            let serving = control::serve_on(&name, n.clone()).unwrap();
+            let serving = control::serve_player_on(&name, n.clone(), WindowLink::new()).unwrap();
             let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
             app.set_inbox(inbox);
             app.set_headless();
             app.set_build(SERVING);
-            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Window), Ok(Vec::new()));
+            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root)), Ok(Vec::new()));
             assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
             let id = songs[3].catalog_id.clone().unwrap();
             app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
@@ -732,31 +710,36 @@ fn a_starting_player_that_finds_its_own_build_says_so_at_once() {
     serving.stop();
 }
 
-/// A player with a window of its own (one from before this change, or the in-process window) keeps
-/// the pipe and refuses a hand-over, whatever build asks: the starting player is told at once,
-/// and the window plays on undisturbed.
+/// A player with a window of its own (a release from before the window became a view of the
+/// player) keeps the pipe and refuses a hand-over, whatever build asks: the starting player is told
+/// at once, and the window plays on undisturbed.
 #[test]
 fn a_starting_player_that_finds_a_window_says_so_at_once() {
     let name = unique_name();
     let (n, its) = inbox();
-    let _serving = control::serve_on(&name, n).unwrap();
+    let _serving = control::serve_player_on(&name, n, WindowLink::new()).unwrap();
     let (wake, woken) = channel::<()>();
     its.set_waker(Arc::new(move || {
         let _ = wake.send(());
     }));
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // What such a window answers a hand-over, in the words it has always used.
     let window = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
-            let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
-            app.set_inbox(its);
-            app.set_build(SERVING);
+            let mut asked = Vec::new();
             while !stop.load(Ordering::Acquire) {
                 if woken.recv_timeout(Duration::from_millis(10)).is_ok() {
-                    app.poll_inbox();
+                    while let Some(update) = its.try_recv() {
+                        if let Update::HandOver { claim, build, reply } = update {
+                            assert!(claim.take());
+                            asked.push(build);
+                            let _ = reply.send(ControlResponse::Error { message: HAS_A_WINDOW.into() });
+                        }
+                    }
                 }
             }
-            (app.should_quit(), app.handed_over())
+            asked
         })
     };
     let (n, _starting) = inbox();
@@ -767,7 +750,7 @@ fn a_starting_player_that_finds_a_window_says_so_at_once() {
         assert!(t.elapsed() < Duration::from_secs(1), "{build}: {:?}", t.elapsed());
     }
     stop.store(true, Ordering::Release);
-    assert_eq!(window.join().unwrap(), (false, false), "the window plays on");
+    assert_eq!(window.join().unwrap(), [Some(SERVING.to_owned()), Some(STARTING.to_owned())], "the window was asked each time, and played on");
 }
 
 /// A player started by a window says when it serves the pipe, through the named event the window
@@ -807,7 +790,7 @@ fn a_queue_of_fifty_thousand_songs_hands_over_within_budget() {
         let (name, songs) = (name.clone(), songs.clone());
         std::thread::spawn(move || {
             let (n, inbox) = inbox();
-            let serving = control::serve_on(&name, n).unwrap();
+            let serving = control::serve_player_on(&name, n, WindowLink::new()).unwrap();
             let mut app = App::new(FakeCatalog::demo(10), RecordingEngine::default(), Saved::default());
             app.set_inbox(inbox);
             app.set_headless();

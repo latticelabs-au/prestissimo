@@ -1,18 +1,39 @@
 //! Starting the player: one way for the window and `prestissimo-mcp` alike.
 //!
 //! [`spawn_detached`] starts a program with no window, no console of ours, its own process
-//! group and none of our handles. [`open_process`] opens a started process by id, so its
-//! starter can wait on it and read its exit code.
+//! group and none of our handles. It gives back the process itself ([`Spawned::process`]), so
+//! its starter can wait on it and read its exit code without finding it again by its id, which
+//! Windows may give to another process once this one has gone.
 
 use std::path::Path;
+
+/// The started process, as its starter holds it. On Windows a handle that can be waited on and
+/// asked for the exit code (`SYNCHRONIZE` and `PROCESS_QUERY_LIMITED_INFORMATION` among its
+/// rights, not inheritable, closed when dropped). Off Windows (so this crate builds and tests
+/// anywhere), the child.
+#[cfg(windows)]
+pub type Process = std::os::windows::io::OwnedHandle;
+/// See the Windows type of this name.
+#[cfg(not(windows))]
+pub type Process = std::process::Child;
+
+/// What [`spawn_detached`] started.
+#[derive(Debug)]
+pub struct Spawned {
+    /// Its process id.
+    pub pid: u32,
+    /// The process itself, from the spawn: it is the process that was started, whatever has
+    /// happened to its id since. Dropping it lets go of the handle and nothing else: the process
+    /// is not ours to stop or wait for.
+    pub process: Process,
+}
 
 /// Starts `program` with `args` detached: no window, no console of ours, its own process group, and
 /// (when the job we run in allows it) outside our job, so it outlives us. It inherits none of our
 /// handles: holding the stdio pipes a parent gave us would hide our exit from that parent for as
-/// long as the child runs. Returns its process id. Nothing is kept of it: the child is not ours to
-/// wait for.
+/// long as the child runs. Returns its process id and the process.
 #[cfg(windows)]
-pub fn spawn_detached(program: &Path, args: &[&str], dir: Option<&Path>) -> std::io::Result<u32> {
+pub fn spawn_detached(program: &Path, args: &[&str], dir: Option<&Path>) -> std::io::Result<Spawned> {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -28,38 +49,14 @@ pub fn spawn_detached(program: &Path, args: &[&str], dir: Option<&Path>) -> std:
 /// Off Windows (so the protocol crate builds and tests anywhere): a plain spawn with no standard
 /// handles.
 #[cfg(not(windows))]
-pub fn spawn_detached(program: &Path, args: &[&str], dir: Option<&Path>) -> std::io::Result<u32> {
+pub fn spawn_detached(program: &Path, args: &[&str], dir: Option<&Path>) -> std::io::Result<Spawned> {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
-    cmd.spawn().map(|c| c.id())
-}
-
-/// Opens the process `pid` for waiting on it and reading its exit code (`SYNCHRONIZE` and
-/// `PROCESS_QUERY_LIMITED_INFORMATION`, no more). The handle is not inheritable and is closed
-/// when dropped. Fails when no such process runs, or when it is not ours to open.
-#[cfg(windows)]
-pub fn open_process(pid: u32) -> std::io::Result<std::os::windows::io::OwnedHandle> {
-    use std::ffi::c_void;
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-    }
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-
-    // SAFETY: a plain call; it gives NULL on failure, and a handle we own otherwise.
-    let handle = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: a valid handle that nothing else owns.
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    cmd.spawn().map(|process| Spawned { pid: process.id(), process })
 }
 
 /// CreateProcessW with an explicit list of the handles the child inherits (one NUL handle for
@@ -71,7 +68,7 @@ mod detached {
     use std::ffi::{c_void, OsStr};
     use std::io;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
     use std::ptr::{null, null_mut};
 
@@ -188,7 +185,7 @@ mod detached {
         }
     }
 
-    pub(super) fn spawn(program: &Path, args: &[&str], dir: Option<&Path>, flags: u32) -> io::Result<u32> {
+    pub(super) fn spawn(program: &Path, args: &[&str], dir: Option<&Path>, flags: u32) -> io::Result<super::Spawned> {
         // The child's standard handles: NUL, the only handle it inherits. A handle in the list
         // must be inheritable; this one is ours alone and closed when we return.
         let nul = std::fs::OpenOptions::new().read(true).write(true).open("NUL")?;
@@ -273,12 +270,14 @@ mod detached {
         if created == 0 {
             return Err(error);
         }
-        // SAFETY: handles CreateProcessW gave us, closed once.
+        // SAFETY: the thread handle CreateProcessW gave us, closed once.
         unsafe {
             CloseHandle(process.thread);
-            CloseHandle(process.process);
         }
-        Ok(process.process_id)
+        // SAFETY: the process handle CreateProcessW gave us (every right, and not inheritable:
+        // no process attributes were given), which nothing else owns.
+        let handle = unsafe { OwnedHandle::from_raw_handle(process.process) };
+        Ok(super::Spawned { pid: process.process_id, process: handle })
     }
 }
 
@@ -288,9 +287,11 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn a_started_program_gives_its_process_id() {
-        let pid = spawn_detached(Path::new("true"), &[], None).expect("starting true");
-        assert!(pid > 0);
+    fn a_started_program_gives_its_process_id_and_the_process_itself() {
+        let started = spawn_detached(Path::new("true"), &[], None).expect("starting true");
+        assert!(started.pid > 0);
+        // The handle given back is the process that was started, not one found again by its id.
+        assert_eq!(started.process.id(), started.pid);
         let missing = spawn_detached(Path::new("/no/such/prestissimo-program"), &[], None);
         assert!(missing.is_err(), "a missing program is an error, not a process id");
     }
@@ -328,6 +329,8 @@ mod tests {
             pub fn TerminateProcess(process: Handle, code: u32) -> i32;
             pub fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
             pub fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+            pub fn GetProcessId(process: Handle) -> u32;
+            pub fn GetHandleInformation(handle: Handle, flags: *mut u32) -> i32;
             pub fn CloseHandle(handle: Handle) -> i32;
         }
 
@@ -373,14 +376,14 @@ mod tests {
         }
     }
 
-    /// A long-lived stand-in for the player.
+    /// A long-lived stand-in for the player, and the process handle the spawn gave.
     #[cfg(windows)]
-    fn stand_in() -> Kill {
+    fn stand_in() -> (Kill, Process) {
         use std::path::PathBuf;
         let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let ping = system.join("System32").join("PING.EXE");
-        let pid = spawn_detached(&ping, &["-n", "30", "127.0.0.1"], None).expect("starting ping");
-        Kill(pid)
+        let started = spawn_detached(&ping, &["-n", "30", "127.0.0.1"], None).expect("starting ping");
+        (Kill(started.pid), started.process)
     }
 
     #[cfg(windows)]
@@ -398,7 +401,7 @@ mod tests {
         let read = File::from(unsafe { OwnedHandle::from_raw_handle(read) });
         let write = unsafe { OwnedHandle::from_raw_handle(write) };
 
-        let child = stand_in();
+        let (child, _process) = stand_in();
         assert!(child.alive(), "the stand-in runs");
 
         // The end of the pipe comes only once no process holds its write end.
@@ -415,13 +418,16 @@ mod tests {
         assert_eq!(got, Ok(Ok(0)), "the started process holds no handle of ours");
     }
 
+    /// The handle comes from the spawn itself, so it is the process that was started whatever
+    /// has happened to its id since: it is waited on and its exit code read through it.
     #[cfg(windows)]
     #[test]
-    fn an_opened_process_can_be_waited_on_and_its_exit_code_read() {
+    fn the_process_handle_from_the_spawn_can_be_waited_on_and_its_exit_code_read() {
         use std::os::windows::io::AsRawHandle;
-        let child = stand_in();
-        let opened = open_process(child.0).expect("opening the stand-in");
-        let handle = opened.as_raw_handle();
+        let (child, process) = stand_in();
+        let handle = process.as_raw_handle();
+        // SAFETY: a valid process handle.
+        assert_eq!(unsafe { win::GetProcessId(handle) }, child.0, "the handle is the process whose id was given");
         let exit_code = || {
             let mut code = 0u32;
             // SAFETY: a valid process handle and an out pointer to a local.
@@ -438,9 +444,15 @@ mod tests {
         assert_eq!(exit_code(), 1, "its exit code is read");
     }
 
+    /// The handle is not inheritable: a process started later does not hold the player's.
     #[cfg(windows)]
     #[test]
-    fn a_process_that_is_not_running_does_not_open() {
-        assert!(open_process(0xFFFF_FFF0).is_err());
+    fn the_process_handle_is_not_inheritable() {
+        use std::os::windows::io::AsRawHandle;
+        let (_child, process) = stand_in();
+        let mut flags = 0u32;
+        // SAFETY: a valid handle and an out pointer to a local.
+        assert_ne!(unsafe { win::GetHandleInformation(process.as_raw_handle(), &mut flags) }, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(flags & 1, 0, "HANDLE_FLAG_INHERIT is clear");
     }
 }

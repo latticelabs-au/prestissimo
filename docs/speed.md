@@ -48,6 +48,15 @@ The case with a player running also checks, after it takes the time, that the wi
 the headless player has exited and the window serves the control pipe. A run where the take-over
 failed would measure a window without the pipe or its plugins, so it fails instead of counting.
 
+That is how the "before" figures were taken. Since the window became a view of the player, the
+cases measure the new paths with the same commands and the same marker:
+- The cold open starts the player too (the window starts it), so its figure is still from nothing
+  running to the first frame.
+- With a player running, the window attaches to it. The case checks, after it takes the time,
+  that the player that was started first still runs and serves the pipe.
+- Closing the window stops nothing, so each case ends by pressing `q` in the window, which quits
+  the player, and waits for the pipe to go before the next run.
+
 The driver has a check of its own that needs no Prestissimo and no pipe. It starts `cmd.exe`, is
 not ignored, and runs with the normal suite:
 `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine pseudo_console_driver`.
