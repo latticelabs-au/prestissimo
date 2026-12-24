@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod control;
+pub mod window;
 
 /// The fatal [`Event::Error`] message when Apple refuses the user's sign-in (expired, signed out).
 /// The player answers it by opening Apple's sign-in window.
