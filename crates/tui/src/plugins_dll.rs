@@ -451,7 +451,8 @@ pub fn plugins_note(added: Result<Vec<String>, String>) -> Option<String> {
 
 /// The player's start: the plugins folder's plugins (see [`add_dll_plugins`]), then what a
 /// player of another build handed over (see [`App::take_handed_over`]), then the mode of the
-/// plugin it was started in (`prestissimo <id>`), or that a window asked for as it attached
+/// plugin it was started in (`start_on`: `--open <id>`, from a window of `prestissimo <id>`), or
+/// that a window asked for as it attached
 /// ([`App::open_wanted_plugin`]). A plugin told to play on so hears it right after Started,
 /// before its mode opens. What the player has to say about plugins goes to the mode on screen,
 /// after that mode opened: a plugin's mode never draws Apple Music's status line.
@@ -475,7 +476,12 @@ pub fn start_window_plugins<C: Catalog, E: EngineLink>(
         app.take_handed_over(handed);
     }
     if let Some(id) = start_on {
-        app.open_plugin_by_id(id);
+        if !app.open_plugin_by_id(id) {
+            // The mode it was started in is not there (the plugin is off, or did not load):
+            // Apple Music's mode stays, and its library sync that waited for the plugin's mode is
+            // due now, or it would wait for nothing.
+            app.release_deferred_sync();
+        }
     }
     app.open_wanted_plugin();
     if let Some(note) = note {

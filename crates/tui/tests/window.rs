@@ -11,13 +11,14 @@
 use crossterm::event::{Event as TermEvent, KeyCode as TermKeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse};
 use prestissimo_protocol::window::{read_output, write_output, Bye, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
-use prestissimo_tui::control::{self, PlayerStart, BUSY_MESSAGE, EXIT_OLDER_WINDOW, EXIT_SAME_BUILD, SHUTTING_DOWN};
+use prestissimo_tui::control::{self, PlayerStart, BUSY_MESSAGE, EXIT_OLDER_WINDOW, EXIT_SAME_BUILD, NO_SCREEN, SHUTTING_DOWN};
 use prestissimo_tui::player::{self, Parts};
 use prestissimo_tui::screen::{WindowBackend, WindowLink};
 use prestissimo_tui::window::{
-    connect, run_on, to_input, Attached, Console, Io, Keys, Outcome, RawScreen, Started, DID_NOT_START, OLDER_WINDOW, OPENED_ELSEWHERE, PLAYER_READY_WAIT, STOPPED_UNEXPECTEDLY,
+    connect, run_on, to_input, Attached, Console, Io, Keys, Outcome, RawScreen, Started, DID_NOT_START, OLDER_WINDOW, OPENED_ELSEWHERE, PLAYER_BUSY, PLAYER_READY_WAIT,
+    STOPPED_UNEXPECTEDLY,
 };
-use prestissimo_tui::{inbox, App, FakeCatalog, RecordingEngine, Saved, Update};
+use prestissimo_tui::{inbox, App, FakeCatalog, Inbox, RecordingEngine, Saved, Update};
 use ratatui::Terminal;
 use std::io::{self, BufRead, BufReader, Cursor, Write};
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
@@ -220,8 +221,9 @@ fn a_player_that_never_gets_ready_is_given_up_on() {
         let outcome = connect(&name, "a", (80, 24), None, &mut start, Duration::from_millis(300));
         let took = t.elapsed();
         assert!(matches!(outcome, Outcome::DidNotStart), "{outcome:?}");
-        // A little slack either way for the clock the wait is made by.
-        assert!(took >= Duration::from_millis(295) && took < Duration::from_millis(450), "{took:?}");
+        // Never short of the time given (a wait the clock ended a tick early waits out the rest),
+        // and not much over it.
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_millis(450), "{took:?}");
     });
 }
 
@@ -267,7 +269,8 @@ fn two_windows_at_once_share_one_player() {
     });
 }
 
-/// Ctrl+C is a key like any other for the player: it answers it, and quits when it is told yes.
+/// Ctrl+C is a key like any other for the player: it reaches it as a plain key with the Control
+/// modifier (2), for the player to answer. What the player never took is let go.
 #[test]
 fn ctrl_c_is_a_key_for_the_player() {
     let ctrl_c = TermEvent::Key(KeyEvent::new(TermKeyCode::Char('c'), KeyModifiers::CONTROL));
@@ -312,6 +315,27 @@ fn an_older_window_holding_the_pipe_is_named() {
     });
 }
 
+/// A player's loop that answers its `n`th control request (counting from 0) with `answer(n)`, on a
+/// thread of its own, and how many requests it was sent.
+fn answering(its: Inbox, answer: impl Fn(usize) -> ControlResponse + Send + 'static) -> Arc<AtomicUsize> {
+    let (wake, woken) = channel::<()>();
+    its.set_waker(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
+    std::thread::spawn(move || {
+        while woken.recv_timeout(Duration::from_secs(30)).is_ok() {
+            while let Some(update) = its.try_recv() {
+                if let Update::Control { reply, .. } = update {
+                    let _ = reply.send(answer(counted.fetch_add(1, Ordering::SeqCst)));
+                }
+            }
+        }
+    });
+    asked
+}
+
 /// A player that is on its way out is replaced, not attached to; a player that cannot be started
 /// is the window's failure, in words.
 #[test]
@@ -319,20 +343,8 @@ fn a_player_on_its_way_out_is_replaced_and_a_start_that_fails_is_said() {
     within(Duration::from_secs(60), || {
         let name = unique_name();
         let (n, its) = inbox();
-        let (wake, woken) = channel::<()>();
-        its.set_waker(Arc::new(move || {
-            let _ = wake.send(());
-        }));
         // A loop that tells every window the player is shutting down.
-        std::thread::spawn(move || {
-            while woken.recv_timeout(Duration::from_secs(30)).is_ok() {
-                while let Some(update) = its.try_recv() {
-                    if let Update::Control { reply, .. } = update {
-                        let _ = reply.send(ControlResponse::Error { message: SHUTTING_DOWN.into() });
-                    }
-                }
-            }
-        });
+        let _asked = answering(its, |_| ControlResponse::Error { message: SHUTTING_DOWN.into() });
         let _serving = control::serve_player_on(&name, n, WindowLink::new()).unwrap();
         let started = Arc::new(AtomicUsize::new(0));
         let counted = started.clone();
@@ -346,30 +358,53 @@ fn a_player_on_its_way_out_is_replaced_and_a_start_that_fails_is_said() {
     });
 }
 
-/// A player that says no for a reason of its own (it is busy) is the window's failure, in the
-/// player's words, and no player is started over it.
+/// A player that says no for a reason of its own is the window's failure, in the player's words,
+/// and no player is started over it.
 #[test]
 fn a_player_that_says_no_is_not_replaced() {
     within(Duration::from_secs(60), || {
         let name = unique_name();
         let (n, its) = inbox();
-        let (wake, woken) = channel::<()>();
-        its.set_waker(Arc::new(move || {
-            let _ = wake.send(());
-        }));
-        std::thread::spawn(move || {
-            while woken.recv_timeout(Duration::from_secs(30)).is_ok() {
-                while let Some(update) = its.try_recv() {
-                    if let Update::Control { reply, .. } = update {
-                        let _ = reply.send(ControlResponse::Error { message: BUSY_MESSAGE.into() });
-                    }
-                }
-            }
-        });
+        let asked = answering(its, |_| ControlResponse::Error { message: NO_SCREEN.into() });
+        let _serving = control::serve_player_on(&name, n, WindowLink::new()).unwrap();
+        let mut start = || -> io::Result<Started> { panic!("a player that says no is not replaced") };
+        let outcome = connect(&name, "a", (80, 24), None, &mut start, PLAYER_READY_WAIT);
+        assert!(matches!(&outcome, Outcome::Failed(why) if why == NO_SCREEN), "{outcome:?}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "asked once");
+    });
+}
+
+/// A player whose loop did not come to the window's `Attach` in time says it is busy, and an
+/// `Attach` that was answered so never attaches: the window asks again, and is not told of a
+/// request that "may still take effect". It does not start a player over it.
+#[test]
+fn a_player_that_is_busy_is_asked_again_and_not_replaced() {
+    within(Duration::from_secs(60), || {
+        let name = unique_name();
+        let (n, its) = inbox();
+        let asked = answering(its, |i| if i < 2 { ControlResponse::Error { message: BUSY_MESSAGE.into() } } else { ControlResponse::Ok });
         let _serving = control::serve_player_on(&name, n, WindowLink::new()).unwrap();
         let mut start = || -> io::Result<Started> { panic!("a player that is busy is not replaced") };
-        let outcome = connect(&name, "a", (80, 24), None, &mut start, PLAYER_READY_WAIT);
-        assert!(matches!(&outcome, Outcome::Failed(why) if why == BUSY_MESSAGE), "{outcome:?}");
+        let _window = attached(connect(&name, "a", (80, 24), None, &mut start, PLAYER_READY_WAIT));
+        assert_eq!(asked.load(Ordering::SeqCst), 3, "asked again after each busy answer, until the loop came to it");
+    });
+}
+
+/// A player that stays busy is given up on after the time given, with a sentence for the user
+/// that is not the request's wording.
+#[test]
+fn a_player_that_stays_busy_is_given_up_on_in_words() {
+    within(Duration::from_secs(60), || {
+        let name = unique_name();
+        let (n, its) = inbox();
+        let _asked = answering(its, |_| ControlResponse::Error { message: BUSY_MESSAGE.into() });
+        let _serving = control::serve_player_on(&name, n, WindowLink::new()).unwrap();
+        let mut start = || -> io::Result<Started> { panic!("a player that is busy is not replaced") };
+        let t = Instant::now();
+        let outcome = connect(&name, "a", (80, 24), None, &mut start, Duration::from_millis(300));
+        assert!(matches!(&outcome, Outcome::Failed(why) if why == PLAYER_BUSY), "{outcome:?}");
+        assert!(!PLAYER_BUSY.contains("request") && !PLAYER_BUSY.contains("may still take effect"), "{PLAYER_BUSY}");
+        assert!(t.elapsed() >= Duration::from_millis(300), "{:?}", t.elapsed());
     });
 }
 

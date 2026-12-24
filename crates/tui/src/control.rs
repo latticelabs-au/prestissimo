@@ -57,7 +57,7 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
     PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenEventW, OpenProcessToken, SetEvent, EVENT_MODIFY_STATE};
@@ -269,16 +269,35 @@ fn open_client(name: &str) -> io::Result<File> {
 }
 
 /// The pipe opened as a window's connection: for overlapped I/O, so that reading the player's
-/// frames and writing the window's keys never wait on each other (see [`Pipe`]). It waits up to
-/// [`CONNECT_WAIT`] while every instance is busy, as the server opens the next one right after
-/// each connection. The error of a pipe nobody serves is `NotFound`.
+/// frames and writing the window's keys never wait on each other (see [`Pipe`]). It waits while
+/// every instance is busy (see [`open_when_free`]). The error of a pipe nobody serves is
+/// `NotFound`.
 pub(crate) fn open_screen(name: &str) -> io::Result<Pipe> {
+    Pipe::new(OwnedHandle::from(open_when_free(name, FILE_FLAG_OVERLAPPED.0)?))
+}
+
+/// [`open_pipe`] with `flags`, waiting while every instance of the pipe is busy (the server opens
+/// the next one right after each connection): at most [`CONNECT_WAIT`] in all, asleep in the system
+/// until an instance is listening, then it tries again. A window and a starting player ask for the
+/// pipe this way. A pipe nobody serves is `NotFound` at once.
+fn open_when_free(name: &str, flags: u32) -> io::Result<File> {
     let deadline = Instant::now() + CONNECT_WAIT;
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     loop {
-        match open_pipe(name, FILE_FLAG_OVERLAPPED.0) {
-            Ok(file) => return Pipe::new(OwnedHandle::from(file)),
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
-            Err(e) => return Err(e),
+        let busy = match open_pipe(name, flags) {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => e,
+            done => return done,
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(busy);
+        }
+        // Rounded up, and never 0 (which asks for the pipe's own default) or `u32::MAX` (for ever).
+        let millis = left.as_nanos().div_ceil(1_000_000).clamp(1, u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: `wide` is NUL-terminated and outlives the call, which only waits.
+        if !unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), millis) }.as_bool() {
+            // The time ran out, or the pipe went: what the last try finds is the answer.
+            return open_pipe(name, flags);
         }
     }
 }
@@ -319,14 +338,7 @@ pub fn hand_over(name: &str, build: &str) -> Result<Option<HandedOver>> {
 }
 
 fn ask_hand_over(name: &str, build: &str) -> Result<Option<HandedOver>> {
-    let deadline = Instant::now() + CONNECT_WAIT;
-    let pipe = loop {
-        match open_client(name) {
-            Ok(pipe) => break pipe,
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
-            Err(e) => return Err(anyhow!(e).context("connecting to the other player")),
-        }
-    };
+    let pipe = open_when_free(name, 0).context("connecting to the other player")?;
     let mut line = serde_json::to_string(&ControlRequest::HandOver { build: Some(build.to_owned()) })?;
     line.push('\n');
     (&pipe).write_all(line.as_bytes()).context("asking the other player")?;
@@ -417,6 +429,37 @@ fn start_player_with(name: &str, notifier: &Notifier, build: &str, link: WindowL
         (Some(serving), handed) => PlayerStart::Serving { serving, handed },
         (None, Some(_)) => PlayerStart::Failed(TOOK_OVER_WITHOUT_PIPE.into()),
         (None, None) => PlayerStart::Failed(COULD_NOT_HAND_OVER.into()),
+    }
+}
+
+/// What a window starts a player with, after the program's own name: `--headless`, `--ready <the
+/// event the window waits on>` and, when the window opens in a plugin's mode (`prestissimo <plugin
+/// id>`), `--open <that id>`. A player reads them back with [`PlayerFlags::parse`].
+pub fn player_args(ready_event: &str, open: Option<&str>) -> Vec<String> {
+    let mut args = vec!["--headless".to_owned(), "--ready".to_owned(), ready_event.to_owned()];
+    if let Some(id) = open {
+        args.extend(["--open".to_owned(), id.to_owned()]);
+    }
+    args
+}
+
+/// What a window told a player on its command line (see [`player_args`]). A player started by hand,
+/// or for an AI client, has neither.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlayerFlags {
+    /// The named event to set once the pipe is served ([`signal_ready`]).
+    pub ready: Option<String>,
+    /// The plugin whose mode the window opens in: a start straight into it asks nothing of Apple
+    /// Music (no sign-in, no library sync) until Apple Music's mode comes on screen.
+    pub open: Option<String>,
+}
+
+impl PlayerFlags {
+    /// The flags in `args`, the program's arguments after its own name. A flag with nothing after it
+    /// is no flag.
+    pub fn parse(args: &[String]) -> PlayerFlags {
+        let value = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+        PlayerFlags { ready: value("--ready"), open: value("--open") }
     }
 }
 
@@ -1492,6 +1535,64 @@ mod tests {
         let started = start_player_with(&name, &n, "b", WindowLink::new(), Duration::from_millis(300));
         assert!(t.elapsed() >= Duration::from_millis(300), "{:?}", t.elapsed());
         assert!(matches!(&started, PlayerStart::Failed(why) if why == TOOK_OVER_WITHOUT_PIPE), "{started:?}");
+    }
+
+    /// A player a window starts reads from its command line what the window gave it: the event to
+    /// set once it serves the pipe, and the plugin mode the window opens in. The second is what lets
+    /// a start straight into a plugin skip Apple Music's sign-in and sync, as it did before the window
+    /// became a view of the player.
+    #[test]
+    fn a_player_reads_from_its_command_line_what_its_window_gave_it() {
+        assert_eq!(player_args("ready-1", None), ["--headless", "--ready", "ready-1"]);
+        assert_eq!(player_args("ready-1", Some("books")), ["--headless", "--ready", "ready-1", "--open", "books"]);
+        assert_eq!(PlayerFlags::parse(&player_args("ready-1", Some("books"))), PlayerFlags { ready: Some("ready-1".into()), open: Some("books".into()) });
+        assert_eq!(PlayerFlags::parse(&player_args("ready-1", None)), PlayerFlags { ready: Some("ready-1".into()), open: None });
+        // A player started by hand, or for an AI client, has neither; a flag with nothing after it
+        // is no flag.
+        assert_eq!(PlayerFlags::parse(&["--headless".to_owned()]), PlayerFlags::default());
+        assert_eq!(PlayerFlags::parse(&["--headless".to_owned(), "--open".to_owned()]), PlayerFlags::default());
+    }
+
+    /// A client that finds every instance of the pipe busy blocks until one is free, then connects:
+    /// it neither gives up at once nor sleeps in a loop. A pipe nobody serves is `NotFound` at
+    /// once, not after the wait.
+    #[test]
+    fn a_client_waits_for_a_busy_pipe_to_free_up_and_a_missing_one_is_not_waited_for() {
+        use windows::Win32::System::Pipes::DisconnectNamedPipe;
+        let name = unique_name();
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+
+        let t = Instant::now();
+        let missing = open_when_free(&name, 0).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound, "{missing}");
+        assert!(t.elapsed() < Duration::from_millis(500), "a pipe nobody serves was waited for: {:?}", t.elapsed());
+
+        // A pipe with one instance only, which the first client takes.
+        let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT;
+        // SAFETY: `wide` is NUL-terminated and outlives the call; the pipe has the default security.
+        let server = unsafe { CreateNamedPipeW(PCWSTR(wide.as_ptr()), PIPE_ACCESS_DUPLEX, mode, 1, 4096, 4096, 0, None) };
+        assert!(!server.is_invalid(), "{}", io::Error::last_os_error());
+        // SAFETY: a valid handle we own from here on.
+        let server = unsafe { OwnedHandle::from_raw_handle(server.0) };
+        let first = open_pipe(&name, 0).expect("the first client connects");
+        assert_eq!(open_pipe(&name, 0).unwrap_err().raw_os_error(), Some(ERROR_PIPE_BUSY), "the only instance is taken");
+
+        // The server lets the first client go after a moment and listens again.
+        let freeing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            let handle = HANDLE(server.as_raw_handle());
+            // SAFETY: a valid pipe handle that lives until this thread ends.
+            let _ = unsafe { DisconnectNamedPipe(handle) };
+            // SAFETY: the same handle; this returns once the second client has connected.
+            let _ = unsafe { ConnectNamedPipe(handle, None) };
+            server
+        });
+        let t = Instant::now();
+        let second = open_when_free(&name, 0).expect("it connects once an instance is free");
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(100) && took < Duration::from_millis(1500), "{took:?}");
+        drop((first, second));
+        drop(freeing.join().unwrap());
     }
 
     #[test]

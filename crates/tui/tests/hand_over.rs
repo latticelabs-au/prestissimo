@@ -390,6 +390,37 @@ fn a_plugin_paused_in_the_headless_player_is_not_told_to_play_on() {
     drop(app);
 }
 
+/// A player started in a plugin's mode (`--open <id>`) holds Apple Music's library sync back until
+/// Apple Music's mode comes on screen, as a start straight into a plugin always did. Should that
+/// plugin not be there (it is off, or did not load), Apple Music's mode is what is on screen, and
+/// the sync waits for nothing: it runs as the plugins have loaded.
+#[test]
+fn a_player_started_in_a_plugins_mode_syncs_only_when_that_mode_is_not_there() {
+    let synced = |start_on: &str, name: &str| {
+        let root = folder(name);
+        let (n, its) = inbox();
+        let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+        app.set_inbox(its);
+        let syncs = Arc::new(AtomicUsize::new(0));
+        app.defer_library_sync(true);
+        let counted = syncs.clone();
+        app.set_settings_sync(
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            |_| {},
+            false,
+        );
+        start_window_plugins(&mut app, &n, &places(&root), Some(start_on), None);
+        let in_plugin = app.open_plugin_screen().map(|p| p.id().to_owned());
+        drop(app);
+        (in_plugin, syncs.load(Ordering::SeqCst))
+    };
+    assert_eq!(synced("fixture", "start_in_mode"), (Some("fixture".to_owned()), 0), "in the plugin's mode, Apple Music's sync waits");
+    assert_eq!(synced("nope", "start_in_no_mode"), (None, 1), "with no such mode, Apple Music's sync runs");
+}
+
 /// Opens the pipe as a client, retrying while every instance is busy.
 fn connect(name: &str) -> std::fs::File {
     let deadline = Instant::now() + Duration::from_secs(5);

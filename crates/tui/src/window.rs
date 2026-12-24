@@ -3,9 +3,11 @@
 //!
 //! [`run`] attaches to the player serving the control pipe ([`connect`]), starting one when none
 //! runs: `prestissimo --headless --ready <event>`, detached, which sets the named event once it
-//! serves the pipe. The window starts it first thing and takes the terminal (raw mode, the
-//! alternate screen, no cursor) while it starts, then waits on the event and on the process, so
-//! that a player that ends tells the window why. Nothing polls.
+//! serves the pipe (and `--open <plugin id>` when the window opens in a plugin's mode, so that
+//! the player skips Apple Music's sign-in and sync, as a start straight into a plugin always
+//! did). The window starts it first thing and takes the terminal (raw mode, the alternate screen,
+//! no cursor) while it starts, then waits on the event and on the process, so that a player that
+//! ends tells the window why. Nothing polls.
 //!
 //! Attached, the connection carries the screen. Two threads, each asleep until there is work:
 //! [`to_input`] turns the console's events into lines of JSON for the player, and the player's
@@ -47,6 +49,10 @@ pub const STOPPED_UNEXPECTEDLY: &str = r"Prestissimo stopped unexpectedly. See %
 pub const OLDER_WINDOW: &str = "An older Prestissimo window is open. Close it and open Prestissimo again.";
 /// What the window says when the player it started was not ready in time.
 pub const DID_NOT_START: &str = r"Prestissimo did not start in time. See %LOCALAPPDATA%\prestissimo\headless.log.";
+
+/// What the window says when the player is running but its loop never came to the window's
+/// request.
+pub const PLAYER_BUSY: &str = "Prestissimo's player is busy. Open Prestissimo again in a moment.";
 
 /// The longest answer to an `Attach` the window reads: the player's answers are far shorter.
 const MAX_ANSWER: usize = 1 << 20;
@@ -202,28 +208,35 @@ enum Waited {
     Failed,
 }
 
-/// Waits for the player to say it serves the pipe, or to end, for at most `wait`. Asleep until one
-/// of them happens.
-fn wait_for(started: &Started, wait: Duration) -> Waited {
+/// Waits for the player to say it serves the pipe, or to end, until `deadline`. Asleep until one
+/// of them happens. The wait is never short of the time: one that the system's clock ended a tick
+/// early waits out the rest.
+fn wait_for(started: &Started, deadline: Instant) -> Waited {
     let handles = [HANDLE(started.ready.as_raw_handle()), HANDLE(started.process.as_raw_handle())];
-    // INFINITE is u32::MAX: a wait that long is capped just short of it.
-    let millis = wait.as_millis().min(u128::from(u32::MAX - 1)) as u32;
-    // SAFETY: two handles that live as long as `started`; the call only waits.
-    let woke = unsafe { WaitForMultipleObjects(&handles, false, millis) };
-    if woke == WAIT_OBJECT_0 {
-        // Both can be signalled at once (a player that served and ended): the event wins.
-        Waited::Ready
-    } else if woke.0 == WAIT_OBJECT_0.0 + 1 {
-        let mut code = 0u32;
-        // SAFETY: a valid process handle and an out pointer to a local.
-        match unsafe { GetExitCodeProcess(handles[1], &mut code) } {
-            Ok(()) => Waited::Exited(code),
-            Err(_) => Waited::Failed,
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // Rounded up, at least 1, and short of INFINITE (`u32::MAX`).
+        let millis = left.as_nanos().div_ceil(1_000_000).clamp(1, u128::from(u32::MAX - 1)) as u32;
+        // SAFETY: two handles that live as long as `started`; the call only waits.
+        let woke = unsafe { WaitForMultipleObjects(&handles, false, millis) };
+        if woke == WAIT_OBJECT_0 {
+            // Both can be signalled at once (a player that served and ended): the event wins.
+            return Waited::Ready;
+        } else if woke.0 == WAIT_OBJECT_0.0 + 1 {
+            let mut code = 0u32;
+            // SAFETY: a valid process handle and an out pointer to a local.
+            return match unsafe { GetExitCodeProcess(handles[1], &mut code) } {
+                Ok(()) => Waited::Exited(code),
+                Err(_) => Waited::Failed,
+            };
+        } else if woke == WAIT_TIMEOUT {
+            if Instant::now() < deadline {
+                continue;
+            }
+            return Waited::TimedOut;
+        } else {
+            return Waited::Failed;
         }
-    } else if woke == WAIT_TIMEOUT {
-        Waited::TimedOut
-    } else {
-        Waited::Failed
     }
 }
 
@@ -235,19 +248,27 @@ fn wait_for(started: &Started, wait: Duration) -> Waited {
 ///   the pipe): it attaches again;
 /// - it exited with [`EXIT_OLDER_WINDOW`] ([`Outcome::OlderWindow`]), or any other code, or the
 ///   time ran out ([`Outcome::DidNotStart`]).
+///
+/// A player that runs but whose loop did not come to the `Attach` in time says it is busy, and an
+/// `Attach` answered so never attaches: it is asked again, until `wait` is up ([`PLAYER_BUSY`]).
+/// The player's own timeout paces that, so it never spins.
 pub fn connect(name: &str, build: &str, size: (u16, u16), open: Option<&str>, start: &mut dyn FnMut() -> io::Result<Started>, wait: Duration) -> Outcome {
-    match attach(name, build, size, open) {
-        Attach::Attached(attached) => return Outcome::Attached(attached),
-        Attach::Start => {}
-        Attach::Busy => return Outcome::Failed(BUSY_MESSAGE.into()),
-        Attach::Refused(why) => return Outcome::Failed(why),
+    let busy_until = Instant::now() + wait;
+    loop {
+        match attach(name, build, size, open) {
+            Attach::Attached(attached) => return Outcome::Attached(attached),
+            Attach::Start => break,
+            Attach::Busy if Instant::now() < busy_until => {}
+            Attach::Busy => return Outcome::Failed(PLAYER_BUSY.into()),
+            Attach::Refused(why) => return Outcome::Failed(why),
+        }
     }
     let started = match start() {
         Ok(started) => started,
         Err(e) => return Outcome::Failed(format!("Prestissimo could not start its player: {e}.")),
     };
     let deadline = Instant::now() + wait;
-    match wait_for(&started, wait) {
+    match wait_for(&started, deadline) {
         Waited::Ready => {}
         Waited::Exited(code) if code == EXIT_SAME_BUILD as u32 => {}
         Waited::Exited(code) if code == EXIT_OLDER_WINDOW as u32 => return Outcome::OlderWindow,
@@ -282,15 +303,18 @@ fn ready_event_name() -> String {
     format!("prestissimo-ready-{}-{}-{now}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Starts the player: this program with `--headless --ready <a new named event>`, through the one
-/// way the player is started ([`spawn::spawn_detached`]). It inherits this process's environment,
-/// so `PRESTISSIMO_DEMO` applies to a player started here. It runs from the program's own folder,
-/// so it never holds one of the user's open.
-pub fn start_player() -> io::Result<Started> {
+/// Starts the player: this program with `--headless --ready <a new named event>`, and `--open <a
+/// plugin id>` when the window opens in that plugin's mode ([`control::player_args`]), through the
+/// one way the player is started ([`spawn::spawn_detached`]). It inherits this process's
+/// environment, so `PRESTISSIMO_DEMO` applies to a player started here. It runs from the program's
+/// own folder, so it never holds one of the user's open.
+pub fn start_player(open: Option<&str>) -> io::Result<Started> {
     let exe = std::env::current_exe()?;
     let name = ready_event_name();
     let ready = named_event(&name)?;
-    let spawned = spawn::spawn_detached(&exe, &["--headless", "--ready", &name], exe.parent())?;
+    let args = control::player_args(&name, open);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let spawned = spawn::spawn_detached(&exe, &args, exe.parent())?;
     Ok(Started { ready, process: spawned.process })
 }
 
@@ -587,8 +611,8 @@ fn stop<C: Console>(screen: RawScreen<C>, said: &mut dyn Write, text: &str) -> i
 
 /// The window: attaches to the player, starting one when none runs, and shows it on this
 /// terminal until it ends. Returns the exit code: 0 when the player quit or another window took
-/// the screen, 1 otherwise, so a terminal that closes its tab only on success leaves the sentence
-/// to be read.
+/// the screen, and 1 for anything that went wrong, so a terminal that closes its tab on success
+/// leaves what went wrong to be read.
 pub fn run(open: Option<String>) -> i32 {
     let size = match crossterm::terminal::size() {
         Ok(size) => size,
@@ -608,7 +632,7 @@ pub fn run(open: Option<String>) -> i32 {
     }));
     let io = Io { out: Box::new(io::stdout()), keys: Box::new(ConsoleKeys), said: Box::new(io::stdout()) };
     let (name, build) = (prestissimo_protocol::control::pipe_name(), build::id());
-    run_on(screen, io, start_player, |start| connect(&name, build, size, open.as_deref(), start, PLAYER_READY_WAIT))
+    run_on(screen, io, || start_player(open.as_deref()), |start| connect(&name, build, size, open.as_deref(), start, PLAYER_READY_WAIT))
 }
 
 /// A terminal event as the player takes it, as a window's input. The Windows console delivers a

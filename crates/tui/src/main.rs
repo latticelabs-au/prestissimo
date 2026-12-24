@@ -21,12 +21,14 @@
 //! playing and no request. Its failures go to `%LOCALAPPDATA%\prestissimo\headless.log`, since
 //! nobody sees its stderr.
 //!
-//! `--headless --ready <event name>` is how a window starts a player and waits for it: once the
-//! player serves the pipe (before it opens the library) it sets that named event. A player that
-//! finds its own build serving the pipe exits with [`control::EXIT_SAME_BUILD`], and one that
-//! finds a window of its own holding it (a release from before the window became a view of the
-//! player) with [`control::EXIT_OLDER_WINDOW`]; the starter reads those codes, since nobody reads
-//! this player's stderr.
+//! `--headless --ready <event name> [--open <plugin id>]` is how a window starts a player and waits
+//! for it: once the player serves the pipe (before it opens the library) it sets that named event.
+//! With `--open`, the window opens in that plugin's mode (`prestissimo <plugin id>`), so the player
+//! starts in it too and asks nothing of Apple Music (no sign-in, no library sync) until Apple Music's
+//! mode first comes on screen. A player that finds its own build serving the pipe exits with
+//! [`control::EXIT_SAME_BUILD`], and one that finds a window of its own holding it (a release from
+//! before the window became a view of the player) with [`control::EXIT_OLDER_WINDOW`]; the starter
+//! reads those codes, since nobody reads this player's stderr.
 //!
 //! The player that serves the control pipe runs the plugins in `%LOCALAPPDATA%\prestissimo\plugins`
 //! that are on: one player per user runs plugins, so none loads twice. They load after the
@@ -84,9 +86,9 @@ fn main() -> anyhow::Result<()> {
     if std::env::var_os("TERM").is_none() {
         std::env::set_var("TERM", "xterm-256color");
     }
-    // The named event a window waits on for this player to serve the pipe (`--ready <name>`).
-    let ready = args.windows(2).find(|w| w[0] == "--ready").map(|w| w[1].clone());
-    let result = run(ready);
+    // What the window that started this player told it: the named event it waits on for the pipe
+    // to be served (`--ready <name>`), and the plugin mode it opens in (`--open <id>`).
+    let result = run(control::PlayerFlags::parse(&args));
     if let Err(e) = &result {
         log_headless(&format!("failed: {e:#}"));
     }
@@ -119,9 +121,11 @@ fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: bool) {
 }
 
 /// The player: serves the pipe, opens the library, builds the app and runs its one loop, which
-/// draws for whichever window attaches to the link. `ready` is the named event to set once the
-/// pipe is served.
-fn run(ready: Option<String>) -> anyhow::Result<()> {
+/// draws for whichever window attaches to the link. `flags.ready` is the named event to set once
+/// the pipe is served, and `flags.open` the plugin whose mode the window that started this player
+/// opens in.
+fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
+    let control::PlayerFlags { ready, open } = flags;
     let (notifier, inbox) = inbox();
     // Remote control first: a player that cannot have it stops before starting anything. A player
     // takes it over from a player of another build that has it, so its plugins load only after
@@ -165,7 +169,7 @@ fn run(ready: Option<String>) -> anyhow::Result<()> {
         // The demo's songs are not Apple Music's: no warm-up and no prefetch for them.
         app.set_demo();
         begin(&mut app, handed.is_some());
-        return launch(app, Launch { state_path, media_keys, link, notifier, handed });
+        return launch(app, Launch { state_path, media_keys, link, notifier, handed, start_on: open });
     }
 
     let lib_path = prestissimo_library::default_path();
@@ -184,8 +188,10 @@ fn run(ready: Option<String>) -> anyhow::Result<()> {
     // The player loads its plugins after its first frame, and takes in what a player of another
     // build handed over then.
     begin(&mut app, handed.is_some());
-    // Started in a plugin's mode: Apple Music's sign-in and library sync wait for its own mode.
-    let plugin_start = app.open_plugin_screen().is_some();
+    // Started for a window that opens in a plugin's mode: Apple Music's sign-in and library sync
+    // wait for its own mode. The plugin loads after the first frame ([`launch`]); should it not,
+    // Apple Music's mode is what is on screen, and the sync is let go then.
+    let plugin_start = open.is_some();
     // Warm the engine right away, silently: Windows' protected playback path takes seconds to
     // warm up the first time, and this pays that before the first Play instead of on it (unless
     // Settings turned the warm-up off). With a song handed over, it waits for that song
@@ -275,7 +281,7 @@ fn run(ready: Option<String>) -> anyhow::Result<()> {
     app.set_lyrics_fetcher(move |id| {
         let _ = lyrics.send(id);
     });
-    launch(app, Launch { state_path, media_keys, link, notifier, handed })
+    launch(app, Launch { state_path, media_keys, link, notifier, handed, start_on: open })
 }
 
 /// The saved state the player starts with: the volume, Autoplay, the sidebar and Settings' choices
@@ -294,11 +300,13 @@ struct Launch {
     notifier: Notifier,
     /// What a player of another build handed over, for the player to take in after its first frame.
     handed: Option<HandedOver>,
+    /// The plugin whose mode the player starts in (`--open`), once its plugins have loaded.
+    start_on: Option<String>,
 }
 
 /// Runs the built app as the player: its one loop draws for whichever window attaches to its link.
 fn launch<C: Catalog + 'static, E: EngineLink + 'static>(app: App<C, E>, start: Launch) -> anyhow::Result<()> {
-    let Launch { state_path, media_keys, link, notifier, handed } = start;
+    let Launch { state_path, media_keys, link, notifier, handed, start_on } = start;
     // The first frame comes first. Then the plugins load, and what a player of another build
     // handed over plays on, with the plugins that hear it. The warm-up, held back for a song
     // handed over, follows it. What could not load goes to headless.log, which Settings shows
@@ -311,7 +319,7 @@ fn launch<C: Catalog + 'static, E: EngineLink + 'static>(app: App<C, E>, start: 
         // Media keys that fail (to start, or SMTC afterwards) are not fatal there: it is logged.
         media_keys: Some(media_keys),
         after_first_pass: Some(Box::new(move |app: &mut App<C, E>| {
-            for line in start_window_plugins(app, &notifier, &places, None, handed) {
+            for line in start_window_plugins(app, &notifier, &places, start_on.as_deref(), handed) {
                 log_headless(&line);
             }
             if warm {
