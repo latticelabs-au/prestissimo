@@ -503,6 +503,8 @@ pub struct App<C, E> {
     album_fetcher: Option<Box<dyn FnMut(String)>>,
     /// Opens Apple's sign-in window (answered with Update::SignInFinished).
     sign_in: Option<Box<dyn FnMut()>>,
+    /// Opens a window for the icon by the clock ([`App::set_window_opener`]).
+    window_opener: Option<Box<dyn FnMut()>>,
     /// A sign-in window this app asked for is open.
     sign_in_open: bool,
     /// The user closed the sign-in window unsigned: not opened again until their next play.
@@ -608,6 +610,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             catalog_search: None,
             album_fetcher: None,
             sign_in: None,
+            window_opener: None,
             sign_in_open: false,
             sign_in_declined: false,
             lyrics_requested: None,
@@ -804,6 +807,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// [`crate::inbox::Update::SignInFinished`]. Without it the engine's message is shown instead.
     pub fn set_sign_in(&mut self, open: impl FnMut() + 'static) {
         self.sign_in = Some(Box::new(open));
+    }
+
+    /// What opens a window of Prestissimo when the icon by the clock asks (Open, or a click on it):
+    /// it starts the window off the loop's thread and tells a failure by itself, since the loop
+    /// never waits on the file system or on Windows. Only a player with an icon has one: without
+    /// it Open does nothing.
+    pub fn set_window_opener(&mut self, open: impl FnMut() + 'static) {
+        self.window_opener = Some(Box::new(open));
     }
 
     /// Whether a sign-in window this app asked for is open.
@@ -1190,15 +1201,16 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// The icon by the clock was used (see [`crate::tray`]): Open starts a window the way the Start
-    /// menu entry does, Play or Pause, Next and Previous are the media keys' (so they act on the
-    /// source that last started playing), and Quit quits the player.
+    /// menu entry does (through [`App::set_window_opener`]), Play or Pause, Next and Previous are
+    /// the media keys' (so they act on the source that last started playing), and Quit quits the
+    /// player.
     pub fn handle_tray(&mut self, action: crate::tray::TrayAction) {
         use crate::inbox::MediaKey;
         use crate::tray::TrayAction;
         match action {
             TrayAction::Open => {
-                if let Err(e) = crate::launch::open_window() {
-                    self.background_status(format!("Could not open a window: {e}"));
+                if let Some(open) = self.window_opener.as_mut() {
+                    open();
                 }
             }
             TrayAction::PlayPause => self.handle_media_key(MediaKey::PlayPause),

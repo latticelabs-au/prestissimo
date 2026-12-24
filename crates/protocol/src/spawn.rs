@@ -1,8 +1,10 @@
 //! Starting the player: one way for the window and `prestissimo-mcp` alike.
 //!
 //! [`spawn_detached`] starts a program with no window, no console of ours, its own process
-//! group and none of our handles. [`open_process`] opens a started process by id, so its
-//! starter can wait on it and read its exit code.
+//! group and none of our handles. [`spawn_in_new_console`] starts a program in a console window of
+//! its own, also with none of our handles, and not even our standard ones: it gets the new
+//! console's. [`open_process`] opens a started process by id, so its starter can wait on it and
+//! read its exit code.
 
 use std::path::Path;
 
@@ -38,6 +40,23 @@ pub fn spawn_detached(program: &Path, args: &[&str], dir: Option<&Path>) -> std:
     cmd.spawn().map(|c| c.id())
 }
 
+/// Starts `program` with `args` in a console window of its own, as a double-click on it would. The
+/// program gets that console's standard input, output and error, and none of our handles: a player
+/// that was started with NUL for its standard handles (see [`spawn_detached`]) would otherwise
+/// hand them on, and the window would draw into NUL. Returns its process id. Nothing is kept of
+/// it: the child is not ours to wait for.
+#[cfg(windows)]
+pub fn spawn_in_new_console(program: &Path, args: &[&str]) -> std::io::Result<u32> {
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    detached::spawn_plain(program, args, CREATE_NEW_CONSOLE)
+}
+
+/// Off Windows (so the protocol crate builds and tests anywhere): a plain spawn.
+#[cfg(not(windows))]
+pub fn spawn_in_new_console(program: &Path, args: &[&str]) -> std::io::Result<u32> {
+    std::process::Command::new(program).args(args).spawn().map(|c| c.id())
+}
+
 /// Opens the process `pid` for waiting on it and reading its exit code (`SYNCHRONIZE` and
 /// `PROCESS_QUERY_LIMITED_INFORMATION`, no more). The handle is not inheritable and is closed
 /// when dropped. Fails when no such process runs, or when it is not ours to open.
@@ -62,10 +81,14 @@ pub fn open_process(pid: u32) -> std::io::Result<std::os::windows::io::OwnedHand
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-/// CreateProcessW with an explicit list of the handles the child inherits (one NUL handle for
-/// its standard input, output and error), through plain Win32 calls: this crate has no Windows
-/// bindings. `std::process::Command` cannot do this: it lets the child inherit every inheritable
-/// handle of this process, and the stdio pipes an MCP client starts us with are inheritable.
+/// CreateProcessW through plain Win32 calls (this crate has no Windows bindings), in two ways.
+/// [`spawn`](detached::spawn) gives the child an explicit list of the handles it inherits: one
+/// NUL handle for its standard input, output and error. [`spawn_plain`](detached::spawn_plain)
+/// gives it none, and no standard handles either, so that a console it gets is its own.
+/// `std::process::Command` can do neither: it lets the child inherit every inheritable handle of
+/// this process, and the stdio pipes an MCP client starts us with are inheritable; and whatever
+/// standard handles this process has (NUL, for a player) it hands on, with the flag that makes
+/// them the child's.
 #[cfg(windows)]
 mod detached {
     use std::ffi::{c_void, OsStr};
@@ -238,6 +261,25 @@ mod detached {
         info.startup_info.std_error = nul_handle;
         info.attribute_list = list.0;
 
+        let created = create(program, args, dir, true, flags | EXTENDED_STARTUPINFO_PRESENT, &info.startup_info);
+        drop(list);
+        drop(nul);
+        created
+    }
+
+    /// Starts `program` inheriting no handle, and with no standard handles given: a console
+    /// program that gets a console of its own (`flags` has `CREATE_NEW_CONSOLE` or
+    /// `CREATE_NO_WINDOW`) has that console's.
+    pub(super) fn spawn_plain(program: &Path, args: &[&str], flags: u32) -> io::Result<u32> {
+        // SAFETY: all-zero is a valid STARTUPINFOW to fill in.
+        let mut info: StartupInfoW = unsafe { std::mem::zeroed() };
+        info.cb = std::mem::size_of::<StartupInfoW>() as u32;
+        create(program, args, None, false, flags, &info)
+    }
+
+    /// CreateProcessW for `program` with a command line of `program` and `args` quoted. The
+    /// handles it gives back are closed: the child is not ours to wait for.
+    fn create(program: &Path, args: &[&str], dir: Option<&Path>, inherit: bool, flags: u32, info: &StartupInfoW) -> io::Result<u32> {
         let application = wide(program.as_os_str());
         // A path cannot contain a quote, so quoting it whole is exact.
         let mut line = std::ffi::OsString::from("\"");
@@ -252,26 +294,24 @@ mod detached {
         // SAFETY: all-zero is a valid PROCESS_INFORMATION to receive into.
         let mut process: ProcessInformation = unsafe { std::mem::zeroed() };
         // SAFETY: every pointer is valid for the call; the command line buffer is writable, as
-        // CreateProcessW requires.
+        // CreateProcessW requires; `info` is a whole STARTUPINFOW, or the start of a STARTUPINFOEXW
+        // when `flags` says so, and its `cb` says which.
         let created = unsafe {
             CreateProcessW(
                 application.as_ptr(),
                 command_line.as_mut_ptr(),
                 null(),
                 null(),
-                1,
-                flags | EXTENDED_STARTUPINFO_PRESENT,
+                i32::from(inherit),
+                flags,
                 null(),
                 directory.as_ref().map_or(null(), |d| d.as_ptr()),
-                &info.startup_info,
+                info,
                 &mut process,
             )
         };
-        let error = io::Error::last_os_error();
-        drop(list);
-        drop(nul);
         if created == 0 {
-            return Err(error);
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: handles CreateProcessW gave us, closed once.
         unsafe {
@@ -292,6 +332,15 @@ mod tests {
         let pid = spawn_detached(Path::new("true"), &[], None).expect("starting true");
         assert!(pid > 0);
         let missing = spawn_detached(Path::new("/no/such/prestissimo-program"), &[], None);
+        assert!(missing.is_err(), "a missing program is an error, not a process id");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_program_started_in_a_new_console_gives_its_process_id() {
+        let pid = spawn_in_new_console(Path::new("true"), &[]).expect("starting true");
+        assert!(pid > 0);
+        let missing = spawn_in_new_console(Path::new("/no/such/prestissimo-program"), &[]);
         assert!(missing.is_err(), "a missing program is an error, not a process id");
     }
 
@@ -373,24 +422,30 @@ mod tests {
         }
     }
 
-    /// A long-lived stand-in for the player.
+    /// A long-lived stand-in for the player, started the way a test says.
     #[cfg(windows)]
-    fn stand_in() -> Kill {
+    fn stand_in_with(start: impl FnOnce(&Path, &[&str]) -> std::io::Result<u32>) -> Kill {
         use std::path::PathBuf;
         let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let ping = system.join("System32").join("PING.EXE");
-        let pid = spawn_detached(&ping, &["-n", "30", "127.0.0.1"], None).expect("starting ping");
-        Kill(pid)
+        Kill(start(&ping, &["-n", "30", "127.0.0.1"]).expect("starting ping"))
     }
 
+    /// A long-lived stand-in for the player.
     #[cfg(windows)]
-    #[test]
-    fn a_started_player_inherits_none_of_our_handles() {
+    fn stand_in() -> Kill {
+        stand_in_with(|program, args| spawn_detached(program, args, None))
+    }
+
+    /// A program started by `start` holds none of our handles: an inheritable pipe, like the
+    /// stdio pipes an MCP client starts prestissimo-mcp with, reaches its end once our own copy of
+    /// the write end is closed, though the program still runs.
+    #[cfg(windows)]
+    fn holds_none_of_our_handles(start: impl FnOnce(&Path, &[&str]) -> std::io::Result<u32>) {
         use std::fs::File;
         use std::io::Read;
         use std::os::windows::io::{FromRawHandle, OwnedHandle};
         use std::time::Duration;
-        // An inheritable pipe, like the stdio pipes an MCP client starts prestissimo-mcp with.
         let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
         let inheritable = win::SecurityAttributes { length: std::mem::size_of::<win::SecurityAttributes>() as u32, descriptor: std::ptr::null_mut(), inherit: 1 };
         // SAFETY: out pointers to locals; the handles are owned right after.
@@ -398,7 +453,7 @@ mod tests {
         let read = File::from(unsafe { OwnedHandle::from_raw_handle(read) });
         let write = unsafe { OwnedHandle::from_raw_handle(write) };
 
-        let child = stand_in();
+        let child = stand_in_with(start);
         assert!(child.alive(), "the stand-in runs");
 
         // The end of the pipe comes only once no process holds its write end.
@@ -413,6 +468,62 @@ mod tests {
         drop(child);
         assert!(still_running, "the stand-in was still running when the pipe ended");
         assert_eq!(got, Ok(Ok(0)), "the started process holds no handle of ours");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_started_player_inherits_none_of_our_handles() {
+        holds_none_of_our_handles(|program, args| spawn_detached(program, args, None));
+    }
+
+    /// The same for a program in a console of its own. The test's own console has no window
+    /// (`CREATE_NO_WINDOW`), so that no test flashes one; the handles are what the flag
+    /// `CREATE_NEW_CONSOLE` of [`spawn_in_new_console`] would give too.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_in_a_console_of_its_own_inherits_none_of_our_handles() {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        holds_none_of_our_handles(|program, args| super::detached::spawn_plain(program, args, CREATE_NO_WINDOW));
+    }
+
+    /// What PowerShell says about its own standard output: "True" when it is redirected to a
+    /// file, a pipe or NUL, "False" when it is a console's. It writes the answer to a file, so
+    /// that nothing depends on its output going anywhere.
+    #[cfg(windows)]
+    fn is_output_redirected(start: impl FnOnce(&Path, &[&str]) -> std::io::Result<u32>) -> String {
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let powershell = system.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+        let answer = std::env::temp_dir().join(format!("prestissimo-protocol-console-test-{}-{:?}.txt", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_file(&answer);
+        let quoted = answer.to_string_lossy().replace('\'', "''");
+        let command = format!("[Console]::IsOutputRedirected | Out-File -Encoding ascii -LiteralPath '{quoted}'");
+        start(&powershell, &["-NoProfile", "-NonInteractive", "-Command", &command]).expect("starting PowerShell");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let text = loop {
+            if let Some(text) = std::fs::read_to_string(&answer).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+                break text;
+            }
+            assert!(Instant::now() < deadline, "PowerShell did not answer in time");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let _ = std::fs::remove_file(&answer);
+        text
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_in_a_console_of_its_own_has_that_consoles_standard_handles_not_nul() {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // The player is started with NUL for its standard handles; a window it opens from there
+        // must not get them, or it draws into NUL and shows a blank console.
+        assert_eq!(is_output_redirected(|program, args| spawn_detached(program, args, None)), "True", "a detached program's output is NUL");
+        assert_eq!(
+            is_output_redirected(|program, args| super::detached::spawn_plain(program, args, CREATE_NO_WINDOW)),
+            "False",
+            "a program in a console of its own writes to that console"
+        );
     }
 
     #[cfg(windows)]

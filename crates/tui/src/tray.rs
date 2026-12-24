@@ -97,13 +97,19 @@ pub(crate) fn is_light(value: Option<u32>) -> bool {
     value == Some(1)
 }
 
-/// The resource id of the image for a taskbar: the dark-background mark is id 1 (the first image,
-/// which the Start menu shortcut shows too), the light-background one id 2.
+/// The resource id of the mark for a dark taskbar: the first image of `prestissimo.rc`, which the
+/// Start menu shortcut (`prestissimo.exe,0`) shows too. The one place the ids are spelled out
+/// here; the resource file's own lines are the other.
+pub const ICON_DARK_BG: u16 = 1;
+/// The resource id of the mark for a light taskbar: the second image of `prestissimo.rc`.
+pub const ICON_LIGHT_BG: u16 = 2;
+
+/// The resource id of the image for a taskbar.
 pub(crate) fn image_id(light: bool) -> u16 {
     if light {
-        2
+        ICON_LIGHT_BG
     } else {
-        1
+        ICON_DARK_BG
     }
 }
 
@@ -197,7 +203,7 @@ impl Clicks {
 }
 
 #[cfg(windows)]
-pub(crate) use shell::{pick, Icon, Shell};
+pub(crate) use shell::{explorer, Icon, Shell};
 
 /// The Windows part: the icon in Explorer's notification area and its menu.
 #[cfg(windows)]
@@ -218,8 +224,9 @@ mod shell {
         TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
     };
 
-    /// Explorer's side of the icon: `Shell_NotifyIconW` and the taskbar's theme. The tests
-    /// replace it, so that none of them puts an icon in the real notification area.
+    /// Explorer's side of the icon: `Shell_NotifyIconW`, the taskbar's theme and the menu. The
+    /// tests replace it, so that none of them puts an icon in the real notification area or a
+    /// menu on the screen.
     pub(crate) trait Shell: Send + Sync + std::fmt::Debug {
         /// `Shell_NotifyIconW`: whether the shell took it.
         fn notify(&self, message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool;
@@ -227,6 +234,12 @@ mod shell {
         /// Whether the taskbar is light (see [`light_taskbar`]).
         fn light_taskbar(&self) -> bool {
             light_taskbar()
+        }
+
+        /// Shows the icon's menu at `at` and waits for a choice (see [`pick`]); None when it was
+        /// dismissed. The tests choose without a menu: none of them puts one on the screen.
+        fn choose(&self, hwnd: HWND, playing: bool, at: POINT) -> Option<TrayAction> {
+            pick(hwnd, playing, at)
         }
     }
 
@@ -239,6 +252,11 @@ mod shell {
             // SAFETY: `data` is a whole, initialised NOTIFYICONDATAW that lives for the call.
             unsafe { Shell_NotifyIconW(message, data) }.as_bool()
         }
+    }
+
+    /// The real shell, for a player (the tests give their own).
+    pub(crate) fn explorer() -> Arc<dyn Shell> {
+        Arc::new(Explorer)
     }
 
     /// The icon's one id: there is one icon per message window.
@@ -297,8 +315,7 @@ mod shell {
 
     impl Icon {
         /// An icon for `hwnd`, not shown yet. The taskbar's theme is read now.
-        pub(crate) fn new(hwnd: HWND, shell: Option<Arc<dyn Shell>>, callback: u32) -> Icon {
-            let shell = shell.unwrap_or_else(|| Arc::new(Explorer));
+        pub(crate) fn new(hwnd: HWND, shell: Arc<dyn Shell>, callback: u32) -> Icon {
             let light = shell.light_taskbar();
             Icon { hwnd, shell, callback, light, image: None, tip: tooltip(None), added: false, version4: false }
         }
@@ -436,7 +453,7 @@ mod shell {
     /// Shows the icon's menu at `at` and waits for a choice, which it gives back (None when the
     /// menu was dismissed). It runs the menu's own message loop, so the caller holds nothing
     /// that a message could need while it runs. Play or Pause says what pressing it does.
-    pub(crate) fn pick(hwnd: HWND, playing: bool, at: POINT) -> Option<TrayAction> {
+    fn pick(hwnd: HWND, playing: bool, at: POINT) -> Option<TrayAction> {
         // SAFETY: plain calls on a menu made here and on our own window.
         unsafe {
             let menu = Menu(CreatePopupMenu().ok()?);
@@ -529,8 +546,9 @@ mod tests {
         assert!(!is_light(Some(0)), "a dark taskbar");
         assert!(!is_light(None), "a Windows with no such setting is dark");
         assert!(!is_light(Some(2)));
-        assert_eq!(image_id(false), 1, "the dark-background mark is the first image");
-        assert_eq!(image_id(true), 2);
+        assert_eq!((ICON_DARK_BG, ICON_LIGHT_BG), (1, 2), "the ids prestissimo.rc gives the two images");
+        assert_eq!(image_id(false), ICON_DARK_BG, "the dark-background mark is the first image");
+        assert_eq!(image_id(true), ICON_LIGHT_BG);
     }
 
     #[test]
@@ -613,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_shown_follows_the_message_window_and_keeps_a_player_from_idling_out() {
+    fn the_icon_shown_reaches_the_app_from_the_inbox() {
         let (mut app, n) = playing();
         assert!(!app.icon_shown(), "no icon until the message window says so");
         n.send(Update::TrayShown(true));
@@ -638,13 +656,38 @@ mod tests {
         assert!(args.is_empty());
     }
 
+    #[test]
+    fn open_hands_the_window_to_the_opener_the_player_gave_and_does_nothing_without_one() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let (mut app, n) = playing();
+        // No opener (a test's app, or the window of this process, which has no icon): Open starts
+        // nothing, so that no test opens a window.
+        n.send(Update::Tray(TrayAction::Open));
+        app.poll_inbox();
+        assert_eq!(app.status(), None);
+        let opened = Rc::new(Cell::new(0));
+        app.set_window_opener({
+            let opened = opened.clone();
+            move || opened.set(opened.get() + 1)
+        });
+        n.send(Update::Tray(TrayAction::Open));
+        app.poll_inbox();
+        assert_eq!(opened.get(), 1, "the player's opener is asked once");
+        n.send(Update::Tray(TrayAction::Open));
+        app.poll_inbox();
+        assert_eq!(opened.get(), 2, "and again for the next click");
+        assert!(!app.should_quit(), "Open leaves the player alone");
+        assert_eq!(app.status(), None, "a failure is the opener's to tell, on its own time");
+    }
+
     #[cfg(windows)]
     mod icon {
         use super::*;
         use crate::media_keys::{start_in, status_report, Shared};
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
-        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
         use windows::Win32::UI::Shell::{NIF_ICON, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE};
         use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW, SendMessageW, WM_SETTINGCHANGE};
 
@@ -655,6 +698,8 @@ mod tests {
             flags: u32,
             tip: String,
             version: u32,
+            /// The message the shell was told to send the window for what happens to the icon.
+            callback: u32,
         }
 
         /// A shell that takes everything and counts it, in place of Explorer: the notification
@@ -665,6 +710,13 @@ mod tests {
             /// Refuses adds and changes, as a shell with no taskbar does.
             refuse: AtomicBool,
             light: AtomicBool,
+            /// Answers the next change of the icon with a right click sent to the window from
+            /// inside the call, as the shell may while Explorer is waited on.
+            click_in_next_change: AtomicBool,
+            /// What each menu was shown for: whether it offered Pause, and where.
+            menus: Mutex<Vec<(bool, i32, i32)>>,
+            /// What a menu gives back.
+            chosen: Mutex<Option<TrayAction>>,
         }
 
         impl Hook {
@@ -686,9 +738,18 @@ mod tests {
                 let end = data.szTip.iter().position(|&u| u == 0).unwrap_or(data.szTip.len());
                 // SAFETY: both fields of the union are a u32.
                 let version = unsafe { data.Anonymous.uVersion };
-                let call = Call { message: message.0, flags: data.uFlags.0, tip: String::from_utf16_lossy(&data.szTip[..end]), version };
+                let call = Call { message: message.0, flags: data.uFlags.0, tip: String::from_utf16_lossy(&data.szTip[..end]), version, callback: data.uCallbackMessage };
                 self.calls.lock().unwrap().push(call);
+                if message == NIM_MODIFY && self.click_in_next_change.swap(false, Ordering::Relaxed) {
+                    // SAFETY: a synchronous send, from the window's own thread, to its window.
+                    unsafe { SendMessageW(data.hWnd, data.uCallbackMessage, None, Some(LPARAM(WM_RBUTTONUP as isize))) };
+                }
                 !self.refuse.load(Ordering::Relaxed)
+            }
+
+            fn choose(&self, _hwnd: HWND, playing: bool, at: POINT) -> Option<TrayAction> {
+                self.menus.lock().unwrap().push((playing, at.x, at.y));
+                *self.chosen.lock().unwrap()
             }
 
             fn light_taskbar(&self) -> bool {
@@ -856,6 +917,82 @@ mod tests {
             hook.light.store(false, Ordering::Relaxed);
             colours_changed("ImmersiveColorSet");
             assert_eq!(images(), 2, "back to dark");
+            drop(keys);
+        }
+
+        #[test]
+        fn a_click_on_the_icon_opens_a_window_and_a_right_click_shows_the_menu() {
+            let hook = Arc::new(Hook::default());
+            *hook.chosen.lock().unwrap() = Some(TrayAction::Next);
+            let (keys, inbox, hwnd) = window(&hook);
+            keys.add_tray();
+            wait_until("the add", || hook.count(NIM_ADD) == 1);
+            wait_until("word that it shows", || updates(&inbox) == ["TrayShown(true)"]);
+            let callback = hook.last(NIM_ADD).unwrap().callback;
+            // As the shell sends them: the event in the low word of lParam, the icon's place in wParam.
+            let click = |event: u32, (x, y): (i32, i32)| {
+                let place = ((y as u16 as usize) << 16) | (x as u16 as usize);
+                // SAFETY: a synchronous send to our own window.
+                unsafe { SendMessageW(hwnd, callback, Some(WPARAM(place)), Some(LPARAM(event as isize))) };
+            };
+            click(NIN_SELECT, (10, 20));
+            assert_eq!(updates(&inbox), ["Tray(Open)"], "a click opens a window");
+            click(WM_RBUTTONUP, (30, 40));
+            assert_eq!(updates(&inbox), ["Tray(Next)"], "a right click shows the menu, and its choice reaches the loop");
+            assert_eq!(*hook.menus.lock().unwrap(), [(false, 30, 40)], "the menu opens where the icon is, and offers Play: nothing plays");
+            drop(keys);
+        }
+
+        #[test]
+        fn a_right_click_the_shell_hands_over_while_the_icon_is_busy_opens_the_menu_once_it_is_free() {
+            let hook = Arc::new(Hook::default());
+            *hook.chosen.lock().unwrap() = Some(TrayAction::Previous);
+            let (keys, inbox, _) = window(&hook);
+            keys.add_tray();
+            wait_until("the add", || hook.count(NIM_ADD) == 1);
+            wait_until("word that it shows", || updates(&inbox) == ["TrayShown(true)"]);
+            // The next change of the icon, a song's tooltip, is answered with a right click from
+            // inside the call, as the shell may while it is waited on: the icon is in use then.
+            hook.click_in_next_change.store(true, Ordering::Relaxed);
+            keys.update(Some(&np("Song 001", "Artist")));
+            let mut heard: Vec<String> = Vec::new();
+            wait_until("the menu's choice", || {
+                heard.extend(updates(&inbox));
+                heard.iter().any(|u| u == "Tray(Previous)")
+            });
+            let menus = hook.menus.lock().unwrap().clone();
+            assert_eq!(menus.len(), 1, "one menu, not lost and not twice");
+            assert!(menus[0].0, "it offers Pause: the menu opened after the song was taken in, and it plays");
+            drop(keys);
+        }
+
+        #[test]
+        fn an_icon_that_comes_back_after_smtc_gave_up_has_the_next_pass_tell_the_window_what_is_heard() {
+            let hook = Arc::new(Hook::default());
+            hook.refuse.store(true, Ordering::Relaxed);
+            let (keys, inbox, hwnd) = window(&hook);
+            keys.add_tray();
+            wait_until("the first try", || hook.count(NIM_ADD) == 1);
+            // A song: SMTC (made to fail in this test) gives up on it, and no icon shows. From
+            // then on a pass forwards nothing, so what the window last had can fall behind.
+            keys.update(Some(&np("Song 001", "Artist")));
+            let mut heard: Vec<String> = Vec::new();
+            wait_until("SMTC giving up", || {
+                heard.extend(updates(&inbox));
+                heard.iter().any(|u| u.starts_with("Status("))
+            });
+            assert!(!keys.resync_pending(), "nothing to say again yet");
+
+            hook.refuse.store(false, Ordering::Relaxed);
+            // SAFETY: posts to our own window.
+            unsafe { PostMessageW(Some(hwnd), taskbar_created(), WPARAM(0), LPARAM(0)) }.expect("posted");
+            wait_until("word that the icon shows", || {
+                heard.extend(updates(&inbox));
+                heard.iter().any(|u| u == "TrayShown(true)")
+            });
+            assert!(keys.resync_pending(), "the next pass tells the window what is heard, changed or not");
+            keys.update(Some(&np("Song 001", "Artist")));
+            assert!(!keys.resync_pending(), "and does so once");
             drop(keys);
         }
     }

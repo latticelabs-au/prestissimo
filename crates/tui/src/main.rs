@@ -141,6 +141,17 @@ fn begin<C: Catalog, E: EngineLink>(
     if headless {
         app.set_headless();
         app.set_build(prestissimo_tui::build::id());
+        // The icon by the clock opens a window: found and started off the loop's thread, and a
+        // failure is logged, since nobody may be attached to read a status line, and shown too.
+        let n = notifier.clone();
+        app.set_window_opener(move || {
+            let n = n.clone();
+            prestissimo_tui::launch::open_window_in_background(move |e| {
+                let what = format!("Could not open a window: {e}");
+                log_headless(&what);
+                n.send(Update::Status(what));
+            });
+        });
         if handed.is_some() {
             // A window that attaches before the first pass must not warm the engine with the
             // library's first song: the song handed over is what the warm-up starts with.
