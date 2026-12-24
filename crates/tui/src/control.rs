@@ -792,7 +792,9 @@ fn serve_client(pipe: Pipe, notifier: &Notifier, timeout: Duration, link: Option
 /// A window's connection after its `Attach` was answered `Ok`: it carries the screen. The link
 /// writes the player's frames to it, on a thread of its own; this thread reads what the window
 /// sends, one line each, and passes it to the player's loop, until the connection ends. Keys of a
-/// window another one has replaced are let go, and so is a line that is no input.
+/// window another one has replaced are let go, and so is a line that is no input. A goodbye
+/// ([`prestissimo_protocol::window::Bye`]) does not end this thread: it waits in its read, and the
+/// connection ends only when the window closes it, which a window does on the goodbye.
 fn serve_screen(pipe: &Arc<Pipe>, reader: &mut impl BufRead, link: &WindowLink, notifier: &Notifier, (width, height): (u16, u16), open: Option<String>) {
     let id = link.attach(Box::new(PipeWriter(Arc::clone(pipe))), width, height);
     notifier.send(Update::WindowAttached { open });

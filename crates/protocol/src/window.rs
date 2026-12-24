@@ -2,8 +2,8 @@
 //! [`ControlRequest::Attach`](crate::control::ControlRequest::Attach)).
 //!
 //! The window sends [`WindowInput`], one JSON object per line: a key, or a new size. The player
-//! sends [`WindowOutput`], framed: the terminal bytes to write, or a last word before it closes
-//! the connection. Frames are bytes and not lines because a screen holds any byte.
+//! sends [`WindowOutput`], framed: the terminal bytes to write, or a last word. Frames are bytes
+//! and not lines because a screen holds any byte.
 //!
 //! The format is tied to the build. `Attach` carries the window's build, and a window and a
 //! player of different builds never pair, so nothing here is versioned.
@@ -81,13 +81,15 @@ pub enum KeyKind {
 /// What the player sends the window, framed (see the module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WindowOutput {
-    /// Terminal bytes (ANSI) for the window to write to its screen as they are.
+    /// Terminal bytes (ANSI) for the window to write to its screen as they are. A screen too big
+    /// for one frame ([`MAX_FRAME`]) comes as several, to be written in order.
     Frame(Vec<u8>),
-    /// The player's last word. It closes the connection after it.
+    /// The player's last word. Nothing follows it, and the window ends on it: it does not wait for
+    /// the connection to close, which the player leaves to the window.
     Bye(Bye),
 }
 
-/// Why the player ends a window's connection, for the window to say.
+/// Why the player ends a window's session, for the window to say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bye {
     /// The player is quitting.
