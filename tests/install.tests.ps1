@@ -449,7 +449,118 @@ try {
     }
     Assert-Equal 'find,install,start-player' ($events -join ',') 'a player that cannot be started does not fail the install'
 
+    # -- starting a program apart from the installer: what is asked of WMI ------------------------------
+    # The two CIM cmdlets are replaced, inside each block only, by stubs that record the call and answer
+    # with the next return value of the queue. Win32_Process.Create puts the program in the WMI provider
+    # host's job and gives it that host's environment unless the call says otherwise, so the call must
+    # ask to break away from the job (16777216), start a new process group (512), and carry the
+    # installer's own environment as Unicode (1024).
+    $env:PRESTISSIMO_INSTALL_TEST = 'spaced value=with equals'
+    try {
+        $environment = @(Get-PrestissimoEnvironmentBlock)
+        $expectedEnvironment = @(foreach ($item in Get-ChildItem -Path env:) { $item.Name + '=' + $item.Value })
+        # Names only in a message: the values of an environment can be secrets.
+        $missingFromBlock = @($expectedEnvironment | Where-Object { $environment -cnotcontains $_ } | ForEach-Object { $_.Substring(0, $_.IndexOf('=')) })
+        Assert-Equal 0 $missingFromBlock.Count "the environment block holds every variable of this process (missing: $($missingFromBlock -join ', '))"
+        Assert-Equal $expectedEnvironment.Count $environment.Count 'and each only once'
+        Assert-True ($environment -ccontains 'PRESTISSIMO_INSTALL_TEST=spaced value=with equals') 'a value that holds a space and an equals sign is kept whole'
+        $orderBroken = @()
+        for ($i = 1; $i -lt $environment.Count; $i++) {
+            $before = $environment[$i - 1].Substring(0, $environment[$i - 1].IndexOf('='))
+            $after = $environment[$i].Substring(0, $environment[$i].IndexOf('='))
+            if ([StringComparer]::OrdinalIgnoreCase.Compare($before, $after) -gt 0) { $orderBroken += "$before > $after" }
+        }
+        Assert-Equal 0 $orderBroken.Count "the block is sorted by name, as Windows asks ($($orderBroken -join ', '))"
+    }
+    finally { Remove-Item -LiteralPath Env:\PRESTISSIMO_INSTALL_TEST -ErrorAction SilentlyContinue }
+
+    $sent = New-Object System.Collections.Generic.List[object]
+    $answers = New-Object System.Collections.Generic.Queue[int]
+    $env:PRESTISSIMO_INSTALL_TEST = 'spaced value=with equals'
+    try {
+        $answers.Enqueue(0)
+        $sent.Clear()
+        & {
+            function New-CimInstance { [CmdletBinding()] param([string]$ClassName, [switch]$ClientOnly, [hashtable]$Property) return [pscustomobject]@{ ClassName = $ClassName; Property = $Property } }
+            function Invoke-CimMethod {
+                [CmdletBinding()] param([string]$ClassName, [string]$MethodName, [hashtable]$Arguments)
+                $sent.Add($Arguments)
+                return [pscustomobject]@{ ReturnValue = $answers.Dequeue() }
+            }
+            & $script:RealStartDetached -FilePath 'C:\Users\Jane Doe\AppData\Local\Programs\prestissimo\prestissimo.exe' -Arguments '--headless' -WorkingDirectory 'C:\Users\Jane Doe\AppData\Local\Programs\prestissimo'
+        }
+        Assert-Equal 1 $sent.Count 'a program that starts is asked of WMI once'
+        if ($sent.Count -ge 1) {
+            $call = $sent[0]
+            $startup = $call['ProcessStartupInformation']
+            Assert-Equal '"C:\Users\Jane Doe\AppData\Local\Programs\prestissimo\prestissimo.exe" --headless' $call['CommandLine'] 'the program is quoted and its arguments follow'
+            Assert-Equal 'C:\Users\Jane Doe\AppData\Local\Programs\prestissimo' $call['CurrentDirectory'] 'it starts in the install folder'
+            Assert-Equal 'Win32_ProcessStartup' $startup.ClassName 'the start-up settings are a Win32_ProcessStartup'
+            Assert-Equal 0 $startup.Property['ShowWindow'] 'it has no window'
+            Assert-True ($startup.Property['CreateFlags'] -is [uint32]) 'the creation flags are a uint32'
+            Assert-Equal ([uint32](16777216 -bor 512 -bor 1024)) $startup.Property['CreateFlags'] 'it breaks away from the WMI provider host job, gets a process group of its own and a Unicode environment'
+            $givenEnvironment = @($startup.Property['EnvironmentVariables'])
+            Assert-True ($startup.Property['EnvironmentVariables'] -is [string[]]) 'the environment is a list of strings'
+            Assert-True ($givenEnvironment -ccontains 'PRESTISSIMO_INSTALL_TEST=spaced value=with equals') 'the installer''s own environment goes to the program (a variable set here is there)'
+            Assert-Equal @(Get-PrestissimoEnvironmentBlock).Count $givenEnvironment.Count 'all of it'
+        }
+
+        # A job that forbids breaking away refuses the flag (access denied): start it inside that job then,
+        # as spawn_detached does. Any other answer is an error and is not tried again.
+        $answers.Enqueue(2); $answers.Enqueue(0)
+        $sent.Clear()
+        & {
+            function New-CimInstance { [CmdletBinding()] param([string]$ClassName, [switch]$ClientOnly, [hashtable]$Property) return [pscustomobject]@{ ClassName = $ClassName; Property = $Property } }
+            function Invoke-CimMethod {
+                [CmdletBinding()] param([string]$ClassName, [string]$MethodName, [hashtable]$Arguments)
+                $sent.Add($Arguments)
+                return [pscustomobject]@{ ReturnValue = $answers.Dequeue() }
+            }
+            & $script:RealStartDetached -FilePath 'C:\p\prestissimo.exe' -Arguments '--headless' -WorkingDirectory 'C:\p'
+        }
+        Assert-Equal 2 $sent.Count 'a refused breakaway is tried once more'
+        if ($sent.Count -eq 2) {
+            Assert-Equal ([uint32](16777216 -bor 512 -bor 1024)) $sent[0]['ProcessStartupInformation'].Property['CreateFlags'] 'the first try asks to break away'
+            Assert-Equal ([uint32](512 -bor 1024)) $sent[1]['ProcessStartupInformation'].Property['CreateFlags'] 'the second does not'
+            Assert-Equal $sent[0]['CommandLine'] $sent[1]['CommandLine'] 'both start the same program'
+            Assert-Equal @($sent[0]['ProcessStartupInformation'].Property['EnvironmentVariables']).Count @($sent[1]['ProcessStartupInformation'].Property['EnvironmentVariables']).Count 'with the same environment'
+        }
+
+        $answers.Enqueue(2); $answers.Enqueue(2)
+        $sent.Clear()
+        Assert-Throws {
+            & {
+                function New-CimInstance { [CmdletBinding()] param([string]$ClassName, [switch]$ClientOnly, [hashtable]$Property) return [pscustomobject]@{ ClassName = $ClassName; Property = $Property } }
+                function Invoke-CimMethod {
+                    [CmdletBinding()] param([string]$ClassName, [string]$MethodName, [hashtable]$Arguments)
+                    $sent.Add($Arguments)
+                    return [pscustomobject]@{ ReturnValue = $answers.Dequeue() }
+                }
+                & $script:RealStartDetached -FilePath 'C:\p\prestissimo.exe' -WorkingDirectory 'C:\p'
+            }
+        } '*did not start*code 2*' 'access denied with and without the breakaway is an error'
+        Assert-Equal 2 $sent.Count 'and it was tried twice, no more'
+
+        $answers.Enqueue(9)
+        $sent.Clear()
+        Assert-Throws {
+            & {
+                function New-CimInstance { [CmdletBinding()] param([string]$ClassName, [switch]$ClientOnly, [hashtable]$Property) return [pscustomobject]@{ ClassName = $ClassName; Property = $Property } }
+                function Invoke-CimMethod {
+                    [CmdletBinding()] param([string]$ClassName, [string]$MethodName, [hashtable]$Arguments)
+                    $sent.Add($Arguments)
+                    return [pscustomobject]@{ ReturnValue = $answers.Dequeue() }
+                }
+                & $script:RealStartDetached -FilePath 'C:\p\missing.exe' -WorkingDirectory 'C:\p'
+            }
+        } '*did not start*code 9*' 'a program that is not there is an error'
+        Assert-Equal 1 $sent.Count 'and is not tried again without the breakaway'
+        Assert-Equal 0 $answers.Count 'every answer of the stub was used'
+    }
+    finally { Remove-Item -LiteralPath Env:\PRESTISSIMO_INSTALL_TEST -ErrorAction SilentlyContinue }
+
     # -- real processes: looking for a player, and starting a program apart from the installer ------------
+    Add-Type -Namespace PrestissimoTest -Name Job -MemberDefinition '[DllImport("kernel32.dll", SetLastError = true)] public static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);'
     # A copy of CMD.EXE named prestissimo.exe (and prs.exe) stands in for a running player: its command
     # line ends with --headless. They live in a folder of their own, so a real player is never found.
     $realDir = New-TestFolder 'RealPlayers'
@@ -477,29 +588,79 @@ try {
         }
     }
 
-    # A copy of PING.EXE stands in for the player, started by the real Start-PrestissimoDetached: it runs
-    # hidden, is not a child of this process, and a program Windows cannot start is an error.
+    # A copy of PING.EXE stands in for the player, started by the real Start-PrestissimoDetached: it runs,
+    # is not a child of this process, is in no job (WMI's provider host job would hold it to its quotas),
+    # and a program Windows cannot start is an error. An error of the start is a failure of the test, not
+    # the end of the run.
     $apart = New-TestFolder 'Apart'
     $apartName = 'apart-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.exe'
     $apartExe = Join-Path $apart $apartName
     Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\PING.EXE') -Destination $apartExe
-    & $script:RealStartDetached -FilePath $apartExe -Arguments '-n 8 127.0.0.1' -WorkingDirectory $apart
+    $apartError = $null
+    try { & $script:RealStartDetached -FilePath $apartExe -Arguments '-n 20 127.0.0.1' -WorkingDirectory $apart }
+    catch { $apartError = $_.Exception.Message }
+    Assert-True ($null -eq $apartError) "the real Start-PrestissimoDetached starts a program ($apartError)"
     $started = @()
-    for ($i = 0; $i -lt 50 -and $started.Count -eq 0; $i++) {
-        $started = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = '$apartName'")
-        if ($started.Count -eq 0) { Start-Sleep -Milliseconds 100 }
+    if ($null -eq $apartError) {
+        for ($i = 0; $i -lt 50 -and $started.Count -eq 0; $i++) {
+            $started = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = '$apartName'")
+            if ($started.Count -eq 0) { Start-Sleep -Milliseconds 100 }
+        }
     }
     try {
-        Assert-Equal 1 $started.Count 'a program started apart from the installer runs'
+        if ($null -eq $apartError) {
+            Assert-Equal 1 $started.Count 'a program started apart from the installer runs'
+        }
         if ($started.Count -eq 1) {
             Assert-True ($started[0].ParentProcessId -ne $PID) 'and is not a child of the installer'
             Assert-True ($started[0].CommandLine -like '*127.0.0.1') 'and it got its arguments'
+            $handle = Get-Process -Id $started[0].ProcessId
+            $inJob = $true
+            $asked = [PrestissimoTest.Job]::IsProcessInJob($handle.Handle, [IntPtr]::Zero, [ref]$inJob)
+            Assert-True $asked 'Windows says whether it is in a job'
+            Assert-True ($asked -and -not $inJob) 'and it is in no job (it broke away from the WMI provider host job)'
         }
     }
     finally {
         foreach ($p in $started) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
     }
     Assert-Throws { & $script:RealStartDetached -FilePath (Join-Path $apart 'missing.exe') -WorkingDirectory $apart } '*did not start*' 'a program Windows cannot start is an error'
+
+    # The started program gets this installer's environment, not the WMI provider host's. The player builds
+    # its control pipe name from USERNAME and finds its token and data under APPDATA and LOCALAPPDATA, and
+    # the relay refuses to start without APPDATA. A copy of CMD.EXE writes `set` to a file.
+    $envName = 'env-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.exe'
+    $envExe = Join-Path $apart $envName
+    $envFile = Join-Path $apart 'environment.txt'
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\cmd.exe') -Destination $envExe
+    $env:PRESTISSIMO_INSTALL_TEST = 'spaced value=with equals'
+    try {
+        $envError = $null
+        try { & $script:RealStartDetached -FilePath $envExe -Arguments "/c set > `"$envFile`"" -WorkingDirectory $apart }
+        catch { $envError = $_.Exception.Message }
+        Assert-True ($null -eq $envError) "the real Start-PrestissimoDetached starts a copy of CMD.EXE ($envError)"
+        if ($null -eq $envError) {
+            for ($i = 0; $i -lt 100 -and @(Get-CimInstance -ClassName Win32_Process -Filter "Name = '$envName'").Count -gt 0; $i++) { Start-Sleep -Milliseconds 100 }
+            Assert-True (Test-Path -LiteralPath $envFile -PathType Leaf) 'the started program wrote its environment'
+            if (Test-Path -LiteralPath $envFile -PathType Leaf) {
+                $oem = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+                $seen = @{}
+                foreach ($line in [IO.File]::ReadAllLines($envFile, $oem)) {
+                    $at = $line.IndexOf('=')
+                    if ($at -gt 0) { $seen[$line.Substring(0, $at)] = $line.Substring($at + 1) }
+                }
+                # Names only in a message: the values are the user's.
+                foreach ($name in @('USERNAME', 'APPDATA', 'LOCALAPPDATA', 'PRESTISSIMO_INSTALL_TEST')) {
+                    $expected = [Environment]::GetEnvironmentVariable($name)
+                    Assert-True ($seen.ContainsKey($name) -and ($seen[$name] -ceq $expected)) "the started program has this installer's $name"
+                }
+            }
+        }
+    }
+    finally {
+        Remove-Item -LiteralPath Env:\PRESTISSIMO_INSTALL_TEST -ErrorAction SilentlyContinue
+        foreach ($p in @(Get-CimInstance -ClassName Win32_Process -Filter "Name = '$envName'")) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
 
     # -- uninstalling ---------------------------------------------------------------------
     Install-PrestissimoRelay -SourceDir $relaySource -TargetDir $target

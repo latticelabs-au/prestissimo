@@ -388,21 +388,53 @@ function Stop-PrestissimoRelay {
     return $stopped
 }
 
+# This process's environment as the NAME=value strings Win32_ProcessStartup takes, sorted by name
+# (case does not matter) as Windows asks of an environment block.
+function Get-PrestissimoEnvironmentBlock {
+    $sorted = New-Object 'System.Collections.Generic.SortedDictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in @(Get-ChildItem -Path env:)) { $sorted[[string]$item.Name] = [string]$item.Value }
+    $block = @()
+    foreach ($name in $sorted.Keys) { $block += ($name + '=' + $sorted[$name]) }
+    return $block
+}
+
 # Starts a program with no window, apart from this installer: it holds none of the installer's
 # handles and is not in the installer's job. A program that kept the installer's output pipe would
 # hide the installer's end from whoever reads that pipe for as long as it ran, and one in the
 # installer's job would stop when a session that kills its job (ssh, some CI hosts) ends. The MCP
 # server's spawn_detached avoids both with CreateProcess flags that Start-Process in 5.1 cannot set,
-# so here Windows' own process service starts the program.
+# so here WMI's Win32_Process Create method starts the program: WMI's provider host creates it, not
+# this installer. Two things follow, and the call sets both as spawn_detached does:
+# - A process made that way is held to the limits of the WMI provider host's job unless it asks to
+#   break away from it (CREATE_BREAKAWAY_FROM_JOB, 16777216), and spawn_detached also starts a new
+#   process group (512). A job that forbids breaking away refuses with access denied (code 2): the
+#   program is started again without the flag then, as spawn_detached does.
+# - A process made that way gets the provider host's environment unless the call carries one. The
+#   program reads its pipe name from USERNAME and its token and data from APPDATA and LOCALAPPDATA,
+#   so it gets this installer's own environment, as Unicode (1024), the way Start-Process and
+#   spawn_detached pass it on.
 function Start-PrestissimoDetached {
     param([string]$FilePath, [string]$Arguments, [string]$WorkingDirectory)
     $commandLine = '"' + $FilePath + '"'
     if (-not [string]::IsNullOrEmpty($Arguments)) { $commandLine += ' ' + $Arguments }
-    $hidden = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
-    $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -ErrorAction Stop -Arguments @{
-        CommandLine = $commandLine
-        CurrentDirectory = $WorkingDirectory
-        ProcessStartupInformation = $hidden
+    $environment = @(Get-PrestissimoEnvironmentBlock)
+    $newProcessGroup = 512
+    $unicodeEnvironment = 1024
+    $breakaway = 16777216
+    $accessDenied = 2
+    $result = $null
+    foreach ($flags in @(($breakaway -bor $newProcessGroup -bor $unicodeEnvironment), ($newProcessGroup -bor $unicodeEnvironment))) {
+        $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{
+            ShowWindow = [uint16]0
+            CreateFlags = [uint32]$flags
+            EnvironmentVariables = [string[]]$environment
+        }
+        $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -ErrorAction Stop -Arguments @{
+            CommandLine = $commandLine
+            CurrentDirectory = $WorkingDirectory
+            ProcessStartupInformation = $startup
+        }
+        if ($result.ReturnValue -ne $accessDenied) { break }
     }
     if ($result.ReturnValue -ne 0) { throw "Windows did not start $FilePath (code $($result.ReturnValue))" }
 }
