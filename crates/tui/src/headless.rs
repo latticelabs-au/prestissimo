@@ -14,12 +14,12 @@
 //! a plugin that publishes without end would otherwise keep it running for good. They hear Quit
 //! as it exits.
 //!
-//! A window that starts takes over from it (see [`crate::control::take_over`]): the player
-//! answers with what it plays, goes quiet, and its loop ends; it exits once the answer has
-//! reached the window, its plugins quitting meanwhile.
+//! A player of another build that starts takes over from it (see
+//! [`crate::control::start_player`]): the player answers with what it plays, goes quiet, and its
+//! loop ends; it exits once the answer has reached the asker, its plugins quitting meanwhile.
 //!
 //! Once its loop has ended, it takes no more requests: each is told at once that the player is
-//! shutting down, so a window that asks to take over then waits for the pipe to free.
+//! shutting down, so a player that asks to take over then waits for the pipe to free.
 //!
 //! [`Inbox::take_activity`]: crate::inbox::Inbox::take_activity
 

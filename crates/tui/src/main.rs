@@ -7,15 +7,23 @@
 //! 50,000-song demo library instead.
 //!
 //! Either way the player serves remote control (prestissimo-mcp) on its control pipe. When a
-//! headless player holds the pipe, the TUI takes over from it: the headless player hands over
-//! what it plays and exits, and the TUI serves the pipe, loads the plugins and plays on from
-//! where it was. When another player holds the pipe and does not hand over (one with a window, or
-//! an older one), the TUI says so on its status line and runs without the pipe and plugins.
+//! headless player of another build holds the pipe, this player takes over from it: the headless
+//! player hands over what it plays and exits, and this player serves the pipe, loads the plugins
+//! and plays on from where it was. When another player holds the pipe and does not hand over (one
+//! with a window, or an older one), the TUI says so on its status line and runs without the pipe
+//! and plugins.
 //!
 //! `prestissimo --headless` is the same player without the terminal, started by prestissimo-mcp when no player is
-//! running: remote control is all it has, so a taken pipe is fatal there. It exits after 15
-//! minutes with nothing playing and no request. Its failures go to
-//! `%LOCALAPPDATA%\prestissimo\headless.log`, since nobody sees its stderr.
+//! running: remote control is all it has, so a taken pipe is fatal there, and it takes over from
+//! a headless player of another build the way the TUI does. It exits after 15 minutes with
+//! nothing playing and no request. Its failures go to `%LOCALAPPDATA%\prestissimo\headless.log`,
+//! since nobody sees its stderr.
+//!
+//! `--headless --ready <event name>` is how a window starts a player and waits for it: once the
+//! player serves the pipe (before it opens the library) it sets that named event. A player that
+//! finds its own build serving the pipe exits with [`control::EXIT_SAME_BUILD`], and one that
+//! finds a window of its own holding it with [`control::EXIT_OLDER_WINDOW`]; the starter reads
+//! those codes, since nobody reads this player's stderr.
 //!
 //! The player that serves the control pipe runs the plugins in `%LOCALAPPDATA%\prestissimo\plugins`
 //! that are on: one player per user runs plugins, so none loads twice. That is the player on
@@ -27,7 +35,7 @@
 //! `prestissimo plugin install, update, remove and list` manage that folder (see
 //! [`prestissimo_tui::plugin_cli`]).
 
-use prestissimo_tui::control::{HandedOver, TakeOver};
+use prestissimo_tui::control::{self, HandedOver, PlayerStart, TakeOver};
 use prestissimo_tui::plugins_dll::{add_dll_plugins, start_window_plugins, PluginPlaces, Runs};
 use prestissimo_tui::signin::{Finished, Kept, Trigger};
 use prestissimo_tui::{inbox, App, Catalog, EngineLink, Notifier, ProcessEngine, Update};
@@ -54,6 +62,15 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(prestissimo_tui::plugin_cli::run(&args[1..]));
     }
     let headless = args.iter().any(|a| a == "--headless");
+    if headless && std::env::var_os("TERM").is_none() {
+        // A headless player has no usable console, so crossterm would call console functions that
+        // fail there. With TERM set it falls back to writing ANSI, which is what a window attached
+        // to this player is sent. Before any thread starts: setting the environment is not safe
+        // beside threads that read it.
+        std::env::set_var("TERM", "xterm-256color");
+    }
+    // The named event a window waits on for this player to serve the pipe (`--ready <name>`).
+    let ready = headless.then(|| args.windows(2).find(|w| w[0] == "--ready").map(|w| w[1].clone())).flatten();
     // A double-click from Explorer lands in a bare console: Prestissimo belongs in Windows Terminal.
     if !headless && prestissimo_tui::launch::hand_over_to_windows_terminal(&args) {
         return Ok(());
@@ -61,7 +78,7 @@ fn main() -> anyhow::Result<()> {
     // `prestissimo <plugin id>` starts in that plugin's mode, without Apple Music's sign-in: one
     // with a mode in the plugins folder.
     let start_on = args.first().filter(|a| !headless && dll_modes().any(|id| id == **a)).cloned();
-    let result = run(headless, start_on);
+    let result = run(headless, ready, start_on);
     if let (true, Err(e)) = (headless, &result) {
         let log = prestissimo_tui::state::local_dir().join("headless.log");
         if let Some(dir) = log.parent() {
@@ -93,10 +110,13 @@ fn add_all_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &No
 }
 
 /// A headless player has the control pipe (it stops without it), so it runs the plugins folder's
-/// plugins. What could not load goes to headless.log, as nobody sees Settings there. A window
-/// that starts may take over from it.
-fn add_headless_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path) {
+/// plugins. What could not load goes to headless.log, as nobody sees Settings there. A player of
+/// another build that starts may take over from it. What a headless player it replaced was
+/// playing plays on here, once the plugins are loaded, so a plugin that was playing hears `PlayOn`
+/// after it started.
+fn add_headless_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, state_path: &Path, handed: Option<HandedOver>) {
     app.set_headless();
+    app.set_build(prestissimo_tui::build::id());
     match add_dll_plugins(app, notifier, &plugin_places(state_path), Runs::Headless) {
         Err(note) => log_headless(&note),
         Ok(failed) => {
@@ -105,19 +125,39 @@ fn add_headless_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier
             }
         }
     }
+    if let Some(handed) = handed {
+        app.take_handed_over(handed);
+    }
 }
 
-fn run(headless: bool, start_on: Option<String>) -> anyhow::Result<()> {
+fn run(headless: bool, ready: Option<String>, start_on: Option<String>) -> anyhow::Result<()> {
     let (notifier, inbox) = inbox();
     // Remote control first: a headless player that cannot have it stops before starting anything.
-    // A window takes it over from a headless player that has it, so the window's plugins load
-    // only after that player's have quit. Requests that arrive before the loop runs wait in the
-    // inbox. Served, the pipe stays served until the process ends.
-    let TakeOver { off: remote_off, handed, .. } = if headless {
-        prestissimo_tui::control::serve(notifier.clone())?;
-        TakeOver { off: None, handed: None, serving: None }
+    // A player takes it over from a headless player of another build that has it, so its plugins
+    // load only after that player's have quit. Requests that arrive before the loop runs wait in
+    // the inbox. Served, the pipe stays served until the process ends.
+    let pipe = prestissimo_protocol::control::pipe_name();
+    let (remote_off, handed) = if headless {
+        match control::start_player(&pipe, &notifier, prestissimo_tui::build::id()) {
+            PlayerStart::Serving { handed, .. } => {
+                // The pipe is served: a window that started this player may attach now, while the
+                // library opens and the plugins load.
+                if let Some(event) = ready {
+                    if let Err(e) = control::signal_ready(&event) {
+                        log_headless(&format!("could not tell the window that this player is ready: {e}"));
+                    }
+                }
+                (None, handed)
+            }
+            // Another player of this build serves the pipe, or a window of its own holds it: a
+            // starter that waits on this process reads why from the exit code.
+            PlayerStart::SameBuild => std::process::exit(control::EXIT_SAME_BUILD),
+            PlayerStart::OlderWindow => std::process::exit(control::EXIT_OLDER_WINDOW),
+            PlayerStart::Failed(why) => return Err(anyhow::anyhow!(why)),
+        }
     } else {
-        prestissimo_tui::control::take_over(&notifier)
+        let TakeOver { off, handed, .. } = TakeOver::from(control::start_player(&pipe, &notifier, prestissimo_tui::build::id()));
+        (off, handed)
     };
     // Media keys and the Windows media overlay, in both modes: headless (started by prestissimo-mcp) has no
     // terminal, so the keyboard's play/pause and next keys are the only local control there. The
@@ -141,7 +181,7 @@ fn run(headless: bool, start_on: Option<String>) -> anyhow::Result<()> {
         let mut app = App::new(prestissimo_tui::FakeCatalog::demo(DEMO_SONGS), engine, saved);
         app.set_inbox(inbox);
         if headless {
-            add_headless_plugins(&mut app, &notifier, &state_path);
+            add_headless_plugins(&mut app, &notifier, &state_path, handed);
         } else {
             add_all_plugins(&mut app, &notifier, &state_path, remote_off.is_none(), start_on.as_deref(), handed);
         }
@@ -161,11 +201,10 @@ fn run(headless: bool, start_on: Option<String>) -> anyhow::Result<()> {
     let saved = start_state(&state_path);
     let mut app = App::new(library, engine, saved);
     app.set_inbox(inbox);
-    // What a headless player was playing plays on here (with the window's plugins, before the
-    // mode it starts in opens), before the warm-up below would start the engine for nothing. A
-    // headless player is never handed anything.
+    // What a headless player of another build was playing plays on here (with the plugins, before
+    // the mode it starts in opens), before the warm-up below would start the engine for nothing.
     if headless {
-        add_headless_plugins(&mut app, &notifier, &state_path);
+        add_headless_plugins(&mut app, &notifier, &state_path, handed);
     } else {
         add_all_plugins(&mut app, &notifier, &state_path, remote_off.is_none(), start_on.as_deref(), handed);
     }

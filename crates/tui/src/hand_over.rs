@@ -1,21 +1,26 @@
-//! The window taking over from a headless player (see [`crate::control::take_over`]), both
-//! sides. One player per user runs plugins: the one that serves the control pipe.
+//! A player taking over from a headless player of another build (see
+//! [`crate::control::start_player`]), both sides. One player per user runs plugins: the one that
+//! serves the control pipe.
 //!
 //! The headless player answers [`ControlRequest::HandOver`] with what Apple Music plays: its
 //! queue in the order it plays, the song it is on and the place in it, whether it plays, and the
 //! volume. When a plugin plays instead, the answer names it. The player then goes quiet at once
 //! (its engine shuts down), every plugin hears Quit (they share their limit to finish, as when
-//! the player quits) and its loop ends. Before the player exits, its answer reaches the window
-//! whole ([`App::hand_over_sent`]); a request that comes meanwhile is refused, saying why. A
-//! player with a window of its own never hands over.
+//! the player quits) and its loop ends. Before the player exits, its answer reaches the asker
+//! whole ([`App::hand_over_sent`]); a request that comes meanwhile is refused, saying why.
+//!
+//! A headless player hands over only to a player of another build. The asker says its build with
+//! the request. An asker with none (a window from before this change) is refused with
+//! [`HAS_A_WINDOW`], the words such a window already knows as a refusal; one of this player's own
+//! build is refused with [`SAME_BUILD`]. A player with a window of its own never hands over.
 //!
 //! A hand-over through the pipe comes with a claim ([`App::hand_over_asked`]): the player hands
-//! over only while the pipe server still waits for its answer, so a window that was told the
+//! over only while the pipe server still waits for its answer, so an asker that was told the
 //! player is busy never finds it gone quiet afterwards.
 //!
-//! The window plays on from there ([`App::take_handed_over`]). The plugin named, which noted its
-//! place at Quit, hears `PlayOn` in the window right after `Started`, and plays on itself. Nothing
-//! else a plugin played crosses over.
+//! The asking player plays on from there ([`App::take_handed_over`]). The plugin named, which
+//! noted its place at Quit, hears `PlayOn` there right after `Started`, and plays on itself.
+//! Nothing else a plugin played crosses over.
 //!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's private state the way app.rs itself does.
@@ -24,7 +29,7 @@
 
 use super::{song_info, App, Hold, PlayState};
 use crate::catalog::Catalog;
-use crate::control::{HandOverClaim, HandedOver, HANDING_OVER, HAS_A_WINDOW, NOT_HANDED_OVER};
+use crate::control::{HandOverClaim, HandedOver, HANDING_OVER, HAS_A_WINDOW, NOT_HANDED_OVER, SAME_BUILD};
 use crate::engine::EngineLink;
 use crate::inbox::Update;
 use prestissimo_apple::Song;
@@ -39,38 +44,47 @@ pub const HAND_OVER_MAX: usize = 50_000;
 /// How many songs before the current one go with a queue longer than [`HAND_OVER_MAX`].
 const HAND_OVER_BEFORE: usize = 1_000;
 
-/// How long a player that handed over waits for its answer to reach the window: the time its
+/// How long a player that handed over waits for its answer to reach the asker: the time its
 /// plugins have to quit, which runs meanwhile.
 const HAND_OVER_SEND: Duration = crate::plugins_dll::QUIT_LIMIT;
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
-    /// This player runs headless: a window that starts may take over from it.
+    /// This player runs headless: a player of another build that starts may take over from it.
     pub fn set_headless(&mut self) {
         self.headless = true;
     }
 
-    /// Whether this player handed over to a window.
+    /// Whether this player handed over to another player.
     pub fn handed_over(&self) -> bool {
         self.handing_over.is_some()
     }
 
-    /// A window's hand-over through the control pipe ([`Update::HandOver`]). Carried out only if
-    /// this loop takes `claim` on, that is while the pipe server still waits for the answer. One
-    /// the server gave up on (this loop came to it after [`crate::control::REPLY_TIMEOUT`]) is
-    /// dropped: the window was told this player is busy and runs without the pipe, so this player
-    /// plays on and keeps it.
-    pub(super) fn hand_over_asked(&mut self, claim: &HandOverClaim) -> ControlResponse {
+    /// A player's hand-over through the control pipe ([`Update::HandOver`]), asked by the player
+    /// of build `asker` (None when it sent none). Carried out only if this loop takes `claim` on,
+    /// that is while the pipe server still waits for the answer. One the server gave up on (this
+    /// loop came to it after [`crate::control::REPLY_TIMEOUT`]) is dropped: the asker was told
+    /// this player is busy and runs without the pipe, so this player plays on and keeps it.
+    pub(super) fn hand_over_asked(&mut self, claim: &HandOverClaim, asker: Option<String>) -> ControlResponse {
         if !claim.take() {
             return ControlResponse::Error { message: NOT_HANDED_OVER.into() };
         }
-        self.handle_control(ControlRequest::HandOver { build: None })
+        self.handle_control(ControlRequest::HandOver { build: asker })
     }
 
-    /// A window asks to take over ([`App::handle_control`] calls this). A headless player
-    /// answers with what Apple Music plays, then goes quiet, lets its plugins quit, and quits.
-    pub(super) fn hand_over(&mut self) -> ControlResponse {
+    /// A player asks to take over ([`App::handle_control`] calls this), saying its build as
+    /// `asker`. A headless player answers an asker of another build with what Apple Music plays,
+    /// then goes quiet, lets its plugins quit, and quits. An asker with no build is refused with
+    /// [`HAS_A_WINDOW`] and one of this player's own build with [`SAME_BUILD`]: this player plays
+    /// on and keeps the pipe. A player with a window of its own refuses any asker with
+    /// [`HAS_A_WINDOW`].
+    pub(super) fn hand_over(&mut self, asker: Option<&str>) -> ControlResponse {
         if !self.headless {
             return ControlResponse::Error { message: HAS_A_WINDOW.into() };
+        }
+        match asker {
+            None => return ControlResponse::Error { message: HAS_A_WINDOW.into() },
+            Some(build) if self.build.as_deref() == Some(build) => return ControlResponse::Error { message: SAME_BUILD.into() },
+            Some(_) => {}
         }
         let entries = self.queue.entries();
         let pos = self.queue.pos();
@@ -107,14 +121,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         answer
     }
 
-    /// Until when a headless player that handed over waits for its answer to reach the window.
+    /// Until when a headless player that handed over waits for its answer to reach the asker.
     /// None when it did not hand over, or the answer is there.
     pub fn hand_over_due(&self) -> Option<Instant> {
         self.handing_over.filter(|_| !self.hand_over_sent)
     }
 
     /// After its loop, in a headless player that handed over: takes what the inbox holds, and
-    /// says whether the answer has reached the window. A request that came meanwhile is refused,
+    /// says whether the answer has reached the asker. A request that came meanwhile is refused,
     /// saying why; anything else is let go, as the player is going.
     pub fn hand_over_sent(&mut self) -> bool {
         while let Some(update) = self.inbox.as_ref().and_then(|i| i.try_recv()) {
@@ -129,11 +143,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.hand_over_sent
     }
 
-    /// What a headless player handed over as this window took remote control from it (see
-    /// [`crate::control::take_over`]): its queue becomes this one, in the order it played, on the
+    /// What a headless player handed over as this player took remote control from it (see
+    /// [`crate::control::start_player`]): its queue becomes this one, in the order it played, on the
     /// song it was on, at its volume. That song plays on from its place when it was playing;
     /// otherwise it waits there, paused, and Space plays it from there. A plugin that was playing
-    /// there instead hears `PlayOn` here, so it is called once this window's plugins are loaded.
+    /// there instead hears `PlayOn` here, so it is called once this player's plugins are loaded.
     pub fn take_handed_over(&mut self, handed: HandedOver) {
         let HandedOver { songs, current, position, playing, volume, plugin } = handed;
         if let Some(id) = plugin {

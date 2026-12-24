@@ -455,8 +455,12 @@ pub struct App<C, E> {
     quit: bool,
     /// The first Ctrl+C was pressed: a second one before this instant quits ([`QUIT_CONFIRM`]).
     quit_armed: Option<Instant>,
-    /// This player runs headless: a window that starts may take over from it ([`hand_over`]).
+    /// This player runs headless: a player of another build that starts may take over from it
+    /// ([`hand_over`]).
     headless: bool,
+    /// This player's build (see [`crate::build::id`]): a hand-over is refused to an asker of the
+    /// same one. None until [`App::set_build`]: no asker has the same build then.
+    build: Option<String>,
     /// It handed over to a window: until when it waits for the answer to reach the window.
     handing_over: Option<Instant>,
     /// The answer to the hand-over has reached the window.
@@ -567,6 +571,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             quit: false,
             quit_armed: None,
             headless: false,
+            build: None,
             handing_over: None,
             hand_over_sent: false,
             last_prefetch: None,
@@ -682,6 +687,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Background results arrive here (see [`crate::inbox`]).
     pub fn set_inbox(&mut self, inbox: crate::inbox::Inbox) {
         self.inbox = Some(inbox);
+    }
+
+    /// This player's build (see [`crate::build::id`]). A headless player hands over only to a
+    /// player of another build ([`hand_over`]).
+    pub fn set_build(&mut self, build: &str) {
+        self.build = Some(build.to_owned());
     }
 
     /// Called with a catalogue id whenever the lyrics pane needs lyrics it does not have; the
@@ -966,8 +977,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     let answer = self.handle_control(request);
                     let _ = reply.send(answer);
                 }
-                crate::inbox::Update::HandOver { claim, reply } => {
-                    let answer = self.hand_over_asked(&claim);
+                crate::inbox::Update::HandOver { claim, build, reply } => {
+                    let answer = self.hand_over_asked(&claim, build);
                     let _ = reply.send(answer);
                 }
                 crate::inbox::Update::HandOverSent => self.hand_over_sent = true,
@@ -1098,7 +1109,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         match request {
             Req::NowPlaying => return Resp::NowPlaying { now: self.now_playing() },
             Req::Queue { limit } => return self.control_queue(limit),
-            Req::HandOver { .. } => return self.hand_over(),
+            Req::HandOver { build } => return self.hand_over(build.as_deref()),
             // A window's screen is not served yet: this player says so and goes on.
             Req::Attach { .. } => return Resp::Error { message: "This player cannot show a window yet.".into() },
             _ if self.plugin_takes(&request) => return self.plugin_control(request),
