@@ -2,7 +2,8 @@
 //! double-click on prestissimo.exe (or prs.exe) that lands in a bare console of its own hands the
 //! start over to Windows Terminal and steps aside. Started from a shell, it runs right there.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 /// Whether to hand this start over to Windows Terminal: not already inside it, started into a
 /// console of its own (a double-click, not a shell), Windows Terminal is installed, and the
@@ -49,6 +50,32 @@ pub fn hand_over_to_windows_terminal(args: &[String]) -> bool {
         .args(args)
         .spawn()
         .is_ok()
+}
+
+/// What the Start menu entry runs (see `install.ps1`): Prestissimo in a new Windows Terminal window
+/// when it is installed, and the program itself otherwise. The program and its arguments.
+pub fn open_command(windows_terminal: Option<&Path>, exe: &Path) -> (PathBuf, Vec<OsString>) {
+    match windows_terminal {
+        Some(wt) => (wt.to_path_buf(), ["-w", "new", "--title", "Prestissimo"].map(OsString::from).into_iter().chain([exe.as_os_str().to_owned()]).collect()),
+        None => (exe.to_path_buf(), Vec::new()),
+    }
+}
+
+/// Opens a window of Prestissimo the way the Start menu entry does (see [`open_command`]). The
+/// player has no console of its own that a window could share: the plain program gets a new
+/// console, as a double-click on it would.
+#[cfg(windows)]
+pub fn open_window() -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    let exe = std::env::current_exe()?;
+    let (program, args) = open_command(windows_terminal().as_deref(), &exe);
+    std::process::Command::new(program).args(args).creation_flags(CREATE_NEW_CONSOLE).spawn().map(|_| ())
+}
+
+#[cfg(not(windows))]
+pub fn open_window() -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Prestissimo needs Windows"))
 }
 
 #[cfg(test)]

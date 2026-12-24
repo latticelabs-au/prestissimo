@@ -185,16 +185,22 @@ fn run(headless: bool, ready: Option<String>, start_on: Option<String>) -> anyho
         let TakeOver { off, handed, .. } = TakeOver::from(control::start_player(&pipe, &notifier, prestissimo_tui::build::id(), WindowLink::new()));
         (off, handed)
     };
-    // Media keys and the Windows media overlay, in both modes: the player has no terminal of its
-    // own, so the keyboard's play/pause and next keys are the only local control when no window is
-    // open. The loop starts them with the first song, not now: a prestissimo media session with
-    // nothing in it could take the play/pause key from the app the user paused (prestissimo-mcp
-    // starts a headless player to answer a player request such as what is playing or the queue,
-    // with nothing playing). The window of this process shows a failure on its status line: a
-    // failed start, or SMTC not coming up on the media keys thread afterwards. Nobody reads a
-    // headless player's status line, so its failures go to headless.log.
+    // The message window, with the media keys and the Windows media overlay, in both modes: the
+    // player has no terminal of its own, so the keyboard's play/pause and next keys are the only
+    // local control when no window is open. SMTC comes up with the first song, not now: a
+    // prestissimo media session with nothing in it could take the play/pause key from the app the
+    // user paused (prestissimo-mcp starts a headless player to answer a player request such as
+    // what is playing or the queue, with nothing playing). The window of this process shows a
+    // failure on its status line: a failed start, or SMTC not coming up on the thread afterwards.
+    // Nobody reads a headless player's status line, so its failures go to headless.log.
+    //
+    // The player's message window starts now, off this thread, and the icon by the clock is added
+    // as it is up: the pipe is served and the ready signal is out, so a window may attach already.
+    // The loop learns that the icon shows from the inbox (`Update::TrayShown`).
     let media_keys = if headless {
-        LazyMediaKeys::logging(notifier.clone(), log_headless)
+        let keys = LazyMediaKeys::logging(notifier.clone(), log_headless);
+        keys.add_tray();
+        keys
     } else {
         LazyMediaKeys::on(notifier.clone())
     };

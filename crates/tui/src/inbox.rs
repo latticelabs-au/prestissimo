@@ -62,6 +62,11 @@ pub enum Update {
     SignInFinished(crate::signin::Finished),
     /// A media key or the Windows media overlay (System Media Transport Controls).
     MediaKey(MediaKey),
+    /// The icon by the clock was used (see [`crate::tray`]): its menu, or a click on it.
+    Tray(crate::tray::TrayAction),
+    /// The icon by the clock shows, or it was lost and could not be shown again (see
+    /// [`crate::tray`]): a player whose icon is gone has nobody to quit it from, and idles out.
+    TrayShown(bool),
     /// A remote-control request (from prestissimo-mcp over the control pipe); the answer goes to `reply`.
     Control { request: prestissimo_protocol::control::ControlRequest, reply: std::sync::mpsc::Sender<prestissimo_protocol::control::ControlResponse> },
     /// A starting player's hand-over ([`prestissimo_protocol::control::ControlRequest::HandOver`])

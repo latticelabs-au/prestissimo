@@ -1068,6 +1068,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 crate::inbox::Update::ActionDone { message, library_changed } => self.action_done(message, library_changed),
                 crate::inbox::Update::SongRating { song_id, rating } => self.set_song_rating(song_id, rating),
                 crate::inbox::Update::MediaKey(key) => self.handle_media_key(key),
+                crate::inbox::Update::Tray(action) => self.handle_tray(action),
+                crate::inbox::Update::TrayShown(shown) => self.set_icon_shown(shown),
                 crate::inbox::Update::Control { request, reply } => {
                     let answer = self.handle_control(request);
                     let _ = reply.send(answer);
@@ -1185,6 +1187,25 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             self.update_prefetch();
         }
         self.maybe_autoplay();
+    }
+
+    /// The icon by the clock was used (see [`crate::tray`]): Open starts a window the way the Start
+    /// menu entry does, Play or Pause, Next and Previous are the media keys' (so they act on the
+    /// source that last started playing), and Quit quits the player.
+    pub fn handle_tray(&mut self, action: crate::tray::TrayAction) {
+        use crate::inbox::MediaKey;
+        use crate::tray::TrayAction;
+        match action {
+            TrayAction::Open => {
+                if let Err(e) = crate::launch::open_window() {
+                    self.background_status(format!("Could not open a window: {e}"));
+                }
+            }
+            TrayAction::PlayPause => self.handle_media_key(MediaKey::PlayPause),
+            TrayAction::Next => self.handle_media_key(MediaKey::Next),
+            TrayAction::Previous => self.handle_media_key(MediaKey::Previous),
+            TrayAction::Quit => self.quit(),
+        }
     }
 
     /// Answers a remote-control request (prestissimo-mcp over the control pipe, see [`crate::control`]).
