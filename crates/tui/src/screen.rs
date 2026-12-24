@@ -1,0 +1,1087 @@
+//! The window attached to the player: what the player draws into, and how the drawing gets there.
+//!
+//! The window is a view of the player (see [`prestissimo_protocol::window`]). The player draws with
+//! ratatui as it always has, on a [`WindowBackend`] instead of a terminal, and the window's
+//! terminal plays what it is sent. A [`WindowLink`] joins the two: the control pipe's connection
+//! for a window attaches to it, and the player's loop draws through it.
+//!
+//! The loop never waits on the window. Each attach gets a writer thread, and a frame passes to it
+//! through a slot that holds one. The loop only swaps the slot; the writer thread alone writes to
+//! the connection. ratatui sends only what changed since the last frame, so a frame the window
+//! never got cannot simply be skipped: a frame that finds the slot still full drops both frames and
+//! asks for a whole redraw ([`WindowLink::take_redraw`]), and the loop then clears the screen and
+//! draws all of it. When a window that fell behind has caught up, its writer wakes the loop for
+//! that ([`WindowLink::set_waker`]), so the window is not left on a stale screen until the next
+//! key.
+//!
+//! The backend always writes ANSI. crossterm decides between ANSI and console calls by the state of
+//! the process's console, and the player has none that it may use, so the backend asks crossterm
+//! for each command's ANSI text and writes that, whatever the console is.
+//!
+//! A player that is told another window took the screen, or is quitting, says so first
+//! ([`Bye`]); the window ends on it.
+
+use crate::engine::Waker;
+use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::style::{Attribute, Color as Term, Colors, SetAttribute, SetColors, SetUnderlineColor};
+use crossterm::terminal::{Clear, ClearType as TermClear};
+use crossterm::Command;
+use prestissimo_protocol::window::{write_output, Bye, WindowOutput};
+use ratatui::backend::{Backend, ClearType, WindowSize};
+use ratatui::buffer::Cell;
+use ratatui::layout::{Position, Size};
+use ratatui::style::{Color, Modifier};
+use std::fmt;
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// What a player answers an `Attach` from a window of another build.
+pub const OTHER_BUILD: &str = "This Prestissimo is another build.";
+
+/// The widest screen a window may ask for, in columns. A window's size comes from outside, and the
+/// player draws on a buffer of that many cells, so it is bounded.
+pub const MAX_COLUMNS: u16 = 1000;
+/// The tallest screen a window may ask for, in rows.
+pub const MAX_ROWS: u16 = 400;
+
+/// The size before any window has attached.
+const DEFAULT_SIZE: (u16, u16) = (80, 24);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn clamp((width, height): (u16, u16)) -> (u16, u16) {
+    (width.min(MAX_COLUMNS), height.min(MAX_ROWS))
+}
+
+/// The one window attached to the player, if any. Clones share it: the control pipe's connection
+/// for the window attaches to it, and the player's loop draws through a [`WindowBackend`] on it.
+#[derive(Clone)]
+pub struct WindowLink(Arc<Shared>);
+
+struct Shared {
+    state: Mutex<State>,
+    /// A whole redraw is wanted: a window attached or resized, or a frame was dropped.
+    redraw: AtomicBool,
+    /// Wakes the player's loop (see [`WindowLink::set_waker`]); the writer threads hold it too.
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+struct State {
+    next_id: u64,
+    /// The window's size in cells: the attached window's, and the last one's when none is.
+    size: (u16, u16),
+    window: Option<Window>,
+    /// The window [`WindowLink::bye`] said goodbye to, for [`WindowLink::wait_written`].
+    farewell: Option<Arc<Slot>>,
+}
+
+struct Window {
+    id: u64,
+    /// None for a window that discards its frames ([`WindowLink::attached_for_tests`]).
+    slot: Option<Arc<Slot>>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let window = lock(&self.state).window.take();
+        if let Some(slot) = window.and_then(|w| w.slot) {
+            slot.close();
+        }
+    }
+}
+
+/// How a frame fared on its way to the writer.
+enum Offer {
+    /// It waits for the writer.
+    Sent,
+    /// The slot was full: both frames are dropped.
+    Dropped,
+    /// Nobody will write it: the window is gone or was told goodbye.
+    Closed,
+}
+
+/// Where a frame waits for the writer thread: one message at a time.
+struct Slot {
+    state: Mutex<SlotState>,
+    /// A message waits, or the slot closed: for the writer.
+    to_write: Condvar,
+    /// The writer finished what it was writing: for [`WindowLink::wait_written`].
+    idle: Condvar,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+#[derive(Default)]
+struct SlotState {
+    next: Option<WindowOutput>,
+    /// The writer holds a message and is writing it.
+    writing: bool,
+    /// No more messages are taken: the writer ends after the one waiting, if it is a goodbye.
+    closed: bool,
+    /// A frame was dropped and the window has not caught up since: its writer wakes the loop when
+    /// it has.
+    dropped: bool,
+}
+
+impl Slot {
+    fn new(waker: Arc<Mutex<Option<Waker>>>) -> Slot {
+        Slot { state: Mutex::new(SlotState::default()), to_write: Condvar::new(), idle: Condvar::new(), waker }
+    }
+
+    /// Puts a frame in the slot, or drops it and the one that waits when the slot is full.
+    fn offer(&self, frame: Vec<u8>) -> Offer {
+        let mut slot = lock(&self.state);
+        if slot.closed {
+            return Offer::Closed;
+        }
+        if slot.next.is_some() {
+            slot.dropped = true;
+            // Freed once the lock is let go.
+            let waiting = slot.next.take();
+            drop(slot);
+            drop(waiting);
+            return Offer::Dropped;
+        }
+        slot.next = Some(WindowOutput::Frame(frame));
+        slot.dropped = false;
+        drop(slot);
+        self.to_write.notify_one();
+        Offer::Sent
+    }
+
+    /// A goodbye in place of whatever waits, and then nothing more: the writer ends after it.
+    fn say(&self, why: Bye) {
+        let mut slot = lock(&self.state);
+        if slot.closed {
+            return;
+        }
+        let waiting = slot.next.replace(WindowOutput::Bye(why));
+        slot.closed = true;
+        drop(slot);
+        drop(waiting);
+        self.to_write.notify_one();
+    }
+
+    /// The window is gone: what waits is dropped and the writer ends. A goodbye that waits still goes.
+    fn close(&self) {
+        let mut slot = lock(&self.state);
+        slot.closed = true;
+        let waiting = match slot.next {
+            Some(WindowOutput::Bye(_)) => None,
+            _ => slot.next.take(),
+        };
+        drop(slot);
+        drop(waiting);
+        self.to_write.notify_one();
+        self.idle.notify_all();
+    }
+
+    fn wait_idle(&self, deadline: Instant) -> bool {
+        let mut slot = lock(&self.state);
+        loop {
+            if slot.next.is_none() && !slot.writing {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            slot = self.idle.wait_timeout(slot, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    fn wake_loop(&self) {
+        let waker = lock(&self.waker).clone();
+        if let Some(wake) = waker {
+            wake();
+        }
+    }
+}
+
+/// The writer thread of one attach: the only one that writes to the window's connection. It takes
+/// each message from the slot and writes it, and ends after a goodbye, a failed write, or the slot's
+/// closing.
+fn write_to_window(slot: Arc<Slot>, mut out: Box<dyn Write + Send>) {
+    loop {
+        let message = {
+            let mut state = lock(&slot.state);
+            loop {
+                if let Some(message) = state.next.take() {
+                    state.writing = true;
+                    break message;
+                }
+                if state.closed {
+                    drop(state);
+                    slot.idle.notify_all();
+                    return;
+                }
+                state = slot.to_write.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let goodbye = matches!(message, WindowOutput::Bye(_));
+        let written = write_output(&mut out, &message).and_then(|()| out.flush()).is_ok();
+        drop(message);
+        let caught_up = {
+            let mut state = lock(&slot.state);
+            state.writing = false;
+            if !written {
+                // The window is gone, or its connection broke: nothing more is sent, and nobody asks
+                // for redraws for a screen that cannot take them. The connection's own thread
+                // notices and detaches.
+                state.closed = true;
+                state.next = None;
+            }
+            let caught_up = written && !state.closed && state.next.is_none() && state.dropped;
+            if caught_up {
+                state.dropped = false;
+            }
+            caught_up
+        };
+        slot.idle.notify_all();
+        if caught_up {
+            slot.wake_loop();
+        }
+        if goodbye || !written {
+            return;
+        }
+    }
+}
+
+impl WindowLink {
+    /// A link with no window attached.
+    pub fn new() -> WindowLink {
+        WindowLink(Arc::new(Shared {
+            state: Mutex::new(State { next_id: 1, size: DEFAULT_SIZE, window: None, farewell: None }),
+            redraw: AtomicBool::new(false),
+            waker: Arc::new(Mutex::new(None)),
+        }))
+    }
+
+    /// A link with a window attached that discards every frame, for tests of the player's loop.
+    pub fn attached_for_tests(width: u16, height: u16) -> WindowLink {
+        let link = WindowLink::new();
+        {
+            let mut state = lock(&link.0.state);
+            let id = state.next_id;
+            state.next_id += 1;
+            state.size = clamp((width, height));
+            state.window = Some(Window { id, slot: None });
+        }
+        link.0.redraw.store(true, Ordering::Release);
+        link
+    }
+
+    /// Attaches a window: `out` is its connection, and `width` and `height` its size in cells. The
+    /// window that had the screen is sent [`Bye::OpenedElsewhere`] and let go. The player draws the
+    /// whole screen next ([`WindowLink::take_redraw`]). Returns the window's id, for
+    /// [`WindowLink::detach`] and [`WindowLink::resize`].
+    pub fn attach(&self, out: Box<dyn Write + Send>, width: u16, height: u16) -> u64 {
+        let slot = Arc::new(Slot::new(Arc::clone(&self.0.waker)));
+        let writer = Arc::clone(&slot);
+        if std::thread::Builder::new().name("window-writer".into()).spawn(move || write_to_window(writer, out)).is_err() {
+            // No thread to write with: this window is shown nothing, as one that stopped reading.
+            slot.close();
+        }
+        let (id, before) = {
+            let mut state = lock(&self.0.state);
+            let id = state.next_id;
+            state.next_id += 1;
+            state.size = clamp((width, height));
+            let before = state.window.replace(Window { id, slot: Some(slot) });
+            (id, before)
+        };
+        self.0.redraw.store(true, Ordering::Release);
+        if let Some(slot) = before.and_then(|w| w.slot) {
+            slot.say(Bye::OpenedElsewhere);
+        }
+        id
+    }
+
+    /// The window `id` is gone (its connection ended). True when it was the one attached: nothing
+    /// is drawn for it any more. False when it had been replaced already, or told goodbye.
+    pub fn detach(&self, id: u64) -> bool {
+        let window = {
+            let mut state = lock(&self.0.state);
+            if state.window.as_ref().is_some_and(|w| w.id == id) {
+                state.window.take()
+            } else {
+                None
+            }
+        };
+        match window {
+            Some(window) => {
+                if let Some(slot) = window.slot {
+                    slot.close();
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a window has the screen.
+    pub fn attached(&self) -> bool {
+        lock(&self.0.state).window.is_some()
+    }
+
+    /// Whether the window `id` is the one that has the screen: what a window sends after another
+    /// took it is nobody's.
+    pub fn has_screen(&self, id: u64) -> bool {
+        lock(&self.0.state).window.as_ref().is_some_and(|w| w.id == id)
+    }
+
+    /// The window's size in cells (its last size when none is attached), at most
+    /// [`MAX_COLUMNS`] by [`MAX_ROWS`].
+    pub fn size(&self) -> (u16, u16) {
+        lock(&self.0.state).size
+    }
+
+    /// The window `id` is now this big. Only the window that has the screen is heard. The player
+    /// draws the whole screen next.
+    pub fn resize(&self, id: u64, width: u16, height: u16) {
+        {
+            let mut state = lock(&self.0.state);
+            if !state.window.as_ref().is_some_and(|w| w.id == id) {
+                return;
+            }
+            state.size = clamp((width, height));
+        }
+        self.0.redraw.store(true, Ordering::Release);
+    }
+
+    /// Whether a whole redraw is wanted, once: after an attach, a resize, or a frame that was
+    /// dropped. The loop then clears the terminal (so ratatui draws every cell) and draws.
+    pub fn take_redraw(&self) -> bool {
+        self.0.redraw.swap(false, Ordering::AcqRel)
+    }
+
+    /// Says goodbye to the window attached, if any, and lets it go: it is sent `why`, and its
+    /// connection ends after that. Returns at once; the goodbye is written by the window's writer
+    /// thread ([`WindowLink::wait_written`] waits for it).
+    pub fn bye(&self, why: Bye) {
+        let mut state = lock(&self.0.state);
+        let Some(slot) = state.window.take().and_then(|w| w.slot) else { return };
+        state.farewell = Some(Arc::clone(&slot));
+        drop(state);
+        slot.say(why);
+    }
+
+    /// Waits until the writer has written what waits for it, at most `within`, as a player that is
+    /// about to exit does so that its goodbye is not lost. False when it ran out: a window that
+    /// has stopped reading.
+    pub fn wait_written(&self, within: Duration) -> bool {
+        let (window, farewell) = {
+            let state = lock(&self.0.state);
+            (state.window.as_ref().and_then(|w| w.slot.clone()), state.farewell.clone())
+        };
+        let deadline = Instant::now() + within;
+        window.into_iter().chain(farewell).all(|slot| slot.wait_idle(deadline))
+    }
+
+    /// What wakes the player's loop when a window that fell behind has caught up, so that the whole
+    /// redraw it needs is not left until the next key. Called from the writer's thread.
+    pub fn set_waker(&self, waker: Waker) {
+        *lock(&self.0.waker) = Some(waker);
+    }
+
+    /// Hands a frame to the writer: one swap of the slot, never a write.
+    fn send_frame(&self, frame: Vec<u8>) {
+        let state = lock(&self.0.state);
+        let Some(slot) = state.window.as_ref().and_then(|w| w.slot.as_ref()) else { return };
+        if let Offer::Dropped = slot.offer(frame) {
+            self.0.redraw.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether a frame waits for the writer to take it.
+    #[cfg(test)]
+    fn queued(&self) -> bool {
+        let slot = lock(&self.0.state).window.as_ref().and_then(|w| w.slot.clone());
+        slot.is_some_and(|slot| lock(&slot.state).next.is_some())
+    }
+}
+
+impl Default for WindowLink {
+    fn default() -> WindowLink {
+        WindowLink::new()
+    }
+}
+
+impl fmt::Debug for WindowLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WindowLink").field("attached", &self.attached()).field("size", &self.size()).finish()
+    }
+}
+
+/// The ratatui backend the player draws on. It writes ANSI into a frame, and [`Backend::flush`]
+/// hands the frame to the writer thread of the window attached ([`WindowLink`]). Its size is the
+/// window's. A frame with nothing in it (ratatui found no difference, and the cursor is as it was)
+/// is not sent.
+///
+/// After [`WindowLink::take_redraw`] the loop must clear the terminal, as ratatui's way of drawing
+/// everything again: that also makes the backend forget what it knows of the window's cursor.
+pub struct WindowBackend {
+    link: WindowLink,
+    /// The ANSI text of the draw in progress.
+    frame: Vec<u8>,
+    /// Whether the window's cursor is shown, when known.
+    cursor_shown: Option<bool>,
+    /// Where the window's cursor is, when known.
+    cursor_at: Option<Position>,
+}
+
+impl WindowBackend {
+    pub fn new(link: WindowLink) -> WindowBackend {
+        WindowBackend { link, frame: Vec::new(), cursor_shown: None, cursor_at: None }
+    }
+}
+
+/// A `fmt::Write` that appends to bytes.
+struct Bytes<'a>(&'a mut Vec<u8>);
+
+impl fmt::Write for Bytes<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// Appends a command's ANSI text. This is `Command::write_ansi`, which holds no console state, and
+/// not `queue!`, which on Windows picks console calls when it finds the console unfit for ANSI.
+fn put(out: &mut Vec<u8>, command: impl Command) {
+    // Appending to bytes cannot fail.
+    let _ = command.write_ansi(&mut Bytes(out));
+}
+
+/// The attributes ratatui has, with the ones that switch them on.
+const ATTRIBUTES: [(Modifier, Attribute); 9] = [
+    (Modifier::BOLD, Attribute::Bold),
+    (Modifier::DIM, Attribute::Dim),
+    (Modifier::ITALIC, Attribute::Italic),
+    (Modifier::UNDERLINED, Attribute::Underlined),
+    (Modifier::SLOW_BLINK, Attribute::SlowBlink),
+    (Modifier::RAPID_BLINK, Attribute::RapidBlink),
+    (Modifier::REVERSED, Attribute::Reverse),
+    (Modifier::HIDDEN, Attribute::Hidden),
+    (Modifier::CROSSED_OUT, Attribute::CrossedOut),
+];
+
+fn term_color(color: Color) -> Term {
+    match color {
+        Color::Reset => Term::Reset,
+        Color::Black => Term::Black,
+        Color::Red => Term::DarkRed,
+        Color::Green => Term::DarkGreen,
+        Color::Yellow => Term::DarkYellow,
+        Color::Blue => Term::DarkBlue,
+        Color::Magenta => Term::DarkMagenta,
+        Color::Cyan => Term::DarkCyan,
+        Color::Gray => Term::Grey,
+        Color::DarkGray => Term::DarkGrey,
+        Color::LightRed => Term::Red,
+        Color::LightGreen => Term::Green,
+        Color::LightYellow => Term::Yellow,
+        Color::LightBlue => Term::Blue,
+        Color::LightMagenta => Term::Magenta,
+        Color::LightCyan => Term::Cyan,
+        Color::White => Term::White,
+        Color::Rgb(r, g, b) => Term::Rgb { r, g, b },
+        Color::Indexed(i) => Term::AnsiValue(i),
+    }
+}
+
+impl Backend for WindowBackend {
+    type Error = io::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        let mut content = content.peekable();
+        if content.peek().is_none() {
+            return Ok(());
+        }
+        let out = &mut self.frame;
+        let (mut fg, mut bg, mut underline) = (Color::Reset, Color::Reset, Color::Reset);
+        let mut modifier = Modifier::empty();
+        let mut last: Option<(u16, u16)> = None;
+        for (x, y, cell) in content {
+            // The cursor moves along by itself after a cell. Anywhere else it is moved, and after
+            // a wide character too, so a terminal that counts it differently cannot shift the line.
+            if !matches!(last, Some((lx, ly)) if ly == y && lx.checked_add(1) == Some(x)) {
+                put(out, MoveTo(x, y));
+            }
+            last = Some((x, y));
+            if cell.modifier != modifier {
+                // Everything off, then what this cell has: the colours go with it.
+                put(out, SetAttribute(Attribute::Reset));
+                (fg, bg, underline) = (Color::Reset, Color::Reset, Color::Reset);
+                for (flag, attribute) in ATTRIBUTES {
+                    if cell.modifier.contains(flag) {
+                        put(out, SetAttribute(attribute));
+                    }
+                }
+                modifier = cell.modifier;
+            }
+            if cell.fg != fg || cell.bg != bg {
+                put(out, SetColors(Colors::new(term_color(cell.fg), term_color(cell.bg))));
+                (fg, bg) = (cell.fg, cell.bg);
+            }
+            if cell.underline_color != underline {
+                put(out, SetUnderlineColor(term_color(cell.underline_color)));
+                underline = cell.underline_color;
+            }
+            out.extend_from_slice(cell.symbol().as_bytes());
+        }
+        // The window's pen is left as it was found, so the next frame starts clean.
+        if modifier != Modifier::empty() || fg != Color::Reset || bg != Color::Reset || underline != Color::Reset {
+            put(out, SetAttribute(Attribute::Reset));
+            if underline != Color::Reset {
+                put(out, SetUnderlineColor(Term::Reset));
+            }
+        }
+        // Where the cursor ended up is the last cell's, which terminals disagree on for wide ones.
+        self.cursor_at = None;
+        Ok(())
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        if self.cursor_shown != Some(false) {
+            put(&mut self.frame, Hide);
+            self.cursor_shown = Some(false);
+        }
+        Ok(())
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        if self.cursor_shown != Some(true) {
+            put(&mut self.frame, Show);
+            self.cursor_shown = Some(true);
+        }
+        Ok(())
+    }
+
+    fn get_cursor_position(&mut self) -> io::Result<Position> {
+        Ok(self.cursor_at.unwrap_or(Position::ORIGIN))
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+        let position = position.into();
+        if self.cursor_at != Some(position) {
+            put(&mut self.frame, MoveTo(position.x, position.y));
+            self.cursor_at = Some(position);
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) -> io::Result<()> {
+        self.clear_region(ClearType::All)
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+        let region = match clear_type {
+            ClearType::All => TermClear::All,
+            ClearType::AfterCursor => TermClear::FromCursorDown,
+            ClearType::BeforeCursor => TermClear::FromCursorUp,
+            ClearType::CurrentLine => TermClear::CurrentLine,
+            ClearType::UntilNewLine => TermClear::UntilNewLine,
+        };
+        put(&mut self.frame, Clear(region));
+        self.cursor_at = None;
+        if matches!(clear_type, ClearType::All) {
+            // A whole clear is where a window that attached, or fell behind, starts again.
+            self.cursor_shown = None;
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> io::Result<Size> {
+        let (width, height) = self.link.size();
+        Ok(Size::new(width, height))
+    }
+
+    fn window_size(&mut self) -> io::Result<WindowSize> {
+        Ok(WindowSize { columns_rows: self.size()?, pixels: Size::new(0, 0) })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.frame.is_empty() {
+            return Ok(());
+        }
+        // The next frame is about as long as this one.
+        let next = Vec::with_capacity(self.frame.len().min(1 << 20));
+        self.link.send_frame(std::mem::replace(&mut self.frame, next));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prestissimo_protocol::window::{read_output, Bye, WindowOutput};
+    use ratatui::backend::TestBackend;
+    use ratatui::style::{Color, Modifier, Style};
+    use ratatui::text::Span;
+    use ratatui::widgets::Paragraph;
+    use ratatui::Terminal;
+    use std::io::{self, ErrorKind, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+        std::io::pipe().unwrap()
+    }
+
+    /// The next message the window would read, within a few seconds (a window that is sent nothing
+    /// fails the test and does not hang it). An error is the end of the connection.
+    fn read_one(reader: &mut std::io::PipeReader) -> io::Result<WindowOutput> {
+        let mut reader = reader.try_clone().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_output(&mut reader));
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("the window was sent nothing within 5 s")
+    }
+
+    fn frame_text(reader: &mut std::io::PipeReader) -> String {
+        match read_one(reader) {
+            Ok(WindowOutput::Frame(bytes)) => String::from_utf8(bytes).expect("a frame is UTF-8 here"),
+            other => panic!("a frame was expected: {other:?}"),
+        }
+    }
+
+    fn terminal(link: &WindowLink) -> Terminal<WindowBackend> {
+        Terminal::new(WindowBackend::new(link.clone())).unwrap()
+    }
+
+    /// What the window has been sent so far, kept in memory.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Sink {
+        fn len(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A window that has stopped reading: each write waits at the gate until the test opens it,
+    /// and what got through is kept.
+    #[derive(Clone)]
+    struct Gate {
+        open: Arc<(Mutex<bool>, Condvar)>,
+        through: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Gate {
+        fn closed() -> Gate {
+            Gate { open: Arc::new((Mutex::new(false), Condvar::new())), through: Arc::default() }
+        }
+        fn open(&self) {
+            *self.open.0.lock().unwrap() = true;
+            self.open.1.notify_all();
+        }
+        fn through(&self) -> Vec<u8> {
+            self.through.lock().unwrap().clone()
+        }
+    }
+
+    impl Write for Gate {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut open = self.open.0.lock().unwrap();
+            while !*open {
+                open = self.open.1.wait(open).unwrap();
+            }
+            drop(open);
+            self.through.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A window whose end of the connection is gone.
+    struct Broken;
+
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Plays terminal bytes onto a grid as a terminal would: moves, clears and prints, each
+    /// character taking as many columns as it is wide. Colours and the cursor's look are skipped.
+    fn play(ansi: &str, width: usize, height: usize) -> Vec<Vec<char>> {
+        let blank = vec![vec![' '; width]; height];
+        let mut grid = blank.clone();
+        let (mut row, mut col) = (0usize, 0usize);
+        let mut chars = ansi.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                assert_eq!(chars.next(), Some('['), "only CSI sequences are sent");
+                let mut params = String::new();
+                let last = loop {
+                    let c = chars.next().expect("a sequence that ends");
+                    if ('@'..='~').contains(&c) {
+                        break c;
+                    }
+                    params.push(c);
+                };
+                match last {
+                    'H' => {
+                        let mut at = params.split(';').map(|n| n.parse::<usize>().unwrap_or(1));
+                        row = at.next().unwrap_or(1) - 1;
+                        col = at.next().unwrap_or(1) - 1;
+                    }
+                    'J' if params == "2" => grid = blank.clone(),
+                    _ => {}
+                }
+            } else if !c.is_control() {
+                if row < height && col < width {
+                    grid[row][col] = c;
+                }
+                col += Span::raw(c.to_string()).width();
+            }
+        }
+        grid
+    }
+
+    /// Frames that change every cell, so each one is a full screen of bytes.
+    fn draw_full(terminal: &mut Terminal<WindowBackend>, i: usize) {
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                let buf = f.buffer_mut();
+                for y in 0..area.height {
+                    for x in 0..area.width {
+                        buf[(x, y)].set_char((b'a' + ((i + x as usize + y as usize) % 26) as u8) as char);
+                    }
+                }
+            })
+            .unwrap();
+    }
+
+    /// Waits until the writer has taken what waits for it.
+    fn wait_until_taken(link: &WindowLink) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while link.queued() {
+            assert!(Instant::now() < deadline, "the writer never took the frame");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_frame_reaches_the_window_as_ansi() {
+        let (mut reader, writer) = pipe();
+        let link = WindowLink::new();
+        link.attach(Box::new(writer), 40, 5);
+        let mut terminal = terminal(&link);
+        terminal.draw(|f| f.render_widget(Paragraph::new("hello"), f.area())).unwrap();
+        let text = frame_text(&mut reader);
+        assert!(text.contains("hello"), "{text:?}");
+        assert!(text.contains("\x1b["), "cursor moves and colours are escape sequences: {text:?}");
+    }
+
+    #[test]
+    fn wide_characters_reach_the_window_intact() {
+        let (mut reader, writer) = pipe();
+        let link = WindowLink::new();
+        link.attach(Box::new(writer), 20, 2);
+        let line = "漢字 song 🎵|";
+        let mut ours = terminal(&link);
+        ours.draw(|f| f.render_widget(Paragraph::new(line), f.area())).unwrap();
+        let text = frame_text(&mut reader);
+        for each in ["漢", "字", "song", "🎵", "|"] {
+            assert!(text.contains(each), "{each} is in the frame: {text:?}");
+        }
+        // The column the bar lands in, as the window's terminal plays the frame, is the column
+        // the buffer ratatui draws into has it in.
+        let mut theirs = Terminal::new(TestBackend::new(20, 2)).unwrap();
+        theirs.draw(|f| f.render_widget(Paragraph::new(line), f.area())).unwrap();
+        let buffer = theirs.backend().buffer();
+        let want = (0..20).find(|&x| buffer[(x, 0)].symbol() == "|").expect("the bar is drawn");
+        let grid = play(&text, 20, 2);
+        assert_eq!(grid[0].iter().position(|&c| c == '|'), Some(want as usize), "{text:?}");
+        assert_eq!(grid[0].iter().position(|&c| c == '字'), Some(2));
+        assert_eq!(grid[0].iter().position(|&c| c == '🎵'), Some(10));
+    }
+
+    #[test]
+    fn a_window_that_stops_reading_never_holds_up_drawing() {
+        // A reader that never reads: the pipe fills at the first frame and the writer stays in its write.
+        let (reader, writer) = pipe();
+        let link = WindowLink::new();
+        let id = link.attach(Box::new(writer), 200, 60);
+        let mut terminal = terminal(&link);
+        let (mut slowest, all) = (Duration::ZERO, Instant::now());
+        for i in 0..1000 {
+            let t = Instant::now();
+            draw_full(&mut terminal, i);
+            slowest = slowest.max(t.elapsed());
+        }
+        let all = all.elapsed();
+        eprintln!("1,000 full 200x60 frames to a window that never reads: {all:?} in all, the slowest {slowest:?}");
+        assert!(slowest < Duration::from_millis(50), "one draw took {slowest:?}");
+        assert!(all < Duration::from_secs(2), "1,000 draws took {all:?}");
+        assert!(link.take_redraw(), "the frames it could not send are made up by a whole redraw");
+        // Reading again lets the writer finish what it was in the middle of.
+        let reading = std::thread::spawn(move || {
+            let mut reader = reader;
+            let mut frames = 0;
+            while let Ok(WindowOutput::Frame(_)) = read_output(&mut reader) {
+                frames += 1;
+            }
+            frames
+        });
+        assert!(link.wait_written(Duration::from_secs(10)), "the writer caught up once the window read");
+        assert!(link.detach(id));
+        assert!(reading.join().unwrap() >= 1, "the window got the frames that were not dropped");
+    }
+
+    #[test]
+    fn a_window_that_catches_up_wakes_the_loop_for_the_whole_redraw() {
+        let gate = Gate::closed();
+        let link = WindowLink::new();
+        link.attach(Box::new(gate.clone()), 200, 60);
+        let woken = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&woken);
+        link.set_waker(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert!(link.take_redraw(), "an attach asks for a whole draw");
+        let mut terminal = terminal(&link);
+        draw_full(&mut terminal, 0);
+        wait_until_taken(&link); // the writer is in the middle of it, at the gate
+        draw_full(&mut terminal, 1); // waits in the slot
+        assert!(!link.take_redraw(), "nothing was dropped yet");
+        draw_full(&mut terminal, 2); // finds the slot full: both are dropped
+        assert!(!link.queued(), "neither frame waits");
+        assert_eq!(woken.load(Ordering::SeqCst), 0, "a window that is not reading wakes nobody");
+        gate.open();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while woken.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the loop was never woken after the window caught up");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(link.wait_written(Duration::from_secs(5)));
+        assert_eq!(woken.load(Ordering::SeqCst), 1, "one wake for the one drop");
+        assert!(link.take_redraw(), "the dropped frames ask for a whole draw");
+        assert!(!link.take_redraw(), "once");
+        // Only the frame it was in the middle of reached the window.
+        let sent = gate.through();
+        let mut all = io::Cursor::new(&sent);
+        let mut frames = 0;
+        while read_output(&mut all).is_ok() {
+            frames += 1;
+        }
+        assert_eq!(frames, 1, "the two dropped frames never went");
+    }
+
+    #[test]
+    fn a_second_window_takes_the_screen_and_the_first_is_told() {
+        let (mut first, w1) = pipe();
+        let (mut second, w2) = pipe();
+        let link = WindowLink::new();
+        let a = link.attach(Box::new(w1), 80, 24);
+        let b = link.attach(Box::new(w2), 100, 30);
+        assert_ne!(a, b);
+        assert_eq!(read_one(&mut first).unwrap(), WindowOutput::Bye(Bye::OpenedElsewhere));
+        assert_eq!(read_one(&mut first).unwrap_err().kind(), ErrorKind::UnexpectedEof, "then its connection ends");
+        assert!(link.attached(), "the screen is the second window's");
+        assert_eq!(link.size(), (100, 30));
+        assert!(!link.detach(a), "the first is gone already: it was not the window");
+        assert!(link.attached());
+        let mut terminal = terminal(&link);
+        terminal.draw(|f| f.render_widget(Paragraph::new("second"), f.area())).unwrap();
+        assert!(frame_text(&mut second).contains("second"));
+        assert!(link.detach(b));
+        assert!(!link.detach(b), "once");
+        assert!(!link.attached());
+    }
+
+    #[test]
+    fn the_size_is_the_windows() {
+        let (_reader, writer) = pipe();
+        let link = WindowLink::new();
+        let id = link.attach(Box::new(writer), 120, 40);
+        assert_eq!(link.size(), (120, 40));
+        assert!(link.take_redraw(), "an attach asks for a whole draw");
+        assert!(!link.take_redraw(), "once");
+        link.resize(id, 80, 24);
+        assert_eq!(link.size(), (80, 24));
+        assert!(link.take_redraw());
+        link.resize(id + 1, 10, 10);
+        assert_eq!(link.size(), (80, 24), "only the window that has the screen sizes it");
+        assert!(!link.take_redraw());
+        // The terminal ratatui draws on follows the link.
+        let mut terminal = terminal(&link);
+        assert_eq!(terminal.size().unwrap(), ratatui::layout::Size::new(80, 24));
+        link.resize(id, 100, 30);
+        terminal.draw(|f| assert_eq!((f.area().width, f.area().height), (100, 30))).unwrap();
+        // With no window at all, the size is the last one.
+        assert!(link.detach(id));
+        assert_eq!(link.size(), (100, 30));
+        let backend = WindowBackend::new(link);
+        assert_eq!(ratatui::backend::Backend::size(&backend).unwrap(), ratatui::layout::Size::new(100, 30));
+    }
+
+    #[test]
+    fn a_size_a_window_sends_never_grows_the_screen_without_end() {
+        let link = WindowLink::attached_for_tests(u16::MAX, u16::MAX);
+        assert_eq!(link.size(), (MAX_COLUMNS, MAX_ROWS));
+        link.resize(1, 2000, 1);
+        assert_eq!(link.size(), (MAX_COLUMNS, 1));
+        link.resize(1, 0, 0);
+        assert_eq!(link.size(), (0, 0), "a window of no size is drawn on as such");
+        // A real draw on the largest screen allowed holds.
+        let link = WindowLink::attached_for_tests(MAX_COLUMNS, MAX_ROWS);
+        draw_full(&mut terminal(&link), 3);
+    }
+
+    #[test]
+    fn an_attach_for_tests_is_attached_and_discards_frames() {
+        let link = WindowLink::attached_for_tests(40, 5);
+        assert!(link.attached());
+        assert_eq!(link.size(), (40, 5));
+        assert!(link.take_redraw());
+        let mut terminal = terminal(&link);
+        for i in 0..50 {
+            draw_full(&mut terminal, i);
+        }
+        assert!(!link.take_redraw(), "frames that go nowhere are not dropped frames");
+        assert!(link.wait_written(Duration::from_millis(10)), "nothing waits to be written");
+        assert!(link.detach(1));
+        assert!(!link.attached());
+        // Drawing with nobody attached is harmless too.
+        draw_full(&mut terminal, 51);
+    }
+
+    #[test]
+    fn an_unchanged_screen_sends_nothing_and_a_changed_cell_sends_little() {
+        let sink = Sink::default();
+        let link = WindowLink::new();
+        link.attach(Box::new(sink.clone()), 40, 5);
+        let mut terminal = terminal(&link);
+        terminal.draw(|f| f.render_widget(Paragraph::new("hello"), f.area())).unwrap();
+        assert!(link.wait_written(Duration::from_secs(5)));
+        let first = sink.len();
+        assert!(first > 0);
+        // The same screen again: ratatui finds no difference, the cursor is hidden already.
+        terminal.draw(|f| f.render_widget(Paragraph::new("hello"), f.area())).unwrap();
+        assert!(link.wait_written(Duration::from_secs(5)));
+        assert_eq!(sink.len(), first, "nothing was sent");
+        // One cell changes: a move and that character.
+        terminal.draw(|f| f.render_widget(Paragraph::new("hellp"), f.area())).unwrap();
+        assert!(link.wait_written(Duration::from_secs(5)));
+        let sent = sink.len() - first;
+        assert!(sent > 0 && sent < 48, "a frame of {sent} bytes for one cell");
+    }
+
+    #[test]
+    fn colours_and_attributes_reach_the_window() {
+        let sink = Sink::default();
+        let link = WindowLink::new();
+        link.attach(Box::new(sink.clone()), 10, 2);
+        let mut terminal = terminal(&link);
+        let style = Style::new().fg(Color::Red).bg(Color::Rgb(1, 2, 3)).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+        terminal.draw(|f| f.render_widget(Paragraph::new("x").style(style), f.area())).unwrap();
+        assert!(link.wait_written(Duration::from_secs(5)));
+        let first = sink.len();
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("38;5;1"), "red: {text:?}");
+        assert!(text.contains("48;2;1;2;3"), "the background: {text:?}");
+        assert!(text.contains("\x1b[1m"), "bold: {text:?}");
+        assert!(text.contains("\x1b[4m"), "underlined: {text:?}");
+        assert!(text.rfind("\x1b[0m").unwrap() > text.find("\x1b[1m").unwrap(), "the attributes are reset after the frame: {text:?}");
+        // The next frame draws cells with no style at all, and carries none of it.
+        terminal.draw(|f| f.render_widget(Paragraph::new("y"), f.area())).unwrap();
+        assert!(link.wait_written(Duration::from_secs(5)));
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let second = &text[first..];
+        for style in ["38;5;1", "48;2;1;2;3", "\x1b[1m", "\x1b[4m"] {
+            assert!(!second.contains(style), "{style} is not in the second frame: {second:?}");
+        }
+        assert_eq!(play(&text, 10, 2)[0][0], 'y');
+    }
+
+    #[test]
+    fn a_window_that_has_gone_is_dropped_quietly_and_never_asks_for_redraws() {
+        let link = WindowLink::new();
+        link.attach(Box::new(Broken), 40, 5);
+        assert!(link.take_redraw());
+        let mut terminal = terminal(&link);
+        draw_full(&mut terminal, 0);
+        assert!(link.wait_written(Duration::from_secs(5)), "the writer gave up on the write");
+        for i in 1..20 {
+            draw_full(&mut terminal, i);
+        }
+        assert!(!link.take_redraw(), "frames for a window that is gone are dropped without asking for more");
+        assert!(link.attached(), "the connection's own thread says when the window is gone, with detach");
+    }
+
+    #[test]
+    fn a_goodbye_reaches_the_window_before_the_player_goes() {
+        let (mut reader, writer) = pipe();
+        let link = WindowLink::new();
+        let id = link.attach(Box::new(writer), 40, 5);
+        link.bye(Bye::Quit);
+        assert!(link.wait_written(Duration::from_secs(5)), "the goodbye was written");
+        assert_eq!(read_one(&mut reader).unwrap(), WindowOutput::Bye(Bye::Quit));
+        assert_eq!(read_one(&mut reader).unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        assert!(!link.attached(), "told, it is no longer the window");
+        assert!(!link.detach(id));
+        link.bye(Bye::Quit); // with none attached: nothing
+    }
+
+    #[test]
+    fn a_goodbye_replaces_a_frame_that_waits_and_nothing_follows_it() {
+        let gate = Gate::closed();
+        let link = WindowLink::new();
+        link.attach(Box::new(gate.clone()), 200, 60);
+        assert!(link.take_redraw());
+        let mut terminal = terminal(&link);
+        draw_full(&mut terminal, 0);
+        wait_until_taken(&link); // the writer is in the middle of the first frame, at the gate
+        draw_full(&mut terminal, 1);
+        link.bye(Bye::Quit);
+        draw_full(&mut terminal, 2);
+        assert!(!link.attached() && !link.take_redraw(), "a window that was told goodbye gets no more frames, and none are dropped");
+        gate.open();
+        assert!(link.wait_written(Duration::from_secs(5)));
+        let sent = gate.through();
+        let mut all = io::Cursor::new(&sent);
+        let mut seen = Vec::new();
+        while let Ok(out) = read_output(&mut all) {
+            seen.push(matches!(out, WindowOutput::Bye(Bye::Quit)));
+        }
+        assert_eq!(seen, [false, true], "the frame it was writing, then the goodbye");
+    }
+
+    #[test]
+    fn the_link_is_a_value_that_clones_and_prints() {
+        let link = WindowLink::attached_for_tests(10, 4);
+        let other = link.clone();
+        assert!(other.attached());
+        assert!(format!("{link:?}").contains("10"), "{link:?}");
+        assert!(!WindowLink::default().attached());
+        assert_eq!(OTHER_BUILD, "This Prestissimo is another build.");
+    }
+}

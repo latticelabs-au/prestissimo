@@ -17,6 +17,7 @@ use prestissimo_protocol::{Command, Event as EngineEvent};
 use prestissimo_tui::control::{self, HandedOver, PlayerStart, TakeOver, COULD_NOT_HAND_OVER, HAS_A_WINDOW, SAME_BUILD};
 use prestissimo_tui::plugin_bridge::TuiBridge;
 use prestissimo_tui::plugins_dll::{add_dll_plugins, load_plugins, start_window_plugins, PluginLog, PluginPlaces, Runs};
+use prestissimo_tui::screen::{WindowLink, OTHER_BUILD};
 use prestissimo_tui::{inbox, App, FakeCatalog, Inbox, Notifier, RecordingEngine, Saved, Update};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -121,7 +122,7 @@ fn book(state: PlaybackState) -> Playing {
 /// A player of build [`STARTING`] starts on the pipe `name`, as the program's start does, and the
 /// in-process window's view of how it went.
 fn start(name: &str, n: &Notifier) -> TakeOver {
-    TakeOver::from(control::start_player(name, n, STARTING))
+    TakeOver::from(control::start_player(name, n, STARTING, WindowLink::new()))
 }
 
 /// A window, as `main.rs` builds one: with the folder's plugins when it serves the pipe, or only
@@ -178,7 +179,7 @@ fn a_starting_player_takes_over_from_another_build_and_plays_on() {
     // A player of another build starts: the pipe is taken, so it asks for it.
     let (n, inbox) = inbox();
     let t = Instant::now();
-    let started = control::start_player(&name, &n, STARTING);
+    let started = control::start_player(&name, &n, STARTING, WindowLink::new());
     let took_for = t.elapsed();
     eprintln!("the player took over in {took_for:?}");
     let PlayerStart::Serving { serving, handed } = started else { panic!("the starting player serves the pipe") };
@@ -428,7 +429,7 @@ fn a_hand_over_the_headless_player_comes_to_too_late_is_dropped_and_it_plays_on(
 
     let (n, _window) = inbox();
     let t = Instant::now();
-    let started = control::start_player(&name, &n, STARTING);
+    let started = control::start_player(&name, &n, STARTING, WindowLink::new());
     let took_for = t.elapsed();
     assert!(matches!(&started, PlayerStart::Failed(why) if why == COULD_NOT_HAND_OVER), "{started:?}");
     // Told no once the server stopped waiting, and the starting player did not wait for the pipe after.
@@ -447,7 +448,7 @@ fn a_hand_over_the_headless_player_comes_to_too_late_is_dropped_and_it_plays_on(
 
     // Asked again, it hands over what it plays.
     let (n, _window) = inbox();
-    let PlayerStart::Serving { serving, handed } = control::start_player(&name, &n, STARTING) else { panic!("the starting player serves the pipe") };
+    let PlayerStart::Serving { serving, handed } = control::start_player(&name, &n, STARTING, WindowLink::new()) else { panic!("the starting player serves the pipe") };
     let handed = handed.expect("handed over when asked again");
     assert_eq!((handed.songs, handed.current, handed.playing), (songs, Some(3), true));
     headless.join().unwrap().unwrap();
@@ -607,18 +608,41 @@ fn only_a_headless_player_hands_over_and_once_it_has_it_takes_no_more_requests()
     }
 }
 
-/// Until a player serves a window's screen, it answers an `Attach` with an error and plays on.
+/// The in-process window (until the window is only a screen for the player) answers an `Attach` as
+/// a window of its own does: it keeps what it has and plays on.
 #[test]
-fn an_attach_is_refused_until_a_player_serves_a_screen_and_changes_nothing() {
+fn an_in_process_window_refuses_an_attach_and_changes_nothing() {
     let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
     assert_eq!(app.handle_control(ControlRequest::Play { songs: ten_songs(), start: 0 }), ControlResponse::Ok);
     let sent = app.engine().sent.len();
-    match app.handle_control(ControlRequest::Attach { build: "b".into(), width: 120, height: 40, open: None }) {
-        ControlResponse::Error { message } => assert!(message.contains("window"), "{message}"),
-        other => panic!("{other:?}"),
+    for build in ["b", SERVING] {
+        let attach = ControlRequest::Attach { build: build.into(), width: 120, height: 40, open: None };
+        assert_eq!(app.handle_control(attach), ControlResponse::Error { message: HAS_A_WINDOW.into() }, "asked by a window of build {build}");
     }
     assert_eq!(app.engine().sent.len(), sent, "nothing went to the engine");
     assert!(!app.should_quit());
+}
+
+/// A player pairs only with a window of its own build: another build is told so (and starts a
+/// player of its own), and the player plays on either way.
+#[test]
+fn a_player_takes_an_attach_of_its_own_build_only() {
+    assert_eq!(OTHER_BUILD, "This Prestissimo is another build.");
+    let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+    app.set_headless();
+    app.set_build(SERVING);
+    assert_eq!(app.handle_control(ControlRequest::Play { songs: ten_songs(), start: 0 }), ControlResponse::Ok);
+    let sent = app.engine().sent.len();
+    let attach = |build: &str| ControlRequest::Attach { build: build.into(), width: 120, height: 40, open: Some("fixture".into()) };
+    assert_eq!(app.handle_control(attach(SERVING)), ControlResponse::Ok);
+    assert_eq!(app.handle_control(attach(STARTING)), ControlResponse::Error { message: OTHER_BUILD.into() });
+    assert_eq!(app.handle_control(attach("")), ControlResponse::Error { message: OTHER_BUILD.into() });
+    assert_eq!(app.engine().sent.len(), sent, "nothing went to the engine");
+    assert!(!app.should_quit() && !app.handed_over());
+    // A player with no build of its own pairs with nobody.
+    let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+    app.set_headless();
+    assert_eq!(app.handle_control(attach(SERVING)), ControlResponse::Error { message: OTHER_BUILD.into() });
 }
 
 /// A headless player hands over only to a player of another build. An asker of its own build is
@@ -679,7 +703,7 @@ fn a_starting_player_that_finds_its_own_build_says_so_at_once() {
 
     let (n, _starting) = inbox();
     let t = Instant::now();
-    let started = control::start_player(&name, &n, SERVING);
+    let started = control::start_player(&name, &n, SERVING, WindowLink::new());
     let said_for = t.elapsed();
     assert!(matches!(started, PlayerStart::SameBuild), "{started:?}");
     assert!(said_for < Duration::from_secs(1), "{said_for:?}");
@@ -691,7 +715,7 @@ fn a_starting_player_that_finds_its_own_build_says_so_at_once() {
     assert!(!log(&root).iter().any(|l| l.ends_with(quit)), "its plugin never heard Quit: {:?}", log(&root));
 
     // A player of another build still takes over from it.
-    let PlayerStart::Serving { serving, handed } = control::start_player(&name, &n, STARTING) else { panic!("the starting player serves the pipe") };
+    let PlayerStart::Serving { serving, handed } = control::start_player(&name, &n, STARTING, WindowLink::new()) else { panic!("the starting player serves the pipe") };
     assert_eq!(handed.map(|h| (h.songs, h.current)), Some((songs, Some(3))));
     headless.join().unwrap().unwrap();
     serving.stop();
@@ -727,7 +751,7 @@ fn a_starting_player_that_finds_a_window_says_so_at_once() {
     let (n, _starting) = inbox();
     for build in [SERVING, STARTING] {
         let t = Instant::now();
-        let started = control::start_player(&name, &n, build);
+        let started = control::start_player(&name, &n, build, WindowLink::new());
         assert!(matches!(started, PlayerStart::OlderWindow), "{build}: {started:?}");
         assert!(t.elapsed() < Duration::from_secs(1), "{build}: {:?}", t.elapsed());
     }
@@ -787,7 +811,7 @@ fn a_queue_of_fifty_thousand_songs_hands_over_within_budget() {
     is_ready.recv_timeout(Duration::from_secs(5)).unwrap();
     let (n, inbox) = inbox();
     let t = Instant::now();
-    let started = control::start_player(&name, &n, STARTING);
+    let started = control::start_player(&name, &n, STARTING, WindowLink::new());
     let answered = t.elapsed();
     let PlayerStart::Serving { serving, handed } = started else { panic!("the starting player serves the pipe") };
     let handed = handed.expect("handed over");

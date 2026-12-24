@@ -72,6 +72,16 @@ pub enum Update {
     /// The answer to a window's hand-over has been read whole by the window (see
     /// [`crate::control`]): the headless player that handed over may go.
     HandOverSent,
+    /// A window attached and has the screen (see [`crate::screen::WindowLink`]): the player draws it
+    /// whole, at the window's size. `open` is the id of the plugin whose mode the window asked to
+    /// start in.
+    WindowAttached { open: Option<String> },
+    /// What the attached window sent: a key, or its new size (the link has the size already). One
+    /// from a window that another one has since replaced never comes.
+    WindowInput(prestissimo_protocol::window::WindowInput),
+    /// The window that had the screen is gone: its connection ended. Not sent for a window another
+    /// one replaced, or one the player said goodbye to.
+    WindowGone,
     /// An answer from the settings worker (SETTINGS track): the account, the AI assistants, the
     /// update check, a copy or an open (see [`crate::settings`]).
     Settings(crate::app::settings::Outcome),
@@ -365,5 +375,20 @@ mod tests {
         assert!(!inbox.take_activity(), "taken once");
         n.send(Update::Status("synced".into()));
         assert!(inbox.take_activity(), "the player's own work");
+    }
+
+    /// A window's attach, its keys and its going are the user at the player: they hold off a
+    /// player's idle exit as a request does.
+    #[test]
+    fn a_windows_traffic_is_activity() {
+        use prestissimo_protocol::window::{Key, KeyCode, KeyKind, WindowInput};
+        let (n, inbox) = inbox();
+        assert!(!inbox.take_activity());
+        let key = WindowInput::Key(Key { code: KeyCode::Down, modifiers: 0, kind: KeyKind::Press, pasted: false });
+        for update in [Update::WindowAttached { open: None }, Update::WindowInput(key), Update::WindowInput(WindowInput::Resize { width: 80, height: 24 }), Update::WindowGone] {
+            n.send(update);
+            assert!(inbox.take_activity());
+        }
+        assert_eq!(inbox.queued(), 4, "each one is its own update, none replaces another");
     }
 }

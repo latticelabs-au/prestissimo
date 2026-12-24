@@ -37,6 +37,7 @@
 
 use prestissimo_tui::control::{self, HandedOver, PlayerStart, TakeOver};
 use prestissimo_tui::plugins_dll::{add_dll_plugins, start_window_plugins, PluginPlaces, Runs};
+use prestissimo_tui::screen::WindowLink;
 use prestissimo_tui::signin::{Finished, Kept, Trigger};
 use prestissimo_tui::{inbox, App, Catalog, EngineLink, Notifier, ProcessEngine, Update};
 use std::path::{Path, PathBuf};
@@ -138,7 +139,8 @@ fn run(headless: bool, ready: Option<String>, start_on: Option<String>) -> anyho
     // the inbox. Served, the pipe stays served until the process ends.
     let pipe = prestissimo_protocol::control::pipe_name();
     let (remote_off, handed) = if headless {
-        match control::start_player(&pipe, &notifier, prestissimo_tui::build::id()) {
+        // The link is what a window attaches to; the loop that draws into it is the player's one loop.
+        match control::start_player(&pipe, &notifier, prestissimo_tui::build::id(), WindowLink::new()) {
             PlayerStart::Serving { handed, .. } => {
                 // The pipe is served: a window that started this player may attach now, while the
                 // library opens and the plugins load.
@@ -156,7 +158,8 @@ fn run(headless: bool, ready: Option<String>, start_on: Option<String>) -> anyho
             PlayerStart::Failed(why) => return Err(anyhow::anyhow!(why)),
         }
     } else {
-        let TakeOver { off, handed, .. } = TakeOver::from(control::start_player(&pipe, &notifier, prestissimo_tui::build::id()));
+        // This window draws for itself and refuses an attach, so nothing ever attaches to its link.
+        let TakeOver { off, handed, .. } = TakeOver::from(control::start_player(&pipe, &notifier, prestissimo_tui::build::id(), WindowLink::new()));
         (off, handed)
     };
     // Media keys and the Windows media overlay, in both modes: headless (started by prestissimo-mcp) has no

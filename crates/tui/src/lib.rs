@@ -35,6 +35,8 @@ pub mod plugin_cli;
 pub mod plugins_dll;
 pub mod queue;
 pub mod rng;
+/// The window attached to the player: what the player draws into, and how it gets there.
+pub mod screen;
 pub mod setup;
 pub mod sidebar;
 pub mod signin;

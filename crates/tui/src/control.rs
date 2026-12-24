@@ -18,13 +18,24 @@
 //! own ([`HAS_A_WINDOW`]). The headless player's answer is flushed to the starting player before
 //! the player goes: the server tells its loop with [`Update::HandOverSent`].
 //!
+//! An `Attach` that the player answers `Ok` turns its connection into a window's screen, when the
+//! pipe is served with a [`WindowLink`] ([`serve_player`]): the connection's thread attaches the
+//! link, tells the loop ([`Update::WindowAttached`]) and then reads the window's input, one JSON
+//! [`WindowInput`] per line, passing each on ([`Update::WindowInput`]) until the connection ends
+//! ([`Update::WindowGone`]). The frames go the other way, written by the link's writer thread, while
+//! this thread waits for input: a synchronous pipe handle would serialize the two and hold every
+//! frame up until the next key, so the pipe's instances are opened for overlapped I/O (`Pipe`).
+//! A player served without a link answers an `Attach` with [`NO_SCREEN`] at once.
+//!
 //! A hand-over goes to the loop as [`Update::HandOver`], with a [`HandOverClaim`]: the loop
 //! carries it out only if it comes to it while the server still waits for the answer. One the
 //! server gave up on (the loop was busy for [`REPLY_TIMEOUT`]) is dropped, and the player plays
 //! on and keeps the pipe, as the asker was told.
 
 use crate::inbox::{Notifier, Update};
+use crate::screen::WindowLink;
 use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
+use prestissimo_protocol::window::WindowInput;
 use anyhow::{anyhow, Context, Result};
 use std::ffi::c_void;
 use std::fs::File;
@@ -32,22 +43,23 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::{HRESULT, PCWSTR};
-use windows::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GENERIC_ALL, HANDLE};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GENERIC_ALL, HANDLE};
 use windows::Win32::Security::{
     AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, SetSecurityDescriptorDacl,
     TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY,
     TOKEN_USER,
 };
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+use windows::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+use windows::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
     PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenEventW, OpenProcessToken, SetEvent, EVENT_MODIFY_STATE};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, OpenEventW, OpenProcessToken, SetEvent, EVENT_MODIFY_STATE};
 
 /// How long a request waits for the UI loop to answer it.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -60,6 +72,11 @@ pub const BUSY_MESSAGE: &str = "the player is busy; the request may still take e
 pub const SHUTTING_DOWN: &str = "the player is shutting down";
 /// The longest request line taken (a Play of a very large playlist fits easily).
 pub const MAX_LINE: usize = 16 << 20;
+/// The longest line a window sends: a key or a size is far shorter. A longer one ends the window's
+/// connection.
+const MAX_INPUT_LINE: usize = 4096;
+/// What a player served with no screen answers an `Attach`: it has nowhere to draw one.
+pub const NO_SCREEN: &str = "This player cannot show a window.";
 /// Each pipe instance's buffer, each way.
 const PIPE_BUFFER: u32 = 64 << 10;
 /// How long a starting player waits for a headless player on its way out to exit and let the pipe
@@ -203,17 +220,27 @@ impl Serving {
 
 /// Starts serving remote control on [`prestissimo_protocol::control::pipe_name`] for this player. Fails
 /// at once when another player (the TUI or `prestissimo --headless`) already serves it, with
-/// [`Taken`].
+/// [`Taken`]. It serves no screen: an `Attach` is answered [`NO_SCREEN`].
 pub fn serve(notifier: Notifier) -> Result<Serving> {
     serve_on(&prestissimo_protocol::control::pipe_name(), notifier)
 }
 
 /// [`serve`] on any pipe name (tests use names of their own).
 pub fn serve_on(name: &str, notifier: Notifier) -> Result<Serving> {
-    serve_with(name, notifier, REPLY_TIMEOUT)
+    serve_with(name, notifier, REPLY_TIMEOUT, None)
 }
 
-fn serve_with(name: &str, notifier: Notifier, timeout: Duration) -> Result<Serving> {
+/// [`serve`] for the player: a window that attaches is shown the screen drawn into `link`.
+pub fn serve_player(notifier: Notifier, link: WindowLink) -> Result<Serving> {
+    serve_player_on(&prestissimo_protocol::control::pipe_name(), notifier, link)
+}
+
+/// [`serve_player`] on any pipe name (tests use names of their own).
+pub fn serve_player_on(name: &str, notifier: Notifier, link: WindowLink) -> Result<Serving> {
+    serve_with(name, notifier, REPLY_TIMEOUT, Some(link))
+}
+
+fn serve_with(name: &str, notifier: Notifier, timeout: Duration, link: Option<WindowLink>) -> Result<Serving> {
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     // The first instance claims the name: when it is taken, another player is running.
     let first = create_instance(&wide, true).map_err(|e| match e.raw_os_error() {
@@ -223,9 +250,10 @@ fn serve_with(name: &str, notifier: Notifier, timeout: Duration) -> Result<Servi
     })?;
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
+    let event = new_event().context("creating the remote-control pipe's event")?;
     let listener = std::thread::Builder::new()
         .name("control".into())
-        .spawn(move || listen(wide, first, notifier, timeout, &stopped))
+        .spawn(move || listen(wide, first, event, notifier, timeout, link, &stopped))
         .context("starting the remote-control thread")?;
     Ok(Serving { name: name.to_owned(), stop, listener: Some(listener) })
 }
@@ -321,9 +349,10 @@ pub enum PlayerStart {
 
 /// A player's start: it serves remote control on `name` (see
 /// [`prestissimo_protocol::control::pipe_name`]), taking over from a headless player of another
-/// build that has it. See [`start_player_with`].
-pub fn start_player(name: &str, notifier: &Notifier, build: &str) -> PlayerStart {
-    start_player_with(name, notifier, build, HAND_OVER_WAIT)
+/// build that has it. A window that attaches is shown the screen drawn into `link`. See
+/// [`start_player_with`].
+pub fn start_player(name: &str, notifier: &Notifier, build: &str, link: WindowLink) -> PlayerStart {
+    start_player_with(name, notifier, build, link, HAND_OVER_WAIT)
 }
 
 /// [`start_player`], waiting at most `wait` for a player on its way out to let the pipe go.
@@ -338,8 +367,8 @@ pub fn start_player(name: &str, notifier: &Notifier, build: &str) -> PlayerStart
 /// off here. When there is no answer to go by (the other player is shutting down, or could not be
 /// reached or read), it may be on its way out: this player waits for the pipe as after a
 /// hand-over.
-fn start_player_with(name: &str, notifier: &Notifier, build: &str, wait: Duration) -> PlayerStart {
-    match serve_on(name, notifier.clone()) {
+fn start_player_with(name: &str, notifier: &Notifier, build: &str, link: WindowLink, wait: Duration) -> PlayerStart {
+    match serve_player_on(name, notifier.clone(), link.clone()) {
         Ok(serving) => return PlayerStart::Serving { serving, handed: None },
         Err(e) if e.is::<Taken>() => {}
         Err(e) => return PlayerStart::Failed(format!("Remote control is off: {e:#}. Plugins are off here too.")),
@@ -349,7 +378,7 @@ fn start_player_with(name: &str, notifier: &Notifier, build: &str, wait: Duratio
     let serve_within = |wait: Duration| {
         let deadline = Instant::now() + wait;
         loop {
-            match serve_on(name, notifier.clone()) {
+            match serve_player_on(name, notifier.clone(), link.clone()) {
                 Ok(serving) => return Some(serving),
                 Err(e) if e.is::<Taken>() && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
                 Err(_) => return None,
@@ -415,9 +444,10 @@ impl From<PlayerStart> for TakeOver {
     }
 }
 
-/// A new instance of the pipe, waiting for its client.
+/// A new instance of the pipe, waiting for its client. It is opened for overlapped I/O (see
+/// [`Pipe`]).
 fn create_instance(wide_name: &[u16], first: bool) -> io::Result<OwnedHandle> {
-    let mut open = PIPE_ACCESS_DUPLEX;
+    let mut open = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if first {
         open |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
@@ -440,6 +470,126 @@ fn create_instance(wide_name: &[u16], first: bool) -> io::Result<OwnedHandle> {
     }
     // SAFETY: a valid handle we own from here on.
     Ok(unsafe { OwnedHandle::from_raw_handle(h.0) })
+}
+
+/// The Win32 error code in `e`.
+fn win32(e: &windows::core::Error) -> u32 {
+    let code = e.code().0 as u32;
+    // An error from a Win32 call arrives as an HRESULT with the Win32 facility.
+    if code >> 16 == 0x8007 {
+        code & 0xFFFF
+    } else {
+        code
+    }
+}
+
+fn io_error(e: &windows::core::Error) -> io::Error {
+    io::Error::from_raw_os_error(win32(e) as i32)
+}
+
+/// A manual-reset event, not set: what an overlapped call on a pipe waits on.
+fn new_event() -> io::Result<OwnedHandle> {
+    // SAFETY: plain call; the handle it returns is ours from here on.
+    let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(|e| io_error(&e))?;
+    // SAFETY: a valid handle we own.
+    Ok(unsafe { OwnedHandle::from_raw_handle(event.0) })
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A pipe instance opened for overlapped I/O, read and written through `&Pipe` as a `File` is.
+///
+/// A handle opened for synchronous I/O serializes its calls: while one thread waits in a read, a
+/// write on the same handle (or a clone of it) waits too. A window's connection needs both at
+/// once, the player's frames going out while its thread waits for the window's next key, so the
+/// instances are overlapped and each call waits on an event of its own. One read and one write may
+/// run at the same time; two of the same kind take turns.
+pub(crate) struct Pipe {
+    handle: OwnedHandle,
+    reading: Mutex<OwnedHandle>,
+    writing: Mutex<OwnedHandle>,
+}
+
+impl Pipe {
+    /// Takes `handle`, which must be open for overlapped I/O.
+    pub(crate) fn new(handle: OwnedHandle) -> io::Result<Pipe> {
+        Ok(Pipe { handle, reading: Mutex::new(new_event()?), writing: Mutex::new(new_event()?) })
+    }
+
+    fn raw(&self) -> HANDLE {
+        HANDLE(self.handle.as_raw_handle())
+    }
+
+    /// Starts a call with `start`, which is given the call's `OVERLAPPED`, and waits for it to
+    /// finish. Returns the bytes it moved.
+    fn complete(&self, event: &OwnedHandle, start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>) -> io::Result<usize> {
+        let mut overlapped = OVERLAPPED { hEvent: HANDLE(event.as_raw_handle()), ..OVERLAPPED::default() };
+        match start(&mut overlapped) {
+            Ok(()) => {}
+            Err(e) if win32(&e) == ERROR_IO_PENDING.0 => {}
+            Err(e) => return Err(io_error(&e)),
+        }
+        let mut moved = 0u32;
+        // SAFETY: `overlapped` is the one the call was started with, and it lives until this
+        // returns. Waiting, it returns only once the call has finished, so nothing refers to
+        // `overlapped` or the caller's buffer afterwards.
+        unsafe { GetOverlappedResult(self.raw(), &overlapped, &mut moved, true) }.map_err(|e| io_error(&e))?;
+        Ok(moved as usize)
+    }
+
+    /// Waits until the other end has read everything written (`FlushFileBuffers`).
+    fn wait_until_read(&self) -> io::Result<()> {
+        // SAFETY: a valid pipe handle.
+        unsafe { FlushFileBuffers(self.raw()) }.map_err(|e| io_error(&e))
+    }
+}
+
+impl Read for &Pipe {
+    /// The end of the connection, however it came, is `Ok(0)`, as a pipe's end is for `File`.
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let len = buf.len().min(u32::MAX as usize);
+        let event = lock(&self.reading);
+        // SAFETY: `buf` is valid for `len` bytes until `complete` returns, which waits for the call.
+        let read = self.complete(&event, |overlapped| unsafe { ReadFile(self.raw(), Some(&mut buf[..len]), None, Some(overlapped)) });
+        match read {
+            Err(e) if e.raw_os_error().is_some_and(|code| code == ERROR_BROKEN_PIPE.0 as i32 || code == ERROR_HANDLE_EOF.0 as i32) => Ok(0),
+            other => other,
+        }
+    }
+}
+
+impl Write for &Pipe {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let len = buf.len().min(u32::MAX as usize);
+        let event = lock(&self.writing);
+        // SAFETY: `buf` is valid for `len` bytes until `complete` returns, which waits for the call.
+        self.complete(&event, |overlapped| unsafe { WriteFile(self.raw(), Some(&buf[..len]), None, Some(overlapped)) })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A window's connection as the link's writer thread writes to it.
+struct PipeWriter(Arc<Pipe>);
+
+impl Write for PipeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A security descriptor whose DACL grants the current user full access (creating further
@@ -501,25 +651,45 @@ impl UserOnly {
     }
 }
 
+/// Waits until a client connects to `instance`, on `event`.
+/// Returns whether a client connected (it may have left already, which is not an error), and
+/// whether something unexpected happened.
+fn wait_for_client(instance: &OwnedHandle, event: &OwnedHandle) -> (bool, bool) {
+    let handle = HANDLE(instance.as_raw_handle());
+    let mut overlapped = OVERLAPPED { hEvent: HANDLE(event.as_raw_handle()), ..OVERLAPPED::default() };
+    // SAFETY: a valid pipe handle, opened for overlapped I/O, and an `OVERLAPPED` that lives until
+    // this returns; when the call is pending, it is waited for below.
+    let started = unsafe { ConnectNamedPipe(handle, Some(&mut overlapped)) };
+    let outcome = match started {
+        Ok(()) => Ok(()),
+        Err(e) if win32(&e) == ERROR_IO_PENDING.0 => {
+            let mut moved = 0u32;
+            // SAFETY: the same handle and `OVERLAPPED`; waiting, it returns once the call finished.
+            unsafe { GetOverlappedResult(handle, &overlapped, &mut moved, true) }.map_err(|e| win32(&e))
+        }
+        Err(e) => Err(win32(&e)),
+    };
+    match outcome {
+        Ok(()) => (true, false),
+        // The client connected between CreateNamedPipe and ConnectNamedPipe.
+        Err(code) if code == ERROR_PIPE_CONNECTED.0 => (true, false),
+        // The client connected and already left.
+        Err(code) if code == ERROR_NO_DATA.0 => (false, false),
+        Err(_) => (false, true),
+    }
+}
+
 /// Waits for a client on one instance, hands it to a thread of its own, and opens the next
 /// instance; until the process ends, or until [`Serving::stop`] sets `stop` (which then wakes
-/// it with a connection of its own).
-fn listen(wide_name: Vec<u16>, mut instance: OwnedHandle, notifier: Notifier, timeout: Duration, stop: &AtomicBool) {
+/// it with a connection of its own). `event` is what it waits on.
+fn listen(wide_name: Vec<u16>, mut instance: OwnedHandle, event: OwnedHandle, notifier: Notifier, timeout: Duration, link: Option<WindowLink>, stop: &AtomicBool) {
     loop {
-        // SAFETY: a valid pipe handle, opened for synchronous I/O.
-        let (connected, unexpected) = match unsafe { ConnectNamedPipe(HANDLE(instance.as_raw_handle()), None) } {
-            Ok(()) => (true, false),
-            // The client connected between CreateNamedPipe and ConnectNamedPipe.
-            Err(e) if e.code() == HRESULT::from_win32(ERROR_PIPE_CONNECTED.0) => (true, false),
-            // The client connected and already left.
-            Err(e) if e.code() == HRESULT::from_win32(ERROR_NO_DATA.0) => (false, false),
-            Err(_) => (false, true),
-        };
+        let (connected, unexpected) = wait_for_client(&instance, &event);
         if stop.load(Ordering::Acquire) {
             // The last client (perhaps the wake-up itself) is served like any other, and no next
             // instance is opened.
             if connected {
-                serve_on_thread(instance, &notifier, timeout);
+                serve_on_thread(instance, &notifier, timeout, &link);
             }
             return;
         }
@@ -536,7 +706,7 @@ fn listen(wide_name: Vec<u16>, mut instance: OwnedHandle, notifier: Notifier, ti
         };
         let current = std::mem::replace(&mut instance, next);
         if connected {
-            serve_on_thread(current, &notifier, timeout);
+            serve_on_thread(current, &notifier, timeout, &link);
         }
         // Otherwise `current` is dropped here, closing that instance.
     }
@@ -544,15 +714,21 @@ fn listen(wide_name: Vec<u16>, mut instance: OwnedHandle, notifier: Notifier, ti
 
 /// Serves a connected instance on a thread of its own. If the thread cannot start, the instance
 /// is dropped and the client sees the pipe close.
-fn serve_on_thread(instance: OwnedHandle, notifier: &Notifier, timeout: Duration) {
-    let n = notifier.clone();
-    let _ = std::thread::Builder::new().name("control-client".into()).spawn(move || serve_client(File::from(instance), &n, timeout));
+fn serve_on_thread(instance: OwnedHandle, notifier: &Notifier, timeout: Duration, link: &Option<WindowLink>) {
+    let (n, link) = (notifier.clone(), link.clone());
+    let _ = std::thread::Builder::new().name("control-client".into()).spawn(move || {
+        if let Ok(pipe) = Pipe::new(instance) {
+            serve_client(pipe, &n, timeout, link);
+        }
+    });
 }
 
-/// Answers one client's requests, one line each, until it disconnects.
-fn serve_client(pipe: File, notifier: &Notifier, timeout: Duration) {
-    let mut reader = BufReader::with_capacity(64 << 10, &pipe);
-    let mut writer = &pipe;
+/// Answers one client's requests, one line each, until it disconnects, or until the client attaches
+/// as a window and the connection becomes its screen ([`serve_screen`]).
+fn serve_client(pipe: Pipe, notifier: &Notifier, timeout: Duration, link: Option<WindowLink>) {
+    let pipe = Arc::new(pipe);
+    let mut reader = BufReader::with_capacity(64 << 10, &*pipe);
+    let mut writer = &*pipe;
     let mut line = Vec::with_capacity(512);
     loop {
         if line.capacity() > 1 << 20 {
@@ -565,6 +741,8 @@ fn serve_client(pipe: File, notifier: &Notifier, timeout: Duration) {
             Ok(_) => {}
         }
         let ended = line.last() == Some(&b'\n');
+        // What a window asked for, when this connection is to become its screen.
+        let mut screen = None;
         let response = if line.len() - ended as usize > MAX_LINE {
             // Too long to be a request: the rest of it is read and dropped, never held.
             if !ended && !skip_line(&mut reader) {
@@ -574,7 +752,22 @@ fn serve_client(pipe: File, notifier: &Notifier, timeout: Duration) {
         } else if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         } else {
-            answer(&line, notifier, timeout)
+            match decode_request(&line) {
+                Err(response) => response,
+                // A player with no screen has nowhere to draw one: its loop is not asked.
+                Ok(ControlRequest::Attach { .. }) if link.is_none() => ControlResponse::Error { message: NO_SCREEN.into() },
+                Ok(request) => {
+                    let attach = match &request {
+                        ControlRequest::Attach { width, height, open, .. } => Some((*width, *height, open.clone())),
+                        _ => None,
+                    };
+                    let response = ask(request, notifier, timeout);
+                    if response == ControlResponse::Ok {
+                        screen = attach;
+                    }
+                    response
+                }
+            }
         };
         let handed_over = matches!(response, ControlResponse::HandedOver { .. });
         let mut out = serde_json::to_string(&response).unwrap_or_else(|_| r#"{"kind":"error","message":"unencodable response"}"#.into());
@@ -584,12 +777,54 @@ fn serve_client(pipe: File, notifier: &Notifier, timeout: Duration) {
         if handed_over {
             // Flushed: once this returns, the window has read it all (or has gone). The player
             // that handed over may go now.
-            let _ = pipe.sync_all();
+            let _ = pipe.wait_until_read();
             notifier.send(Update::HandOverSent);
         }
         if !written {
             return;
         }
+        if let (Some((width, height, open)), Some(link)) = (screen, &link) {
+            return serve_screen(&pipe, &mut reader, link, notifier, (width, height), open);
+        }
+    }
+}
+
+/// A window's connection after its `Attach` was answered `Ok`: it carries the screen. The link
+/// writes the player's frames to it, on a thread of its own; this thread reads what the window
+/// sends, one line each, and passes it to the player's loop, until the connection ends. Keys of a
+/// window another one has replaced are let go, and so is a line that is no input.
+fn serve_screen(pipe: &Arc<Pipe>, reader: &mut impl BufRead, link: &WindowLink, notifier: &Notifier, (width, height): (u16, u16), open: Option<String>) {
+    let id = link.attach(Box::new(PipeWriter(Arc::clone(pipe))), width, height);
+    notifier.send(Update::WindowAttached { open });
+    let mut line = Vec::with_capacity(256);
+    loop {
+        line.clear();
+        match (&mut *reader).take(MAX_INPUT_LINE as u64 + 1).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // A line that is too long, or that the connection ended inside, is the end of it.
+        if line.last() != Some(&b'\n') || line.len() > MAX_INPUT_LINE {
+            break;
+        }
+        let Some(input) = std::str::from_utf8(&line).ok().and_then(|text| prestissimo_protocol::decode::<WindowInput>(text).ok()) else { continue };
+        if !link.has_screen(id) {
+            continue;
+        }
+        match input {
+            WindowInput::Resize { width, height } => {
+                // The link has the size before the loop hears of it, and the loop is told the one
+                // it will find there.
+                link.resize(id, width, height);
+                let (width, height) = link.size();
+                notifier.send(Update::WindowInput(WindowInput::Resize { width, height }));
+            }
+            key => notifier.send(Update::WindowInput(key)),
+        }
+    }
+    // Gone, unless another window took the screen first (or the player said goodbye).
+    if link.detach(id) {
+        notifier.send(Update::WindowGone);
     }
 }
 
@@ -610,15 +845,16 @@ fn skip_line(reader: &mut impl BufRead) -> bool {
     }
 }
 
-/// One request line through the UI loop and back.
-pub(crate) fn answer(line: &[u8], notifier: &Notifier, timeout: Duration) -> ControlResponse {
-    let request = match std::str::from_utf8(line) {
-        Ok(text) => match prestissimo_protocol::decode::<ControlRequest>(text) {
-            Ok(r) => r,
-            Err(e) => return ControlResponse::Error { message: format!("malformed request: {e}") },
-        },
-        Err(_) => return ControlResponse::Error { message: "malformed request: not UTF-8".into() },
-    };
+/// A request line as the request it is, or the error to answer a line that is not one.
+fn decode_request(line: &[u8]) -> std::result::Result<ControlRequest, ControlResponse> {
+    match std::str::from_utf8(line) {
+        Ok(text) => prestissimo_protocol::decode::<ControlRequest>(text).map_err(|e| ControlResponse::Error { message: format!("malformed request: {e}") }),
+        Err(_) => Err(ControlResponse::Error { message: "malformed request: not UTF-8".into() }),
+    }
+}
+
+/// One request through the UI loop and back.
+fn ask(request: ControlRequest, notifier: &Notifier, timeout: Duration) -> ControlResponse {
     let (reply, answer) = mpsc::channel();
     // A hand-over goes with a claim: the loop carries it out only while this still waits.
     let claim = match request {
@@ -653,7 +889,11 @@ pub(crate) fn answer(line: &[u8], notifier: &Notifier, timeout: Duration) -> Con
 mod tests {
     use super::*;
     use crate::inbox::{inbox, Inbox};
+    use crate::screen::{WindowBackend, WindowLink, OTHER_BUILD};
     use prestissimo_protocol::control::{NowPlaying, SongInfo};
+    use prestissimo_protocol::window::{read_output, Bye, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
+    use ratatui::widgets::Paragraph;
+    use ratatui::Terminal;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Instant;
@@ -765,6 +1005,202 @@ mod tests {
         drop(looper);
     }
 
+    /// Runs `body` on a thread of its own and fails the test, rather than hanging it, if it has
+    /// not finished within `limit`: a screen connection that is stuck is a bug to see, not wait on.
+    fn within<T: Send + 'static>(limit: Duration, body: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = tx.send(body());
+        });
+        match rx.recv_timeout(limit) {
+            Ok(done) => {
+                thread.join().unwrap();
+                done
+            }
+            Err(RecvTimeoutError::Timeout) => panic!("not done within {limit:?}: the connection is stuck"),
+            Err(RecvTimeoutError::Disconnected) => std::panic::resume_unwind(thread.join().unwrap_err()),
+        }
+    }
+
+    /// Stands in for the UI loop with a screen: answers an `Attach` with `attach` and every other
+    /// request with Ok, and hands on what a window sends and the player's other updates.
+    fn window_loop(inbox: Inbox, attach: ControlResponse) -> mpsc::Receiver<Update> {
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        inbox.set_waker(Arc::new(move || {
+            let _ = wake_tx.send(());
+        }));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            while wake_rx.recv_timeout(Duration::from_secs(30)).is_ok() {
+                while let Some(u) = inbox.try_recv() {
+                    match u {
+                        Update::Control { request: ControlRequest::Attach { .. }, reply } => {
+                            let _ = reply.send(attach.clone());
+                        }
+                        Update::Control { reply, .. } => {
+                            let _ = reply.send(ControlResponse::Ok);
+                        }
+                        other => {
+                            let _ = tx.send(other);
+                        }
+                    }
+                }
+            }
+        });
+        rx
+    }
+
+    fn heard(updates: &mpsc::Receiver<Update>) -> Update {
+        updates.recv_timeout(Duration::from_secs(10)).expect("the loop heard nothing within 10 s")
+    }
+
+    fn key(c: char) -> WindowInput {
+        WindowInput::Key(Key { code: KeyCode::Char(c), modifiers: 0, kind: KeyKind::Press, pasted: false })
+    }
+
+    fn send(c: &mut Client, input: &WindowInput) {
+        let mut line = serde_json::to_string(input).unwrap();
+        line.push('\n');
+        c.writer.write_all(line.as_bytes()).unwrap();
+    }
+
+    fn attach(width: u16, height: u16) -> ControlRequest {
+        ControlRequest::Attach { build: "b".into(), width, height, open: None }
+    }
+
+    /// After an `Ok` to an `Attach`, the connection carries the screen: the player's frames come
+    /// down it while its thread waits for the window's input (so the pipe's instances are
+    /// overlapped: on a synchronous handle that wait would hold every frame up), and the window's
+    /// keys and resizes go up it. Closing it is the window gone.
+    #[test]
+    fn an_attach_turns_the_connection_into_the_screen() {
+        within(Duration::from_secs(60), || {
+            let name = unique_name();
+            let (n, inbox) = inbox();
+            let updates = window_loop(inbox, ControlResponse::Ok);
+            let link = WindowLink::new();
+            serve_with(&name, n, REPLY_TIMEOUT, Some(link.clone())).unwrap();
+            let mut c = Client::new(&name);
+            let ask = ControlRequest::Attach { build: "b".into(), width: 30, height: 4, open: Some("books".into()) };
+            assert_eq!(c.ask(&ask), ControlResponse::Ok);
+            match heard(&updates) {
+                Update::WindowAttached { open } => assert_eq!(open.as_deref(), Some("books")),
+                other => panic!("{other:?}"),
+            }
+            assert!(link.attached());
+            assert_eq!(link.size(), (30, 4));
+
+            // The player draws: the frame reaches a window that has sent nothing.
+            let mut terminal = Terminal::new(WindowBackend::new(link.clone())).unwrap();
+            terminal.draw(|f| f.render_widget(Paragraph::new("on screen"), f.area())).unwrap();
+            match read_output(&mut c.reader).unwrap() {
+                WindowOutput::Frame(bytes) => assert!(String::from_utf8_lossy(&bytes).contains("on screen")),
+                other => panic!("{other:?}"),
+            }
+
+            // A key goes up, then a resize, which the link has by the time the loop hears of it.
+            send(&mut c, &key('x'));
+            assert!(matches!(heard(&updates), Update::WindowInput(got) if got == key('x')));
+            assert!(link.take_redraw(), "the attach asked for a whole draw");
+            send(&mut c, &WindowInput::Resize { width: 50, height: 9 });
+            assert!(matches!(heard(&updates), Update::WindowInput(WindowInput::Resize { width: 50, height: 9 })));
+            assert_eq!(link.size(), (50, 9));
+            assert!(link.take_redraw(), "a resize asks for a whole draw");
+
+            // Lines it cannot read, and blank lines, are let go.
+            c.writer.write_all(b"garbage\n\n{\"input\":\"explode\"}\n").unwrap();
+            send(&mut c, &key('y'));
+            assert!(matches!(heard(&updates), Update::WindowInput(got) if got == key('y')));
+
+            // Closing the connection is the window gone, once.
+            drop(c);
+            assert!(matches!(heard(&updates), Update::WindowGone));
+            assert!(!link.attached());
+            assert!(updates.recv_timeout(Duration::from_millis(200)).is_err(), "nothing more");
+            terminal.draw(|f| f.render_widget(Paragraph::new("to nobody"), f.area())).unwrap();
+        });
+    }
+
+    /// A new `Attach` takes the screen: the window that had it is told over its own connection and
+    /// what it sends after that, or its closing, is nobody's news.
+    #[test]
+    fn a_second_attach_takes_the_screen_and_the_first_window_is_not_gone() {
+        within(Duration::from_secs(60), || {
+            let name = unique_name();
+            let (n, inbox) = inbox();
+            let updates = window_loop(inbox, ControlResponse::Ok);
+            let link = WindowLink::new();
+            serve_with(&name, n, REPLY_TIMEOUT, Some(link.clone())).unwrap();
+            let mut first = Client::new(&name);
+            assert_eq!(first.ask(&attach(30, 4)), ControlResponse::Ok);
+            assert!(matches!(heard(&updates), Update::WindowAttached { .. }));
+            let mut second = Client::new(&name);
+            assert_eq!(second.ask(&attach(60, 10)), ControlResponse::Ok);
+            assert!(matches!(heard(&updates), Update::WindowAttached { .. }));
+            assert_eq!(link.size(), (60, 10));
+            assert_eq!(read_output(&mut first.reader).unwrap(), WindowOutput::Bye(Bye::OpenedElsewhere));
+            send(&mut first, &key('x'));
+            send(&mut second, &key('z'));
+            assert!(matches!(heard(&updates), Update::WindowInput(got) if got == key('z')), "the first window's key was let go");
+            drop(first);
+            assert!(updates.recv_timeout(Duration::from_millis(200)).is_err(), "the first window closing is no news");
+            assert!(link.attached(), "the second still has the screen");
+            drop(second);
+            assert!(matches!(heard(&updates), Update::WindowGone));
+            assert!(updates.recv_timeout(Duration::from_millis(200)).is_err(), "nothing more");
+        });
+    }
+
+    /// A player that serves no screen says so at once, without troubling its loop.
+    #[test]
+    fn a_player_with_no_screen_refuses_an_attach_at_once() {
+        let name = unique_name();
+        let (n, _inbox) = inbox(); // nobody reads it: a request that reached the loop would wait for the reply timeout
+        serve_on(&name, n).unwrap();
+        let mut c = Client::new(&name);
+        let t = Instant::now();
+        assert_eq!(c.ask(&attach(30, 4)), ControlResponse::Error { message: NO_SCREEN.into() });
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    /// An `Attach` the player refuses (another build, a window of its own) changes nothing: the
+    /// connection stays one of requests, and no screen is attached.
+    #[test]
+    fn an_attach_the_player_refuses_leaves_the_connection_as_it_was() {
+        within(Duration::from_secs(60), || {
+            let name = unique_name();
+            let (n, inbox) = inbox();
+            let updates = window_loop(inbox, ControlResponse::Error { message: OTHER_BUILD.into() });
+            let link = WindowLink::new();
+            serve_with(&name, n, REPLY_TIMEOUT, Some(link.clone())).unwrap();
+            let mut c = Client::new(&name);
+            assert_eq!(c.ask(&attach(30, 4)), ControlResponse::Error { message: OTHER_BUILD.into() });
+            assert_eq!(c.ask(&ControlRequest::Pause), ControlResponse::Ok, "still a connection of requests");
+            assert!(!link.attached());
+            drop(c);
+            assert!(updates.recv_timeout(Duration::from_millis(200)).is_err(), "no window update");
+        });
+    }
+
+    /// The link a starting player is given is the one its pipe serves: a window attaches to it.
+    #[test]
+    fn a_starting_player_serves_the_window_link_it_is_given() {
+        within(Duration::from_secs(60), || {
+            let name = unique_name();
+            let (n, inbox) = inbox();
+            let updates = window_loop(inbox, ControlResponse::Ok);
+            let link = WindowLink::new();
+            let PlayerStart::Serving { serving, .. } = start_player_with(&name, &n, "b", link.clone(), Duration::ZERO) else { panic!("the pipe is free") };
+            let mut c = Client::new(&name);
+            assert_eq!(c.ask(&attach(30, 4)), ControlResponse::Ok);
+            assert!(matches!(heard(&updates), Update::WindowAttached { .. }));
+            assert!(link.attached());
+            drop(c);
+            assert!(matches!(heard(&updates), Update::WindowGone));
+            serving.stop();
+        });
+    }
+
     #[test]
     fn the_pipe_admits_the_current_user_only() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -840,7 +1276,7 @@ mod tests {
     fn a_player_that_does_not_answer_or_has_exited_gets_an_error_not_a_hang() {
         let name = unique_name();
         let (n, inbox) = inbox(); // nobody reads this inbox
-        serve_with(&name, n, Duration::from_millis(100)).unwrap();
+        serve_with(&name, n, Duration::from_millis(100), None).unwrap();
         let mut c = Client::new(&name);
         let t = Instant::now();
         assert_eq!(c.ask(&ControlRequest::Next), ControlResponse::Error { message: BUSY_MESSAGE.into() });
@@ -922,7 +1358,7 @@ mod tests {
     fn a_hand_over_the_loop_comes_to_too_late_is_dropped_and_one_it_took_on_is_answered() {
         let name = unique_name();
         let (n, inbox) = inbox(); // read by hand
-        serve_with(&name, n, Duration::from_millis(100)).unwrap();
+        serve_with(&name, n, Duration::from_millis(100), None).unwrap();
         let mut c = Client::new(&name);
         let t = Instant::now();
         assert_eq!(c.ask(&ControlRequest::HandOver { build: None }), ControlResponse::Error { message: NOT_HANDED_OVER.into() });
@@ -957,7 +1393,7 @@ mod tests {
         let name = unique_name();
         let (n, _starting) = inbox();
         let t = Instant::now();
-        match start_player_with(&name, &n, "b", Duration::from_secs(5)) {
+        match start_player_with(&name, &n, "b", WindowLink::new(), Duration::from_secs(5)) {
             PlayerStart::Serving { serving, handed } => {
                 assert!(handed.is_none());
                 assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
@@ -981,7 +1417,7 @@ mod tests {
         });
         let (n, _starting) = inbox();
         let t = Instant::now();
-        let started = start_player_with(&name, &n, "b", Duration::from_secs(5));
+        let started = start_player_with(&name, &n, "b", WindowLink::new(), Duration::from_secs(5));
         let started_for = t.elapsed();
         exits.join().unwrap();
         let PlayerStart::Serving { serving, handed } = started else { panic!("{started:?}") };
@@ -1001,7 +1437,7 @@ mod tests {
             let _serving = serve_on(&name, n).unwrap();
             let (n, _starting) = inbox();
             let t = Instant::now();
-            let started = start_player_with(&name, &n, "b", Duration::from_secs(5));
+            let started = start_player_with(&name, &n, "b", WindowLink::new(), Duration::from_secs(5));
             match (no, &started) {
                 (HAS_A_WINDOW, PlayerStart::OlderWindow) | (SAME_BUILD, PlayerStart::SameBuild) => {}
                 (HANDING_OVER | NOT_HANDED_OVER, PlayerStart::Failed(why)) if why == COULD_NOT_HAND_OVER => {}
@@ -1035,7 +1471,7 @@ mod tests {
         });
         let _serving = serve_on(&name, n).unwrap();
         let (n, _starting) = inbox();
-        assert!(matches!(start_player_with(&name, &n, "0.2.2+1-2", Duration::ZERO), PlayerStart::SameBuild));
+        assert!(matches!(start_player_with(&name, &n, "0.2.2+1-2", WindowLink::new(), Duration::ZERO), PlayerStart::SameBuild));
         assert_eq!(asked.join().unwrap().as_deref(), Some("0.2.2+1-2"));
     }
 
@@ -1054,7 +1490,7 @@ mod tests {
         let _serving = serve_on(&name, n).unwrap();
         let (n, _starting) = inbox();
         let t = Instant::now();
-        let started = start_player_with(&name, &n, "b", Duration::from_millis(300));
+        let started = start_player_with(&name, &n, "b", WindowLink::new(), Duration::from_millis(300));
         assert!(t.elapsed() >= Duration::from_millis(300), "{:?}", t.elapsed());
         assert!(matches!(&started, PlayerStart::Failed(why) if why == TOOK_OVER_WITHOUT_PIPE), "{started:?}");
     }
@@ -1068,7 +1504,7 @@ mod tests {
         assert_eq!(off(PlayerStart::OlderWindow).as_deref(), Some(COULD_NOT_HAND_OVER));
         assert_eq!(off(PlayerStart::Failed("why".into())).as_deref(), Some("why"));
         let (n, _starting) = inbox();
-        let took = TakeOver::from(start_player_with(&unique_name(), &n, "b", Duration::ZERO));
+        let took = TakeOver::from(start_player_with(&unique_name(), &n, "b", WindowLink::new(), Duration::ZERO));
         assert_eq!(took.off, None);
         assert!(took.handed.is_none());
         took.serving.unwrap().stop();

@@ -982,6 +982,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     let _ = reply.send(answer);
                 }
                 crate::inbox::Update::HandOverSent => self.hand_over_sent = true,
+                // The player's loop acts on these (it draws for the window that attached). Here
+                // they change nothing.
+                crate::inbox::Update::WindowAttached { .. } | crate::inbox::Update::WindowInput(_) | crate::inbox::Update::WindowGone => {}
                 crate::inbox::Update::Settings(outcome) => self.settings_outcome(outcome),
                 crate::inbox::Update::Plugin { plugin, message } => self.plugin_message(plugin, message),
                 u @ (crate::inbox::Update::PluginScreen { .. }
@@ -1110,8 +1113,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Req::NowPlaying => return Resp::NowPlaying { now: self.now_playing() },
             Req::Queue { limit } => return self.control_queue(limit),
             Req::HandOver { build } => return self.hand_over(build.as_deref()),
-            // A window's screen is not served yet: this player says so and goes on.
-            Req::Attach { .. } => return Resp::Error { message: "This player cannot show a window yet.".into() },
+            Req::Attach { build, .. } => return self.attach_answer(&build),
             _ if self.plugin_takes(&request) => return self.plugin_control(request),
             _ => {}
         }
@@ -1171,6 +1173,23 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 _ => Resp::Ok,
             },
         }
+    }
+
+    /// What this player answers a window that asks to attach (see
+    /// [`prestissimo_protocol::control::ControlRequest::Attach`]), whose build is `build`: `Ok`
+    /// when it is of this player's build, and an error otherwise. The in-process window answers
+    /// [`crate::control::HAS_A_WINDOW`], as a window of its own does until the window is only a
+    /// screen for the player. A window of another build is answered [`crate::screen::OTHER_BUILD`],
+    /// and starts a player of its own.
+    fn attach_answer(&self, build: &str) -> prestissimo_protocol::control::ControlResponse {
+        use prestissimo_protocol::control::ControlResponse as Resp;
+        if !self.headless {
+            return Resp::Error { message: crate::control::HAS_A_WINDOW.into() };
+        }
+        if self.build.as_deref() != Some(build) {
+            return Resp::Error { message: crate::screen::OTHER_BUILD.into() };
+        }
+        Resp::Ok
     }
 
     /// A control-protocol song as the queue holds it; None when it has no catalogue id to play.
