@@ -340,7 +340,7 @@ fn a_plugin_paused_in_the_headless_player_is_not_told_to_play_on() {
     }
     let now = app.now_playing().unwrap();
     assert_eq!((now.song.name.as_str(), now.state.as_str()), ("A Book", "paused"), "it keeps the transport, paused");
-    match app.handle_control(ControlRequest::HandOver) {
+    match app.handle_control(ControlRequest::HandOver { build: None }) {
         ControlResponse::HandedOver { plugin, .. } => assert_eq!(plugin, None),
         other => panic!("{other:?}"),
     }
@@ -473,7 +473,7 @@ fn a_headless_player_that_handed_over_exits_only_once_the_window_has_read_its_an
     is_ready.recv_timeout(Duration::from_secs(5)).unwrap();
     let pipe = connect(&name);
     let asked = Instant::now();
-    let mut line = serde_json::to_string(&ControlRequest::HandOver).unwrap();
+    let mut line = serde_json::to_string(&ControlRequest::HandOver { build: None }).unwrap();
     line.push('\n');
     (&pipe).write_all(line.as_bytes()).unwrap();
     std::thread::sleep(Duration::from_millis(600));
@@ -516,7 +516,7 @@ fn a_headless_player_that_does_not_know_hand_over_leaves_the_window_without_plug
     // The older player: its loop answers what it can; the hand-over it could not read.
     let (n, older) = inbox();
     let _serving = control::serve_on(&name, n).unwrap();
-    let words = prestissimo_protocol::decode::<OlderRequest>(&serde_json::to_string(&ControlRequest::HandOver).unwrap()).unwrap_err().to_string();
+    let words = prestissimo_protocol::decode::<OlderRequest>(&serde_json::to_string(&ControlRequest::HandOver { build: None }).unwrap()).unwrap_err().to_string();
     let answered = std::thread::spawn(move || {
         let (wake, woken) = channel::<()>();
         older.set_waker(std::sync::Arc::new(move || {
@@ -527,11 +527,11 @@ fn a_headless_player_that_does_not_know_hand_over_leaves_the_window_without_plug
             while let Some(update) = older.try_recv() {
                 let (request, reply) = match update {
                     Update::Control { request, reply } => (request, reply),
-                    Update::HandOver { reply, .. } => (ControlRequest::HandOver, reply),
+                    Update::HandOver { reply, .. } => (ControlRequest::HandOver { build: None }, reply),
                     _ => continue,
                 };
                 let answer = match request {
-                    ControlRequest::HandOver => ControlResponse::Error { message: format!("malformed request: {words}") },
+                    ControlRequest::HandOver { .. } => ControlResponse::Error { message: format!("malformed request: {words}") },
                     _ => ControlResponse::Ok,
                 };
                 asked.push(request);
@@ -547,7 +547,7 @@ fn a_headless_player_that_does_not_know_hand_over_leaves_the_window_without_plug
     let mut took = control::take_over_on(&name, &n);
     // A no is taken as it is: the window does not wait for the pipe.
     assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
-    assert_eq!(answered.join().unwrap(), [ControlRequest::HandOver], "it was asked once");
+    assert_eq!(answered.join().unwrap(), [ControlRequest::HandOver { build: None }], "it was asked once");
     assert_eq!(took.off.as_deref(), Some(COULD_NOT_HAND_OVER));
     assert!(took.handed.is_none() && took.serving.is_none());
     let app = window(&root, &n, inbox, &mut took, None);
@@ -565,7 +565,7 @@ fn only_a_headless_player_hands_over_and_once_it_has_it_takes_no_more_requests()
     let songs = ten_songs();
     let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
     assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 0 }), ControlResponse::Ok);
-    match app.handle_control(ControlRequest::HandOver) {
+    match app.handle_control(ControlRequest::HandOver { build: None }) {
         ControlResponse::Error { message } => assert!(message.contains("window"), "{message}"),
         other => panic!("{other:?}"),
     }
@@ -575,7 +575,7 @@ fn only_a_headless_player_hands_over_and_once_it_has_it_takes_no_more_requests()
     let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
     app.set_headless();
     assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 1 }), ControlResponse::Ok);
-    match app.handle_control(ControlRequest::HandOver) {
+    match app.handle_control(ControlRequest::HandOver { build: None }) {
         ControlResponse::HandedOver { songs: handed, current, playing, .. } => {
             assert_eq!((handed, current, playing), (songs, Some(1), true), "a song still loading counts as playing");
         }
@@ -583,12 +583,26 @@ fn only_a_headless_player_hands_over_and_once_it_has_it_takes_no_more_requests()
     }
     assert!(app.should_quit());
     assert_eq!(app.engine().sent.last(), Some(&Command::Shutdown), "quiet at once");
-    for request in [ControlRequest::Pause, ControlRequest::NowPlaying, ControlRequest::HandOver] {
+    for request in [ControlRequest::Pause, ControlRequest::NowPlaying, ControlRequest::HandOver { build: None }] {
         match app.handle_control(request) {
             ControlResponse::Error { message } => assert!(message.contains("window"), "{message}"),
             other => panic!("{other:?}"),
         }
     }
+}
+
+/// Until a player serves a window's screen, it answers an `Attach` with an error and plays on.
+#[test]
+fn an_attach_is_refused_until_a_player_serves_a_screen_and_changes_nothing() {
+    let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+    assert_eq!(app.handle_control(ControlRequest::Play { songs: ten_songs(), start: 0 }), ControlResponse::Ok);
+    let sent = app.engine().sent.len();
+    match app.handle_control(ControlRequest::Attach { build: "b".into(), width: 120, height: 40, open: None }) {
+        ControlResponse::Error { message } => assert!(message.contains("window"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(app.engine().sent.len(), sent, "nothing went to the engine");
+    assert!(!app.should_quit());
 }
 
 /// The largest plausible queue, a whole 50,000-song library, hands over within budget: the

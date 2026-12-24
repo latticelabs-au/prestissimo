@@ -63,7 +63,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if !claim.take() {
             return ControlResponse::Error { message: NOT_HANDED_OVER.into() };
         }
-        self.handle_control(ControlRequest::HandOver)
+        self.handle_control(ControlRequest::HandOver { build: None })
     }
 
     /// A window asks to take over ([`App::handle_control`] calls this). A headless player

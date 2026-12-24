@@ -64,7 +64,33 @@ pub enum ControlRequest {
     /// error, and a player too old to know the request answers that it could not read it. A
     /// player too busy to come to the request within its server's wait answers that it did not
     /// hand over, drops the request and plays on.
-    HandOver,
+    ///
+    /// `build` is the asker's build (see [`ControlRequest::Attach`]), when it has one. A player
+    /// hands over only to a player of another build, so an asker with none, or of the same build,
+    /// is refused. A player from before `build` existed ignores it and hands over as it did.
+    HandOver {
+        #[serde(default)]
+        build: Option<String>,
+    },
+    /// A window asks the player serving the pipe to show its screen in it. The player answers
+    /// [`ControlResponse::Ok`], or an error that says why not, and after an `Ok` the connection
+    /// carries the screen and no more requests: the window sends [`crate::window::WindowInput`]
+    /// lines and the player sends [`crate::window::WindowOutput`] frames. The connection closing
+    /// ends the window.
+    ///
+    /// `build` is the window's build. A window and a player of different builds never pair, so
+    /// the input format may change between releases. `width` and `height` are the window's size
+    /// in cells, and the player draws the whole screen at that size. `open` is the id of the
+    /// plugin whose mode to open (`prestissimo <plugin id>`), when the window was asked for one.
+    /// One window has the screen at a time: a new `Attach` takes it, and the window that had it
+    /// is sent [`crate::window::Bye::OpenedElsewhere`].
+    Attach {
+        build: String,
+        width: u16,
+        height: u16,
+        #[serde(default)]
+        open: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -105,9 +131,9 @@ mod tests {
         assert_eq!(serde_json::from_str::<ControlResponse>(&serde_json::to_string(&e).unwrap()).unwrap(), e);
         assert!(pipe_name().starts_with(r"\\.\pipe\prestissimo-control-"));
         // The window taking over from a headless player.
-        let line = serde_json::to_string(&ControlRequest::HandOver).unwrap();
-        assert_eq!(line, r#"{"op":"hand_over"}"#);
-        assert_eq!(serde_json::from_str::<ControlRequest>(&line).unwrap(), ControlRequest::HandOver);
+        let line = serde_json::to_string(&ControlRequest::HandOver { build: None }).unwrap();
+        assert_eq!(line, r#"{"op":"hand_over","build":null}"#);
+        assert_eq!(serde_json::from_str::<ControlRequest>(&line).unwrap(), ControlRequest::HandOver { build: None });
         let songs = vec![SongInfo { catalog_id: Some("1".into()), name: "A".into(), duration_ms: 200_000, ..Default::default() }, SongInfo::default()];
         let h = ControlResponse::HandedOver { songs, current: Some(1), position: 42.5, playing: true, volume: 35, plugin: None };
         let line = serde_json::to_string(&h).unwrap();
@@ -122,5 +148,45 @@ mod tests {
         let older = r#"{"kind":"handed_over","songs":[],"current":null,"position":0.0,"playing":false,"volume":50}"#;
         let h = ControlResponse::HandedOver { songs: Vec::new(), current: None, position: 0.0, playing: false, volume: 50, plugin: None };
         assert_eq!(serde_json::from_str::<ControlResponse>(older).unwrap(), h);
+    }
+
+    #[test]
+    fn a_hand_over_without_a_build_still_reads() {
+        assert_eq!(serde_json::from_str::<ControlRequest>(r#"{"op":"hand_over"}"#).unwrap(), ControlRequest::HandOver { build: None });
+    }
+
+    #[test]
+    fn an_older_player_reads_a_hand_over_that_carries_a_build() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        #[serde(tag = "op", rename_all = "snake_case")]
+        enum Old {
+            HandOver,
+        }
+        assert_eq!(serde_json::from_str::<Old>(r#"{"op":"hand_over","build":"0.2.2+1-2"}"#).unwrap(), Old::HandOver);
+        // A hand-over with no build says `null` for it, which an older player reads the same way.
+        let line = serde_json::to_string(&ControlRequest::HandOver { build: None }).unwrap();
+        assert_eq!(serde_json::from_str::<Old>(&line).unwrap(), Old::HandOver);
+    }
+
+    #[test]
+    fn a_hand_over_with_a_build_round_trips() {
+        let h = ControlRequest::HandOver { build: Some("0.2.2+1-2".into()) };
+        let line = serde_json::to_string(&h).unwrap();
+        assert_eq!(line, r#"{"op":"hand_over","build":"0.2.2+1-2"}"#);
+        assert_eq!(serde_json::from_str::<ControlRequest>(&line).unwrap(), h);
+    }
+
+    #[test]
+    fn attach_round_trips_and_open_is_optional() {
+        let a = ControlRequest::Attach { build: "b".into(), width: 120, height: 40, open: Some("audiobooks".into()) };
+        assert_eq!(serde_json::from_str::<ControlRequest>(&serde_json::to_string(&a).unwrap()).unwrap(), a);
+        assert!(matches!(serde_json::from_str::<ControlRequest>(r#"{"op":"attach","build":"b","width":1,"height":1}"#).unwrap(), ControlRequest::Attach { open: None, .. }));
+    }
+
+    #[test]
+    fn attach_needs_a_build_and_a_size() {
+        for line in [r#"{"op":"attach","width":1,"height":1}"#, r#"{"op":"attach","build":"b","height":1}"#, r#"{"op":"attach","build":"b","width":1}"#] {
+            assert!(serde_json::from_str::<ControlRequest>(line).is_err(), "{line}");
+        }
     }
 }

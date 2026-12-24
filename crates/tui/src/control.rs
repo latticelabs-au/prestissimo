@@ -267,7 +267,7 @@ fn ask_hand_over(name: &str) -> Result<Option<HandedOver>> {
             Err(e) => return Err(anyhow!(e).context("connecting to the other player")),
         }
     };
-    let mut line = serde_json::to_string(&ControlRequest::HandOver)?;
+    let mut line = serde_json::to_string(&ControlRequest::HandOver { build: None })?;
     line.push('\n');
     (&pipe).write_all(line.as_bytes()).context("asking the other player")?;
     let mut answer = Vec::new();
@@ -556,7 +556,7 @@ pub(crate) fn answer(line: &[u8], notifier: &Notifier, timeout: Duration) -> Con
     };
     let (reply, answer) = mpsc::channel();
     // A hand-over goes with a claim: the loop carries it out only while this still waits.
-    let claim = matches!(request, ControlRequest::HandOver).then(HandOverClaim::new);
+    let claim = matches!(request, ControlRequest::HandOver { .. }).then(HandOverClaim::new);
     match &claim {
         Some(claim) => notifier.send(Update::HandOver { claim: claim.clone(), reply }),
         None => notifier.send(Update::Control { request, reply }),
@@ -854,7 +854,7 @@ mod tests {
         serve_with(&name, n, Duration::from_millis(100)).unwrap();
         let mut c = Client::new(&name);
         let t = Instant::now();
-        assert_eq!(c.ask(&ControlRequest::HandOver), ControlResponse::Error { message: NOT_HANDED_OVER.into() });
+        assert_eq!(c.ask(&ControlRequest::HandOver { build: None }), ControlResponse::Error { message: NOT_HANDED_OVER.into() });
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
         match inbox.try_recv() {
             Some(Update::HandOver { claim, .. }) => assert!(!claim.take(), "the loop coming to it late finds it given up"),
@@ -875,7 +875,7 @@ mod tests {
             }
         });
         let t = Instant::now();
-        assert_eq!(c.ask(&ControlRequest::HandOver), handed_over());
+        assert_eq!(c.ask(&ControlRequest::HandOver { build: None }), handed_over());
         assert!(t.elapsed() >= Duration::from_millis(300), "{:?}", t.elapsed());
         late.join().unwrap();
     }

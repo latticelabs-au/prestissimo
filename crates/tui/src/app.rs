@@ -1098,7 +1098,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         match request {
             Req::NowPlaying => return Resp::NowPlaying { now: self.now_playing() },
             Req::Queue { limit } => return self.control_queue(limit),
-            Req::HandOver => return self.hand_over(),
+            Req::HandOver { .. } => return self.hand_over(),
+            // A window's screen is not served yet: this player says so and goes on.
+            Req::Attach { .. } => return Resp::Error { message: "This player cannot show a window yet.".into() },
             _ if self.plugin_takes(&request) => return self.plugin_control(request),
             _ => {}
         }
@@ -1148,7 +1150,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     Ok(())
                 }
             }
-            Req::NowPlaying | Req::Queue { .. } | Req::HandOver => Ok(()),
+            Req::NowPlaying | Req::Queue { .. } | Req::HandOver { .. } | Req::Attach { .. } => Ok(()),
         };
         self.maybe_autoplay();
         match done {
