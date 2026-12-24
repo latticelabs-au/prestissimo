@@ -10,11 +10,12 @@
 //! but can never act as us.
 
 use prestissimo_protocol::control::{ControlRequest, ControlResponse};
+use prestissimo_protocol::spawn::spawn_detached;
 use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -214,253 +215,6 @@ pub fn launch_player() -> Result<()> {
     spawn_detached(&program, &["--headless"], dir)
         .map(drop)
         .with_context(|| format!("starting {} --headless", program.display()))
-}
-
-/// Starts `program` with `args` as [`launch_player`] starts the player, and returns its process
-/// id. Nothing is kept of it: the child is not ours to wait for.
-#[cfg(windows)]
-pub fn spawn_detached(program: &Path, args: &[&str], dir: Option<&Path>) -> std::io::Result<u32> {
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
-    match detached::spawn(program, args, dir, flags | CREATE_BREAKAWAY_FROM_JOB) {
-        // A job that forbids breaking away refuses the flag: start it inside the job then.
-        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => detached::spawn(program, args, dir, flags),
-        other => other,
-    }
-}
-
-#[cfg(not(windows))]
-pub fn spawn_detached(program: &Path, args: &[&str], dir: Option<&Path>) -> std::io::Result<u32> {
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    if let Some(dir) = dir {
-        cmd.current_dir(dir);
-    }
-    cmd.spawn().map(|c| c.id())
-}
-
-/// CreateProcessW with an explicit list of the handles the child inherits (one NUL handle for
-/// its standard input, output and error), through plain Win32 calls: this crate has no Windows
-/// bindings. `std::process::Command` cannot do this: it lets the child inherit every inheritable
-/// handle of this process, and the stdio pipes an MCP client starts us with are inheritable.
-#[cfg(windows)]
-mod detached {
-    use std::ffi::{c_void, OsStr};
-    use std::io;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::AsRawHandle;
-    use std::path::Path;
-    use std::ptr::{null, null_mut};
-
-    type Handle = *mut c_void;
-
-    #[repr(C)]
-    struct StartupInfoW {
-        cb: u32,
-        reserved: *mut u16,
-        desktop: *mut u16,
-        title: *mut u16,
-        x: u32,
-        y: u32,
-        x_size: u32,
-        y_size: u32,
-        x_count_chars: u32,
-        y_count_chars: u32,
-        fill_attribute: u32,
-        flags: u32,
-        show_window: u16,
-        reserved2_len: u16,
-        reserved2: *mut u8,
-        std_input: Handle,
-        std_output: Handle,
-        std_error: Handle,
-    }
-
-    #[repr(C)]
-    struct StartupInfoExW {
-        startup_info: StartupInfoW,
-        attribute_list: *mut c_void,
-    }
-
-    #[repr(C)]
-    struct ProcessInformation {
-        process: Handle,
-        thread: Handle,
-        process_id: u32,
-        thread_id: u32,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn InitializeProcThreadAttributeList(list: *mut c_void, count: u32, flags: u32, size: *mut usize) -> i32;
-        fn UpdateProcThreadAttribute(
-            list: *mut c_void,
-            flags: u32,
-            attribute: usize,
-            value: *const c_void,
-            size: usize,
-            previous: *mut c_void,
-            return_size: *mut usize,
-        ) -> i32;
-        fn DeleteProcThreadAttributeList(list: *mut c_void);
-        fn CreateProcessW(
-            application: *const u16,
-            command_line: *mut u16,
-            process_attributes: *const c_void,
-            thread_attributes: *const c_void,
-            inherit_handles: i32,
-            creation_flags: u32,
-            environment: *const c_void,
-            current_directory: *const u16,
-            startup_info: *const StartupInfoW,
-            process_information: *mut ProcessInformation,
-        ) -> i32;
-        fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
-        fn CloseHandle(handle: Handle) -> i32;
-    }
-
-    const HANDLE_FLAG_INHERIT: u32 = 1;
-    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
-    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
-    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
-
-    fn wide(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(Some(0)).collect()
-    }
-
-    /// One argument as the C runtime splits a command line.
-    pub(super) fn quote(arg: &str) -> String {
-        if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
-            return arg.to_string();
-        }
-        let mut out = String::from('"');
-        let mut backslashes = 0;
-        for c in arg.chars() {
-            match c {
-                '\\' => backslashes += 1,
-                '"' => {
-                    out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
-                    out.push('"');
-                    backslashes = 0;
-                }
-                _ => {
-                    out.extend(std::iter::repeat_n('\\', backslashes));
-                    out.push(c);
-                    backslashes = 0;
-                }
-            }
-        }
-        out.extend(std::iter::repeat_n('\\', backslashes * 2));
-        out.push('"');
-        out
-    }
-
-    /// Deletes the attribute list when done with it, whatever happened.
-    struct AttributeList(*mut c_void);
-
-    impl Drop for AttributeList {
-        fn drop(&mut self) {
-            // SAFETY: initialized by InitializeProcThreadAttributeList, deleted once.
-            unsafe { DeleteProcThreadAttributeList(self.0) }
-        }
-    }
-
-    pub(super) fn spawn(program: &Path, args: &[&str], dir: Option<&Path>, flags: u32) -> io::Result<u32> {
-        // The child's standard handles: NUL, the only handle it inherits. A handle in the list
-        // must be inheritable; this one is ours alone and closed when we return.
-        let nul = std::fs::OpenOptions::new().read(true).write(true).open("NUL")?;
-        let nul_handle = nul.as_raw_handle();
-        // SAFETY: a valid handle we own.
-        if unsafe { SetHandleInformation(nul_handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // Declared before the attribute list, so it outlives it, as UpdateProcThreadAttribute needs.
-        let inherited: [Handle; 1] = [nul_handle];
-
-        let mut size = 0usize;
-        // SAFETY: a null list only asks for the size (the call fails with ERROR_INSUFFICIENT_BUFFER).
-        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
-        if size == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut buffer = vec![0u64; size.div_ceil(8)];
-        let raw_list = buffer.as_mut_ptr().cast::<c_void>();
-        // SAFETY: `buffer` holds `size` bytes, aligned, and outlives the list.
-        if unsafe { InitializeProcThreadAttributeList(raw_list, 1, 0, &mut size) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let list = AttributeList(raw_list);
-        // SAFETY: `inherited` outlives the list (declared before it).
-        let ok = unsafe {
-            UpdateProcThreadAttribute(
-                list.0,
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                inherited.as_ptr().cast(),
-                std::mem::size_of_val(&inherited),
-                null_mut(),
-                null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // SAFETY: all-zero is a valid STARTUPINFOEXW to fill in.
-        let mut info: StartupInfoExW = unsafe { std::mem::zeroed() };
-        info.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
-        info.startup_info.flags = STARTF_USESTDHANDLES;
-        info.startup_info.std_input = nul_handle;
-        info.startup_info.std_output = nul_handle;
-        info.startup_info.std_error = nul_handle;
-        info.attribute_list = list.0;
-
-        let application = wide(program.as_os_str());
-        // A path cannot contain a quote, so quoting it whole is exact.
-        let mut line = std::ffi::OsString::from("\"");
-        line.push(program.as_os_str());
-        line.push("\"");
-        for arg in args {
-            line.push(" ");
-            line.push(quote(arg));
-        }
-        let mut command_line = wide(&line);
-        let directory = dir.map(|d| wide(d.as_os_str()));
-        // SAFETY: all-zero is a valid PROCESS_INFORMATION to receive into.
-        let mut process: ProcessInformation = unsafe { std::mem::zeroed() };
-        // SAFETY: every pointer is valid for the call; the command line buffer is writable, as
-        // CreateProcessW requires.
-        let created = unsafe {
-            CreateProcessW(
-                application.as_ptr(),
-                command_line.as_mut_ptr(),
-                null(),
-                null(),
-                1,
-                flags | EXTENDED_STARTUPINFO_PRESENT,
-                null(),
-                directory.as_ref().map_or(null(), |d| d.as_ptr()),
-                &info.startup_info,
-                &mut process,
-            )
-        };
-        let error = io::Error::last_os_error();
-        drop(list);
-        drop(nul);
-        if created == 0 {
-            return Err(error);
-        }
-        // SAFETY: handles CreateProcessW gave us, closed once.
-        unsafe {
-            CloseHandle(process.thread);
-            CloseHandle(process.process);
-        }
-        Ok(process.process_id)
-    }
 }
 
 #[cfg(test)]
@@ -696,36 +450,14 @@ mod tests {
         assert!(format!("{:#}", lost.unwrap_err()).contains("locating prestissimo-mcp"));
     }
 
-    #[test]
-    fn command_line_arguments_are_quoted_as_the_c_runtime_splits_them() {
-        use super::detached::quote;
-        assert_eq!(quote("--headless"), "--headless");
-        assert_eq!(quote(""), r#""""#);
-        assert_eq!(quote("a b"), r#""a b""#);
-        assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
-        assert_eq!(quote(r"C:\dir with space\"), r#""C:\dir with space\\""#);
-        assert_eq!(quote(r"C:\no\space"), r"C:\no\space");
-    }
-
     /// Plain Win32 calls for the tests below.
     mod win {
         use std::ffi::c_void;
 
         pub type Handle = *mut c_void;
 
-        #[repr(C)]
-        pub struct SecurityAttributes {
-            pub length: u32,
-            pub descriptor: *mut c_void,
-            pub inherit: i32,
-        }
-
         #[link(name = "kernel32")]
         extern "system" {
-            pub fn CreatePipe(read: *mut Handle, write: *mut Handle, attributes: *const SecurityAttributes, size: u32) -> i32;
-            pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
-            pub fn TerminateProcess(process: Handle, code: u32) -> i32;
-            pub fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
             pub fn CloseHandle(handle: Handle) -> i32;
             pub fn ConnectNamedPipe(pipe: Handle, overlapped: *mut c_void) -> i32;
             pub fn GetCurrentThread() -> Handle;
@@ -739,76 +471,9 @@ mod tests {
             pub fn GetTokenInformation(token: Handle, class: u32, info: *mut c_void, length: u32, returned: *mut u32) -> i32;
         }
 
-        pub const PROCESS_TERMINATE: u32 = 0x0001;
-        pub const SYNCHRONIZE: u32 = 0x0010_0000;
-        pub const WAIT_TIMEOUT: u32 = 0x0102;
         pub const TOKEN_QUERY: u32 = 0x0008;
         pub const TOKEN_IMPERSONATION_LEVEL: u32 = 9;
         pub const ERROR_PIPE_CONNECTED: u32 = 535;
-    }
-
-    /// Ends a process by id when dropped (a test's helper process must not outlive it).
-    struct Kill(u32);
-
-    impl Kill {
-        fn alive(&self) -> bool {
-            // SAFETY: plain calls; the handle is closed here.
-            unsafe {
-                let h = win::OpenProcess(win::SYNCHRONIZE, 0, self.0);
-                if h.is_null() {
-                    return false;
-                }
-                let running = win::WaitForSingleObject(h, 0) == win::WAIT_TIMEOUT;
-                win::CloseHandle(h);
-                running
-            }
-        }
-    }
-
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            // SAFETY: plain calls; the handle is closed here.
-            unsafe {
-                let h = win::OpenProcess(win::PROCESS_TERMINATE | win::SYNCHRONIZE, 0, self.0);
-                if !h.is_null() {
-                    win::TerminateProcess(h, 1);
-                    win::WaitForSingleObject(h, 5_000);
-                    win::CloseHandle(h);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_started_player_inherits_none_of_our_handles() {
-        use std::os::windows::io::{FromRawHandle, OwnedHandle};
-        // An inheritable pipe, like the stdio pipes an MCP client starts prestissimo-mcp with.
-        let (mut read, mut write) = (std::ptr::null_mut(), std::ptr::null_mut());
-        let inheritable = win::SecurityAttributes { length: std::mem::size_of::<win::SecurityAttributes>() as u32, descriptor: std::ptr::null_mut(), inherit: 1 };
-        // SAFETY: out pointers to locals; the handles are owned right after.
-        assert_ne!(unsafe { win::CreatePipe(&mut read, &mut write, &inheritable, 0) }, 0, "{}", std::io::Error::last_os_error());
-        let read = File::from(unsafe { OwnedHandle::from_raw_handle(read) });
-        let write = unsafe { OwnedHandle::from_raw_handle(write) };
-
-        // A long-lived stand-in for the player.
-        let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let ping = system.join("System32").join("PING.EXE");
-        let pid = spawn_detached(&ping, &["-n", "30", "127.0.0.1"], None).expect("starting ping");
-        let child = Kill(pid);
-        assert!(child.alive(), "the stand-in runs");
-
-        // The end of the pipe comes only once no process holds its write end.
-        drop(write);
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 16];
-            let _ = tx.send((&read).read(&mut buf).map_err(|e| e.to_string()));
-        });
-        let got = rx.recv_timeout(Duration::from_secs(2));
-        let still_running = child.alive();
-        drop(child);
-        assert!(still_running, "the stand-in was still running when the pipe ended");
-        assert_eq!(got, Ok(Ok(0)), "the started process holds no handle of ours");
     }
 
     #[test]
