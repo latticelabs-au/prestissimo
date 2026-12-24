@@ -388,25 +388,46 @@ function Stop-PrestissimoRelay {
     return $stopped
 }
 
+# Starts a program with no window, apart from this installer: it holds none of the installer's
+# handles and is not in the installer's job. A program that kept the installer's output pipe would
+# hide the installer's end from whoever reads that pipe for as long as it ran, and one in the
+# installer's job would stop when a session that kills its job (ssh, some CI hosts) ends. The MCP
+# server's spawn_detached avoids both with CreateProcess flags that Start-Process in 5.1 cannot set,
+# so here Windows' own process service starts the program.
+function Start-PrestissimoDetached {
+    param([string]$FilePath, [string]$Arguments, [string]$WorkingDirectory)
+    $commandLine = '"' + $FilePath + '"'
+    if (-not [string]::IsNullOrEmpty($Arguments)) { $commandLine += ' ' + $Arguments }
+    $hidden = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
+    $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -ErrorAction Stop -Arguments @{
+        CommandLine = $commandLine
+        CurrentDirectory = $WorkingDirectory
+        ProcessStartupInformation = $hidden
+    }
+    if ($result.ReturnValue -ne 0) { throw "Windows did not start $FilePath (code $($result.ReturnValue))" }
+}
+
 # Starts prestissimo-relay (it has no window) after a reinstall replaced a running one.
 function Start-PrestissimoRelay {
     param([string]$TargetDir)
-    Start-Process -FilePath (Join-Path $TargetDir 'prestissimo-relay.exe') -WorkingDirectory $TargetDir | Out-Null
+    Start-PrestissimoDetached -FilePath (Join-Path $TargetDir 'prestissimo-relay.exe') -WorkingDirectory $TargetDir
 }
 
-# The prestissimo players that run from the install folder with no window (--headless). A reinstall
-# replaces their program, so the new player is started after and takes over from them.
-function Get-PrestissimoRunningPlayer {
-    param([string]$TargetDir)
-    $expected = ConvertTo-PrestissimoPathKey (Join-Path $TargetDir 'prestissimo.exe')
+# Which of these process records (Name, ExecutablePath, CommandLine) are players of this install: the
+# program in the install folder, as prestissimo.exe or as prs.exe (the same file under a second name,
+# and the one a window started with `prs` starts the player as), with --headless as a word of its
+# command line. A window, or a player from another folder, is not one.
+function Select-PrestissimoPlayerProcess {
+    param([string]$TargetDir, [object[]]$Processes)
+    $expected = @(
+        (ConvertTo-PrestissimoPathKey (Join-Path $TargetDir 'prestissimo.exe')),
+        (ConvertTo-PrestissimoPathKey (Join-Path $TargetDir 'prs.exe'))
+    )
     $found = @()
-    try {
-        $all = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'prestissimo.exe'" -ErrorAction Stop)
-    }
-    catch { return @() }
-    foreach ($p in $all) {
+    foreach ($p in $Processes) {
+        if ($null -eq $p) { continue }
         if ($p.ExecutablePath -and $p.CommandLine -and
-            ((ConvertTo-PrestissimoPathKey $p.ExecutablePath) -eq $expected) -and
+            ($expected -contains (ConvertTo-PrestissimoPathKey $p.ExecutablePath)) -and
             ($p.CommandLine -match '(^|\s)--headless(\s|$)')) {
             $found += $p
         }
@@ -414,24 +435,47 @@ function Get-PrestissimoRunningPlayer {
     return $found
 }
 
-# Starts the new headless player, hidden. It asks the running one to hand over, so playback goes on.
+# The prestissimo players that run from the install folder with no window (--headless). A reinstall
+# replaces their program, so the new player is started after and takes over from them.
+function Get-PrestissimoRunningPlayer {
+    param([string]$TargetDir)
+    try {
+        $all = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'prestissimo.exe' OR Name = 'prs.exe'" -ErrorAction Stop)
+    }
+    catch { return @() }
+    return @(Select-PrestissimoPlayerProcess -TargetDir $TargetDir -Processes $all)
+}
+
+# Starts the new headless player, hidden and apart from this installer. It asks the running one to
+# hand over, so playback goes on.
 function Start-PrestissimoPlayer {
     param([string]$TargetDir)
-    Start-Process -FilePath (Join-Path $TargetDir 'prestissimo.exe') -ArgumentList '--headless' -WorkingDirectory $TargetDir -WindowStyle Hidden | Out-Null
+    Start-PrestissimoDetached -FilePath (Join-Path $TargetDir 'prestissimo.exe') -Arguments '--headless' -WorkingDirectory $TargetDir
+}
+
+# Whether this PowerShell runs as an administrator. A program it started would run as one too.
+function Test-PrestissimoElevated {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
 # Puts the programs and the relay Worker's source ($RelaySource, or none) in the install folder.
 # The source is checked before anything is stopped. A running prestissimo-relay is stopped so its program
 # can be replaced, and started again afterwards even when the copy fails part way, so a failed
 # update never leaves claude.ai unlinked until the next sign-in. A running headless player is noted
-# first, and the new one is started after the copy; it takes over from the old one.
+# first, and the new one is started after the programs are replaced; it takes over from the old one.
+# A copy that failed before the programs were all in place leaves the old player alone, and an
+# installer that runs as an administrator starts no player (it would run as one too).
 function Update-PrestissimoInstallFolder {
     param([string]$SourceDir, [string]$TargetDir, [string]$RelaySource)
     Assert-PrestissimoProgramsPresent -SourceDir $SourceDir
     $relayWasRunning = Stop-PrestissimoRelay -TargetDir $TargetDir
     $playerWasRunning = @(Get-PrestissimoRunningPlayer -TargetDir $TargetDir).Count -gt 0
+    $programsReplaced = $false
     try {
         Install-PrestissimoFiles -SourceDir $SourceDir -TargetDir $TargetDir
+        $programsReplaced = $true
         Write-Host "Copied $($script:PrestissimoPrograms -join ', ') to $TargetDir"
         if (-not [string]::IsNullOrEmpty($RelaySource)) {
             Install-PrestissimoRelay -SourceDir $RelaySource -TargetDir $TargetDir
@@ -446,9 +490,14 @@ function Update-PrestissimoInstallFolder {
             try { Start-PrestissimoRelay -TargetDir $TargetDir }
             catch { Write-Host "prestissimo-relay could not be started again ($($_.Exception.Message)); it starts when you next sign in." }
         }
-        if ($playerWasRunning -and (Test-Path -LiteralPath (Join-Path $TargetDir 'prestissimo.exe') -PathType Leaf)) {
-            try { Start-PrestissimoPlayer -TargetDir $TargetDir }
-            catch { Write-Host "The new player could not be started ($($_.Exception.Message)); open Prestissimo to start it." }
+        if ($playerWasRunning -and $programsReplaced) {
+            if (Test-PrestissimoElevated) {
+                Write-Host 'This window runs as an administrator, so it does not start the player (it would run as one too); open Prestissimo to start it.'
+            }
+            else {
+                try { Start-PrestissimoPlayer -TargetDir $TargetDir }
+                catch { Write-Host "The new player could not be started ($($_.Exception.Message)); open Prestissimo to start it." }
+            }
         }
     }
 }
