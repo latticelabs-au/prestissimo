@@ -26,6 +26,8 @@ function Get-PrestissimoRunValue { throw 'a test tried to read the Run key' }
 function Remove-PrestissimoRunValue { throw 'a test tried to change the Run key' }
 function Stop-PrestissimoRelay { throw 'a test tried to stop prestissimo-relay' }
 function Start-PrestissimoRelay { throw 'a test tried to start prestissimo-relay' }
+function Get-PrestissimoRunningPlayer { throw 'a test tried to look for a running player' }
+function Start-PrestissimoPlayer { throw 'a test tried to start the player' }
 
 $script:Passed = 0
 $script:Failed = 0
@@ -296,6 +298,7 @@ try {
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) $events.Add('stop'); return $true }
         function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start') }
+        function Get-PrestissimoRunningPlayer { param([string]$TargetDir) return @() }
         Update-PrestissimoInstallFolder -SourceDir $update -TargetDir $updateTarget -RelaySource $relaySource | Out-Null
     }
     Assert-Equal 'stop,start' ($events -join ',') 'a running prestissimo-relay is stopped for the copy and started again after'
@@ -306,6 +309,7 @@ try {
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) $events.Add('stop'); return $true }
         function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start') }
+        function Get-PrestissimoRunningPlayer { param([string]$TargetDir) return @() }
         function Install-PrestissimoRelay { param([string]$SourceDir, [string]$TargetDir) throw 'the relay copy failed' }
         try { Update-PrestissimoInstallFolder -SourceDir $update -TargetDir $updateTarget -RelaySource $relaySource | Out-Null }
         catch { $events.Add("threw: $($_.Exception.Message)") }
@@ -316,6 +320,7 @@ try {
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) $events.Add('stop'); return $true }
         function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start') }
+        function Get-PrestissimoRunningPlayer { param([string]$TargetDir) return @() }
         try { Update-PrestissimoInstallFolder -SourceDir $incomplete -TargetDir $updateTarget -RelaySource $relaySource | Out-Null }
         catch { $events.Add("threw: $($_.Exception.Message)") }
     }
@@ -325,9 +330,31 @@ try {
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) $events.Add('stop'); return $false }
         function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start') }
+        function Get-PrestissimoRunningPlayer { param([string]$TargetDir) return @() }
         Update-PrestissimoInstallFolder -SourceDir $update -TargetDir $updateTarget -RelaySource '' | Out-Null
     }
     Assert-Equal 'stop' ($events -join ',') 'a prestissimo-relay that was not running is not started'
+
+    # -- an install while a player runs ------------------------------------------------------
+    $events.Clear()
+    & {
+        function Stop-PrestissimoRelay { param([string]$TargetDir) return $false }
+        function Get-PrestissimoRunningPlayer { param([string]$TargetDir) $events.Add('find'); return @(1234) }
+        function Install-PrestissimoFiles { param([string]$SourceDir, [string]$TargetDir) $events.Add('install') }
+        function Start-PrestissimoPlayer { param([string]$TargetDir) $events.Add('start-player') }
+        Update-PrestissimoInstallFolder -SourceDir $update -TargetDir $updateTarget -RelaySource '' | Out-Null
+    }
+    Assert-Equal 'find,install,start-player' ($events -join ',') 'a running player is noted before the copy and started once after it'
+
+    $events.Clear()
+    & {
+        function Stop-PrestissimoRelay { param([string]$TargetDir) return $false }
+        function Get-PrestissimoRunningPlayer { param([string]$TargetDir) $events.Add('find'); return @() }
+        function Install-PrestissimoFiles { param([string]$SourceDir, [string]$TargetDir) $events.Add('install') }
+        function Start-PrestissimoPlayer { param([string]$TargetDir) $events.Add('start-player') }
+        Update-PrestissimoInstallFolder -SourceDir $update -TargetDir $updateTarget -RelaySource '' | Out-Null
+    }
+    Assert-Equal 'find,install' ($events -join ',') 'with no player running, none is started'
 
     # -- uninstalling ---------------------------------------------------------------------
     Install-PrestissimoRelay -SourceDir $relaySource -TargetDir $target
