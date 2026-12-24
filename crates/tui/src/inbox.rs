@@ -14,7 +14,7 @@
 //! frames.
 //!
 //! The inbox also notes whether anything but a plugin's own traffic came ([`Inbox::take_activity`]):
-//! a headless player idles out on that, so a plugin that publishes without end never keeps it
+//! a player with no icon idles out on that, so a plugin that publishes without end never keeps it
 //! running.
 
 use crate::engine::Waker;
@@ -227,7 +227,7 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    /// Points the notifiers at the loop's waker (done by `run_app`, or by a test that runs the
+    /// Points the notifiers at the loop's waker (done by [`crate::player::run`], or by a test that runs the
     /// loop's steps itself).
     pub fn set_waker(&self, waker: Waker) {
         if let Ok(mut slot) = self.wake.lock() {

@@ -49,9 +49,11 @@ const HAND_OVER_BEFORE: usize = 1_000;
 const HAND_OVER_SEND: Duration = crate::plugins_dll::QUIT_LIMIT;
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
-    /// This player runs headless: a player of another build that starts may take over from it.
+    /// This player runs headless: a player of another build that starts may take over from it,
+    /// and it has no window until one attaches ([`App::window_attached`]).
     pub fn set_headless(&mut self) {
         self.headless = true;
+        self.window = false;
     }
 
     /// Whether this player handed over to another player.

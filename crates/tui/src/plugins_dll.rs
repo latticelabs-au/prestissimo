@@ -65,8 +65,6 @@ pub struct DllPlugin {
     stopped: bool,
     /// Once it heard Quit: when its drop stops waiting for it.
     quit_by: Option<Instant>,
-    /// It runs in a headless player, where no mode ever opens.
-    headless: bool,
 }
 
 fn line(text: &str, tone: Tone) -> Line {
@@ -79,7 +77,7 @@ impl DllPlugin {
         let mut view = BlockView::new();
         view.set(Screen { header: None, body: Body::Text(vec![line(&format!("Opening {}...", manifest.name), Tone::Muted)]), actions: Vec::new(), back: None, ..Screen::default() });
         let (index, services) = (runner.index(), Arc::clone(runner.services()));
-        DllPlugin { manifest, index, services, runner: Some(runner), view, stopped: false, quit_by: None, headless: false }
+        DllPlugin { manifest, index, services, runner: Some(runner), view, stopped: false, quit_by: None }
     }
 
     /// What the player service plays for it, when it holds the service.
@@ -90,12 +88,6 @@ impl DllPlugin {
     /// What it reported of its own audio, unless it stopped.
     fn reported(&self) -> Option<prestissimo_plugin::Playing> {
         self.services.reported(self.index).filter(|p| p.state != PlaybackState::Stopped)
-    }
-
-    /// It runs in a headless player: no mode ever opens there, so each question it asks is
-    /// answered no at once.
-    pub fn set_headless(&mut self) {
-        self.headless = true;
     }
 
     pub fn manifest(&self) -> &Manifest {
@@ -119,8 +111,9 @@ impl DllPlugin {
                     self.send(search);
                 }
             }
-            // Without a mode, or in a headless player, nobody would ever see it: no, at once.
-            Payload::Ask { id, .. } if !self.manifest.mode || self.headless => self.send(Event::Answer { id, yes: false }),
+            // Without a mode nobody would ever see it: no, at once. (With no window open, the
+            // player answers no before it gets here: see `App::dll_plugin_update`.)
+            Payload::Ask { id, .. } if !self.manifest.mode => self.send(Event::Answer { id, yes: false }),
             Payload::Ask { id, question } => self.view.ask(id, question),
             Payload::Stopped(why) => {
                 self.stopped = true;
@@ -389,11 +382,9 @@ pub fn plugins_not_here(root: &Path) -> Vec<(Found, LoadState)> {
 /// Which player is starting, for its plugins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runs {
-    /// The window, serving the control pipe: it runs the plugins, with their modes.
+    /// The player serving the control pipe: it runs the plugins, with their modes. A mode opens
+    /// only while a window is attached, and a question asked with none is answered no at once.
     Window,
-    /// A headless player, which always serves the pipe: it runs the plugins, and no mode ever
-    /// opens there.
-    Headless,
     /// A window without the pipe: another Prestissimo runs the plugins, and this one only lists
     /// them in Settings.
     Elsewhere,
@@ -411,8 +402,7 @@ pub struct PluginPlaces {
 
 /// Starts the plugins in the plugins folder that are on, after the plugins the player has
 /// already, and tells Settings what was found. Only the player serving the control pipe runs
-/// them, so nothing loads a plugin twice for one user: the window that has it, or a headless
-/// player, which always has it. That player first tidies the folder
+/// them, so nothing loads a plugin twice for one user. That player first tidies the folder
 /// ([`prestissimo_pluginhost::market::tidy`]). Another window ([`Runs::Elsewhere`]) lists them in
 /// Settings, where they can still be turned on or off. A folder's plugin with the id of one the
 /// player has already is skipped.
@@ -453,10 +443,7 @@ pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier:
     let taken: Vec<String> = app.plugin_ids().map(str::to_owned).collect();
     let first = app.plugin_ids().count();
     let (loaded, status) = load_plugins(&root, &off, &taken, first, &services, |index, manifest| log.name(index, &manifest.id));
-    for mut plugin in loaded {
-        if runs == Runs::Headless {
-            plugin.set_headless();
-        }
+    for plugin in loaded {
         app.add_plugin(Box::new(plugin), notifier);
     }
     // What Apple Music plays reaches the plugins that watch.
@@ -486,11 +473,15 @@ pub fn plugins_note(added: Result<Vec<String>, String>) -> Option<String> {
     }
 }
 
-/// The window's start: the plugins folder's plugins (see [`add_dll_plugins`]), then what a
-/// headless player handed over (see [`App::take_handed_over`]), then the mode of the plugin it
-/// was started in (`prestissimo <id>`). A plugin told to play on so hears it right after Started,
-/// before its mode opens. What the window has to say about plugins goes to the mode on screen, after that
-/// mode opened: a plugin's mode never draws Apple Music's status line.
+/// The player's start: the plugins folder's plugins (see [`add_dll_plugins`]), then what a
+/// player of another build handed over (see [`App::take_handed_over`]), then the mode of the
+/// plugin it was started in (`prestissimo <id>`), or that a window asked for as it attached
+/// ([`App::open_wanted_plugin`]). A plugin told to play on so hears it right after Started,
+/// before its mode opens. What the player has to say about plugins goes to the mode on screen,
+/// after that mode opened: a plugin's mode never draws Apple Music's status line.
+///
+/// Returns what could not load, a line each, for a player that nobody may be looking at to log:
+/// Settings says the same, once a window opens.
 pub fn start_window_plugins<C: Catalog, E: EngineLink>(
     app: &mut App<C, E>,
     notifier: &Notifier,
@@ -498,17 +489,24 @@ pub fn start_window_plugins<C: Catalog, E: EngineLink>(
     runs: Runs,
     start_on: Option<&str>,
     handed: Option<crate::control::HandedOver>,
-) {
-    let note = plugins_note(add_dll_plugins(app, notifier, places, runs));
+) -> Vec<String> {
+    let added = add_dll_plugins(app, notifier, places, runs);
+    let to_log = match &added {
+        Err(note) => vec![note.clone()],
+        Ok(failed) => failed.iter().map(|line| format!("a plugin could not load: {line}")).collect(),
+    };
+    let note = plugins_note(added);
     if let Some(handed) = handed {
         app.take_handed_over(handed);
     }
     if let Some(id) = start_on {
         app.open_plugin_by_id(id);
     }
+    app.open_wanted_plugin();
     if let Some(note) = note {
         app.note(note);
     }
+    to_log
 }
 
 /// The longest line the plugins' log keeps, in characters.

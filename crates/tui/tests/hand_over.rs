@@ -6,9 +6,10 @@
 //! exits at once), a player with a window of its own refuses, and a player too old to know the
 //! request is left alone.
 //!
-//! The headless player here is the real one's loop on a thread of the test, with a
+//! The headless player here is the real one's loop ([`player::run`]) on a thread of the test, with a
 //! `FakeCatalog`, a `RecordingEngine` and the stand-in plugin's DLL, serving a pipe name of the
-//! test's own. When its loop ends, it lets the pipe go, as its process would by exiting.
+//! test's own, and no window attached. When its loop ends, it lets the pipe go, as its process
+//! would by exiting.
 
 use prestissimo_plugin::{HostAnswer, HostCall, PlaybackState, Playing};
 use prestissimo_pluginhost::{AudioOutput, NullOutput, Services};
@@ -16,9 +17,11 @@ use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
 use prestissimo_protocol::{Command, Event as EngineEvent};
 use prestissimo_tui::control::{self, HandedOver, PlayerStart, TakeOver, COULD_NOT_HAND_OVER, HAS_A_WINDOW, SAME_BUILD};
 use prestissimo_tui::plugin_bridge::TuiBridge;
+use prestissimo_tui::player::{self, Parts};
 use prestissimo_tui::plugins_dll::{add_dll_plugins, load_plugins, start_window_plugins, PluginLog, PluginPlaces, Runs};
-use prestissimo_tui::screen::{WindowLink, OTHER_BUILD};
+use prestissimo_tui::screen::{WindowBackend, WindowLink, OTHER_BUILD};
 use prestissimo_tui::{inbox, App, FakeCatalog, Inbox, Notifier, RecordingEngine, Saved, Update};
+use ratatui::Terminal;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -89,6 +92,14 @@ fn heard_at(lines: &[String], kind: &str) -> Vec<usize> {
     lines.iter().enumerate().filter(|(_, l)| l.ends_with(&line)).map(|(i, _)| i).collect()
 }
 
+/// The player's loop, as `--headless` runs it: with a terminal on a link no window attaches to, so
+/// that nothing is drawn.
+fn run_player(app: TestApp) -> anyhow::Result<player::Exit> {
+    let link = WindowLink::new();
+    let terminal = Terminal::new(WindowBackend::new(link.clone()))?;
+    player::run(app, terminal, Parts { link, state_path: None, media_keys: None, after_first_pass: None })
+}
+
 /// A headless player with the folder's stand-in running, loaded as `add_dll_plugins` loads it,
 /// but with services of its own: they play to a silent output, keep the plugins' data beside the
 /// plugins folder and write the plugins' log in the folder. They come back too, so a test can
@@ -105,8 +116,7 @@ fn headless_with_host(root: &Path, notifier: &Notifier, inbox: Inbox) -> (TestAp
     let services = Arc::new(services);
     let (loaded, _) = load_plugins(&root.join("plugins"), &[], &[], 0, &services, |index, manifest| log.name(index, &manifest.id));
     assert_eq!(loaded.len(), 1, "the stand-in loads");
-    for mut plugin in loaded {
-        plugin.set_headless();
+    for plugin in loaded {
         app.add_plugin(Box::new(plugin), notifier);
     }
     app.set_plugin_host(Arc::clone(&services));
@@ -157,13 +167,13 @@ fn a_starting_player_takes_over_from_another_build_and_plays_on() {
             app.set_inbox(inbox);
             app.set_headless();
             app.set_build(SERVING);
-            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Headless), Ok(Vec::new()));
+            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Window), Ok(Vec::new()));
             assert_eq!(app.handle_control(ControlRequest::SetVolume { percent: 35 }), ControlResponse::Ok);
             assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
             let id = songs[3].catalog_id.clone().unwrap();
             app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
             ready.send(()).unwrap();
-            let result = prestissimo_tui::headless::run_headless(app, None);
+            let result = run_player(app).map(|_| ());
             // Its process would exit now, and the pipe with it.
             serving.stop();
             result
@@ -256,7 +266,7 @@ fn a_plugin_playing_in_the_headless_player_hears_play_on_in_the_window() {
             assert_eq!((now.song.name.as_str(), now.state.as_str()), ("A Book", "playing"), "the plugin has the transport");
             assert!(app.engine().sent.contains(&Command::Pause), "Apple Music paused for it: {:?}", app.engine().sent);
             ready.send(()).unwrap();
-            let result = prestissimo_tui::headless::run_headless(app, None);
+            let result = run_player(app).map(|_| ());
             serving.stop();
             result
         })
@@ -314,7 +324,7 @@ fn a_window_started_in_a_plugins_mode_hears_play_on_before_its_mode_opens() {
             assert_eq!(services.answer(0, HostCall::ReportPlaying(Some(book(PlaybackState::Playing)))), HostAnswer::Ok);
             app.poll_inbox();
             ready.send(()).unwrap();
-            let result = prestissimo_tui::headless::run_headless(app, None);
+            let result = run_player(app).map(|_| ());
             serving.stop();
             result
         })
@@ -413,14 +423,14 @@ fn a_hand_over_the_headless_player_comes_to_too_late_is_dropped_and_it_plays_on(
             app.set_inbox(inbox);
             app.set_headless();
             app.set_build(SERVING);
-            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Headless), Ok(Vec::new()));
+            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Window), Ok(Vec::new()));
             assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
             let id = songs[3].catalog_id.clone().unwrap();
             app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
             ready.send(()).unwrap();
             // Its loop starts only once the starting player has had its answer.
             gone.recv().unwrap();
-            let result = prestissimo_tui::headless::run_headless(app, None);
+            let result = run_player(app).map(|_| ());
             serving.stop();
             result
         })
@@ -478,7 +488,7 @@ fn a_headless_player_that_handed_over_exits_only_once_the_window_has_read_its_an
             app.set_build(SERVING);
             assert_eq!(app.handle_control(ControlRequest::Play { songs, start: 0 }), ControlResponse::Ok);
             ready.send(()).unwrap();
-            let result = prestissimo_tui::headless::run_headless(app, None);
+            let result = run_player(app).map(|_| ());
             // Its process would exit now: the answer must be read by then.
             let returned = Instant::now();
             serving.stop();
@@ -689,12 +699,12 @@ fn a_starting_player_that_finds_its_own_build_says_so_at_once() {
             app.set_inbox(inbox);
             app.set_headless();
             app.set_build(SERVING);
-            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Headless), Ok(Vec::new()));
+            assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Window), Ok(Vec::new()));
             assert_eq!(app.handle_control(ControlRequest::Play { songs: songs.clone(), start: 3 }), ControlResponse::Ok);
             let id = songs[3].catalog_id.clone().unwrap();
             app.on_engine_event(EngineEvent::Playing { catalog_id: id, position: 42.0, duration: 200.0, first_audio_ms: None });
             ready.send(()).unwrap();
-            let result = prestissimo_tui::headless::run_headless(app, None);
+            let result = run_player(app).map(|_| ());
             serving.stop();
             result
         })
@@ -803,7 +813,7 @@ fn a_queue_of_fifty_thousand_songs_hands_over_within_budget() {
             app.set_build(SERVING);
             assert_eq!(app.handle_control(ControlRequest::Play { songs, start: 25_000 }), ControlResponse::Ok);
             ready.send(()).unwrap();
-            let result = prestissimo_tui::headless::run_headless(app, None);
+            let result = run_player(app).map(|_| ());
             serving.stop();
             result
         })

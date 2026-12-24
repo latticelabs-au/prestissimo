@@ -223,6 +223,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         true
     }
 
+    /// Opens the mode of the plugin a window asked to start in as it attached
+    /// ([`App::window_attached`]), now that the plugins have loaded. False when none was asked
+    /// for, or the plugin did not load (the mode on screen stays).
+    pub fn open_wanted_plugin(&mut self) -> bool {
+        let Some(id) = self.open_wanted.take() else { return false };
+        self.open_plugin_by_id(&id)
+    }
+
     /// Switches to plugin `index`'s mode. What plays plays on.
     pub fn open_plugin(&mut self, index: usize) {
         if index >= self.plugins.len() || self.plugin == Some(index) || !self.plugins[index].has_mode() {
@@ -418,6 +426,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             Update::PluginNotice { text, .. } => self.note_from_plugin(text.trim().to_owned()),
             Update::PluginAsk { plugin, id, question } => {
+                // With no window, nobody could ever see the question: no, at once, with nothing
+                // to say.
+                if !self.window {
+                    self.send_to_plugin(plugin, Event::Answer { id, yes: false });
+                    return;
+                }
                 // A plugin without a mode hears no at once (see DllPlugin), with nothing to say.
                 if self.plugin != Some(plugin) {
                     if let Some(p) = self.plugins.get(plugin).filter(|p| p.has_mode()) {

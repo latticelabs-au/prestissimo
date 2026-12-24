@@ -26,13 +26,18 @@
 //! A frame is a stream of terminal bytes, and the window writes each one to its terminal as it
 //! comes. A frame too big for one message ([`MAX_FRAME`]) goes as several, so a screen is never
 //! lost for its size.
+//!
+//! What the window sends back is a key or its new size ([`WindowInput`]). The player turns a key
+//! back into the event crossterm reported for it ([`key_event`]), so a key means what it means in
+//! a terminal of its own.
 
 use crate::engine::Waker;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::style::{Attribute, Color as Term, Colors, SetAttribute, SetColors, SetUnderlineColor};
 use crossterm::terminal::{Clear, ClearType as TermClear};
 use crossterm::Command;
-use prestissimo_protocol::window::{write_output, Bye, WindowOutput, MAX_FRAME};
+use crossterm::event::{KeyCode as TermKeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use prestissimo_protocol::window::{write_output, Bye, Key, KeyCode, KeyKind, WindowOutput, MAX_FRAME};
 use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Size};
@@ -704,6 +709,43 @@ impl Backend for WindowBackend {
     }
 }
 
+/// A key the window sent, as the event crossterm reports for the same press.
+pub fn key_event(key: Key) -> KeyEvent {
+    let code = match key.code {
+        KeyCode::Backspace => TermKeyCode::Backspace,
+        KeyCode::Enter => TermKeyCode::Enter,
+        KeyCode::Left => TermKeyCode::Left,
+        KeyCode::Right => TermKeyCode::Right,
+        KeyCode::Up => TermKeyCode::Up,
+        KeyCode::Down => TermKeyCode::Down,
+        KeyCode::Home => TermKeyCode::Home,
+        KeyCode::End => TermKeyCode::End,
+        KeyCode::PageUp => TermKeyCode::PageUp,
+        KeyCode::PageDown => TermKeyCode::PageDown,
+        KeyCode::Tab => TermKeyCode::Tab,
+        KeyCode::BackTab => TermKeyCode::BackTab,
+        KeyCode::Delete => TermKeyCode::Delete,
+        KeyCode::Insert => TermKeyCode::Insert,
+        KeyCode::F(n) => TermKeyCode::F(n),
+        KeyCode::Char(c) => TermKeyCode::Char(c),
+        KeyCode::Null => TermKeyCode::Null,
+        KeyCode::Esc => TermKeyCode::Esc,
+        KeyCode::CapsLock => TermKeyCode::CapsLock,
+        KeyCode::ScrollLock => TermKeyCode::ScrollLock,
+        KeyCode::NumLock => TermKeyCode::NumLock,
+        KeyCode::PrintScreen => TermKeyCode::PrintScreen,
+        KeyCode::Pause => TermKeyCode::Pause,
+        KeyCode::Menu => TermKeyCode::Menu,
+        KeyCode::KeypadBegin => TermKeyCode::KeypadBegin,
+    };
+    let kind = match key.kind {
+        KeyKind::Press => KeyEventKind::Press,
+        KeyKind::Repeat => KeyEventKind::Repeat,
+        KeyKind::Release => KeyEventKind::Release,
+    };
+    KeyEvent::new_with_kind(code, KeyModifiers::from_bits_truncate(key.modifiers), kind)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1151,6 +1193,52 @@ mod tests {
         assert_eq!(link.size(), (100, 30));
         let backend = WindowBackend::new(link);
         assert_eq!(ratatui::backend::Backend::size(&backend).unwrap(), ratatui::layout::Size::new(100, 30));
+    }
+
+    /// A key the window sent comes back as the event crossterm reports for the same press: the
+    /// modifiers by crossterm's own bits, the kind as it was, and a key the player has no use for
+    /// (a media key, a modifier alone) as `Null`.
+    #[test]
+    fn a_key_from_the_window_is_the_event_a_terminal_would_have_reported() {
+        let key = |code, modifiers, kind| Key { code, modifiers, kind, pasted: false };
+        let ctrl_c = key_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL.bits(), KeyKind::Press));
+        assert_eq!(ctrl_c, KeyEvent::new(TermKeyCode::Char('c'), KeyModifiers::CONTROL));
+        let held = key_event(key(KeyCode::Down, 0, KeyKind::Repeat));
+        assert_eq!((held.code, held.modifiers, held.kind), (TermKeyCode::Down, KeyModifiers::NONE, KeyEventKind::Repeat));
+        let released = key_event(key(KeyCode::F(5), (KeyModifiers::SHIFT | KeyModifiers::ALT).bits(), KeyKind::Release));
+        assert_eq!((released.code, released.modifiers, released.kind), (TermKeyCode::F(5), KeyModifiers::SHIFT | KeyModifiers::ALT, KeyEventKind::Release));
+        // Bits crossterm does not have are dropped, not turned into other modifiers.
+        assert_eq!(key_event(key(KeyCode::Tab, 0b1000_0000, KeyKind::Press)).modifiers, KeyModifiers::NONE);
+        // Every key the protocol names maps to the one of the same name.
+        let named = [
+            (KeyCode::Backspace, TermKeyCode::Backspace),
+            (KeyCode::Enter, TermKeyCode::Enter),
+            (KeyCode::Left, TermKeyCode::Left),
+            (KeyCode::Right, TermKeyCode::Right),
+            (KeyCode::Up, TermKeyCode::Up),
+            (KeyCode::Down, TermKeyCode::Down),
+            (KeyCode::Home, TermKeyCode::Home),
+            (KeyCode::End, TermKeyCode::End),
+            (KeyCode::PageUp, TermKeyCode::PageUp),
+            (KeyCode::PageDown, TermKeyCode::PageDown),
+            (KeyCode::Tab, TermKeyCode::Tab),
+            (KeyCode::BackTab, TermKeyCode::BackTab),
+            (KeyCode::Delete, TermKeyCode::Delete),
+            (KeyCode::Insert, TermKeyCode::Insert),
+            (KeyCode::Null, TermKeyCode::Null),
+            (KeyCode::Esc, TermKeyCode::Esc),
+            (KeyCode::CapsLock, TermKeyCode::CapsLock),
+            (KeyCode::ScrollLock, TermKeyCode::ScrollLock),
+            (KeyCode::NumLock, TermKeyCode::NumLock),
+            (KeyCode::PrintScreen, TermKeyCode::PrintScreen),
+            (KeyCode::Pause, TermKeyCode::Pause),
+            (KeyCode::Menu, TermKeyCode::Menu),
+            (KeyCode::KeypadBegin, TermKeyCode::KeypadBegin),
+        ];
+        for (code, term) in named {
+            assert_eq!(key_event(key(code, 0, KeyKind::Press)).code, term);
+        }
+        assert_eq!(key_event(key(KeyCode::Char('漢'), 0, KeyKind::Press)).code, TermKeyCode::Char('漢'));
     }
 
     #[test]

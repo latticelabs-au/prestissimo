@@ -458,6 +458,17 @@ pub struct App<C, E> {
     /// This player runs headless: a player of another build that starts may take over from it
     /// ([`hand_over`]).
     headless: bool,
+    /// A window has the screen. It is true from the start (the tests and the in-process window
+    /// always have one); a headless player ([`App::set_headless`]) has none until one attaches
+    /// ([`App::window_attached`]). With none, no question can be answered, so a plugin's is
+    /// answered no at once.
+    window: bool,
+    /// The plugin mode a window asked to start in, kept until that plugin has loaded (the plugins
+    /// load after the first frame).
+    open_wanted: Option<String>,
+    /// The icon by the clock shows ([`App::set_icon_shown`]): nobody can see or quit a player
+    /// without one, so only a player without it exits when idle.
+    icon_shown: bool,
     /// This player's build (see [`crate::build::id`]): a hand-over is refused to an asker of the
     /// same one. None until [`App::set_build`]: no asker has the same build then.
     build: Option<String>,
@@ -571,6 +582,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             quit: false,
             quit_armed: None,
             headless: false,
+            window: true,
+            open_wanted: None,
+            icon_shown: false,
             build: None,
             handing_over: None,
             hand_over_sent: false,
@@ -693,6 +707,65 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// player of another build ([`hand_over`]).
     pub fn set_build(&mut self, build: &str) {
         self.build = Some(build.to_owned());
+    }
+
+    /// What the window attached sent: a key, or its new size. A key that came inside a paste is
+    /// taken as one (see [`App::handle_pasted_key`]). Once the app is quitting, keys are let go, as
+    /// the loop let go of the rest of a batch.
+    pub fn window_input(&mut self, input: prestissimo_protocol::window::WindowInput) {
+        use prestissimo_protocol::window::WindowInput;
+        match input {
+            WindowInput::Key(_) if self.quit => {}
+            WindowInput::Key(key) if key.pasted => self.handle_pasted_key(crate::screen::key_event(key)),
+            WindowInput::Key(key) => self.handle_key(crate::screen::key_event(key)),
+            WindowInput::Resize { width, height } => self.resize(width, height),
+        }
+    }
+
+    /// A window attached and has the screen: the whole screen is drawn for it, in the mode it is
+    /// in, or in the mode of plugin `open` (`prestissimo <plugin id>`), once that plugin has
+    /// loaded.
+    ///
+    /// Opening a window says playing is likely next, so a stopped engine starts warming now (when
+    /// Settings has the warm-up on), as it does as the player starts. The song under the cursor is
+    /// prepared too, while someone looks at the lists. Nothing the last window left is dropped:
+    /// pages, search results and the clients behind them are all still here.
+    pub fn window_attached(&mut self, open: Option<String>) {
+        self.window = true;
+        self.dirty = true;
+        // A plugin that has not loaded yet is opened by [`App::open_wanted_plugin`] once it has.
+        let waiting = open.as_deref().is_some_and(|id| !self.open_plugin_by_id(id));
+        self.open_wanted = open.filter(|_| waiting);
+        // A start in a plugin's mode asks nothing of Apple Music (as at the start of a window).
+        if !waiting && self.settings.warm_up {
+            self.auto_warm = true;
+            self.maybe_warm();
+        }
+        self.enable_highlight_prefetch();
+    }
+
+    /// The window that had the screen is gone, for any reason but another window taking the
+    /// screen. Nothing it left is dropped, and what plays plays on, unless Settings says closing
+    /// the window quits Prestissimo ([`App::keep_playing`]).
+    pub fn window_gone(&mut self) {
+        self.window = false;
+        self.open_wanted = None;
+        // Nobody looks at the lists: nothing prepares the song under the cursor.
+        self.prefetch_highlight = false;
+        if !self.keep_playing() {
+            self.quit();
+        }
+    }
+
+    /// The icon by the clock shows, or has gone: a player shows it from the start and runs until
+    /// Quit, so the idle exit applies only while this is false.
+    pub fn set_icon_shown(&mut self, shown: bool) {
+        self.icon_shown = shown;
+    }
+
+    /// Whether the icon by the clock shows (see [`App::set_icon_shown`]).
+    pub fn icon_shown(&self) -> bool {
+        self.icon_shown
     }
 
     /// Called with a catalogue id whenever the lyrics pane needs lyrics it does not have; the
@@ -982,9 +1055,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     let _ = reply.send(answer);
                 }
                 crate::inbox::Update::HandOverSent => self.hand_over_sent = true,
-                // The player's loop acts on these (it draws for the window that attached). Here
-                // they change nothing.
-                crate::inbox::Update::WindowAttached { .. } | crate::inbox::Update::WindowInput(_) | crate::inbox::Update::WindowGone => {}
+                crate::inbox::Update::WindowAttached { open } => self.window_attached(open),
+                crate::inbox::Update::WindowInput(input) => self.window_input(input),
+                crate::inbox::Update::WindowGone => self.window_gone(),
                 crate::inbox::Update::Settings(outcome) => self.settings_outcome(outcome),
                 crate::inbox::Update::Plugin { plugin, message } => self.plugin_message(plugin, message),
                 u @ (crate::inbox::Update::PluginScreen { .. }

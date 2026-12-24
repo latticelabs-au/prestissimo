@@ -1,0 +1,1595 @@
+//! The player's one loop. `prestissimo --headless` is the player: it plays, serves remote control
+//! and runs the plugins whether or not a window is open, and it draws only while a window is
+//! attached ([`crate::screen::WindowLink`]). A window is a view of it.
+//!
+//! The loop sleeps until something happens: the engine, the inbox (remote control, background
+//! results, a plugin's traffic, and what the window sends: its keys and its size), or a timer that
+//! is due. There are only three timers, and each is set only while it is needed: the progress tick
+//! at 4 Hz while a song plays (the tick also notices an engine that dropped the song and keeps the
+//! reported position current), the write of the saved state a second after it last changed
+//! ([`SAVE_DELAY`]), and the idle exit. Idle, with the icon by the clock showing, there is no
+//! timer at all and the loop never wakes.
+//!
+//! Each pass takes what is waiting, in this order: the engine's events, the inbox, the work
+//! deferred to once per batch of input ([`App::prepare`]: the live search), the media overlay and
+//! the plugins that watch what plays. Everything queued is handled before the next draw, so a
+//! paste or a fast typist costs one search and one frame, not one per key. The pass then draws, but
+//! only while a window is attached; with none, the dirty flag is only reset. A window that attaches,
+//! or resizes, or fell behind (its frames were dropped, see [`crate::screen`]) is drawn whole:
+//! the loop clears the screen and draws everything.
+//!
+//! Closing the window stops nothing: the window going is one more update ([`App::window_gone`]),
+//! and the player plays on, unless Settings says closing the window quits Prestissimo. Nothing
+//! the window had is dropped with it; a window that opens next finds the same pages, search
+//! results and plugins as they were.
+//!
+//! The first pass is the first frame. What comes after it ([`Parts::after_first_pass`]) is the
+//! plugins loading, and what a player of another build handed over, so that neither is on the
+//! first frame's path.
+//!
+//! The loop exits when the app quits, and (with no icon by the clock to quit it from) after
+//! [`IDLE_EXIT`] with no window, nothing playing and no request. What plugins send never holds off
+//! the idle exit ([`Inbox::take_activity`]): a plugin that publishes without end would otherwise
+//! keep it running for good. The plugins hear Quit as it exits.
+//!
+//! A player of another build that starts takes over from this one (see
+//! [`crate::control::start_player`]): the player answers with what it plays, goes quiet, and its
+//! loop ends. It exits once the answer has reached the asker, its plugins quitting meanwhile. Once
+//! its loop has ended, it takes no more requests: each is told at once that the player is shutting
+//! down, so a player that asks to take over then waits for the pipe to free.
+//!
+//! [`Inbox::take_activity`]: crate::inbox::Inbox::take_activity
+
+use crate::app::{App, PlayState};
+use crate::catalog::Catalog;
+use crate::engine::{EngineLink, Waker};
+use crate::media_keys::LazyMediaKeys;
+use crate::screen::WindowLink;
+use crate::{state, ui, SAVE_DELAY, TICK};
+use anyhow::Result;
+use prestissimo_protocol::window::Bye;
+use ratatui::backend::Backend;
+use ratatui::Terminal;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// A player with no icon by the clock exits after this long with no window, nothing playing and no
+/// request: nobody could see it, or quit it.
+pub const IDLE_EXIT: Duration = Duration::from_secs(15 * 60);
+
+/// How long a player that is going waits for its goodbye to reach the window (a window that has
+/// stopped reading is not waited for longer).
+const GOODBYE_WAIT: Duration = Duration::from_millis(500);
+
+/// Why the loop ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// The app quit: `q`, Ctrl+C answered yes, the icon's Quit, or the window closing with
+    /// Settings' "Keep playing when the window closes" off.
+    Quit,
+    /// No icon showed, and no window was open, nothing played and nobody asked for anything for
+    /// the idle limit.
+    Idle,
+    /// A player of another build took over from this one (see [`App::handed_over`]).
+    HandedOver,
+}
+
+/// What the loop is given besides the app and the terminal.
+pub struct Parts<C, E> {
+    /// What a window attaches to. The loop draws only while one is attached, and says goodbye
+    /// through it as the player goes.
+    pub link: WindowLink,
+    /// Where the saved state (the volume, the view, Settings' choices) is written: once it stops
+    /// changing, and as the player goes.
+    pub state_path: Option<PathBuf>,
+    /// The media keys and the Windows media overlay, started with the first song (see
+    /// [`LazyMediaKeys`]). They are dropped as the player goes.
+    pub media_keys: Option<LazyMediaKeys>,
+    /// Runs once, right after the loop's first pass (which draws when a window is attached): the
+    /// plugins load here, and what a player of another build handed over is taken on.
+    pub after_first_pass: Option<Box<dyn FnOnce(&mut App<C, E>)>>,
+}
+
+/// What the loop did, for tests: frames drawn, wake-ups, progress ticks, state file writes, and
+/// why it ended.
+#[derive(Clone, Copy, Debug)]
+struct LoopStats {
+    frames: u64,
+    wakes: u64,
+    ticks: u64,
+    saves: u64,
+    exit: Exit,
+}
+
+/// How the loop is woken: by engine events, inbox updates and the window link, each through the
+/// same waker (one wake message per burst). What the inbox brings, but for a plugin's own
+/// traffic, holds off the idle exit (see [`crate::inbox::Inbox::take_activity`]).
+struct Wiring {
+    rx: Receiver<()>,
+    pending: Arc<AtomicBool>,
+    engine_wakes: bool,
+}
+
+fn wire<C: Catalog, E: EngineLink>(app: &mut App<C, E>, link: &WindowLink) -> Wiring {
+    let (tx, rx) = mpsc::channel::<()>();
+    let pending = Arc::new(AtomicBool::new(false));
+    let waker: Waker = {
+        let pending = pending.clone();
+        Arc::new(move || {
+            if !pending.swap(true, Ordering::AcqRel) {
+                let _ = tx.send(());
+            }
+        })
+    };
+    if let Some(inbox) = app.inbox_ref() {
+        inbox.set_waker(waker.clone());
+    }
+    link.set_waker(waker.clone());
+    let engine_wakes = app.engine_mut().set_waker(waker);
+    Wiring { rx, pending, engine_wakes }
+}
+
+/// Runs the player until the app quits or it has idled for [`IDLE_EXIT`], drawing on `terminal`
+/// while a window is attached to `parts.link`. The terminal is the player's own, a ratatui
+/// terminal on a [`crate::screen::WindowBackend`] over that link (a test's on a `TestBackend`).
+/// Remote control reaches it through the app's inbox: set one with [`App::set_inbox`] and serve
+/// the matching notifier with [`crate::control::serve_player`].
+///
+/// As it goes, the window attached is told ([`Bye::Quit`]), the state is written (unless the
+/// player handed over: the player that took over keeps it), the app drops (its engine shuts down
+/// and each plugin hears Quit and gets its limit to finish) and the goodbye is let reach the
+/// window.
+pub fn run<C: Catalog, E: EngineLink, B: Backend>(app: App<C, E>, terminal: Terminal<B>, parts: Parts<C, E>) -> Result<Exit>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    run_for(app, terminal, parts, IDLE_EXIT)
+}
+
+/// [`run`], exiting idle after `idle_exit`.
+fn run_for<C: Catalog, E: EngineLink, B: Backend>(mut app: App<C, E>, mut terminal: Terminal<B>, mut parts: Parts<C, E>, idle_exit: Duration) -> Result<Exit>
+where
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let wiring = wire(&mut app, &parts.link);
+    let result = pass_loop(&mut app, &mut terminal, &wiring, &mut parts, idle_exit).map(|stats| stats.exit);
+    if let Some(due) = app.hand_over_due() {
+        // It handed over to another player: its answer reaches the asker whole before the player
+        // goes, at most until its limit. Its plugins quit meanwhile.
+        loop {
+            wiring.pending.store(false, Ordering::Release);
+            if app.hand_over_sent() {
+                break;
+            }
+            let now = Instant::now();
+            if now >= due {
+                break;
+            }
+            let _ = wiring.rx.recv_timeout(due - now);
+        }
+    }
+    // It takes no more requests: one that comes while its plugins quit is told at once that it
+    // is shutting down, so a player asking then waits for the pipe to free.
+    app.close_inbox();
+    // The player that took over keeps what is kept too: one that handed over saves nothing.
+    if let (Some(path), false) = (parts.state_path.as_deref(), app.handed_over()) {
+        let _ = state::save(path, &app.saved());
+    }
+    // Dropping the app drops the engine link, which shuts the engine down, and lets each plugin
+    // finish within its limit. The goodbye is written meanwhile; this makes sure it is out.
+    drop(terminal);
+    drop(app);
+    parts.link.wait_written(GOODBYE_WAIT);
+    result
+}
+
+fn pass_loop<B, C, E>(app: &mut App<C, E>, terminal: &mut Terminal<B>, w: &Wiring, parts: &mut Parts<C, E>, idle_exit: Duration) -> Result<LoopStats>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+    C: Catalog,
+    E: EngineLink,
+{
+    let link = parts.link.clone();
+    let state_path = parts.state_path.clone();
+    let mut stats = LoopStats { frames: 0, wakes: 0, ticks: 0, saves: 0, exit: Exit::Quit };
+    // What the state file holds, the state as last seen, and when to write it.
+    let mut on_disk = app.saved();
+    let mut seen = on_disk;
+    let mut save_due: Option<Instant> = None;
+    let mut next_tick: Option<Instant> = None;
+    let mut idle_since: Option<Instant> = None;
+    // Whether a window had the screen at the last pass: one that has it now and had not is
+    // drawn whole, however its attaching came to the loop.
+    let mut was_attached = false;
+    loop {
+        w.pending.store(false, Ordering::Release);
+        app.poll_engine();
+        app.poll_inbox();
+        app.prepare();
+        // After everything that can change what plays, so a change reaches the overlay in the
+        // pass that made it (the loop may sleep for good after this pass).
+        if let Some(keys) = parts.media_keys.as_mut() {
+            if let Some(e) = keys.update(app.now_playing().as_ref()) {
+                app.set_status(format!("Media keys are off: {e:#}"));
+            }
+        }
+        // And to the plugins that watch what plays (an AI client's songs too).
+        app.publish_playing();
+
+        // A window that attached, resized or fell behind needs the whole screen: the terminal is
+        // cleared, so that ratatui draws every cell, at the size the window has.
+        let redraw = link.take_redraw();
+        let attached = link.attached();
+        if attached && (redraw || !was_attached) {
+            terminal.clear()?;
+            let (columns, rows) = link.size();
+            app.resize(columns, rows);
+        }
+        was_attached = attached;
+        // With no window nothing is drawn: the dirty flag is only reset. A window that attaches
+        // is drawn whole.
+        if app.take_dirty() && attached {
+            terminal.draw(|f| ui::render(f, app))?;
+            stats.frames += 1;
+        }
+        if app.should_quit() {
+            // The window is told, and ends on it. It is told too when another player took over:
+            // this one is going.
+            link.bye(Bye::Quit);
+            stats.exit = if app.handed_over() { Exit::HandedOver } else { Exit::Quit };
+            return Ok(stats);
+        }
+        if let Some(first) = parts.after_first_pass.take() {
+            // The first frame is out: now the plugins load, and what was handed over plays on.
+            first(app);
+            continue;
+        }
+        if app.has_deferred() {
+            // The frame is on screen; finish the rest of the work, then draw again.
+            app.run_deferred();
+            continue;
+        }
+        let now_saved = app.saved();
+        if now_saved != seen {
+            // Every change pushes the write back: it happens once the changes have stopped.
+            seen = now_saved;
+            save_due = (state_path.is_some() && seen != on_disk).then(|| Instant::now() + SAVE_DELAY);
+        }
+
+        let now = Instant::now();
+        // A window open, a plugin playing (through the player service, or its own audio) and the
+        // icon by the clock showing all count: nobody then needs the player to exit.
+        let busy = matches!(app.player().state, PlayState::Playing | PlayState::Loading) || app.plugin_heard() || attached || app.icon_shown();
+        let activity = app.inbox_ref().is_some_and(|inbox| inbox.take_activity());
+        if busy || activity {
+            idle_since = None;
+        }
+        if !busy && idle_since.is_none() {
+            idle_since = Some(now);
+        }
+        let idle_due = idle_since.map(|t| t + idle_exit);
+        if idle_due.is_some_and(|due| now >= due) {
+            stats.exit = Exit::Idle;
+            if let (Some(path), true) = (state_path.as_deref(), seen != on_disk) {
+                let _ = state::save(path, &seen);
+                stats.saves += 1;
+            }
+            return Ok(stats);
+        }
+
+        // Sleep until the engine or the inbox wakes us; while playing, at most until the next
+        // tick; with a change to save, until it is due; with the Ctrl+C question open, until it
+        // closes; and, with no icon, at most until the idle exit. A link that cannot wake us is
+        // polled at the tick rate while its engine is up. Idle and saved, there is no timer at
+        // all.
+        let ticking = app.wants_tick() || (!w.engine_wakes && app.engine_alive());
+        let tick_due = if ticking { Some(*next_tick.get_or_insert(now + TICK)) } else { None };
+        if !ticking {
+            next_tick = None;
+        }
+        let quit_due = app.quit_prompt_due();
+        let first = match tick_due.into_iter().chain(save_due).chain(idle_due).chain(quit_due).min() {
+            None => match w.rx.recv() {
+                Ok(()) => true,
+                Err(_) => return Ok(stats),
+            },
+            Some(due) => match w.rx.recv_timeout(due.saturating_duration_since(now)) {
+                Ok(()) => true,
+                Err(RecvTimeoutError::Timeout) => false,
+                Err(RecvTimeoutError::Disconnected) => return Ok(stats),
+            },
+        };
+        if first {
+            stats.wakes += 1;
+            while w.rx.try_recv().is_ok() {}
+        } else {
+            let now = Instant::now();
+            app.expire_quit_prompt(now);
+            if let Some(due) = tick_due.filter(|&due| now >= due) {
+                next_tick = Some((due + TICK).max(now + TICK / 2));
+                app.on_tick(now);
+                stats.ticks += 1;
+            }
+            if save_due.is_some_and(|due| now >= due) {
+                save_due = None;
+                if let Some(path) = state_path.as_deref() {
+                    let _ = state::save(path, &seen);
+                    stats.saves += 1;
+                }
+                on_disk = seen;
+            }
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::FakeCatalog;
+    use crate::control::serve_player_on;
+    use crate::engine::RecordingEngine;
+    use crate::inbox::{inbox, Notifier, Update};
+    use crate::media_keys;
+    use crate::pages::{BrowseRequest, HOME};
+    use crate::plugins_dll::{start_window_plugins, PluginPlaces, Runs};
+    use crate::screen::WindowBackend;
+    use crate::state::Saved;
+    use crate::{budget_lock, View};
+    use crossterm::event::{KeyCode as TermKey, KeyEvent, KeyModifiers};
+    use prestissimo_apple::browse::{Item, Page, Shelf};
+    use prestissimo_apple::Song;
+    use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
+    use prestissimo_protocol::window::{read_output, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
+    use prestissimo_protocol::{Command, Event};
+    use ratatui::backend::{ClearType, TestBackend, WindowSize};
+    use ratatui::buffer::Cell;
+    use ratatui::layout::{Position, Size};
+    use std::cell::RefCell;
+    use std::io::{BufRead, BufReader, Write};
+    use std::rc::Rc;
+    use std::sync::atomic::AtomicU64;
+
+    type TestApp = App<FakeCatalog, RecordingEngine>;
+
+    /// An idle limit no test comes to: the loop ends by what the test does.
+    const NEVER: Duration = Duration::from_secs(3600);
+
+    fn songs(n: usize) -> Vec<Song> {
+        (0..n).map(|i| Song { catalog_id: Some(format!("c{i}")), name: format!("Song {i:03}"), duration_ms: 200_000, ..Default::default() }).collect()
+    }
+
+    fn info(i: usize) -> SongInfo {
+        SongInfo { catalog_id: Some(format!("c{i}")), name: format!("Song {i:03}"), duration_ms: 200_000, ..Default::default() }
+    }
+
+    /// An app with ten songs and an inbox, as a player has it, and the notifier that feeds it.
+    fn app_with_inbox(count: usize) -> (TestApp, Notifier) {
+        app_saved(count, Saved::default())
+    }
+
+    fn app_saved(count: usize, saved: Saved) -> (TestApp, Notifier) {
+        let mut app = App::new(FakeCatalog::new(songs(count)), RecordingEngine::default(), saved);
+        let (n, inbox) = inbox();
+        app.set_inbox(inbox);
+        (app, n)
+    }
+
+    /// An app on the demo library of `count` songs, 200 by 60, as the window it is drawn for.
+    fn demo_app(count: usize, saved: Saved) -> (TestApp, Notifier) {
+        let mut app = App::new(FakeCatalog::demo(count), RecordingEngine::default(), saved);
+        app.resize(200, 60);
+        let (n, inbox) = inbox();
+        app.set_inbox(inbox);
+        (app, n)
+    }
+
+    fn terminal(width: u16, height: u16) -> Terminal<TestBackend> {
+        Terminal::new(TestBackend::new(width, height)).unwrap()
+    }
+
+    fn parts<C, E>(link: &WindowLink) -> Parts<C, E> {
+        Parts { link: link.clone(), state_path: None, media_keys: None, after_first_pass: None }
+    }
+
+    /// The loop as `run` runs it, without its end: what the app is left in can be looked at.
+    fn drive<C: Catalog, E: EngineLink, B: Backend>(app: &mut App<C, E>, terminal: &mut Terminal<B>, mut parts: Parts<C, E>, idle: Duration) -> LoopStats
+    where
+        B::Error: std::error::Error + Send + Sync + 'static,
+    {
+        let w = wire(app, &parts.link);
+        pass_loop(app, terminal, &w, &mut parts, idle).unwrap()
+    }
+
+    fn key_input(code: KeyCode, modifiers: u8, pasted: bool) -> Update {
+        Update::WindowInput(WindowInput::Key(Key { code, modifiers, kind: KeyKind::Press, pasted }))
+    }
+
+    /// A key typed in the window, as the pipe's connection hands it to the loop.
+    fn press(n: &Notifier, code: KeyCode) {
+        n.send(key_input(code, 0, false));
+    }
+
+    fn ctrl_c(n: &Notifier) {
+        n.send(key_input(KeyCode::Char('c'), KeyModifiers::CONTROL.bits(), false));
+    }
+
+    /// Sends a request the way the pipe server does and waits for the answer.
+    fn ask(n: &Notifier, request: ControlRequest) -> ControlResponse {
+        let (reply, answer) = mpsc::channel();
+        n.send(Update::Control { request, reply });
+        answer.recv_timeout(Duration::from_secs(3)).expect("the loop answers")
+    }
+
+    /// [`RecordingEngine`] behind a link that, like `ProcessEngine`, can wake the loop: the loop
+    /// then has no reason to poll it, and must tick only while a song plays.
+    #[derive(Default)]
+    struct WakingEngine {
+        inner: RecordingEngine,
+        waker: Option<Waker>,
+    }
+
+    impl EngineLink for WakingEngine {
+        fn send(&mut self, cmd: Command) -> Result<()> {
+            self.inner.send(cmd)
+        }
+        fn try_recv(&mut self) -> Option<Event> {
+            self.inner.try_recv()
+        }
+        fn set_waker(&mut self, waker: Waker) -> bool {
+            self.waker = Some(waker);
+            true
+        }
+    }
+
+    /// A test backend that counts the frames drawn on it, for a client that looks from another
+    /// thread.
+    struct Counting {
+        inner: TestBackend,
+        frames: Arc<AtomicU64>,
+    }
+
+    impl Counting {
+        fn terminal(width: u16, height: u16, frames: &Arc<AtomicU64>) -> Terminal<Counting> {
+            Terminal::new(Counting { inner: TestBackend::new(width, height), frames: Arc::clone(frames) }).unwrap()
+        }
+    }
+
+    impl Backend for Counting {
+        type Error = std::convert::Infallible;
+
+        fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content)
+        }
+        fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+            self.inner.hide_cursor()
+        }
+        fn show_cursor(&mut self) -> Result<(), Self::Error> {
+            self.inner.show_cursor()
+        }
+        fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+            self.inner.get_cursor_position()
+        }
+        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Self::Error> {
+            self.inner.set_cursor_position(position)
+        }
+        fn clear(&mut self) -> Result<(), Self::Error> {
+            self.inner.clear()
+        }
+        fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+            self.inner.clear_region(clear_type)
+        }
+        fn size(&self) -> Result<Size, Self::Error> {
+            self.inner.size()
+        }
+        fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+            self.inner.window_size()
+        }
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            self.frames.fetch_add(1, Ordering::Relaxed);
+            self.inner.flush()
+        }
+    }
+
+    /// What a window attached through the pipe does to the player, in the order the connection's
+    /// thread does it: the link has the window, then the loop is told.
+    fn attach(link: &WindowLink, n: &Notifier, out: impl Write + Send + 'static, (width, height): (u16, u16), open: Option<&str>) -> u64 {
+        let id = link.attach(Box::new(out), width, height);
+        n.send(Update::WindowAttached { open: open.map(str::to_owned) });
+        id
+    }
+
+    /// The window's connection ending: the loop is told when the link says it was the one attached.
+    fn detach(link: &WindowLink, n: &Notifier, id: u64) {
+        assert!(link.detach(id), "the window had the screen");
+        n.send(Update::WindowGone);
+    }
+
+    /// The next frame the window would read, within a few seconds (a window that is sent nothing
+    /// fails the test and does not hang it).
+    fn read_frame(reader: &mut std::io::PipeReader) -> Vec<u8> {
+        match read_within(reader) {
+            Ok(WindowOutput::Frame(bytes)) => bytes,
+            other => panic!("a frame was expected: {other:?}"),
+        }
+    }
+
+    fn read_within(reader: &mut std::io::PipeReader) -> std::io::Result<WindowOutput> {
+        let mut reader = reader.try_clone().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_output(&mut reader));
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("the window was sent nothing within 5 s")
+    }
+
+    /// The rows (counted from 1) the cursor was moved to in a frame.
+    fn rows_drawn(frame: &[u8]) -> Vec<u16> {
+        let mut rows = Vec::new();
+        let mut at = 0;
+        while let Some(i) = frame[at..].windows(2).position(|w| w == b"\x1b[") {
+            let start = at + i + 2;
+            let end = frame[start..].iter().position(|b| !(b.is_ascii_digit() || *b == b';')).map_or(frame.len(), |e| start + e);
+            if frame.get(end) == Some(&b'H') {
+                if let Some(row) = std::str::from_utf8(&frame[start..end]).ok().and_then(|p| p.split(';').next()).and_then(|r| r.parse().ok()) {
+                    rows.push(row);
+                }
+            }
+            at = start;
+        }
+        rows
+    }
+
+    // ---- the loop's own rules, as the window's loop had them ----
+
+    #[test]
+    fn a_burst_of_keys_costs_one_search_and_one_frame_and_idle_costs_nothing() {
+        let (mut app, n) = demo_app(50_000, Saved::default());
+        let link = WindowLink::attached_for_tests(200, 60);
+        let mut term = terminal(200, 60);
+        // Largest plausible burst: a 200-character paste typed as keys, already queued.
+        let text: String = "midnight river golden heart electric blue ".repeat(5).chars().take(200).collect();
+        press(&n, KeyCode::Char('/')); // into the search box (the app starts on the lists)
+        for c in text.chars() {
+            press(&n, KeyCode::Char(c));
+        }
+        let quitter = std::thread::spawn(move || {
+            // Idle for a while: the loop must sleep, not tick or redraw.
+            std::thread::sleep(Duration::from_millis(400));
+            press(&n, KeyCode::Esc);
+            press(&n, KeyCode::Char('q'));
+        });
+        let t = Instant::now();
+        let stats = drive(&mut app, &mut term, parts(&link), NEVER);
+        let took = t.elapsed();
+        quitter.join().unwrap();
+        assert_eq!(app.search_query(), text);
+        assert_eq!(app.engine().sent.last(), Some(&Command::Shutdown));
+        assert_eq!(stats.ticks, 0, "no timer while nothing plays: {stats:?}");
+        assert!(stats.frames <= 4, "first frame, the burst, the quit: {stats:?}");
+        assert!(stats.wakes <= 3, "{stats:?}");
+        // 400 ms of idling plus the work itself.
+        assert!(took < Duration::from_millis(400 + 250), "the loop took {took:?}");
+    }
+
+    /// The Ctrl+C question closes by itself when its two seconds are up: the loop wakes once at
+    /// that moment (it has no timer otherwise), and the status line is clear again.
+    #[test]
+    fn the_ctrl_c_question_is_taken_off_the_screen_when_its_window_closes() {
+        // Closing the window quits, here, so the loop ends with nothing typed that would clear the
+        // status line itself.
+        let (mut app, n) = demo_app(10, Saved { keep_playing: false, ..Saved::default() });
+        let link = WindowLink::attached_for_tests(200, 60);
+        let mut term = terminal(200, 60);
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            ctrl_c(&n);
+            std::thread::sleep(crate::app::QUIT_CONFIRM + Duration::from_millis(500));
+            n.send(Update::WindowGone);
+        });
+        let t = Instant::now();
+        let stats = drive(&mut app, &mut term, parts(&link), NEVER);
+        closer.join().unwrap();
+        assert!(t.elapsed() >= crate::app::QUIT_CONFIRM, "it was open its whole window");
+        assert_eq!(app.status(), None, "cleared by the wake at its deadline");
+        assert_eq!(stats.ticks, 0, "and no timer ran: {stats:?}");
+        assert!(stats.frames >= 3, "drawn first, with the question, then without it: {stats:?}");
+    }
+
+    /// A Tab that came inside a paste is a space in the search box, never a way out of it. (Which
+    /// Tab did is the window's to say: the console tells it, and the key carries it.)
+    #[test]
+    fn a_pasted_tab_in_the_search_box_is_a_space_so_a_pasted_row_stays_text() {
+        // A spreadsheet row pasted into the box, as the Windows console delivers it: its Tab is
+        // a space, and the letters after it ('1', Space, 'r', 's', 'q') stay text.
+        let (mut app, n) = demo_app(100, Saved::default());
+        // No window is attached: its keys are handled all the same, and nothing is drawn.
+        let link = WindowLink::new();
+        let mut term = terminal(200, 60);
+        press(&n, KeyCode::Char('/'));
+        for c in "song".chars() {
+            press(&n, KeyCode::Char(c));
+        }
+        n.send(key_input(KeyCode::Tab, 0, true));
+        for c in "01 rsq".chars() {
+            press(&n, KeyCode::Char(c));
+        }
+        let view = app.view();
+        let (repeat, shuffle) = (app.queue().repeat(), app.queue().shuffle());
+        let stats = drive(&mut app, &mut term, parts(&link), Duration::from_millis(100));
+        assert_eq!(stats.exit, Exit::Idle);
+        assert_eq!(app.search_query(), "song 01 rsq");
+        assert!(app.search_focused(), "still in the box");
+        assert!(!app.should_quit(), "q stayed text");
+        assert_eq!(app.view(), view);
+        assert_eq!((app.queue().repeat(), app.queue().shuffle()), (repeat, shuffle), "r and s stayed text");
+        assert!(app.engine().sent.iter().all(|c| !matches!(c, Command::Play { .. } | Command::Pause | Command::Resume)), "Space stayed text");
+
+        // A Tab typed alone leaves the box for the results, as Esc does.
+        press(&n, KeyCode::Tab);
+        drive(&mut app, &mut term, parts(&link), Duration::from_millis(100));
+        assert!(!app.search_focused());
+        assert_eq!(app.search_query(), "song 01 rsq");
+    }
+
+    #[test]
+    fn enter_typed_ahead_with_the_query_plays_a_result_of_that_query() {
+        let found = (0..100).map(|i| Song { catalog_id: Some(format!("c{i}")), name: format!("Song {i:03}"), ..Default::default() }).collect();
+        let mut app = App::new(FakeCatalog::new(found), RecordingEngine::default(), Saved::default());
+        app.resize(200, 60);
+        let (n, inbox) = inbox();
+        app.set_inbox(inbox);
+        let link = WindowLink::attached_for_tests(200, 60);
+        let mut term = terminal(200, 60);
+        // The box shows the results of an earlier query, "song 04": Song 004 is selected.
+        for c in "/song 04".chars() {
+            app.handle_key(KeyEvent::new(TermKey::Char(c), KeyModifiers::NONE));
+        }
+        app.prepare();
+        assert_eq!(app.search_results()[0].name, "Song 004");
+        // One batch, as a paste or a fast typist delivers it: finish the query, Enter, leave, quit.
+        for code in [KeyCode::Char('2'), KeyCode::Enter, KeyCode::Esc, KeyCode::Char('q')] {
+            press(&n, code);
+        }
+        let stats = drive(&mut app, &mut term, parts(&link), NEVER);
+        let plays: Vec<_> = app.engine().sent.iter().filter(|c| matches!(c, Command::Play { .. })).collect();
+        assert_eq!(plays, [&Command::Play { catalog_id: "c42".into(), position: None }], "{stats:?}");
+    }
+
+    #[test]
+    fn holding_a_volume_key_writes_the_state_file_once_after_the_keys_stop() {
+        let dir = std::env::temp_dir().join(format!("prestissimo-save-test-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut app, n) = demo_app(1000, Saved { volume: 0.5, view: View::Songs, ..Saved::default() });
+        let link = WindowLink::attached_for_tests(200, 60);
+        let mut term = terminal(200, 60);
+        let presser = std::thread::spawn(move || {
+            // Key repeat: ten presses 40 ms apart, each its own batch, then the keys stop.
+            for _ in 0..10 {
+                press(&n, KeyCode::Char('+'));
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            std::thread::sleep(SAVE_DELAY + Duration::from_millis(300));
+            press(&n, KeyCode::Char('q'));
+        });
+        let t = Instant::now();
+        let stats = drive(&mut app, &mut term, Parts { state_path: Some(path.clone()), ..parts(&link) }, NEVER);
+        let took = t.elapsed();
+        presser.join().unwrap();
+        let on_disk = state::load(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(stats.saves, 1, "one write once the keys stopped, not one per key: {stats:?}");
+        assert_eq!(on_disk, Saved { volume: 1.0, view: View::Songs, ..Saved::default() });
+        assert_eq!(stats.ticks, 0, "{stats:?}");
+        assert!(stats.wakes <= 11, "one wake per key, none for timers: {stats:?}");
+        assert!(took < Duration::from_millis(400 + 1000 + 300 + 300), "the loop took {took:?}");
+    }
+
+    #[test]
+    fn while_playing_the_loop_ticks_at_4_hz() {
+        let (mut app, n) = demo_app(100, Saved::default());
+        let link = WindowLink::attached_for_tests(200, 60);
+        let mut term = terminal(200, 60);
+        let press_term = |app: &mut TestApp, code| app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        press_term(&mut app, TermKey::Esc);
+        press_term(&mut app, TermKey::Char('5'));
+        let i = app.catalog().all_songs().iter().position(|s| s.catalog_id.is_some()).unwrap();
+        for _ in 0..i {
+            press_term(&mut app, TermKey::Char('j'));
+        }
+        press_term(&mut app, TermKey::Enter);
+        let id = app.queue().current().unwrap().catalog_id.clone().unwrap();
+        app.engine_mut().events.push_back(Event::Playing { catalog_id: id, position: 0.0, duration: 200.0, first_audio_ms: None });
+        let quitter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1100));
+            press(&n, KeyCode::Char('q'));
+        });
+        let stats = drive(&mut app, &mut term, parts(&link), NEVER);
+        quitter.join().unwrap();
+        assert!((3..=5).contains(&stats.ticks), "about four ticks a second: {stats:?}");
+        assert!(stats.frames > stats.ticks, "each tick moves the bar: {stats:?}");
+    }
+
+    /// Quits the loop when dropped (the search box must not have the focus, or `q` is typed
+    /// into it), so a client that fails an assertion still ends the loop.
+    struct QuitOnDrop(Notifier);
+
+    impl Drop for QuitOnDrop {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                // Whatever has the focus now: leave the search box first.
+                press(&self.0, KeyCode::Esc);
+            }
+            press(&self.0, KeyCode::Char('q'));
+        }
+    }
+
+    /// Remote control (prestissimo-mcp) drives the loop through the inbox: an idle spell, then
+    /// Play, Next and Pause, each answered before the next, then another idle spell and the end.
+    /// With a window attached the end is `q`; with none it is the idle exit. Nothing else wakes
+    /// the loop: the engine link can wake it, and a loading or paused song does not tick. With
+    /// media keys, the client also checks after each answer that the overlay got the change before
+    /// the loop slept again, and that it got nothing while idle. Returns the loop's stats, the
+    /// starts of the media keys and what reached the overlay.
+    fn media_session(windowed: bool, with_keys: bool) -> (LoopStats, u64, Vec<Option<media_keys::Shown>>) {
+        let mut app = App::new(FakeCatalog::new(songs(10)), WakingEngine::default(), Saved::default());
+        app.resize(200, 60);
+        // Out of the search box (focused at start), so that `q` quits.
+        app.handle_key(KeyEvent::new(TermKey::Esc, KeyModifiers::NONE));
+        let (n, inbox) = inbox();
+        app.set_inbox(inbox);
+        let link = if windowed { WindowLink::attached_for_tests(200, 60) } else { WindowLink::new() };
+        let mut term = terminal(200, 60);
+        let starts = Arc::new(AtomicU64::new(0));
+        let (keys, forwards) = media_keys::MediaKeys::detached();
+        let lazy = {
+            let starts = starts.clone();
+            media_keys::LazyMediaKeys::new(move || {
+                starts.fetch_add(1, Ordering::Relaxed);
+                Ok(keys)
+            })
+        };
+        /// Ends the loop if the client fails an assertion: with a window by quitting, with none by
+        /// pausing the player (a loading song never idles out, and the loop would wait for good).
+        struct EndIfPanicking(Notifier, bool);
+        impl Drop for EndIfPanicking {
+            fn drop(&mut self) {
+                if self.1 {
+                    QuitOnDrop(self.0.clone());
+                } else if std::thread::panicking() {
+                    let (reply, _) = mpsc::channel();
+                    self.0.send(Update::Control { request: ControlRequest::Pause, reply });
+                }
+            }
+        }
+        let client = {
+            let starts = starts.clone();
+            std::thread::spawn(move || {
+                let _end = EndIfPanicking(n.clone(), windowed);
+                let mut shown = Vec::new();
+                std::thread::sleep(Duration::from_millis(200));
+                assert_eq!(starts.load(Ordering::Relaxed), 0, "nothing in the player: no media session");
+                let play = ControlRequest::Play { songs: (0..10).map(info).collect(), start: 0 };
+                for request in [play, ControlRequest::Next, ControlRequest::Pause] {
+                    assert_eq!(ask(&n, request), ControlResponse::Ok);
+                    if with_keys {
+                        // Nothing wakes the loop again before this: a forward left for a later
+                        // pass would not come in time (with a window there is none before the
+                        // quit, with none the idle exit is well after).
+                        shown.push(forwards.recv_timeout(Duration::from_millis(300)).expect("forwarded by the pass that made the change"));
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if windowed {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                (shown, forwards)
+            })
+        };
+        let idle_exit = if windowed { NEVER } else { Duration::from_millis(700) };
+        let t = Instant::now();
+        let stats = drive(&mut app, &mut term, Parts { media_keys: with_keys.then_some(lazy), ..parts(&link) }, idle_exit);
+        let took = t.elapsed();
+        let (mut shown, forwards) = client.join().expect("the client's checks passed");
+        // Whatever reached the overlay after the last change: the idle spell and the end.
+        shown.extend(forwards.try_iter());
+        if windowed {
+            // 200 + 3 x 50 + 300 ms of waiting, plus the work itself.
+            assert!(took < Duration::from_millis(650 + 350), "the session took {took:?}");
+        } else {
+            assert_eq!(stats.exit, Exit::Idle);
+            // 200 + 3 x 50 ms of requests, then the idle limit after the pause, plus the work.
+            assert!(took >= Duration::from_millis(300) + idle_exit && took < Duration::from_millis(350 + 300) + idle_exit, "{took:?}");
+        }
+        (stats, starts.load(Ordering::Relaxed), shown)
+    }
+
+    #[test]
+    fn media_keys_start_with_the_first_song_and_get_each_change_in_the_pass_that_made_it() {
+        use media_keys::Status;
+        let (with, starts, shown) = media_session(true, true);
+        let (without, _, _) = media_session(true, false);
+        assert_eq!(starts, 1, "started once, by Play");
+        let seen: Vec<_> = shown.iter().map(|s| s.as_ref().map(|s| (s.title.as_str(), s.status))).collect();
+        assert_eq!(seen, [Some(("Song 000", Status::Playing)), Some(("Song 001", Status::Playing)), Some(("Song 001", Status::Paused))], "one forward per change, none while idle");
+        // The overlay costs the loop nothing: three requests and the quit, no timer.
+        assert_eq!((with.wakes, with.ticks), (4, 0), "{with:?}");
+        assert_eq!((with.wakes, with.ticks), (without.wakes, without.ticks), "with {with:?}, without {without:?}");
+    }
+
+    /// The same with no window open (the player AI clients start): the overlay is kept in step as
+    /// well, and the one wake is for each request.
+    #[test]
+    fn media_keys_get_each_change_with_no_window_too() {
+        use media_keys::Status;
+        let (with, starts, shown) = media_session(false, true);
+        let (without, _, _) = media_session(false, false);
+        assert_eq!(starts, 1, "started once, by Play");
+        let seen: Vec<_> = shown.iter().map(|s| s.as_ref().map(|s| (s.title.as_str(), s.status))).collect();
+        assert_eq!(seen, [Some(("Song 000", Status::Playing)), Some(("Song 001", Status::Playing)), Some(("Song 001", Status::Paused))], "one forward per change, none while idle");
+        // The overlay costs the loop nothing: one wake per request, no timer.
+        assert_eq!((with.wakes, with.ticks), (3, 0), "{with:?}");
+        assert_eq!((with.wakes, with.ticks), (without.wakes, without.ticks), "with {with:?}, without {without:?}");
+    }
+
+    // ---- the loop's own rules, as the headless loop had them ----
+
+    #[test]
+    fn idle_it_sleeps_without_a_timer_and_exits_after_the_idle_limit() {
+        let (mut app, _n) = app_with_inbox(10);
+        let link = WindowLink::new();
+        let mut term = terminal(200, 60);
+        let t = Instant::now();
+        let stats = drive(&mut app, &mut term, parts(&link), Duration::from_millis(300));
+        let took = t.elapsed();
+        assert_eq!(stats.exit, Exit::Idle);
+        assert_eq!((stats.wakes, stats.ticks, stats.saves), (0, 0, 0), "no wake-up at all while idle: {stats:?}");
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_millis(300 + 250), "{took:?}");
+    }
+
+    #[test]
+    fn requests_are_answered_and_hold_off_the_idle_exit() {
+        let (mut app, n) = app_with_inbox(10);
+        let link = WindowLink::new();
+        let mut term = terminal(200, 60);
+        let client = std::thread::spawn(move || {
+            let mut answers = Vec::new();
+            for _ in 0..3 {
+                std::thread::sleep(Duration::from_millis(150));
+                answers.push(ask(&n, ControlRequest::SetVolume { percent: 70 }));
+            }
+            answers.push(ask(&n, ControlRequest::NowPlaying));
+            answers
+        });
+        let dir = std::env::temp_dir().join(format!("prestissimo-player-test-{}", std::process::id()));
+        let path = dir.join("state.json");
+        let _ = std::fs::remove_dir_all(&dir);
+        let t = Instant::now();
+        let stats = drive(&mut app, &mut term, Parts { state_path: Some(path.clone()), ..parts(&link) }, Duration::from_millis(300));
+        let took = t.elapsed();
+        let answers = client.join().unwrap();
+        let on_disk = state::load(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(answers, [ControlResponse::Ok, ControlResponse::Ok, ControlResponse::Ok, ControlResponse::NowPlaying { now: None }]);
+        assert_eq!(app.volume_percent(), 70);
+        assert_eq!(on_disk.volume, 0.7, "the volume is written when the player exits");
+        assert_eq!(stats.exit, Exit::Idle);
+        assert_eq!(stats.ticks, 0, "{stats:?}");
+        // Three requests 150 ms apart, then 300 ms of idling after the last one.
+        assert!(took >= Duration::from_millis(450 + 300) && took < Duration::from_millis(450 + 300 + 300), "{took:?}");
+    }
+
+    #[test]
+    fn a_link_that_cannot_wake_it_is_polled_at_4_hz_and_playing_never_idles_out() {
+        let (mut app, n) = app_with_inbox(10);
+        let link = WindowLink::new();
+        let mut term = terminal(200, 60);
+        assert_eq!(app.handle_control(ControlRequest::Play { songs: (0..10).map(info).collect(), start: 0 }), ControlResponse::Ok);
+        app.engine_mut().events.push_back(Event::Playing { catalog_id: "c0".into(), position: 0.0, duration: 200.0, first_audio_ms: None });
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1100));
+            ask(&n, ControlRequest::Pause)
+        });
+        let t = Instant::now();
+        // An idle limit far shorter than the song: playing is never idle.
+        let stats = drive(&mut app, &mut term, parts(&link), Duration::from_millis(200));
+        let took = t.elapsed();
+        assert_eq!(client.join().unwrap(), ControlResponse::Ok);
+        assert_eq!(stats.exit, Exit::Idle);
+        // About four ticks a second while playing (the fake engine cannot wake the loop, so it
+        // is polled at the same rate while up: the 200 ms of idling add a tick or so).
+        assert!((4..=6).contains(&stats.ticks), "{stats:?}");
+        assert!(took >= Duration::from_millis(1100 + 200) && took < Duration::from_millis(1100 + 200 + 400), "{took:?}");
+        let np = app.now_playing().unwrap();
+        assert_eq!(np.state, "paused");
+        assert!(np.position > 0.5, "the tick moved the reported position on: {np:?}");
+        assert_eq!(app.engine().sent.last(), Some(&Command::Pause));
+    }
+
+    #[test]
+    fn with_a_link_that_wakes_it_it_ticks_only_while_playing() {
+        let mut app = App::new(FakeCatalog::new(songs(10)), WakingEngine::default(), Saved::default());
+        let (n, inbox) = inbox();
+        app.set_inbox(inbox);
+        let link = WindowLink::new();
+        let mut term = terminal(200, 60);
+        let w = wire(&mut app, &link);
+        assert!(w.engine_wakes && app.engine().waker.is_some());
+        assert_eq!(app.handle_control(ControlRequest::Play { songs: (0..10).map(info).collect(), start: 0 }), ControlResponse::Ok);
+        app.engine_mut().inner.events.push_back(Event::Playing { catalog_id: "c0".into(), position: 0.0, duration: 200.0, first_audio_ms: None });
+        let client = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            ask(&n, ControlRequest::Pause)
+        });
+        let t = Instant::now();
+        // Paused for the whole idle limit, with the engine still up.
+        let stats = pass_loop(&mut app, &mut term, &w, &mut parts(&link), Duration::from_millis(1000)).unwrap();
+        let took = t.elapsed();
+        assert_eq!(client.join().unwrap(), ControlResponse::Ok);
+        assert_eq!(stats.exit, Exit::Idle);
+        assert_eq!(app.player().state, PlayState::Paused);
+        assert!(app.engine_alive(), "the engine is up while paused: the case a needless tick would show in");
+        assert_eq!(app.engine().inner.sent.last(), Some(&Command::Pause));
+        // 600 ms of playing make two ticks (at 250 and 500 ms). A loop that also ticked while
+        // paused with a live engine would add four more over the 1 s of idling.
+        assert!((1..=3).contains(&stats.ticks), "no tick while paused: {stats:?}");
+        assert!(took >= Duration::from_millis(600 + 1000) && took < Duration::from_millis(600 + 1000 + 400), "{took:?}");
+    }
+
+    #[test]
+    fn a_50k_song_play_request_is_answered_within_budget() {
+        let (mut app, n) = app_with_inbox(10);
+        let link = WindowLink::new();
+        let mut term = terminal(200, 60);
+        // Largest plausible request: a whole 50,000-song library played from the top.
+        let songs: Vec<SongInfo> = (0..50_000).map(info).collect();
+        let client = std::thread::spawn(move || {
+            let t = Instant::now();
+            let answer = ask(&n, ControlRequest::Play { songs, start: 0 });
+            let took = t.elapsed();
+            let queue = ask(&n, ControlRequest::Queue { limit: 500 });
+            // The fake engine never reports the song started, so it would load forever (and a
+            // loading player never idles out): a pause stops the load.
+            let paused = ask(&n, ControlRequest::Pause);
+            (answer, took, queue, paused)
+        });
+        let stats = drive(&mut app, &mut term, parts(&link), Duration::from_millis(200));
+        let (answer, took, queue, paused) = client.join().unwrap();
+        assert_eq!(answer, ControlResponse::Ok);
+        assert!(took < Duration::from_millis(250), "a 50,000-song Play took {took:?}");
+        match queue {
+            ControlResponse::Queue { current: Some(0), songs } => assert_eq!(songs.len(), 500),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(paused, ControlResponse::Ok);
+        assert_eq!(stats.exit, Exit::Idle);
+        assert_eq!(app.queue().len(), 50_000);
+    }
+
+    /// An in-process plugin slow to quit: its drop sleeps for the time it holds.
+    struct SlowToQuit(Duration);
+
+    impl crate::inproc::Plugin for SlowToQuit {
+        fn title(&self) -> &str {
+            "Slow"
+        }
+        fn id(&self) -> &str {
+            "slow"
+        }
+        fn attach(&mut self, _mailbox: crate::inproc::Mailbox) {}
+        fn open(&mut self) {}
+        fn close(&mut self) {}
+        fn holds_audio(&self) -> bool {
+            false
+        }
+        fn key(&mut self, _key: KeyEvent) -> crate::inproc::Reply {
+            crate::inproc::Reply::Ignored
+        }
+        fn message(&mut self, _message: Box<dyn std::any::Any + Send>) {}
+        fn draw(&self, _buf: &mut ratatui::buffer::Buffer, _area: ratatui::layout::Rect, _now: Instant) {}
+        fn now_playing(&self, _now: Instant) -> Option<crate::inproc::NowPlaying> {
+            None
+        }
+        fn command(&mut self, _command: crate::inproc::Command) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl Drop for SlowToQuit {
+        fn drop(&mut self) {
+            std::thread::sleep(self.0);
+        }
+    }
+
+    /// Once its loop has ended, the player takes no more requests: one that comes while its
+    /// plugins quit is told at once that it is shutting down (a player asking to take over then
+    /// waits for the pipe to free), rather than left waiting for an answer that never comes.
+    #[test]
+    fn a_request_that_comes_as_it_exits_is_told_at_once_that_it_is_shutting_down() {
+        let (mut app, n) = app_with_inbox(10);
+        app.add_plugin(Box::new(SlowToQuit(Duration::from_millis(600))), &n);
+        let client = std::thread::spawn(move || {
+            // The loop idles out at 200 ms; the plugin takes until about 800 ms to quit.
+            std::thread::sleep(Duration::from_millis(400));
+            let (reply, answer) = mpsc::channel();
+            let t = Instant::now();
+            n.send(Update::Control { request: ControlRequest::NowPlaying, reply });
+            (answer.recv_timeout(Duration::from_secs(2)), t.elapsed())
+        });
+        let link = WindowLink::new();
+        let terminal = Terminal::new(WindowBackend::new(link.clone())).unwrap();
+        let t = Instant::now();
+        let exit = run_for(app, terminal, parts(&link), Duration::from_millis(200)).unwrap();
+        let exited = t.elapsed();
+        let (answered, waited) = client.join().unwrap();
+        assert_eq!(exit, Exit::Idle);
+        assert!(exited >= Duration::from_millis(800), "the plugin held the exit up: {exited:?}");
+        assert!(matches!(answered, Err(RecvTimeoutError::Disconnected)), "{answered:?}");
+        assert!(waited < Duration::from_millis(50), "told at once, while the player was still exiting: {waited:?}");
+    }
+
+    /// A plugins folder for a test, under the temp folder, with a copy of the stand-in plugin's
+    /// DLL (built by cargo beside this test program) for each id. A DLL stays loaded until the
+    /// test program exits, so a folder an earlier run left is emptied first, or another one taken.
+    fn plugins_folder(name: &str, ids: &[&str]) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join("prestissimo-player-plugins");
+        let mut root = base.join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        if root.exists() {
+            root = base.join(format!("{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        let dll = std::env::current_exe().unwrap().parent().unwrap().join("prestissimo_plugin_fixture.dll");
+        for id in ids {
+            let dir = root.join("plugins").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let manifest = format!(
+                "id = \"{id}\"\nname = \"Stand-in {id}\"\nversion = \"1.0.0\"\napi = 1\nauthor = \"latticelabs-au\"\ndescription = \"A stand-in\"\nrepository = \"https://github.com/latticelabs-au/prestissimo\"\nmode = true\n"
+            );
+            std::fs::write(dir.join("manifest.toml"), manifest).unwrap();
+            std::fs::copy(&dll, dir.join(format!("{id}.dll"))).unwrap();
+        }
+        root
+    }
+
+    fn places(root: &std::path::Path) -> PluginPlaces {
+        PluginPlaces { folder: Some(root.join("plugins")), state: root.join("state.json"), log: root.join("plugins.log") }
+    }
+
+    /// The player serves the control pipe, so it runs the plugins folder's plugins. It skips a
+    /// folder's plugin with the id of one it has already. What plugins send wakes it and is
+    /// handled, but never holds off the idle exit, and they hear Quit as it exits.
+    #[test]
+    fn it_runs_the_plugins_and_what_they_send_never_holds_off_the_idle_exit() {
+        use crate::plugin_bridge::TuiBridge;
+        use crate::plugins_dll::add_dll_plugins;
+        use prestissimo_pluginhost::Bridge;
+
+        let root = plugins_folder("idle", &["fixture", "slow"]);
+        let (mut app, n) = app_with_inbox(10);
+        app.set_headless();
+        // The player has a plugin with the id `slow` already.
+        app.add_plugin(Box::new(SlowToQuit(Duration::ZERO)), &n);
+        let failed = add_dll_plugins(&mut app, &n, &places(&root), Runs::Window);
+        assert_eq!(failed, Ok(vec!["Stand-in slow: Prestissimo already has a plugin with the id slow, so this one was skipped.".to_string()]));
+        assert_eq!(app.plugin_ids().collect::<Vec<_>>(), ["slow", "fixture"]);
+
+        // The plugin's threads publish without end, as a plugin with a clock on its screen would.
+        let stop = Arc::new(AtomicBool::new(false));
+        let publisher = {
+            let (stop, bridge) = (Arc::clone(&stop), TuiBridge::new(n.clone()));
+            std::thread::spawn(move || {
+                let mut i = 0u64;
+                while !stop.load(Ordering::Acquire) {
+                    i += 1;
+                    bridge.screen(1, prestissimo_plugin::Screen { header: Some(format!("{i}")), ..Default::default() });
+                    bridge.notice(1, format!("notice {i}"));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        let link = WindowLink::new();
+        let mut term = terminal(200, 60);
+        let t = Instant::now();
+        let stats = drive(&mut app, &mut term, parts(&link), Duration::from_millis(300));
+        let took = t.elapsed();
+        stop.store(true, Ordering::Release);
+        publisher.join().unwrap();
+        assert_eq!(stats.exit, Exit::Idle);
+        assert!(stats.wakes >= 5, "what the plugin sent was handled: {stats:?}");
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_millis(300 + 250), "{took:?}");
+
+        // As the player exits, the plugin hears Quit.
+        drop(app);
+        let log = std::fs::read_to_string(root.join("plugins.log")).unwrap();
+        assert!(log.contains(r#" fixture: event {"kind":"started"}"#), "{log}");
+        assert!(log.contains(r#" fixture: event {"kind":"quit"}"#), "{log}");
+    }
+
+    /// With no window open no mode is on screen, so nobody could answer a plugin's question: it
+    /// hears no at once, even a plugin with a mode.
+    #[test]
+    fn a_question_in_a_headless_player_is_answered_no_at_once() {
+        use crate::plugin_bridge::TuiBridge;
+        use crate::plugins_dll::add_dll_plugins;
+        use prestissimo_pluginhost::Bridge;
+
+        let root = plugins_folder("asks", &["fixture"]);
+        let (mut app, n) = app_with_inbox(10);
+        app.set_headless();
+        assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Window), Ok(Vec::new()));
+        // The stand-in asks, as its call to the host does.
+        TuiBridge::new(n.clone()).ask(0, "remove".into(), "Remove this book?".into());
+        app.poll_inbox();
+        let answered = r#" fixture: event {"kind":"answer","value":{"id":"remove","yes":false}}"#;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let log = std::fs::read_to_string(root.join("plugins.log")).unwrap_or_default();
+            if log.contains(answered) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no answer in the log: {log}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(app);
+    }
+
+    /// With a window open the question waits for its mode, as it does in a window of its own: the
+    /// status line says where it is asked.
+    #[test]
+    fn a_question_with_a_window_open_waits_for_its_mode() {
+        use crate::plugin_bridge::TuiBridge;
+        use crate::plugins_dll::add_dll_plugins;
+        use prestissimo_pluginhost::Bridge;
+
+        let root = plugins_folder("waits", &["fixture"]);
+        let (mut app, n) = app_with_inbox(10);
+        app.set_headless();
+        assert_eq!(add_dll_plugins(&mut app, &n, &places(&root), Runs::Window), Ok(Vec::new()));
+        app.window_attached(None);
+        TuiBridge::new(n.clone()).ask(0, "remove".into(), "Remove this book?".into());
+        app.poll_inbox();
+        assert_eq!(app.status(), Some("Stand-in fixture asks a question in its mode: Remove this book?"));
+        // The window closes: a question asked from now on is answered no.
+        app.window_gone();
+        TuiBridge::new(n.clone()).ask(0, "again".into(), "Remove it again?".into());
+        app.poll_inbox();
+        let answered = r#" fixture: event {"kind":"answer","value":{"id":"again","yes":false}}"#;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let log = std::fs::read_to_string(root.join("plugins.log")).unwrap_or_default();
+            if log.contains(answered) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no answer in the log: {log}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(app);
+    }
+
+    // ---- one loop for a player with and without a window ----
+
+    /// Closing the window stops nothing: the song plays on, the engine is sent no Stop, Pause,
+    /// Play or Shutdown, the app does not quit, and the frames stop.
+    #[test]
+    fn closing_the_window_stops_nothing() {
+        let (mut app, n) = app_with_inbox(10);
+        app.set_headless();
+        assert_eq!(app.handle_control(ControlRequest::Play { songs: (0..10).map(info).collect(), start: 0 }), ControlResponse::Ok);
+        app.on_engine_event(Event::Playing { catalog_id: "c0".into(), position: 0.0, duration: 200.0, first_audio_ms: None });
+        assert_eq!(app.player().state, PlayState::Playing);
+        app.engine_mut().take_sent();
+        let frames = Arc::new(AtomicU64::new(0));
+        let mut term = Counting::terminal(200, 60, &frames);
+        let link = WindowLink::new();
+        let client = {
+            let (link, counted) = (link.clone(), Arc::clone(&frames));
+            std::thread::spawn(move || {
+                let id = attach(&link, &n, std::io::sink(), (200, 60), None);
+                // Playing ticks at 4 Hz, and each tick moves the bar: frames while the window is there.
+                std::thread::sleep(Duration::from_millis(600));
+                let while_open = counted.load(Ordering::Relaxed);
+                detach(&link, &n, id);
+                std::thread::sleep(Duration::from_millis(100));
+                let at_close = counted.load(Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(800));
+                let later = counted.load(Ordering::Relaxed);
+                // Pausing ends the playing, so that the loop idles out.
+                assert_eq!(ask(&n, ControlRequest::Pause), ControlResponse::Ok);
+                (while_open, at_close, later)
+            })
+        };
+        let stats = drive(&mut app, &mut term, parts(&link), Duration::from_millis(300));
+        let (while_open, at_close, later) = client.join().unwrap();
+        assert!(while_open >= 2, "the window was drawn for while it was there: {while_open}");
+        assert_eq!(at_close, later, "no frame after the window went, though the song kept ticking: {stats:?}");
+        assert!(stats.ticks >= 5, "it played on: {stats:?}");
+        assert!(!app.should_quit());
+        let sent = &app.engine().sent;
+        // The only Pause is the one this test asked for, after the window had been gone a while.
+        assert_eq!(sent.iter().filter(|c| matches!(c, Command::Pause)).count(), 1, "{sent:?}");
+        assert!(sent.iter().all(|c| !matches!(c, Command::Stop | Command::Play { .. } | Command::Resume | Command::Shutdown)), "{sent:?}");
+        assert_eq!(stats.exit, Exit::Idle);
+    }
+
+    #[test]
+    fn with_keep_playing_off_closing_the_window_quits() {
+        let (mut app, n) = app_saved(10, Saved { keep_playing: false, ..Saved::default() });
+        app.set_headless();
+        assert_eq!(app.handle_control(ControlRequest::Play { songs: (0..10).map(info).collect(), start: 0 }), ControlResponse::Ok);
+        app.on_engine_event(Event::Playing { catalog_id: "c0".into(), position: 0.0, duration: 200.0, first_audio_ms: None });
+        let link = WindowLink::new();
+        let mut term = terminal(200, 60);
+        let client = {
+            let link = link.clone();
+            std::thread::spawn(move || {
+                let id = attach(&link, &n, std::io::sink(), (200, 60), None);
+                std::thread::sleep(Duration::from_millis(150));
+                detach(&link, &n, id);
+            })
+        };
+        // Playing never idles out: the window going is what ends it.
+        let stats = drive(&mut app, &mut term, parts(&link), NEVER);
+        client.join().unwrap();
+        assert_eq!(stats.exit, Exit::Quit);
+        assert!(app.should_quit());
+        assert_eq!(app.engine().sent.last(), Some(&Command::Shutdown));
+    }
+
+    #[test]
+    fn a_window_attaching_warms_an_engine_that_exited() {
+        for (warm_up, warms) in [(true, true), (false, false)] {
+            let (mut app, n) = app_saved(10, Saved { warm_up, ..Saved::default() });
+            app.set_headless();
+            assert!(!app.engine_alive(), "the engine has exited");
+            app.engine_mut().take_sent();
+            let link = WindowLink::new();
+            let mut term = terminal(200, 60);
+            let client = {
+                let link = link.clone();
+                std::thread::spawn(move || {
+                    attach(&link, &n, std::io::sink(), (200, 60), None);
+                    std::thread::sleep(Duration::from_millis(100));
+                    press(&n, KeyCode::Esc);
+                    press(&n, KeyCode::Char('q'));
+                })
+            };
+            drive(&mut app, &mut term, parts(&link), NEVER);
+            client.join().unwrap();
+            let sent = &app.engine().sent;
+            let warm = sent.iter().position(|c| matches!(c, Command::Warm { .. }));
+            let shutdown = sent.iter().position(|c| matches!(c, Command::Shutdown)).expect("it quit");
+            assert_eq!(warm.is_some(), warms, "warm-up {warm_up}: {sent:?}");
+            if let Some(warm) = warm {
+                assert!(warm < shutdown, "warmed as the window attached, before anything was typed: {sent:?}");
+            }
+        }
+    }
+
+    /// A window that attaches at another size is drawn whole at that size: the screen is cleared
+    /// and every row is drawn, and the window that had the screen is told.
+    #[test]
+    fn attaching_at_another_size_draws_everything_at_that_size() {
+        let (mut app, n) = demo_app(100, Saved { view: View::Songs, ..Saved::default() });
+        app.set_headless();
+        let link = WindowLink::new();
+        let mut term = Terminal::new(WindowBackend::new(link.clone())).unwrap();
+        let client = {
+            let link = link.clone();
+            std::thread::spawn(move || {
+                let (mut first, out) = std::io::pipe().unwrap();
+                attach(&link, &n, out, (80, 24), None);
+                let small = read_frame(&mut first);
+                let (mut second, out) = std::io::pipe().unwrap();
+                attach(&link, &n, out, (160, 50), None);
+                // The first window is told to go, after whatever it had not read.
+                loop {
+                    match read_within(&mut first).expect("the first window hears from the player") {
+                        WindowOutput::Frame(_) => {}
+                        other => {
+                            assert_eq!(other, WindowOutput::Bye(prestissimo_protocol::window::Bye::OpenedElsewhere));
+                            break;
+                        }
+                    }
+                }
+                let big = read_frame(&mut second);
+                press(&n, KeyCode::Esc);
+                press(&n, KeyCode::Char('q'));
+                (small, big)
+            })
+        };
+        let stats = drive(&mut app, &mut term, parts(&link), NEVER);
+        let (small, big) = client.join().unwrap();
+        assert!(small.windows(4).any(|w| w == b"\x1b[2J"), "the first frame clears the screen: it is the whole screen");
+        assert!(big.windows(4).any(|w| w == b"\x1b[2J"), "so does the one at the new size: {stats:?}");
+        let (small_rows, big_rows) = (rows_drawn(&small), rows_drawn(&big));
+        assert!(small_rows.iter().all(|&r| r <= 24), "nothing below 24 rows in a window of 24: {small_rows:?}");
+        assert!(big_rows.iter().all(|&r| r <= 50), "nothing below 50 rows in a window of 50: {big_rows:?}");
+        assert!(big_rows.iter().any(|&r| r > 24), "and the rows below the old size are drawn: {big_rows:?}");
+        assert_eq!(app.rows(), crate::ui::list_rows(50), "the app lists as many rows as the window has");
+    }
+
+    #[test]
+    fn a_tiny_or_huge_window_draws_without_panic() {
+        let (mut app, n) = demo_app(100, Saved { view: View::Songs, ..Saved::default() });
+        app.set_headless();
+        let link = WindowLink::new();
+        let mut term = Terminal::new(WindowBackend::new(link.clone())).unwrap();
+        let client = {
+            let link = link.clone();
+            std::thread::spawn(move || {
+                let (mut reader, out) = std::io::pipe().unwrap();
+                // The window reads what it is sent, so what is drawn at each size goes through.
+                std::thread::spawn(move || while read_output(&mut reader).is_ok() {});
+                let id = attach(&link, &n, out, (1, 1), None);
+                // A minimised console reports zeros; a huge one is bounded by the link.
+                for (width, height) in [(0, 0), (500, 200), (1, 1), (0, 10), (10, 0), (0, 0), (30, 10)] {
+                    std::thread::sleep(Duration::from_millis(40));
+                    link.resize(id, width, height);
+                    n.send(Update::WindowInput(WindowInput::Resize { width, height }));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+                // A window may attach at zero too.
+                let (mut reader, out) = std::io::pipe().unwrap();
+                std::thread::spawn(move || while read_output(&mut reader).is_ok() {});
+                attach(&link, &n, out, (0, 0), None);
+                std::thread::sleep(Duration::from_millis(40));
+                press(&n, KeyCode::Esc);
+                press(&n, KeyCode::Char('q'));
+            })
+        };
+        let stats = drive(&mut app, &mut term, parts(&link), NEVER);
+        client.join().unwrap();
+        assert_eq!(stats.exit, Exit::Quit);
+        assert!(stats.frames >= 3, "{stats:?}");
+    }
+
+    /// With the icon by the clock showing, nobody needs the player to exit, and it never does: it
+    /// sleeps with no timer at all, however long it idles.
+    #[test]
+    fn with_the_icon_shown_it_never_exits_idle_and_never_wakes() {
+        let (mut app, n) = app_saved(10, Saved { keep_playing: false, ..Saved::default() });
+        app.set_icon_shown(true);
+        let link = WindowLink::new();
+        let mut term = terminal(200, 60);
+        let client = std::thread::spawn(move || {
+            // Three times the idle limit, with the loop asleep.
+            std::thread::sleep(Duration::from_millis(600));
+            // One thing wakes it, and ends it: a window that attaches and goes, with closing the
+            // window quitting here.
+            n.send(Update::WindowGone);
+        });
+        let t = Instant::now();
+        let stats = drive(&mut app, &mut term, parts(&link), Duration::from_millis(200));
+        let took = t.elapsed();
+        client.join().unwrap();
+        assert_eq!(stats.exit, Exit::Quit, "it did not idle out");
+        assert!(took >= Duration::from_millis(600), "it was still running at 600 ms: {took:?}");
+        assert_eq!((stats.wakes, stats.ticks, stats.saves), (1, 0, 0), "asleep until the one update: {stats:?}");
+    }
+
+    #[test]
+    fn plugins_load_after_the_first_frame() {
+        let (mut app, n) = demo_app(10, Saved { keep_playing: false, ..Saved::default() });
+        let frames = Arc::new(AtomicU64::new(0));
+        let mut term = Counting::terminal(200, 60, &frames);
+        // A window is attached from the start.
+        let link = WindowLink::attached_for_tests(200, 60);
+        let runs = Arc::new(AtomicU64::new(0));
+        let drawn = Arc::new(AtomicU64::new(u64::MAX));
+        let after = {
+            let (frames, runs, drawn) = (Arc::clone(&frames), Arc::clone(&runs), Arc::clone(&drawn));
+            Box::new(move |_: &mut TestApp| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                drawn.store(frames.load(Ordering::Relaxed), Ordering::Relaxed);
+            })
+        };
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            n.send(Update::WindowGone);
+        });
+        drive(&mut app, &mut term, Parts { after_first_pass: Some(after), ..parts(&link) }, NEVER);
+        closer.join().unwrap();
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "once");
+        assert_eq!(drawn.load(Ordering::Relaxed), 1, "after the first frame, and before any other");
+    }
+
+    /// A made-up Home page, with a shelf of songs.
+    fn home_page() -> Page {
+        let items = (0..3).map(|i| Item::Song(Song { catalog_id: Some(format!("h{i}")), name: format!("Home Song {i}"), artist: "Made Up Artist".into(), duration_ms: 180_000, ..Default::default() })).collect();
+        Page { title: "Home".into(), shelves: vec![Shelf { title: "Top Picks".into(), items }], ..Page::default() }
+    }
+
+    /// What the window has asked the player's sources for since it started.
+    #[derive(Default)]
+    struct Asked {
+        pages: Rc<RefCell<Vec<BrowseRequest>>>,
+        searches: Rc<RefCell<Vec<String>>>,
+        albums: Rc<RefCell<Vec<String>>>,
+    }
+
+    /// Nothing the last window left is dropped: a window that opens after one closed finds the
+    /// same pages as they were, and the player asks Apple Music for none of it again.
+    #[test]
+    fn a_new_window_after_one_closed_refetches_nothing() {
+        let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved { view: View::Home, ..Saved::default() });
+        let (n, inbox) = inbox();
+        app.set_inbox(inbox);
+        app.set_headless();
+        let asked = Asked::default();
+        {
+            let log = Rc::clone(&asked.pages);
+            app.set_browse_source(move |request| log.borrow_mut().push(request));
+            let log = Rc::clone(&asked.searches);
+            app.set_catalog_search(move |query| log.borrow_mut().push(query));
+            let log = Rc::clone(&asked.albums);
+            app.set_album_fetcher(move |id| log.borrow_mut().push(id));
+        }
+        assert_eq!(*asked.pages.borrow(), [BrowseRequest::Page(HOME.into())], "Home is asked for once, as it opens");
+        let link = WindowLink::new();
+        let mut term = Terminal::new(WindowBackend::new(link.clone())).unwrap();
+        let client = {
+            let link = link.clone();
+            std::thread::spawn(move || {
+                // The browse source answers.
+                n.send(Update::Page { key: HOME.into(), page: Ok(home_page()) });
+                let (mut first, out) = std::io::pipe().unwrap();
+                let id = attach(&link, &n, out, (200, 60), None);
+                let one = read_frame(&mut first);
+                detach(&link, &n, id);
+                std::thread::sleep(Duration::from_millis(100));
+                let (mut second, out) = std::io::pipe().unwrap();
+                attach(&link, &n, out, (200, 60), None);
+                let two = read_frame(&mut second);
+                press(&n, KeyCode::Esc);
+                press(&n, KeyCode::Char('q'));
+                (one, two)
+            })
+        };
+        drive(&mut app, &mut term, parts(&link), NEVER);
+        let (one, two) = client.join().unwrap();
+        assert_eq!(*asked.pages.borrow(), [BrowseRequest::Page(HOME.into())], "no page was asked for again");
+        assert!(asked.searches.borrow().is_empty(), "no catalogue search: {:?}", asked.searches.borrow());
+        assert!(asked.albums.borrow().is_empty(), "no album fetched: {:?}", asked.albums.borrow());
+        // (The words of a title are apart in a frame: a blank between them is not drawn.)
+        assert!(String::from_utf8_lossy(&one).contains("Picks"), "the page is on the first window");
+        assert_eq!(one, two, "and the second window's first frame is the same screen");
+    }
+
+    /// `prestissimo <plugin id>` asks for a mode at attach, before the plugins have loaded (they
+    /// load after the first frame): the mode opens once its plugin is up.
+    #[test]
+    fn a_plugin_mode_named_at_attach_opens_once_its_plugin_has_loaded() {
+        let root = plugins_folder("opens", &["fixture"]);
+        let (mut app, n) = demo_app(10, Saved { keep_playing: false, ..Saved::default() });
+        app.set_headless();
+        // Asked for at attach, before the loop's first pass.
+        n.send(Update::WindowAttached { open: Some("fixture".into()) });
+        let link = WindowLink::attached_for_tests(200, 60);
+        let mut term = terminal(200, 60);
+        let after = {
+            let (n, root) = (n.clone(), root.clone());
+            Box::new(move |app: &mut TestApp| {
+                assert!(app.open_plugin_screen().is_none(), "no plugin is loaded, so no mode is open yet");
+                start_window_plugins(app, &n, &places(&root), Runs::Window, None, None);
+            })
+        };
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            n.send(Update::WindowGone);
+        });
+        drive(&mut app, &mut term, Parts { after_first_pass: Some(after), ..parts(&link) }, NEVER);
+        closer.join().unwrap();
+        assert_eq!(app.open_plugin_screen().map(|p| p.id().to_owned()), Some("fixture".to_owned()), "its mode is on screen");
+    }
+
+    fn unique_pipe_name() -> String {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        format!(r"\\.\pipe\prestissimo-player-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Opens the pipe as a client, retrying while every instance is busy (the server opens the
+    /// next one right after each connection).
+    fn connect(name: &str) -> std::fs::File {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::OpenOptions::new().read(true).write(true).open(name) {
+                Ok(f) => return f,
+                Err(e) if e.raw_os_error() == Some(231) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+                Err(e) => panic!("connecting to {name}: {e}"),
+            }
+        }
+    }
+
+    /// A key from the window to its redrawn frame back, through the real control pipe, at 50,000
+    /// songs: the budget a key has in the window itself (16 ms), with the pipe's two hops and the
+    /// writer thread in it.
+    #[test]
+    fn a_key_through_the_pipe_redraws_within_16ms_at_50000_songs() {
+        let name = unique_pipe_name();
+        let link = WindowLink::new();
+        let (n, inbox) = inbox();
+        let serving = serve_player_on(&name, n.clone(), link.clone()).expect("serving the pipe");
+        // The loop, on its thread: an app is not Send, so it is made there.
+        let player = {
+            let link = link.clone();
+            std::thread::spawn(move || {
+                let mut app = App::new(FakeCatalog::demo(50_000), RecordingEngine::default(), Saved { view: View::Songs, ..Saved::default() });
+                app.set_inbox(inbox);
+                app.set_headless();
+                app.set_build("b");
+                let terminal = Terminal::new(WindowBackend::new(link.clone())).unwrap();
+                run(app, terminal, Parts { link, state_path: None, media_keys: None, after_first_pass: None })
+            })
+        };
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let pipe = connect(&name);
+            let mut reader = BufReader::new(pipe.try_clone().unwrap());
+            let mut writer = pipe;
+            let mut attach = serde_json::to_string(&ControlRequest::Attach { build: "b".into(), width: 200, height: 60, open: None }).unwrap();
+            attach.push('\n');
+            writer.write_all(attach.as_bytes()).unwrap();
+            let mut answer = String::new();
+            reader.read_line(&mut answer).unwrap();
+            assert_eq!(serde_json::from_str::<ControlResponse>(&answer).unwrap(), ControlResponse::Ok, "{answer:?}");
+            // The first frame: the whole screen.
+            match read_output(&mut reader).unwrap() {
+                WindowOutput::Frame(bytes) => assert!(!bytes.is_empty()),
+                other => panic!("{other:?}"),
+            }
+            let mut send = |code: KeyCode| {
+                let mut line = serde_json::to_string(&WindowInput::Key(Key { code, modifiers: 0, kind: KeyKind::Press, pasted: false })).unwrap();
+                line.push('\n');
+                writer.write_all(line.as_bytes()).unwrap();
+            };
+            // One key at a time, as a hand on the keyboard: each is answered by its frame. A few
+            // first, which the budget does not count: the first draws find cold caches.
+            for _ in 0..3 {
+                send(KeyCode::Down);
+                assert!(matches!(read_output(&mut reader).unwrap(), WindowOutput::Frame(_)));
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let _budget = budget_lock();
+            let mut took = Vec::new();
+            for _ in 0..50 {
+                let t = Instant::now();
+                send(KeyCode::Down);
+                match read_output(&mut reader).unwrap() {
+                    WindowOutput::Frame(_) => took.push(t.elapsed()),
+                    other => panic!("{other:?}"),
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            send(KeyCode::Char('q'));
+            // The player says goodbye, and the window ends on it.
+            loop {
+                match read_output(&mut reader).unwrap() {
+                    WindowOutput::Frame(_) => {}
+                    WindowOutput::Bye(why) => {
+                        assert_eq!(why, prestissimo_protocol::window::Bye::Quit);
+                        break;
+                    }
+                }
+            }
+            let _ = done.send(took);
+        });
+        let took = finished.recv_timeout(Duration::from_secs(60)).expect("the window finished its keys within 60 s");
+        assert_eq!(player.join().unwrap().unwrap(), Exit::Quit);
+        serving.stop();
+        let mut sorted = took.clone();
+        sorted.sort();
+        eprintln!("a key through the pipe: median {:?}, slowest {:?}", sorted[sorted.len() / 2], sorted[sorted.len() - 1]);
+        for (i, t) in took.iter().enumerate() {
+            assert!(*t < Duration::from_millis(16), "key {i} took {t:?} to its frame");
+        }
+    }
+}
