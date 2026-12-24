@@ -8,6 +8,8 @@
 use serde::{Deserialize, Serialize};
 
 pub mod control;
+/// Starting the player detached, and opening a process by id.
+pub mod spawn;
 pub mod window;
 
 /// The fatal [`Event::Error`] message when Apple refuses the user's sign-in (expired, signed out).

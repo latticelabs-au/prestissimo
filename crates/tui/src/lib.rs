@@ -11,6 +11,8 @@
 pub mod app;
 pub mod autoplay;
 pub mod browse_worker;
+/// Which build this is: the version, and the program file's size and write time.
+pub mod build;
 pub mod catalog;
 pub mod control;
 pub mod engine;
