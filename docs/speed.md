@@ -44,7 +44,12 @@ Each prints one line: `cold open -> first frame: median N ms, p95 N ms`,
 `open with a player running -> first frame: median N ms, p95 N ms` and
 `key -> frame: median N ms, p95 N ms`.
 
-The driver has a check of its own that needs no Prestissimo and no pipe:
+The case with a player running also checks, after it takes the time, that the window took over:
+the headless player has exited and the window serves the control pipe. A run where the take-over
+failed would measure a window without the pipe or its plugins, so it fails instead of counting.
+
+The driver has a check of its own that needs no Prestissimo and no pipe. It starts `cmd.exe`, is
+not ignored, and runs with the normal suite:
 `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine pseudo_console_driver`.
 
 ### The README's table (playback)
@@ -95,7 +100,9 @@ next song (README: 3 ms and 42 ms) have no committed case that prints them.
 
 Today's build, before any soft close change, on an idle PC. Filled in by the baseline run (the
 commands above, in the order: the three real-program cases, the playback cases, then the in-process
-tests); nothing is measured yet.
+and library tests, and the MCP handshake). The run is made from a build of the commit that added
+these cases, before any later soft close task merges, and the table is filled in by a commit of its
+own. Until then every cell says "to be measured".
 
 | Figure | Median | p95 | Notes |
 |---|---|---|---|
@@ -106,6 +113,8 @@ tests); nothing is measured yet.
 | Search keystroke, in process (`ui.rs`) | to be measured | to be measured | |
 | Paging, in process (`ui.rs`) | to be measured | to be measured | |
 | Library open and search (`library.rs`) | to be measured | | |
+| Library read-only open and search, as a client does it (`read_only.rs`) | to be measured | to be measured | open, then search |
+| MCP handshake, start to `initialize` answered (`handshake.rs`) | to be measured | | one run |
 | Cold start, playing at once | to be measured | | one run |
 | New song, cursor rested | to be measured | | one run |
 | Next song (queued) | to be measured | | one run |

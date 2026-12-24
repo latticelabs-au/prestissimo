@@ -29,7 +29,7 @@ use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, TerminateProcess, UpdateProcThreadAttribute,
     WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW, STARTUPINFOW,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 /// How long `kill` waits for the program to be gone.
@@ -239,8 +239,9 @@ fn win_error(e: windows::core::Error) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-/// `CreateProcessW` for `exe` with the pseudo console attached: no inherited handles, the
-/// environment block built from this process's plus `env`.
+/// `CreateProcessW` for `exe` with the pseudo console attached: no inherited handles, standard
+/// handles from the pseudo console only, the environment block built from this process's plus
+/// `env`.
 fn start_process(exe: &Path, args: &[&str], env: &[(&str, &OsStr)], console: HPCON) -> io::Result<HANDLE> {
     let application: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
     let mut command: Vec<u16> = Vec::new();
@@ -273,8 +274,13 @@ fn start_process(exe: &Path, args: &[&str], env: &[(&str, &OsStr)], console: HPC
         return Err(win_error(e));
     }
 
+    // `STARTF_USESTDHANDLES` with the three handles left null: the program takes its standard
+    // handles from the pseudo console, whatever this process's own are. Without the flag, a test
+    // program whose output is redirected to a file (the way a build script runs it) can pass those
+    // handles on to the program, and its frames would never reach the pseudo console. Windows
+    // Terminal and node-pty start a program the same way.
     let startup = STARTUPINFOEXW {
-        StartupInfo: STARTUPINFOW { cb: size_of::<STARTUPINFOEXW>() as u32, ..Default::default() },
+        StartupInfo: STARTUPINFOW { cb: size_of::<STARTUPINFOEXW>() as u32, dwFlags: STARTF_USESTDHANDLES, ..Default::default() },
         lpAttributeList: list,
     };
     let mut info = PROCESS_INFORMATION::default();

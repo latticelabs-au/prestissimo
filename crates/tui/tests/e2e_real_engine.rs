@@ -14,6 +14,10 @@
 //!   .\build.ps1 build --release --workspace
 //!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine '--' --ignored --nocapture --test-threads=1
 //!
+//! One more test here is not ignored: the check of the pseudo console driver itself (the one with
+//! `pseudo_console_driver` in its name). It starts `cmd.exe`, not Prestissimo, needs no token, network,
+//! audio output or control pipe, and runs with the normal suite.
+//!
 //! Prints timings only (never lyrics or library contents beyond the queried word).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -24,12 +28,15 @@ use prestissimo_tui::{App, FakeCatalog, ProcessEngine, Saved, View};
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Pipes::WaitNamedPipeW;
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 #[path = "support/conpty.rs"]
 mod conpty;
@@ -239,6 +246,9 @@ const OPEN_LIMIT: Duration = Duration::from_secs(10);
 /// How long the window rests after its first frame before a key is sent: whatever it still draws
 /// must be out, so the key's own redraw is the next output.
 const SETTLE: Duration = Duration::from_secs(1);
+/// How long a headless player may take to exit after the window it handed over to drew its first
+/// frame. The window serves the pipe only once the player has let it go, so it is already gone.
+const HAND_OVER_LIMIT: Duration = Duration::from_secs(5);
 /// The time between one key and the next, and how long a key may take to redraw.
 const KEY_GAP: Duration = Duration::from_millis(300);
 const KEY_LIMIT: Duration = Duration::from_secs(2);
@@ -368,6 +378,13 @@ impl Headless {
         Headless(child)
     }
 
+    /// Whether the player has exited within `limit`, as a headless player does once it has handed
+    /// over to a window. It waits on the process handle, so it returns the moment the player is gone.
+    fn exits_within(&mut self, limit: Duration) -> bool {
+        // SAFETY: the handle is the child's own, and stays open as long as `self.0` does.
+        unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), u32::try_from(limit.as_millis()).unwrap_or(u32::MAX)) == WAIT_OBJECT_0 }
+    }
+
     /// Returns once its control pipe answers a request (the pipe is served before its loop runs,
     /// and a request waits for the loop).
     fn wait_until_it_answers(&mut self) {
@@ -449,6 +466,14 @@ fn opening_the_window_with_a_player_running_draws_its_first_frame() {
         player.wait_until_it_answers();
         let mut window = start_window(&exe, &vars);
         let first = first_frame(&mut window, &marker, run);
+        // The figure counts only if the window took over: the player handed over and exited, and
+        // the window serves the pipe. Otherwise the window ran without the pipe or its plugins,
+        // which is a different path from the one measured. This is checked after the time was taken.
+        assert!(
+            player.exits_within(HAND_OVER_LIMIT),
+            "run {run}: the headless player did not hand over: it was still running {HAND_OVER_LIMIT:?} after the window's first frame, so this run did not measure a take-over"
+        );
+        assert!(pipe_is_served(), "run {run}: the window does not serve the control pipe after the take-over, so this run did not measure a take-over");
         window.kill();
         drop(player);
         wait_until_the_pipe_is_free();
@@ -484,30 +509,48 @@ fn a_key_in_the_window_redraws() {
     report("key -> frame", &times);
 }
 
-/// The driver itself, on `cmd.exe`, with no Prestissimo and no control pipe: output is timed, the
-/// environment given reaches the program, and a key typed in reaches it.
+/// The driver itself, on `cmd.exe`, with no Prestissimo and no control pipe. It runs with the
+/// normal suite. Output is timed from the launch or from the last key (never from earlier), a
+/// needle that never comes gives `None` when its limit is up, the environment given reaches the
+/// program, and a key typed in reaches it.
 #[test]
 fn the_pseudo_console_driver_times_output_and_takes_keys() {
     let system = std::env::var_os("SystemRoot").expect("Windows sets SystemRoot");
     let cmd = Path::new(&system).join("System32").join("cmd.exe");
-    // The environment on top of this one's, and a word that needs no quoting.
-    let mut pty = conpty::launch(&cmd, &["/Q", "/C", "echo", "%PRESTISSIMO_PTY_CHECK%-seen"], &[("PRESTISSIMO_PTY_CHECK", OsStr::new("env"))], 80, 25)
-        .unwrap_or_else(|e| panic!("could not start {} in a pseudo console: {e}", cmd.display()));
-    let took = pty.wait_for(b"env-seen", Duration::from_secs(10)).expect("cmd.exe printed the word its environment gave it");
-    assert!(took < Duration::from_secs(10), "{took:?}");
-    assert!(pty.wait_for(b"never printed", Duration::from_millis(300)).is_none(), "a needle that never comes is None, not a hang");
+    let open = |args: &[&str], env: &[(&str, &OsStr)]| {
+        conpty::launch(&cmd, args, env, 80, 25).unwrap_or_else(|e| panic!("could not start {} in a pseudo console: {e}", cmd.display()))
+    };
+    let limit = Duration::from_secs(10);
+
+    // The environment on top of this one's reaches the program, and the time counts from the launch.
+    let launched = Instant::now();
+    let mut pty = open(&["/Q", "/C", "echo", "%PRESTISSIMO_PTY_CHECK%-seen"], &[("PRESTISSIMO_PTY_CHECK", OsStr::new("env"))]);
+    let took = pty.wait_for(b"env-seen", limit).expect("cmd.exe printed the word its environment gave it");
+    assert!(took <= launched.elapsed(), "the time is from the launch, so it cannot be longer than the time since it: {took:?}");
     pty.kill();
 
-    // A key typed in, and the output it causes.
-    let mut pty = conpty::launch(&cmd, &["/Q"], &[], 80, 25).unwrap_or_else(|e| panic!("could not start {} in a pseudo console: {e}", cmd.display()));
-    pty.wait_for(b">", Duration::from_secs(10)).expect("cmd.exe showed its prompt");
+    // A key typed in, and the output it causes. This one keeps cmd.exe's echo on: `/Q` turns it
+    // off, and cmd.exe then shows no prompt to wait for.
+    let mut pty = open(&[], &[]);
+    pty.wait_for(b">", limit).expect("cmd.exe showed its prompt");
+    let sent = Instant::now();
     pty.send(b"echo typed-here\r").unwrap();
-    let echoed = pty.wait_for(b"typed-here", Duration::from_secs(10)).expect("the typed line came back");
-    assert!(echoed < Duration::from_secs(10), "{echoed:?}");
-    // With no needle, the first output of any kind.
-    std::thread::sleep(Duration::from_millis(300));
+    let echoed = pty.wait_for(b"typed-here", limit).expect("the typed line came back");
+    assert!(echoed <= sent.elapsed(), "the time is from the send, not from the launch: {echoed:?} against {:?} since the send", sent.elapsed());
+
+    // A needle that never comes is None when its limit is up: not at once, because the limit
+    // counts from the send and not from the launch, and not a hang.
+    let sent = Instant::now();
     pty.send(b"\r").unwrap();
-    let redrawn = pty.wait_for(b"", Duration::from_secs(10)).expect("the program drew after a key");
-    assert!(redrawn < Duration::from_secs(10), "{redrawn:?}");
+    assert!(pty.wait_for(b"never printed", Duration::from_millis(300)).is_none(), "a needle that never comes is None");
+    let waited = sent.elapsed();
+    assert!(waited >= Duration::from_millis(250), "the limit counts from the send, so the wait runs about 300 ms: {waited:?}");
+    assert!(waited < Duration::from_secs(5), "a limit is not a hang: {waited:?}");
+
+    // With no needle, the first output of any kind: a bare Enter makes cmd.exe draw a new prompt.
+    let sent = Instant::now();
+    pty.send(b"\r").unwrap();
+    let redrawn = pty.wait_for(b"", limit).expect("the program drew after a key");
+    assert!(redrawn <= sent.elapsed(), "the time is from the send: {redrawn:?}");
     pty.kill();
 }
