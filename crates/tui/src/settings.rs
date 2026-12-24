@@ -114,6 +114,7 @@ pub enum Item {
     SignOut,
     Autoplay,
     WarmUp,
+    KeepPlaying,
     Lyrics,
     HideExplicit,
     SoundOutput,
@@ -148,6 +149,7 @@ impl Item {
             Item::SignOut => "Sign out",
             Item::Autoplay => "Autoplay",
             Item::WarmUp => "Warm up playback at start",
+            Item::KeepPlaying => "Keep playing when the window closes",
             Item::Lyrics => "Lyrics open at start",
             Item::HideExplicit => "Hide explicit songs",
             Item::SoundOutput => "Sound output",
@@ -188,6 +190,7 @@ impl Item {
             Item::SignOut => "Deletes the saved sign-in and the sign-in window's data; playback stops (asked first)",
             Item::Autoplay => "When the queue ends, similar songs follow it (also o)",
             Item::WarmUp => "Prepares Windows' protected playback as Prestissimo starts, so the first song starts at once",
+            Item::KeepPlaying => "Closing the window leaves Prestissimo playing; its icon by the clock opens it again",
             Item::Lyrics => "Opens the lyrics pane when Prestissimo starts (l shows or hides it any time)",
             Item::HideExplicit => "Leaves explicit songs out of search results, pages, Autoplay and stations",
             Item::SoundOutput => "Where everything plays: Apple Music and every plugin, on the output chosen below",
@@ -232,6 +235,7 @@ pub const ROWS: &[Row] = &[
     Row::Header(Section::Playback),
     Row::Item(Item::Autoplay),
     Row::Item(Item::WarmUp),
+    Row::Item(Item::KeepPlaying),
     Row::Item(Item::Lyrics),
     Row::Item(Item::HideExplicit),
     Row::Item(Item::SoundOutput),
@@ -459,6 +463,7 @@ pub struct Settings {
     pub lyrics: bool,
     pub hide_explicit: bool,
     pub warm_up: bool,
+    pub keep_playing: bool,
     pub auto_sync: AutoSync,
     pub open_on: OpenOn,
     pub account: Account,
@@ -496,6 +501,7 @@ impl Settings {
             lyrics: saved.lyrics,
             hide_explicit: saved.hide_explicit,
             warm_up: saved.warm_up,
+            keep_playing: saved.keep_playing,
             auto_sync: saved.auto_sync,
             open_on: saved.open_on,
             ..Settings::default()
@@ -737,6 +743,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.settings.open
     }
 
+    /// Whether closing the window leaves the player playing (Settings' "Keep playing when the
+    /// window closes"; on unless turned off).
+    pub fn keep_playing(&self) -> bool {
+        self.settings.keep_playing
+    }
+
     /// The item under Settings' cursor.
     pub fn settings_selected(&self) -> Option<Item> {
         self.settings.item_at(self.settings.cursor.selected)
@@ -788,6 +800,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Item::SignInAgain if self.sign_in_open => text("Apple's sign-in window is open", Tone::Muted),
             Item::Autoplay => flag(self.autoplay),
             Item::WarmUp => flag(s.warm_up),
+            Item::KeepPlaying => flag(s.keep_playing),
             Item::Lyrics => flag(s.lyrics),
             Item::HideExplicit => flag(s.hide_explicit),
             Item::SoundOutput if self.player.no_output => text("No output is active: connect speakers or headphones", Tone::Warn),
@@ -1281,6 +1294,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     "Warm-up off: the first song after starting takes a few seconds longer".into()
                 });
             }
+            Item::KeepPlaying => {
+                self.settings.keep_playing = !self.settings.keep_playing;
+                self.status = Some(if self.settings.keep_playing {
+                    "Closing the window leaves Prestissimo playing".into()
+                } else {
+                    "Closing the window quits Prestissimo".into()
+                });
+            }
             Item::Lyrics => {
                 self.settings.lyrics = !self.settings.lyrics;
                 self.status = Some(if self.settings.lyrics {
@@ -1714,7 +1735,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// `base` (the app's own fields) with Settings' choices.
     pub(crate) fn settings_saved(&self, base: Saved) -> Saved {
         let s = &self.settings;
-        Saved { lyrics: s.lyrics, hide_explicit: s.hide_explicit, warm_up: s.warm_up, auto_sync: s.auto_sync, open_on: s.open_on, ..base }
+        Saved {
+            lyrics: s.lyrics,
+            hide_explicit: s.hide_explicit,
+            warm_up: s.warm_up,
+            keep_playing: s.keep_playing,
+            auto_sync: s.auto_sync,
+            open_on: s.open_on,
+            ..base
+        }
     }
 }
 
@@ -2347,8 +2376,8 @@ mod tests {
         let path = temp_state("round-trip");
         let mut app = app_with(Saved { view: View::Albums, ..Saved::default() });
         let before = app.saved();
-        assert_eq!((before.lyrics, before.hide_explicit, before.warm_up), (false, false, true));
-        for item in [Item::Autoplay, Item::WarmUp, Item::Lyrics, Item::HideExplicit, Item::Sidebar] {
+        assert_eq!((before.lyrics, before.hide_explicit, before.warm_up, before.keep_playing), (false, false, true, true));
+        for item in [Item::Autoplay, Item::WarmUp, Item::KeepPlaying, Item::Lyrics, Item::HideExplicit, Item::Sidebar] {
             select(&mut app, item);
             key(&mut app, KeyCode::Enter);
         }
@@ -2361,6 +2390,7 @@ mod tests {
         let want = Saved {
             autoplay: false,
             warm_up: false,
+            keep_playing: false,
             lyrics: true,
             hide_explicit: true,
             sidebar: false,
@@ -2381,7 +2411,7 @@ mod tests {
         assert_eq!(again.settings_value(Item::OpenOn), ("Last screen".to_string(), Tone::Choice));
         assert_eq!(again.settings_value(Item::HideExplicit).1, Tone::On);
         // Each again: back to how it was.
-        for item in [Item::Autoplay, Item::WarmUp, Item::Lyrics, Item::HideExplicit, Item::Sidebar] {
+        for item in [Item::Autoplay, Item::WarmUp, Item::KeepPlaying, Item::Lyrics, Item::HideExplicit, Item::Sidebar] {
             select(&mut app, item);
             key(&mut app, KeyCode::Char(' '));
         }
@@ -2398,6 +2428,47 @@ mod tests {
     }
 
     #[test]
+    fn keep_playing_toggles_and_is_saved() {
+        let path = temp_state("keep-playing");
+        let mut app = app();
+        // On by default, right after Warm up playback at start.
+        assert!(app.keep_playing());
+        assert_eq!(app.settings_value(Item::KeepPlaying), ("On".to_string(), Tone::On));
+        assert_eq!(Item::KeepPlaying.label(), "Keep playing when the window closes");
+        assert_eq!(
+            Item::KeepPlaying.about(),
+            "Closing the window leaves Prestissimo playing; its icon by the clock opens it again"
+        );
+        assert_eq!(row_of(Item::KeepPlaying), row_of(Item::WarmUp) + 1);
+        assert!(Item::KeepPlaying.selectable());
+        // Enter turns it off: Off is shown, the app says so, and the state written holds false.
+        select(&mut app, Item::KeepPlaying);
+        key(&mut app, KeyCode::Enter);
+        assert!(!app.keep_playing());
+        assert_eq!(app.settings_value(Item::KeepPlaying), ("Off".to_string(), Tone::Off));
+        assert_eq!(app.status(), Some("Closing the window quits Prestissimo"));
+        assert!(!app.saved().keep_playing);
+        crate::state::save(&path, &app.saved()).unwrap();
+        assert!(!crate::state::load(&path).keep_playing, "it survives a restart");
+        // A new app starts with it off.
+        let again = App::new(FakeCatalog::demo(10), RecordingEngine::default(), crate::state::load(&path));
+        assert!(!again.keep_playing());
+        assert_eq!(again.settings_value(Item::KeepPlaying), ("Off".to_string(), Tone::Off));
+        // Space, Right and Left flip it back on and off again, as every toggle does.
+        key(&mut app, KeyCode::Char(' '));
+        assert!(app.keep_playing());
+        assert_eq!(app.status(), Some("Closing the window leaves Prestissimo playing"));
+        key(&mut app, KeyCode::Right);
+        assert!(!app.keep_playing());
+        key(&mut app, KeyCode::Left);
+        assert!(app.keep_playing());
+        assert!(app.saved().keep_playing);
+        // Turning it off or on touches nothing else Settings holds.
+        assert_eq!(app.saved(), Saved { view: View::Songs, ..Saved::default() });
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn an_old_state_file_starts_the_app_with_every_settings_default() {
         let path = temp_state("old");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2408,6 +2479,8 @@ mod tests {
         assert!(!app.lyrics_shown());
         assert_eq!(app.settings_value(Item::HideExplicit), ("Off".to_string(), Tone::Off));
         assert_eq!(app.settings_value(Item::WarmUp), ("On".to_string(), Tone::On));
+        assert_eq!(app.settings_value(Item::KeepPlaying), ("On".to_string(), Tone::On));
+        assert!(app.keep_playing());
         assert_eq!(app.settings_value(Item::AutoSync), ("Off".to_string(), Tone::Choice));
         assert_eq!(app.settings_value(Item::OpenOn), ("Home".to_string(), Tone::Choice));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

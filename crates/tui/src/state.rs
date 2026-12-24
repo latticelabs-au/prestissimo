@@ -28,6 +28,9 @@ pub struct Saved {
     /// The engine warms Windows' protected playback path as the player starts (Settings; on
     /// unless turned off).
     pub warm_up: bool,
+    /// Closing the window leaves the player playing, and its icon opens the window again
+    /// (Settings; on unless turned off). Off, closing the window quits the player.
+    pub keep_playing: bool,
     /// How often the library syncs again while the player runs (Settings; off by default).
     pub auto_sync: AutoSync,
     /// The screen the player starts on (Settings; Home by default, as the web app starts).
@@ -44,6 +47,7 @@ impl Default for Saved {
             lyrics: false,
             hide_explicit: false,
             warm_up: true,
+            keep_playing: true,
             auto_sync: AutoSync::Off,
             open_on: OpenOn::Home,
         }
@@ -198,6 +202,9 @@ pub fn load(path: &Path) -> Saved {
     if let Some(on) = flag("warm_up") {
         saved.warm_up = on;
     }
+    if let Some(on) = flag("keep_playing") {
+        saved.keep_playing = on;
+    }
     if let Some(every) = json.get("auto_sync").and_then(|v| v.as_str()).and_then(AutoSync::from_name) {
         saved.auto_sync = every;
     }
@@ -218,6 +225,7 @@ pub fn save(path: &Path, saved: &Saved) -> Result<()> {
         "lyrics": saved.lyrics,
         "hide_explicit": saved.hide_explicit,
         "warm_up": saved.warm_up,
+        "keep_playing": saved.keep_playing,
         "auto_sync": saved.auto_sync.name(),
         "open_on": saved.open_on.name(),
     });
@@ -346,7 +354,8 @@ mod tests {
             Saved { lyrics: true, ..base },
             Saved { hide_explicit: true, ..base },
             Saved { warm_up: false, ..base },
-            Saved { lyrics: true, hide_explicit: true, warm_up: false, autoplay: false, sidebar: false, ..base },
+            Saved { keep_playing: false, ..base },
+            Saved { lyrics: true, hide_explicit: true, warm_up: false, keep_playing: false, autoplay: false, sidebar: false, ..base },
         ];
         cases.extend(AutoSync::ALL.map(|auto_sync| Saved { auto_sync, ..base }));
         cases.extend(OpenOn::ALL.map(|open_on| Saved { open_on, ..base }));
@@ -379,8 +388,35 @@ mod tests {
         assert_eq!((s.auto_sync, s.open_on), (AutoSync::Off, OpenOn::Home));
         assert_eq!(s.start_view(), View::Home, "it starts on Home, as before");
         // Values of the wrong kind or unknown names keep the defaults too.
-        std::fs::write(&path, r#"{"lyrics": "yes", "hide_explicit": 1, "warm_up": null, "auto_sync": "weekly", "open_on": 3}"#).unwrap();
+        std::fs::write(&path, r#"{"lyrics": "yes", "hide_explicit": 1, "warm_up": null, "keep_playing": "no", "auto_sync": "weekly", "open_on": 3}"#).unwrap();
         assert_eq!(load(&path), Saved::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_playing_is_on_unless_saved_off() {
+        let dir = std::env::temp_dir().join(format!("prestissimo-state-keep-playing-test-{}", std::process::id()));
+        let path = dir.join("state.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(Saved::default().keep_playing, "it is on by default");
+        // A file written before the setting existed, and a missing file: on.
+        std::fs::write(&path, r#"{"volume": 0.5, "view": "songs"}"#).unwrap();
+        assert!(load(&path).keep_playing);
+        let _ = std::fs::remove_file(&path);
+        assert!(load(&path).keep_playing);
+        // Saved off: off. Saved on: on.
+        std::fs::write(&path, r#"{"keep_playing": false}"#).unwrap();
+        assert!(!load(&path).keep_playing);
+        std::fs::write(&path, r#"{"keep_playing": true}"#).unwrap();
+        assert!(load(&path).keep_playing);
+        // Not a boolean: the default, which is on.
+        std::fs::write(&path, r#"{"keep_playing": "no"}"#).unwrap();
+        assert!(load(&path).keep_playing);
+        // It is written under its own name, and reads back.
+        save(&path, &Saved { keep_playing: false, ..Saved::default() }).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(json.get("keep_playing"), Some(&serde_json::Value::Bool(false)));
+        assert!(!load(&path).keep_playing);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
