@@ -838,7 +838,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 Check::Checking => text("Checking...", Tone::Muted),
                 Check::Done(UpdateCheck::Same) => text("Up to date", Tone::Good),
                 Check::Done(UpdateCheck::Newer(v)) => (format!("Update {v} available"), Tone::Warn),
-                Check::Done(UpdateCheck::Older(_)) => text("Up to date (newer than the latest release)", Tone::Good),
+                Check::Done(UpdateCheck::Older(_)) => text("Up to date (newer than the release)", Tone::Good),
                 Check::Done(UpdateCheck::NoRelease) => text("No release is published yet", Tone::Muted),
                 Check::Done(UpdateCheck::Failed(_)) => text("Could not check", Tone::Warn),
             },
@@ -2872,17 +2872,33 @@ mod tests {
         assert_eq!(sentence(""), "");
     }
 
+    /// The label column is as wide as the longest label and two more, and no wider than half the
+    /// window (`look::columns`), so at 80 columns the longest label of the page ("Keep playing when
+    /// the window closes", 35 cells) is drawn whole and the values start in the middle of the
+    /// window at the latest. A label is never cut to give the values more room, so what the values
+    /// say has to fit the room they get.
     #[test]
     fn the_label_column_fits_the_longest_label_and_the_values_get_the_rest() {
         let (mut app, _) = with_worker(Saved::default());
         ch(&mut app, ',');
         let lines = screen(&app, 80, 30);
-        let longest = ROWS.iter().filter_map(|r| if let Row::Item(i) = r { Some(app.settings_label(*i).chars().count()) } else { None }).max().unwrap();
-        let (_, _, value_x) = crate::look::columns(Rect::new(0, 0, 80, 30), longest);
-        assert!(value_x < 39, "values start before half the width: {value_x}");
+        let labels: Vec<&str> = ROWS.iter().filter_map(|r| if let Row::Item(i) = r { Some(app.settings_label(*i)) } else { None }).collect();
+        let widest = labels.iter().copied().max_by_key(|l| l.chars().count()).unwrap();
+        let longest = widest.chars().count();
+        let (label_x, label_w, value_x) = crate::look::columns(Rect::new(0, 0, 80, 30), longest);
+        assert_eq!(label_w as usize, longest + 2, "the label column fits the longest label and two more");
+        assert!(value_x <= 80 / 2, "the values start in the middle of the window at the latest: {value_x}");
+        assert!(lines.iter().any(|l| l.chars().skip(label_x as usize).collect::<String>().starts_with(widest)), "{widest:?} is drawn whole:\n{}", lines.join("\n"));
         let (label, value) = (app.settings_label(Item::SignedIn).to_owned(), app.settings_value(Item::SignedIn).0);
         let row = lines.iter().find(|l| l.contains(&label)).unwrap_or_else(|| panic!("{}", lines.join("\n")));
         assert!(row.chars().skip(value_x as usize).collect::<String>().starts_with(&value), "{value:?} starts at column {value_x}: {row:?}");
+        // What the values get is 80 - value_x - 1 cells. The update check that finds this build
+        // newer than the release is the longest value a page in its usual state shows, and it
+        // fits (it was cut at 80 columns when it read "Up to date (newer than the latest release)").
+        app.settings_outcome(Outcome::Update(UpdateCheck::Older("0.1.0".into())));
+        let said = app.settings_value(Item::CheckUpdates).0;
+        let room = 80 - value_x as usize - 1;
+        assert!(said.chars().count() <= room, "{said:?} fits in the {room} cells the values get");
     }
 
     #[test]
