@@ -1048,16 +1048,19 @@ fn memory_of(process: HANDLE) -> Memory {
     if asked.is_ok() && counters.PrivateWorkingSetSize > 0 {
         return Memory { working_set: Some(counters.PrivateWorkingSetSize), private_bytes: counters.PrivateUsage };
     }
-    // A Windows that does not know the larger structure (before 10, version 1809): private bytes only.
+    // A Windows that does not document the larger structure (before 10 22H2 or 11 22H2 with the
+    // September 2023 update, whichever it is): private bytes only.
     let mut counters = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
     // SAFETY: as above.
     unsafe { GetProcessMemoryInfo(process, std::ptr::from_mut(&mut counters).cast::<PROCESS_MEMORY_COUNTERS>(), counters.cb) }.expect("the player's memory");
     Memory { working_set: None, private_bytes: counters.PrivateUsage }
 }
 
-/// The first Windows build that knows `PROCESS_MEMORY_COUNTERS_EX2`, and so gives a private working
-/// set: Windows 10, version 1809.
-const PRIVATE_WORKING_SET_FROM_BUILD: u32 = 17763;
+/// The first Windows build that is certain to give a private working set. Microsoft documents
+/// `PROCESS_MEMORY_COUNTERS_EX2` as needing Windows 10 22H2 or Windows 11 22H2, each with the
+/// September 2023 cumulative update, and an earlier build may not give one. Windows 11 24H2
+/// (build 26100) ships with that update, so from this build it is owed.
+const PRIVATE_WORKING_SET_FROM_BUILD: u32 = 26100;
 
 /// This Windows' build number, `CurrentBuildNumber` in the registry (what `winver` shows after the
 /// dot). Not `GetVersionEx`, which says Windows 8 to a program with no manifest for it.
@@ -1372,8 +1375,10 @@ fn the_player_cases_read_the_engine_log_the_process_list_and_memory() {
     // The call works and fills its fields. What a lean test program holds is not asserted.
     assert!(memory.private_bytes > 0, "a running program holds private bytes");
     // `memory_of` gives a private working set only when it is above zero, and otherwise falls back
-    // to the private bytes without a word. So on a Windows that owes one, the check is that it is
-    // given: the memory case would hold the private bytes in its place, and say it held the other.
+    // to the private bytes without a word. So on a Windows that documents one (Windows 11 24H2 and
+    // later, see `PRIVATE_WORKING_SET_FROM_BUILD`), the check is that it is given: the memory case
+    // would hold the private bytes in its place, and say it held the other. An earlier build may
+    // or may not give one, so nothing is asserted there.
     let build = windows_build();
     if build >= PRIVATE_WORKING_SET_FROM_BUILD {
         assert!(memory.working_set.is_some(), "Windows build {build} gives a private working set (from build {PRIVATE_WORKING_SET_FROM_BUILD}), and the memory call did not");
