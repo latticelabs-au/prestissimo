@@ -66,11 +66,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::System::Threading::{GetCurrentProcess, WaitForSingleObject};
 
 #[path = "support/conpty.rs"]
@@ -1054,6 +1055,32 @@ fn memory_of(process: HANDLE) -> Memory {
     Memory { working_set: None, private_bytes: counters.PrivateUsage }
 }
 
+/// The first Windows build that knows `PROCESS_MEMORY_COUNTERS_EX2`, and so gives a private working
+/// set: Windows 10, version 1809.
+const PRIVATE_WORKING_SET_FROM_BUILD: u32 = 17763;
+
+/// This Windows' build number, `CurrentBuildNumber` in the registry (what `winver` shows after the
+/// dot). Not `GetVersionEx`, which says Windows 8 to a program with no manifest for it.
+fn windows_build() -> u32 {
+    let mut text = [0u16; 16];
+    let mut size = std::mem::size_of_val(&text) as u32;
+    // SAFETY: the buffer is `size` bytes long, and the call only writes into it and into `size`.
+    let found = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(text.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    assert_eq!(found, ERROR_SUCCESS, "the registry gives the Windows build number");
+    let digits = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+    String::from_utf16_lossy(&text[..digits]).trim().parse().expect("the Windows build number is a number")
+}
+
 /// Waits until the player `new`, started with `--ready <the event's name>`, serves the pipe: the
 /// way a window waits for the player it started (`window::wait_for`, which ends on the event the
 /// player sets or on the player's end). Fails when the player ends first or `limit` passes.
@@ -1290,7 +1317,8 @@ fn the_player_idles_within_45_mb() {
 /// slip in one shows here and not after twelve minutes of a case: the engine's warm-up line is read
 /// whole or not at all, the engine's log is read from where it was and no earlier, the process list
 /// finds a program started by this one by its name (and by no other parent or name), and a
-/// process's memory is read (this program's own). It runs with the normal suite.
+/// process's memory is read (this program's own, with its private working set on a Windows that
+/// gives one). It runs with the normal suite.
 #[test]
 fn the_player_cases_read_the_engine_log_the_process_list_and_memory() {
     assert_eq!(warm_up_ms("prepared 1: lookup 5 ms\nseed warm-up done in 3100 ms\n"), Some(3100));
@@ -1343,7 +1371,13 @@ fn the_player_cases_read_the_engine_log_the_process_list_and_memory() {
     println!("this program: private working set {:?} MB, private bytes {:.1} MB", memory.working_set.map(mb), mb(memory.private_bytes));
     // The call works and fills its fields. What a lean test program holds is not asserted.
     assert!(memory.private_bytes > 0, "a running program holds private bytes");
-    assert!(memory.working_set.is_none_or(|bytes| bytes > 0), "a private working set that is given is not zero");
+    // `memory_of` gives a private working set only when it is above zero, and otherwise falls back
+    // to the private bytes without a word. So on a Windows that owes one, the check is that it is
+    // given: the memory case would hold the private bytes in its place, and say it held the other.
+    let build = windows_build();
+    if build >= PRIVATE_WORKING_SET_FROM_BUILD {
+        assert!(memory.working_set.is_some(), "Windows build {build} gives a private working set (from build {PRIVATE_WORKING_SET_FROM_BUILD}), and the memory call did not");
+    }
 }
 
 /// The driver itself, on `cmd.exe`, with no Prestissimo and no control pipe. It runs with the
