@@ -27,7 +27,11 @@
 //! ([`crate::control::start_player_prepared`]). Its engine then has the song built there, and
 //! downloaded a little past it, when the answer gives the exact place a moment later. It knows this
 //! player will hand over from the build that a `NowPlaying` answer carries
-//! ([`crate::control::peek`]): a player that would refuse is not prepared for.
+//! ([`crate::control::peek`]): a player that would refuse is not prepared for. The song after the
+//! one that plays is prepared too, from its start. As the answer arrives, the asking player sends its
+//! engine the Play ([`crate::control::HandedOver::started`]): this player's engine went quiet as it
+//! answered, so the song starts without waiting for this player to exit or for the asking player to
+//! start up.
 //!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's private state the way app.rs itself does.
@@ -71,6 +75,17 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// the Play, and a set that leaves it out would make it drop that song.
     pub fn hold_warm_up_for_hand_over(&mut self) {
         self.hand_over_waiting = true;
+    }
+
+    /// The engine was sent the song handed over to play already ([`HandedOver::started`]), the
+    /// moment the answer came and before this app was built. What the engine says of it (it
+    /// plays, its place) would be taken for a stale report of a song nobody asked for until
+    /// [`App::take_handed_over`] has put the song in the queue, so [`App::poll_engine`] leaves what
+    /// it says in the link until then.
+    ///
+    /// [`HandedOver::started`]: crate::control::HandedOver::started
+    pub fn hold_engine_events_for_started_play(&mut self) {
+        self.engine_events_held = true;
     }
 
     /// Whether this player handed over to another player.
@@ -165,9 +180,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// song it was on, at its volume. That song plays on from its place when it was playing;
     /// otherwise it waits there, paused, and Space plays it from there. A plugin that was playing
     /// there instead hears `PlayOn` here, so it is called once this player's plugins are loaded.
+    ///
+    /// A song already sent to the engine ([`HandedOver::started`]) is taken in as playing, with no
+    /// second Play: the engine has it, at the place and the volume it was handed over at.
     pub fn take_handed_over(&mut self, handed: HandedOver) {
         self.hand_over_waiting = false;
-        let HandedOver { songs, current, position, playing, volume, plugin } = handed;
+        self.engine_events_held = false;
+        let HandedOver { songs, current, position, playing, volume, plugin, started } = handed;
         if let Some(id) = plugin {
             self.play_on(&id);
         }
@@ -193,7 +212,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if let Some(i) = current {
             self.queue.jump(i);
             if playing {
-                self.start_current((position > 0.0).then_some(position), true);
+                self.start_current_as((position > 0.0).then_some(position), true, !started);
                 self.update_prefetch();
             } else {
                 // Paused there, with no track in the engine: Space plays it from its place.

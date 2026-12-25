@@ -129,7 +129,9 @@ impl EngineLink for RecordingEngine {
 ///
 /// `from` is the place in the song, in seconds, that it plays at elsewhere: the engine builds the
 /// song there, with its first bytes from there, so the Play that follows at about that place only
-/// moves on a little, however far into the song it is. None builds it from its start.
+/// moves on a little, however far into the song it is. None builds it from its start. `next` is the
+/// song that follows it there, when there is one: it is prepared from its start, after the first,
+/// and is not waited for.
 ///
 /// The `Prefetched` the wait ends on is normally that of the song at the place: an engine that
 /// starts has its warm-up seed (kept by any engine that prepared a song from its start, the other
@@ -148,7 +150,7 @@ impl EngineLink for RecordingEngine {
 /// The wait sleeps until the link's waker says an event is ready, as the player's loop does. A link
 /// that cannot wake the caller (see [`EngineLink::set_waker`]) is not waited on: what it has
 /// ready is read once, and the call returns.
-pub fn prepare_song<E: EngineLink + ?Sized>(engine: &mut E, catalog_id: &str, from: Option<f64>, output: Option<&str>, wait: Duration) -> Vec<Event> {
+pub fn prepare_song<E: EngineLink + ?Sized>(engine: &mut E, catalog_id: &str, next: Option<&str>, from: Option<f64>, output: Option<&str>, wait: Duration) -> Vec<Event> {
     let deadline = Instant::now() + wait;
     let (wake, woken) = mpsc::channel::<()>();
     let wakes = engine.set_waker(Arc::new(move || {
@@ -156,7 +158,8 @@ pub fn prepare_song<E: EngineLink + ?Sized>(engine: &mut E, catalog_id: &str, fr
     }));
     let mut heard = Vec::new();
     let told = output.map(|device| Command::SetOutput { device: Some(device.to_owned()) });
-    let prepare = [Command::Warm { catalog_id: catalog_id.to_owned() }, Command::Prefetch { catalog_ids: vec![catalog_id.to_owned()], from }];
+    let prefetch = Command::Prefetch { catalog_ids: std::iter::once(catalog_id).chain(next).map(str::to_owned).collect(), from };
+    let prepare = [Command::Warm { catalog_id: catalog_id.to_owned() }, prefetch];
     for command in told.into_iter().chain(prepare) {
         if engine.send(command).is_err() {
             return heard;
@@ -1010,11 +1013,22 @@ mod tests {
             says(event);
         }
         let t = Instant::now();
-        let heard = prepare_song(&mut engine, "7", Some(42.5), None, Duration::from_secs(5));
+        let heard = prepare_song(&mut engine, "7", None, Some(42.5), None, Duration::from_secs(5));
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         assert_eq!(engine.sent, warm_and_prefetch("7", Some(42.5)), "the song is prepared at the place it plays at elsewhere");
         assert_eq!(heard, [Event::Ready { startup_ms: 5 }, Event::Prefetched { catalog_id: "8".into() }, Event::Prefetched { catalog_id: "7".into() }]);
         assert_eq!(engine.queue.lock().unwrap().iter().cloned().collect::<Vec<_>>(), [warmed], "what came after is left for the app's loop");
+    }
+
+    /// The song that follows is prepared with it, in the one Prefetch after the song, and is not
+    /// waited for: the wait ends on the first song's word.
+    #[test]
+    fn the_song_after_it_is_prepared_too_and_not_waited_for() {
+        let mut engine = Waking::default();
+        engine.says()(Event::Prefetched { catalog_id: "7".into() });
+        let heard = prepare_song(&mut engine, "7", Some("8"), Some(42.5), None, Duration::from_secs(5));
+        assert_eq!(heard, [Event::Prefetched { catalog_id: "7".into() }]);
+        assert_eq!(engine.sent, [Command::Warm { catalog_id: "7".into() }, Command::Prefetch { catalog_ids: vec!["7".into(), "8".into()], from: Some(42.5) }]);
     }
 
     /// The output chosen in Settings goes first, so the song is built on the output it plays on; the
@@ -1023,14 +1037,14 @@ mod tests {
     fn the_output_chosen_goes_before_the_song_is_prepared() {
         let mut engine = Waking::default();
         engine.says()(Event::Prefetched { catalog_id: "7".into() });
-        let heard = prepare_song(&mut engine, "7", Some(42.5), Some("{endpoint}"), Duration::from_secs(5));
+        let heard = prepare_song(&mut engine, "7", None, Some(42.5), Some("{endpoint}"), Duration::from_secs(5));
         assert_eq!(heard, [Event::Prefetched { catalog_id: "7".into() }]);
         let mut sent = vec![Command::SetOutput { device: Some("{endpoint}".into()) }];
         sent.extend(warm_and_prefetch("7", Some(42.5)));
         assert_eq!(engine.sent, sent);
 
         let mut engine = Waking { fail: true, ..Waking::default() };
-        assert!(prepare_song(&mut engine, "7", None, Some("{endpoint}"), Duration::from_secs(5)).is_empty());
+        assert!(prepare_song(&mut engine, "7", None, None, Some("{endpoint}"), Duration::from_secs(5)).is_empty());
         assert!(engine.sent.is_empty());
     }
 
@@ -1060,14 +1074,14 @@ mod tests {
             let mut engine = Waking::default();
             engine.says()(event.clone());
             let t = Instant::now();
-            let heard = prepare_song(&mut engine, "7", None, None, Duration::from_secs(5));
+            let heard = prepare_song(&mut engine, "7", None, None, None, Duration::from_secs(5));
             assert!(t.elapsed() < Duration::from_secs(1), "{event:?}: {:?}", t.elapsed());
             assert_eq!(heard, [event]);
         }
         let mut engine = Waking::default();
         engine.says()(error(Some("8"), false));
         let t = Instant::now();
-        let heard = prepare_song(&mut engine, "7", None, None, Duration::from_millis(200));
+        let heard = prepare_song(&mut engine, "7", None, None, None, Duration::from_millis(200));
         assert!(t.elapsed() >= Duration::from_millis(200), "an error about another song is no answer: {:?}", t.elapsed());
         assert_eq!(heard, [error(Some("8"), false)]);
     }
@@ -1079,7 +1093,7 @@ mod tests {
         let mut engine = Waking::default();
         let looks = engine.looks.clone();
         let t = Instant::now();
-        let heard = prepare_song(&mut engine, "7", None, None, Duration::from_millis(300));
+        let heard = prepare_song(&mut engine, "7", None, None, None, Duration::from_millis(300));
         let took = t.elapsed();
         assert!(heard.is_empty());
         assert_eq!(engine.sent, warm_and_prefetch("7", None), "from its start when no place is given");
@@ -1088,7 +1102,7 @@ mod tests {
 
         let mut engine = Waking { fail: true, ..Waking::default() };
         let t = Instant::now();
-        assert!(prepare_song(&mut engine, "7", None, None, Duration::from_secs(5)).is_empty());
+        assert!(prepare_song(&mut engine, "7", None, None, None, Duration::from_secs(5)).is_empty());
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
@@ -1103,7 +1117,7 @@ mod tests {
             says(Event::Prefetched { catalog_id: "7".into() });
         });
         let t = Instant::now();
-        let heard = prepare_song(&mut engine, "7", None, None, Duration::from_secs(10));
+        let heard = prepare_song(&mut engine, "7", None, None, None, Duration::from_secs(10));
         let took = t.elapsed();
         saying.join().unwrap();
         assert_eq!(heard, [Event::Prefetched { catalog_id: "7".into() }]);
@@ -1117,14 +1131,14 @@ mod tests {
     fn a_link_that_cannot_wake_is_read_once_and_not_waited_on() {
         let mut engine = RecordingEngine::default();
         let t = Instant::now();
-        assert!(prepare_song(&mut engine, "7", None, None, Duration::from_secs(5)).is_empty());
+        assert!(prepare_song(&mut engine, "7", None, None, None, Duration::from_secs(5)).is_empty());
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         assert_eq!(engine.sent, warm_and_prefetch("7", None), "from its start when no place is given");
 
         // What it has ready is heard, up to its word on the song.
         let mut engine = RecordingEngine::default();
         engine.events.extend([Event::Ready { startup_ms: 1 }, Event::Prefetched { catalog_id: "7".into() }, Event::Warmed { catalog_id: "7".into(), ms: 5 }]);
-        let heard = prepare_song(&mut engine, "7", None, None, Duration::from_secs(5));
+        let heard = prepare_song(&mut engine, "7", None, None, None, Duration::from_secs(5));
         assert_eq!(heard, [Event::Ready { startup_ms: 1 }, Event::Prefetched { catalog_id: "7".into() }]);
         assert_eq!(engine.events.len(), 1);
     }

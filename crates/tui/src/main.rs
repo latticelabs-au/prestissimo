@@ -112,16 +112,18 @@ fn plugin_places(state_path: &Path) -> PluginPlaces {
 
 /// What starts the app before it runs: it is the player, which has no window until one attaches and
 /// pairs only with a window of its own build. A player of another build handed songs over when
-/// `handed`: a window that attaches before the first pass must not warm the engine with the
+/// `handed` is given: a window that attaches before the first pass must not warm the engine with the
 /// library's first song, as the song handed over is what the warm-up starts with. The plugins load
 /// after the first frame ([`launch`]), so what was handed over comes back for the player to take in
-/// then. The icon by the clock opens a window: found and started off the loop's thread, and a
-/// failure is logged, since nobody may be attached to read a status line, and shown too.
+/// then. A song the engine was sent to play already ([`HandedOver::started`]) keeps what the engine
+/// says of it in the link until it is taken in, or it would be taken for a stale report. The icon
+/// by the clock opens a window: found and started off the loop's thread, and a failure is logged,
+/// since nobody may be attached to read a status line, and shown too.
 ///
 /// `prepared` is what the engine said as this player prepared the song it takes over (see
 /// [`control::start_player_prepared`]): the app hears it now, as it would have heard it from its
 /// loop, so it knows its engine is up and has nothing to warm again.
-fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: bool, notifier: &Notifier, prepared: Vec<Event>) {
+fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: Option<&HandedOver>, notifier: &Notifier, prepared: Vec<Event>) {
     app.set_headless();
     app.set_build(prestissimo_tui::build::id());
     let n = notifier.clone();
@@ -133,8 +135,11 @@ fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: bool, notifier:
             n.send(Update::Status(what));
         });
     });
-    if handed {
+    if let Some(handed) = handed {
         app.hold_warm_up_for_hand_over();
+        if handed.started {
+            app.hold_engine_events_for_started_play();
+        }
     }
     for event in prepared {
         app.on_engine_event(event);
@@ -218,7 +223,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         app.set_inbox(inbox);
         // The demo's songs are not Apple Music's: no warm-up and no prefetch for them.
         app.set_demo();
-        begin(&mut app, handed.is_some(), &notifier, prepared);
+        begin(&mut app, handed.as_ref(), &notifier, prepared);
         if window_started_it {
             app.expect_window();
         }
@@ -236,11 +241,17 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         .is_none_or(|t| now_unix().saturating_sub(t) > RESYNC_AFTER.as_secs());
 
     let saved = start_state(&state_path);
+    // A song the engine plays already was handed over at its volume, and the engine has it: the app
+    // starts at that volume, and tells the engine the volume it has.
+    let saved = match &handed {
+        Some(handed) if handed.started => prestissimo_tui::Saved { volume: f64::from(handed.volume) / 100.0, ..saved },
+        _ => saved,
+    };
     let mut app = App::new(library, engine, saved);
     app.set_inbox(inbox);
     // The player loads its plugins after its first frame, and takes in what a player of another
     // build handed over then.
-    begin(&mut app, handed.is_some(), &notifier, prepared);
+    begin(&mut app, handed.as_ref(), &notifier, prepared);
     if window_started_it {
         app.expect_window();
     }

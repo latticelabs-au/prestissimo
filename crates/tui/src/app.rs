@@ -468,6 +468,10 @@ pub struct App<C, E> {
     /// What a player of another build handed over is waiting to be taken in
     /// ([`App::hold_warm_up_for_hand_over`]).
     hand_over_waiting: bool,
+    /// The engine was sent the song handed over to play already ([`crate::control::HandedOver::started`]), before
+    /// this app was built: what the engine says of it waits until the song is in the queue
+    /// ([`App::hold_engine_events_for_started_play`]), or it would be taken for a stale report.
+    engine_events_held: bool,
     /// A window is on its way: one started this player and has not attached yet
     /// ([`App::expect_window`]), or one was answered `Ok` to its `Attach` and the connection's
     /// thread attaches the link a moment after ([`App::attach_pending`]).
@@ -595,6 +599,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             open_wanted: None,
             plugins_loaded: false,
             hand_over_waiting: false,
+            engine_events_held: false,
             attach_pending: false,
             demo: false,
             icon_shown: false,
@@ -2281,6 +2286,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     fn begin_play(&mut self, catalog_id: String, duration_ms: u32, from: Option<f64>, fresh: bool) {
+        self.begin_play_as(catalog_id, duration_ms, from, fresh, true);
+    }
+
+    /// [`App::begin_play`], sending the engine the Play only when `send` (false when the engine was
+    /// sent it already, before this app was built: see [`crate::control::HandedOver::started`]).
+    fn begin_play_as(&mut self, catalog_id: String, duration_ms: u32, from: Option<f64>, fresh: bool, send: bool) {
         let p = &mut self.player;
         p.state = PlayState::Loading;
         p.position = from.unwrap_or(0.0);
@@ -2306,7 +2317,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if !self.played.contains(&catalog_id) {
             self.played.insert(catalog_id.clone());
         }
-        if self.send(Command::Play { catalog_id, position: from }) {
+        if !send || self.send(Command::Play { catalog_id, position: from }) {
             self.player.engine_alive = true;
             let generation = self.engine.generation();
             if generation != self.engine_generation {
@@ -2324,13 +2335,19 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Plays the queue's current song from `from` seconds (the start when None).
     fn start_current(&mut self, from: Option<f64>, fresh: bool) {
+        self.start_current_as(from, fresh, true);
+    }
+
+    /// [`App::start_current`], sending the engine the Play only when `send` (see
+    /// [`App::begin_play_as`]).
+    fn start_current_as(&mut self, from: Option<f64>, fresh: bool, send: bool) {
         let Some(song) = self.queue.current() else { return };
         let (Some(id), ms) = (song.catalog_id.clone(), song.duration_ms) else { return };
         // A live broadcast is joined where it is, never from a position (see [`pages`]).
         let from = from.filter(|_| !self.is_live(song));
         let recording = crate::autoplay::recording_key(&song.name, &song.artist);
         self.played_recordings.extend(recording);
-        self.begin_play(id, ms, from, fresh);
+        self.begin_play_as(id, ms, from, fresh, send);
     }
 
     /// Tells the engine which songs come next, when that set changed.
@@ -2650,6 +2667,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Applies every event the engine has sent; true if there were any.
     pub fn poll_engine(&mut self) -> bool {
+        if self.engine_events_held {
+            return false;
+        }
         let mut any = false;
         while let Some(ev) = self.engine.try_recv() {
             self.on_engine_event(ev);
@@ -3975,6 +3995,7 @@ mod tests {
             playing: false,
             volume: 50,
             plugin: None,
+            started: false,
         };
         a.take_handed_over(handed);
         a.enable_auto_warm();

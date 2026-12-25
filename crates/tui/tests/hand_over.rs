@@ -866,7 +866,7 @@ fn a_paused_song_handed_over_waits_paused_and_space_plays_it_from_its_place() {
     let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
     app.resize(200, 60);
     app.engine_mut().take_sent();
-    app.take_handed_over(HandedOver { songs: songs.clone(), current: Some(2), position: 30.5, playing: false, volume: 50, plugin: None });
+    app.take_handed_over(HandedOver { songs: songs.clone(), current: Some(2), position: 30.5, playing: false, volume: 50, plugin: None, started: false });
     assert_eq!((app.queue().len(), app.queue().pos()), (10, Some(2)));
     assert!(app.engine().sent.iter().all(|c| !matches!(c, Command::Play { .. })), "{:?}", app.engine().sent);
     let now = app.now_playing().unwrap();
@@ -943,11 +943,14 @@ fn commands(stamps: &Stamps) -> Vec<Command> {
 }
 
 /// Whether `sent` begins as a new build prepares `id` at the place it plays at there: `Warm`, then a
-/// `Prefetch` at 42 s in, or a little after (the player there plays on while it is looked at).
+/// `Prefetch` at 42 s in, or a little after (the player there plays on while it is looked at), of
+/// that song and the one after it, which is prepared from its start.
 fn prepares_at_the_place(sent: &[Command], id: &str) -> bool {
+    let songs = ten_songs();
+    let after = songs.iter().position(|s| s.catalog_id.as_deref() == Some(id)).and_then(|i| songs.get(i + 1)).and_then(|s| s.catalog_id.clone());
     match sent {
         [Command::Warm { catalog_id: warmed }, Command::Prefetch { catalog_ids, from: Some(place) }, ..] => {
-            warmed == id && catalog_ids.as_slice() == [id.to_owned()] && (42.0..43.0).contains(place)
+            warmed == id && catalog_ids.as_slice() == [Some(id.to_owned()), after].into_iter().flatten().collect::<Vec<_>>().as_slice() && (42.0..43.0).contains(place)
         }
         _ => false,
     }
@@ -963,6 +966,12 @@ fn no_state() -> PathBuf {
 /// sent `Shutdown` the moment the player carries out a hand-over, so that stamp is when it
 /// received the request.
 fn stand_in(name: &str, songs: &[SongInfo], paused: bool, stamps: &Stamps) -> std::thread::JoinHandle<anyhow::Result<player::Exit>> {
+    stand_in_holding(name, songs, paused, stamps, Duration::ZERO)
+}
+
+/// [`stand_in`] that holds the pipe for `hold` after its loop has ended, as a player does that takes
+/// its time to exit (its plugins quit, its media keys stop, its engine drops).
+fn stand_in_holding(name: &str, songs: &[SongInfo], paused: bool, stamps: &Stamps, hold: Duration) -> std::thread::JoinHandle<anyhow::Result<player::Exit>> {
     let (ready, is_ready) = channel();
     let (name, songs, stamps) = (name.to_owned(), songs.to_vec(), Arc::clone(stamps));
     let headless = std::thread::spawn(move || {
@@ -981,6 +990,7 @@ fn stand_in(name: &str, songs: &[SongInfo], paused: bool, stamps: &Stamps) -> st
         assert_eq!(app.now_playing().map(|n| n.state), Some(if paused { "paused" } else { "playing" }.to_owned()));
         ready.send(()).unwrap();
         let result = run_player(app);
+        std::thread::sleep(hold);
         // Its process would exit now, and the pipe with it.
         serving.stop();
         result
@@ -1008,6 +1018,7 @@ fn a_new_build_prepares_the_song_before_it_asks_to_take_over() {
     let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine, &no_state());
     let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
     let handed = handed.expect("the player handed over");
+    assert!(handed.started, "the song was sent to the engine to play as the answer came");
     assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
 
     // Warm, then Prefetch, for the song that plays there, at the place it plays at (42 s): the first two
@@ -1032,6 +1043,61 @@ fn a_new_build_prepares_the_song_before_it_asks_to_take_over() {
     let sent = commands(&new);
     let played = sent.iter().position(|c| matches!(c, Command::Play { catalog_id, position: Some(p) } if *catalog_id == id && *p >= 42.0)).expect("the song plays on from its place");
     assert!(played >= 2, "it plays after it was prepared: {sent:?}");
+    assert_eq!(sent.iter().filter(|c| matches!(c, Command::Play { .. })).count(), 1, "the Play went once, as the answer came, and not again as the app took the song in: {sent:?}");
+    assert_eq!(app.now_playing().map(|n| n.state), Some("loading".to_owned()), "the song is taken in as one that is starting");
+    serving.stop();
+}
+
+/// The other player's engine is muted the moment it answers the hand-over, so the new build starts
+/// the song as the answer arrives: not once that player has exited and let the pipe go, and not
+/// once this one has started up and loaded its plugins. The song is sent at the volume it was heard
+/// at, before the Play. What the engine says of it waits in the link until the app has the song in
+/// its queue (or it would be dropped as a report of a song nobody asked for), and the app then takes
+/// the song in as playing, with no second Play.
+#[test]
+fn a_new_build_starts_the_song_as_the_answer_comes_and_not_once_the_other_player_has_exited() {
+    let name = unique_name();
+    let songs = ten_songs();
+    let id = songs[3].catalog_id.clone().unwrap();
+    let hold = Duration::from_millis(600);
+    let old = Stamps::default();
+    let headless = stand_in_holding(&name, &songs, false, &old, hold);
+
+    let new = Stamps::default();
+    let mut engine = StampedEngine::new(&new);
+    let (n, its) = inbox();
+    let (started, _heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine, &no_state());
+    let served_at = Instant::now();
+    let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
+    let handed = handed.expect("the player handed over");
+    assert!(handed.started);
+    assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
+
+    let sent = new.lock().unwrap().clone();
+    let at = sent.iter().position(|(_, c)| matches!(c, Command::Play { catalog_id, position: Some(p) } if *catalog_id == id && *p >= 42.0)).expect("the song was sent to play");
+    // The other player was sent Shutdown as it answered; its engine had gone quiet by the Play.
+    let muted = old.lock().unwrap().iter().find(|(_, c)| *c == Command::Shutdown).map(|(at, _)| *at).expect("the other player carried out the hand-over");
+    assert!(sent[at].0 >= muted, "nothing plays twice");
+    // Sent while that player still held the pipe for `hold`: well before this one served it.
+    let early = served_at.duration_since(sent[at].0);
+    assert!(early >= hold / 2, "the song was sent {early:?} before the pipe was let go");
+    // At the volume it was heard at (the other player's, half), just before.
+    assert_eq!(sent[at - 1].1, Command::SetVolume { volume: 0.5 }, "{sent:?}");
+
+    // What the engine says waits until the song is in the queue.
+    let mut app = App::new(FakeCatalog::demo(100), engine, Saved::default());
+    app.set_inbox(its);
+    app.hold_warm_up_for_hand_over();
+    app.hold_engine_events_for_started_play();
+    app.engine_mut().inner.events.push_back(EngineEvent::Loading { catalog_id: id.clone() });
+    app.engine_mut().inner.events.push_back(EngineEvent::Playing { catalog_id: id.clone(), position: 43.0, duration: 200.0, first_audio_ms: Some(40) });
+    assert!(!app.poll_engine(), "held until the song is in the queue");
+    assert_eq!(app.now_playing(), None);
+    app.take_handed_over(handed);
+    assert_eq!(app.now_playing().map(|n| n.state), Some("loading".to_owned()));
+    assert!(app.poll_engine(), "what it said while the song was starting is heard now");
+    assert_eq!(app.now_playing().map(|n| (n.state, n.song.catalog_id)), Some(("playing".to_owned(), Some(id.clone()))));
+    assert_eq!(commands(&new).iter().filter(|c| matches!(c, Command::Play { .. })).count(), 1, "one Play");
     serving.stop();
 }
 
@@ -1154,7 +1220,7 @@ fn what_a_window_shows_is_prefetched_once_a_paused_hand_over_is_taken_in() {
     app.hold_warm_up_for_hand_over();
     app.window_attached(None);
     assert!(app.engine_mut().take_sent().iter().all(|c| !matches!(c, Command::Prefetch { .. })), "held while a hand-over waits");
-    app.take_handed_over(HandedOver { songs, current: Some(3), position: 42.0, playing: false, volume: 50, plugin: None });
+    app.take_handed_over(HandedOver { songs, current: Some(3), position: 42.0, playing: false, volume: 50, plugin: None, started: false });
     assert!(app.engine_mut().take_sent().iter().any(|c| matches!(c, Command::Prefetch { .. })), "prefetched once it is taken in");
 }
 
@@ -1197,7 +1263,10 @@ fn a_new_build_whose_engine_does_not_answer_takes_over_after_the_wait() {
     let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
     assert!(handed.is_some(), "it took over all the same");
     assert!(heard.is_empty(), "{heard:?}");
-    assert_eq!(commands(&new).len(), 2, "Warm and Prefetch went: {:?}", commands(&new));
+    // Warm and Prefetch went, and then, as the answer came, the volume and the Play: the engine said
+    // nothing, and the song is sent to it all the same, as the app would have sent it.
+    let sent = commands(&new);
+    assert!(matches!(sent.as_slice(), [Command::Warm { .. }, Command::Prefetch { .. }, Command::SetVolume { .. }, Command::Play { .. }]), "{sent:?}");
     assert!(took >= control::PREPARE_WAIT && took < control::PREPARE_WAIT + Duration::from_secs(2), "{took:?}");
     assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
     serving.stop();

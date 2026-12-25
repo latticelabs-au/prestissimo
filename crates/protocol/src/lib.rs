@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 
 pub mod control;
-/// Starting the player detached, and opening a process by id.
+/// Starting the player detached, and a window in a console of its own, with the process handle
+/// from the spawn.
 pub mod spawn;
 pub mod window;
 
