@@ -52,3 +52,5 @@ prestissimo-plugin-fixture = { path = "../plugin-fixture" }
 serde = { version = "1", features = ["derive"] }
 # tests/plugin_cli.rs gives its fake plugin list each DLL's SHA-256.
 sha2 = "0.11"
+# tests/e2e_real_engine.rs finds the engine a player started (a process list) and reads a player's memory.
+windows = { version = "0.62", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus"] }

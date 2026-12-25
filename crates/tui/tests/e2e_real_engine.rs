@@ -16,6 +16,28 @@
 //!   .\build.ps1 build --release --workspace
 //!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine '--' --ignored --nocapture --test-threads=1
 //!
+//! Four more ignored cases run the real player, `prestissimo.exe --headless`, with its own library
+//! and the real engine, and look at it from outside, through its control pipe and its processes. A
+//! window is attached the way `window::run` attaches one, with no terminal. Each starts the
+//! programs it needs, ends them as it ends whatever way that is, and stops with a message when a
+//! precondition is missing (a player already running, no sign-in, no built program). They play at
+//! volume 0, read the song to play from the user's synced library (read only), and run in the same
+//! isolated folders as the cases above:
+//!
+//! - `closing_the_window_keeps_playing`: a window closes while a song plays, and three seconds
+//!   later the song has played on by at least 2.5 s, in the same engine.
+//! - `a_window_opening_warms_the_engine`: the engine has exited, a window attaches, and the time to
+//!   the engine being warm is printed (20 windows, one player; about 12 minutes).
+//! - `a_new_build_takes_over_at_the_same_place`: a second player of another build, a copy of the
+//!   program with another write time, takes over from the player that plays; the times to serving
+//!   the pipe and to playing the song on from the same place are printed (20 runs).
+//! - `the_player_idles_within_45_mb`: with its engine exited, the player holds at most 45 MB.
+//!
+//! They need the saved sign-in, the network, a synced library and, for all but the last, an active
+//! audio output:
+//!
+//!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine closing_the_window '--' --ignored --nocapture --test-threads=1
+//!
 //! One more test here is not ignored: the check of the pseudo console driver itself (the one with
 //! `pseudo_console_driver` in its name). It starts `cmd.exe`, not Prestissimo, needs no token, network,
 //! audio output or control pipe, and runs with the normal suite.
@@ -23,22 +45,30 @@
 //! Prints timings only (never lyrics or library contents beyond the queried word).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use prestissimo_protocol::control::{pipe_name, ControlRequest, ControlResponse};
+use prestissimo_library::{Album, LibrarySource, Playlist, Song};
+use prestissimo_protocol::control::{pipe_name, ControlRequest, ControlResponse, NowPlaying, SongInfo};
+use prestissimo_protocol::window::{read_output, Key, KeyCode as WindowKeyCode, KeyKind, WindowInput, WindowOutput};
 use prestissimo_tui::app::search::Section;
-use prestissimo_tui::app::{CatalogState, PlayState};
+use prestissimo_tui::app::{CatalogState, PlayState, WARM_RETRY};
+use prestissimo_tui::control::player_args;
+use prestissimo_tui::state::{self, OpenOn};
+use prestissimo_tui::window::{self, Attached, Outcome, Started, PLAYER_READY_WAIT};
 use prestissimo_tui::{App, FakeCatalog, ProcessEngine, Saved, View};
 use std::ffi::{OsStr, OsString};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Pipes::WaitNamedPipeW;
-use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForMultipleObjects, WaitForSingleObject};
 
 #[path = "support/conpty.rs"]
 mod conpty;
@@ -432,17 +462,31 @@ struct Headless(Child);
 
 impl Headless {
     fn start(exe: &Path, vars: &[(&'static str, OsString)]) -> Headless {
+        Headless::start_with(exe, &["--headless"], vars)
+    }
+
+    /// The program with `args`. Of the variables that change what a player does, only `vars` reach
+    /// it: one this program's own environment has (the engine of an earlier case, say) does not.
+    fn start_with(exe: &Path, args: &[&str], vars: &[(&'static str, OsString)]) -> Headless {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let child = Command::new(exe)
-            .arg("--headless")
+            .args(args)
+            .env_remove("PRESTISSIMO_DEMO")
+            .env_remove("PRESTISSIMO_ENGINE")
+            .env_remove("PRESTISSIMO_ENGINE_IDLE_SECS")
             .envs(vars.iter().map(|(name, value)| (*name, value)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .unwrap_or_else(|e| panic!("could not start {} --headless: {e}", exe.display()));
+            .unwrap_or_else(|e| panic!("could not start {} {}: {e}", exe.display(), args.join(" ")));
         Headless(child)
+    }
+
+    /// The player's process id.
+    fn id(&self) -> u32 {
+        self.0.id()
     }
 
     /// Whether the player still runs.
@@ -575,6 +619,641 @@ fn a_key_in_the_window_redraws() {
     }
     quit_the_player(window);
     report("key -> frame", &times);
+}
+
+// ---- the player outlives its window ----
+//
+// Since soft close the window is a view of the player: closing it stops nothing, a window that
+// opens warms a stopped engine, and a new build takes over from the player that plays. These cases
+// run the real player (`prestissimo.exe --headless` with its own library, not the demo) with the
+// real engine, and look at it from outside, through its control pipe and its processes. A window
+// is attached the way `window::run` attaches one (`window::connect`), without a terminal.
+//
+// Three of them play a real song at volume 0 and need the saved sign-in, the network and an active
+// audio output; they take the song from the library the user has synced, read only. The memory
+// case needs the sign-in only. Each runs in the same isolated folders as the cases above, and the
+// player is given only what it needs of the user's setup: the sign-in in its environment (never
+// printed), a library of that one song synced just now (so nothing syncs), Apple's cached
+// developer token and the engine's warm-up seed when the user has them, and a saved state with
+// the volume at 0. Every program a case starts ends as the case does, whatever way it ends.
+
+/// A song at least this long is played, so it cannot end during a case.
+const MIN_SONG_MS: u32 = 90_000;
+/// How long a song may take to play after the Play (the engine starts or is warm, the song is
+/// prepared, the audio starts).
+const PLAY_LIMIT: Duration = Duration::from_secs(30);
+/// How long a window stays open, and how long the case waits after it closed.
+const WINDOW_OPEN: Duration = Duration::from_secs(1);
+const AFTER_CLOSE: Duration = Duration::from_secs(3);
+/// The least a song's place moves on in [`AFTER_CLOSE`]: the player reports it every 250 ms.
+const LEAST_ADVANCE: f64 = 2.5;
+/// A song plays this long before a new build takes over from the player that plays it, so the
+/// take-over is at a place well into it.
+const PLAYED_BEFORE_TAKE_OVER: f64 = 3.0;
+/// How long a take-over may take in all, from the new player's start. The longest it can is the
+/// look at what plays, the preparation, and the wait for the other player to exit.
+const TAKE_OVER_LIMIT: Duration = Duration::from_secs(40);
+/// A new player's place may be this far ahead of what the old one's place and the time since
+/// allow, before the case says it did not play on from the same place.
+const PLACE_SLACK: f64 = 1.0;
+/// The engine exits this many seconds after it last had work, so a case does not wait for the
+/// default ten minutes.
+const ENGINE_IDLE_SECS: &str = "10";
+/// How long the player may take to start its engine as it starts, and how long the engine may take
+/// to exit afterwards (its warm-up, then the idle limit above).
+const ENGINE_COMES: Duration = Duration::from_secs(20);
+const ENGINE_GOES: Duration = Duration::from_secs(60);
+/// How long the engine may take to say it is warm.
+const WARM_LIMIT: Duration = Duration::from_secs(60);
+/// A window opening warms the engine only this long after the last warm-up (`app::WARM_RETRY`),
+/// and the case waits this much longer than that.
+const WARM_MARGIN: Duration = Duration::from_secs(2);
+/// The player rests this long once its engine has exited, so what it does as it starts is done
+/// before its memory is read.
+const IDLE_SETTLE: Duration = Duration::from_secs(5);
+/// The owner's figure for the idle player, in megabytes.
+const IDLE_LIMIT_MB: f64 = 45.0;
+
+/// What the cases that run the real player take of the user's own setup, read only: the Apple Music
+/// sign-in, and a song to play from the library the user has synced. The token goes to the
+/// programs under test in their environment and is never printed: this type has no `Debug`.
+struct Apple {
+    token: String,
+    song: Song,
+}
+
+impl Apple {
+    fn require() -> Apple {
+        let token = std::env::var("PRESTISSIMO_USER_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| std::fs::read_to_string(prestissimo_apple::config_dir().join("user-token.txt")).ok())
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| panic!("these cases play through Apple Music and need the saved sign-in: run `prestissimo setup` first (or set PRESTISSIMO_USER_TOKEN)"));
+        let library = prestissimo_library::open_read_only(&prestissimo_library::default_path())
+            .unwrap_or_else(|e| panic!("sync the library first (these cases play a song from it): {e:#}"));
+        let song = library
+            .songs(prestissimo_library::SongSort::Name, 0, 2000)
+            .expect("the library's songs")
+            .into_iter()
+            .find(|s| s.catalog_id.as_deref().is_some_and(|id| !prestissimo_apple::radio::is_radio_id(id)) && s.duration_ms >= MIN_SONG_MS)
+            .unwrap_or_else(|| panic!("no song of {} s or more with a catalogue id in the first 2,000 songs of the library: sync it first", MIN_SONG_MS / 1000));
+        Apple { token, song }
+    }
+
+    /// The song as the control protocol carries it.
+    fn info(&self) -> SongInfo {
+        let song = &self.song;
+        SongInfo { catalog_id: song.catalog_id.clone(), name: song.name.clone(), artist: song.artist.clone(), album: song.album.clone(), duration_ms: song.duration_ms }
+    }
+}
+
+/// A library source with one song in it, to give the player a library that is neither empty nor
+/// stale, so that it syncs nothing.
+struct OneSong(Song);
+
+impl LibrarySource for OneSong {
+    fn songs(&self, progress: &mut dyn FnMut(usize, Option<usize>)) -> anyhow::Result<Vec<Song>> {
+        progress(1, Some(1));
+        Ok(vec![self.0.clone()])
+    }
+
+    fn albums(&self) -> anyhow::Result<Vec<Album>> {
+        Ok(Vec::new())
+    }
+
+    fn playlists(&self) -> anyhow::Result<Vec<Playlist>> {
+        Ok(Vec::new())
+    }
+
+    fn playlist_tracks(&self, _: &Playlist) -> anyhow::Result<Vec<Song>> {
+        Ok(Vec::new())
+    }
+}
+
+impl Home {
+    /// The player's own folder in the isolated `%LOCALAPPDATA%`, and in the isolated `%APPDATA%`.
+    fn local(&self) -> PathBuf {
+        self.root.join("local").join("prestissimo")
+    }
+
+    fn roaming(&self) -> PathBuf {
+        self.root.join("roaming").join("prestissimo")
+    }
+
+    /// What the real player needs of the user's setup, after [`Home::reset`]: a library of the one
+    /// song, synced just now; the saved state at volume 0 on the Songs view (so a window shows no
+    /// Home page to fetch) with Autoplay off (so nothing asks Apple for more songs to queue, and
+    /// every run plays the one song); and what the user's own player has cached, which a player of
+    /// this folder would otherwise fetch or build first: Apple's public developer token, and the
+    /// engine's warm-up seed (the encrypted start of a song that has no license).
+    fn seed(&self, apple: &Apple) {
+        let local = self.local();
+        std::fs::create_dir_all(&local).expect("a folder for the player's files");
+        let mut library = prestissimo_library::open(&local.join("library.db")).expect("a library of the test's own");
+        library.sync(&OneSong(apple.song.clone()), &mut |_| {}).expect("a library of one song");
+        drop(library);
+        let saved = Saved { volume: 0.0, view: View::Songs, open_on: OpenOn::Songs, autoplay: false, ..Saved::default() };
+        state::save(&self.roaming().join("state.json"), &saved).expect("the saved state");
+        let theirs = prestissimo_apple::cache_dir();
+        let _ = std::fs::copy(theirs.join("dev-token.txt"), local.join("dev-token.txt"));
+        let seed = local.join("warm-seed");
+        if !seed.join("segment.bin").exists() {
+            let _ = std::fs::create_dir_all(&seed);
+            for file in ["init.bin", "segment.bin"] {
+                let _ = std::fs::copy(theirs.join("warm-seed").join(file), seed.join(file));
+            }
+        }
+    }
+
+    /// The environment of a real player on top of this one's: the isolated folders, the user's
+    /// sign-in, and `extra`. The demo is not on (a case stops before it starts if this program's
+    /// environment has it on, see [`require_a_real_player`]).
+    fn real_env(&self, apple: &Apple, extra: &[(&'static str, &str)]) -> Vec<(&'static str, OsString)> {
+        let mut vars = vec![
+            ("APPDATA", self.root.join("roaming").into_os_string()),
+            ("LOCALAPPDATA", self.root.join("local").into_os_string()),
+            ("PRESTISSIMO_USER_TOKEN", apple.token.clone().into()),
+        ];
+        vars.extend(extra.iter().map(|(name, value)| (*name, OsString::from(value))));
+        vars
+    }
+}
+
+/// The programs a real-player case needs, or a failure that says what to build.
+fn require_a_real_player() -> PathBuf {
+    assert!(std::env::var_os("PRESTISSIMO_DEMO").is_none(), "PRESTISSIMO_DEMO is set in this environment: it would put the demo library in the player, so unset it");
+    let engine = built_program("prestissimo-engine.exe");
+    assert!(engine.exists(), "build prestissimo-engine first (.\\build.ps1 build --release --workspace): {}", engine.display());
+    let exe = built_program("prestissimo.exe");
+    assert!(exe.exists(), "build prestissimo first (.\\build.ps1 build --release --workspace): {}", exe.display());
+    exe
+}
+
+/// What the player serving the pipe says it plays, and its build; an error when none answers.
+fn heard() -> io::Result<(Option<NowPlaying>, Option<String>)> {
+    match ask(&ControlRequest::NowPlaying)? {
+        ControlResponse::NowPlaying { now, build } => Ok((now, build)),
+        ControlResponse::Error { message } => Err(io::Error::other(message)),
+        _ => Err(io::Error::other("an answer that is not what plays")),
+    }
+}
+
+/// The build of the player serving the pipe, which a window has to name to pair with it.
+fn the_players_build() -> String {
+    match heard() {
+        Ok((_, Some(build))) => build,
+        Ok((_, None)) => panic!("the player did not say its build"),
+        Err(e) => panic!("the player did not answer: {e}"),
+    }
+}
+
+/// Plays `song` at once, as an AI client's Play does, and fails unless the player took it.
+fn play(song: &SongInfo) {
+    match ask(&ControlRequest::Play { songs: vec![song.clone()], start: 0 }) {
+        Ok(ControlResponse::Ok) => {}
+        Ok(ControlResponse::Error { message }) => panic!("the player did not take the Play: {message}"),
+        Ok(_) => panic!("the player answered the Play with something else than Ok"),
+        Err(e) => panic!("the Play did not reach the player: {e}"),
+    }
+}
+
+/// Waits until `song` plays and its place is `at_least` seconds on, and returns what the player
+/// said then.
+fn wait_until_it_plays(song: &SongInfo, at_least: f64) -> NowPlaying {
+    let deadline = Instant::now() + PLAY_LIMIT;
+    loop {
+        let seen = match heard() {
+            Ok((Some(now), _)) if now.state == "playing" && now.song.catalog_id == song.catalog_id && now.position >= at_least => return now,
+            Ok((Some(now), _)) => format!("{} at {:.1} s", now.state, now.position),
+            Ok((None, _)) => "nothing playing".to_owned(),
+            Err(e) => format!("no answer ({e})"),
+        };
+        assert!(
+            Instant::now() < deadline,
+            "the song was not playing {at_least} s in within {PLAY_LIMIT:?} of the Play (last seen: {seen}); this needs the saved sign-in, the network and an active audio output"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What the player says plays now, which must be `song` playing: a player that has stopped or
+/// paused it fails the case at once, without waiting for it to play.
+fn now_playing_of(song: &SongInfo, when: &str) -> NowPlaying {
+    match heard() {
+        Ok((Some(now), _)) if now.song.catalog_id == song.catalog_id => {
+            assert_eq!(now.state, "playing", "the player is {} {when}, not playing", now.state);
+            now
+        }
+        Ok((Some(_), _)) => panic!("the player plays another song {when}"),
+        Ok((None, _)) => panic!("the player plays nothing {when}"),
+        Err(e) => panic!("the player did not answer {when}: {e}"),
+    }
+}
+
+/// A window attached the way `window::run` does it: `window::connect` to the player serving the
+/// pipe, which is never to start one here. The player draws for it until it is dropped.
+fn attach_window(build: &str) -> Attached {
+    let mut no_start = || -> io::Result<Started> { Err(io::Error::other("a player runs, so no window starts one here")) };
+    match window::connect(&pipe_name(), build, (COLS as u16, ROWS as u16), None, &mut no_start, PLAYER_READY_WAIT) {
+        Outcome::Attached(attached) => attached,
+        other => panic!("the window did not attach to the player: {other:?}"),
+    }
+}
+
+/// Reads the window's first frame, so that the window has been drawn for, and gives the window
+/// back. The frame is read on a thread, so a player that never draws fails the case after
+/// [`OPEN_LIMIT`] and does not hang it.
+fn draws_its_first_frame(window: Attached) -> Attached {
+    let Attached { mut reader, writer } = window;
+    let (tx, rx) = mpsc::channel();
+    let reading = std::thread::spawn(move || {
+        let drawn = matches!(read_output(&mut reader), Ok(WindowOutput::Frame(_)));
+        let _ = tx.send(drawn);
+        reader
+    });
+    assert!(matches!(rx.recv_timeout(OPEN_LIMIT), Ok(true)), "the window was not drawn for within {OPEN_LIMIT:?} of attaching");
+    Attached { reader: reading.join().expect("the thread that read the first frame"), writer }
+}
+
+/// A key typed in an attached window, as the window sends it.
+fn type_into(window: &mut Attached, c: char) {
+    let key = WindowInput::Key(Key { code: WindowKeyCode::Char(c), modifiers: 0, kind: KeyKind::Press, pasted: false });
+    let mut line = serde_json::to_string(&key).expect("a key always encodes");
+    line.push('\n');
+    window.writer.write_all(line.as_bytes()).expect("the key into the window's connection");
+}
+
+/// Ends a player the way a person does: `q` in a window. Then the player exits and its pipe goes.
+fn quit_in(window: &mut Attached, player: &mut Headless) {
+    type_into(window, 'q');
+    assert!(player.exits_within(QUIT_LIMIT), "the player was still running {QUIT_LIMIT:?} after q");
+    wait_until_the_pipe_is_free();
+}
+
+/// The ids of the `prestissimo-engine.exe` processes that the process `parent` started.
+fn engines_of(parent: u32) -> Vec<u32> {
+    // SAFETY: a snapshot of the running programs, closed below.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.expect("a list of the running programs");
+    let mut found = Vec::new();
+    let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    // SAFETY: `entry` is a valid out value, and `snapshot` is open, for each of the calls.
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        let name_end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+        if entry.th32ParentProcessID == parent && String::from_utf16_lossy(&entry.szExeFile[..name_end]).eq_ignore_ascii_case("prestissimo-engine.exe") {
+            found.push(entry.th32ProcessID);
+        }
+        // SAFETY: as above.
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    // SAFETY: the snapshot handle is ours, and not used again.
+    let _ = unsafe { CloseHandle(snapshot) };
+    found
+}
+
+/// Waits until the player `pid` has no engine running.
+fn wait_until_the_engine_is_gone(pid: u32) {
+    let deadline = Instant::now() + ENGINE_GOES;
+    while !engines_of(pid).is_empty() {
+        assert!(Instant::now() < deadline, "the player's engine was still running {ENGINE_GOES:?} on, though it exits after {ENGINE_IDLE_SECS} s with nothing to do");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until the player `pid` has started its engine, as it does as it starts (the warm-up), and
+/// that engine has exited on its own.
+fn wait_until_the_engine_has_come_and_gone(pid: u32) {
+    let deadline = Instant::now() + ENGINE_COMES;
+    while engines_of(pid).is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the player started no engine within {ENGINE_COMES:?}: it warms its engine as it starts, which needs the saved sign-in and a song in the library, and Settings' warm-up on"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    wait_until_the_engine_is_gone(pid);
+}
+
+/// The text the engine has written to its log since it held `from` bytes.
+fn engine_log_since(log: &Path, from: usize) -> String {
+    std::fs::read(log).map(|bytes| String::from_utf8_lossy(bytes.get(from..).unwrap_or_default()).into_owned()).unwrap_or_default()
+}
+
+/// The size of the engine's log now.
+fn engine_log_len(log: &Path) -> usize {
+    std::fs::metadata(log).map_or(0, |m| m.len() as usize)
+}
+
+/// What the engine's own line says its warm-up took, in milliseconds, once the line is whole (the
+/// engine writes a line in several pieces).
+fn warm_up_ms(log: &str) -> Option<u64> {
+    let line = &log[log.find("warm-up done in ")?..];
+    let line = &line[..line.find('\n')?];
+    line.trim_start_matches("warm-up done in ").split_whitespace().next()?.parse().ok()
+}
+
+/// Waits until the engine says it is warm (it says so in its log, from `from` on), and returns the
+/// time since `since` and the engine's own figure. A warm-up that fails or is given up is a failure
+/// of the case, with the engine's line.
+fn wait_until_the_engine_is_warm(log: &Path, from: usize, since: Instant) -> (Duration, u64) {
+    loop {
+        let said = engine_log_since(log, from);
+        if let Some(ms) = warm_up_ms(&said) {
+            return (since.elapsed(), ms);
+        }
+        if let Some(line) = said.lines().find(|l| l.contains("warm-up") && (l.contains("failed") || l.contains("given up"))) {
+            panic!("the engine's warm-up did not finish: {line}");
+        }
+        assert!(since.elapsed() < WARM_LIMIT, "the engine did not say it was warm within {WARM_LIMIT:?} of the window attaching (is a warm-up seed kept? is Settings' warm-up on?)");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn sleep_until(when: Instant) {
+    std::thread::sleep(when.saturating_duration_since(Instant::now()));
+}
+
+/// What a program holds privately, in bytes: its private working set (memory only it uses and that
+/// is in RAM, which Task Manager's Memory column shows) when Windows gives it, and its private bytes
+/// (`PrivateUsage`, the commit charge, which is at least as much).
+struct Memory {
+    working_set: Option<usize>,
+    private_bytes: usize,
+}
+
+fn memory_of(process: HANDLE) -> Memory {
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+    // SAFETY: `counters` is a valid out value of the size `cb` says, and the process handle is open.
+    let asked = unsafe { GetProcessMemoryInfo(process, std::ptr::from_mut(&mut counters).cast::<PROCESS_MEMORY_COUNTERS>(), counters.cb) };
+    if asked.is_ok() && counters.PrivateWorkingSetSize > 0 {
+        return Memory { working_set: Some(counters.PrivateWorkingSetSize), private_bytes: counters.PrivateUsage };
+    }
+    // A Windows that does not know the larger structure (before 10, version 1809): private bytes only.
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    // SAFETY: as above.
+    unsafe { GetProcessMemoryInfo(process, std::ptr::from_mut(&mut counters).cast::<PROCESS_MEMORY_COUNTERS>(), counters.cb) }.expect("the player's memory");
+    Memory { working_set: None, private_bytes: counters.PrivateUsage }
+}
+
+/// A named manual-reset event, not set: a player started with `--ready <its name>` sets it once it
+/// serves the pipe, as a window's player does.
+fn named_event(name: &str) -> OwnedHandle {
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the handle it returns is ours.
+    let event = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) }.expect("an event for the player to set when it is ready");
+    // SAFETY: a valid handle we own from here on.
+    unsafe { OwnedHandle::from_raw_handle(event.0) }
+}
+
+/// Waits until `event` is set, and fails when `player` ends first or `limit` passes.
+fn wait_until_ready(event: &OwnedHandle, player: &mut Headless, limit: Duration) {
+    let handles = [HANDLE(event.as_raw_handle()), HANDLE(player.0.as_raw_handle())];
+    let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: both handles are open for the call, which only waits.
+    let woke = unsafe { WaitForMultipleObjects(&handles, false, millis) };
+    if woke == WAIT_OBJECT_0 {
+        // Both can be set at once (a player that served and ended): the event wins, as in the window.
+        return;
+    }
+    match player.0.try_wait() {
+        Ok(Some(status)) => panic!("the new player ended ({status}) before it served the pipe: it did not take over (exit code 2 is its own build serving, 3 an older window holding the pipe)"),
+        _ => panic!("the new player did not serve the pipe within {limit:?}"),
+    }
+}
+
+/// A second build of the player: the program and its engine copied into a folder of their own, with
+/// the copy's write time changed, so that its build id (the version, the file's size and its write
+/// time) is another. It finds its engine beside it, as an installed one does. Returns the copy.
+fn another_build(home: &Home, exe: &Path) -> PathBuf {
+    let folder = home.root.join("another-build");
+    std::fs::create_dir_all(&folder).expect("a folder for the other build");
+    let engine = built_program("prestissimo-engine.exe");
+    std::fs::copy(&engine, folder.join("prestissimo-engine.exe")).expect("a copy of the engine");
+    let copy = folder.join("prestissimo.exe");
+    std::fs::copy(exe, &copy).expect("a copy of the program");
+    let file = std::fs::OpenOptions::new().write(true).open(&copy).expect("the copy, to change its write time");
+    file.set_modified(SystemTime::now()).expect("a new write time for the copy");
+    copy
+}
+
+#[test]
+#[ignore = "the real program, real engine, network, token and audio output: run by hand"]
+fn closing_the_window_keeps_playing() {
+    let exe = require_a_real_player();
+    let apple = Apple::require();
+    let song = apple.info();
+    let home = Home::new("close");
+    home.reset();
+    home.seed(&apple);
+    let vars = home.real_env(&apple, &[]);
+    require_nothing_serves_the_pipe();
+    let mut player = Headless::start(&exe, &vars);
+    player.wait_until_it_answers();
+    let build = the_players_build();
+
+    // The song plays at volume 0 before any window is open.
+    play(&song);
+    let before = wait_until_it_plays(&song, 1.0);
+    assert_eq!(before.volume_percent, 0, "the song plays at volume {}, which would be heard: the saved state at volume 0 was not read", before.volume_percent);
+    let engines = engines_of(player.id());
+    assert_eq!(engines.len(), 1, "one engine plays the song: {engines:?}");
+
+    // A window attaches as window.rs does, is drawn for, stays a moment and closes.
+    let log = home.local().join("engine.log");
+    let from = engine_log_len(&log);
+    let window = draws_its_first_frame(attach_window(&build));
+    std::thread::sleep(WINDOW_OPEN);
+    let at_close = now_playing_of(&song, "as the window closes");
+    drop(window);
+
+    // Three seconds on, it plays on: the place has moved on, by about the time that passed, and it
+    // is the same engine (nothing stopped or started one).
+    std::thread::sleep(AFTER_CLOSE);
+    let after = now_playing_of(&song, &format!("{AFTER_CLOSE:?} after the window closed"));
+    let advanced = after.position - at_close.position;
+    println!("closing the window: the place moved on {advanced:.2} s in the {:.1} s after it closed, {}", AFTER_CLOSE.as_secs_f64(), after.state);
+    assert!(advanced >= LEAST_ADVANCE, "the place moved on {advanced:.2} s in {AFTER_CLOSE:?}, less than {LEAST_ADVANCE} s: the music did not play on when the window closed");
+    assert_eq!(engines_of(player.id()), engines, "the engine that played before the window closed is not the one that plays after it");
+    // No gap: the engine logs a wait for data when the audio ran short of it, and logged none.
+    let said = engine_log_since(&log, from);
+    assert!(!said.contains("waiting for data"), "the engine waited for data while the window opened and closed, which is a gap in the audio (or the network's)");
+
+    let mut window = attach_window(&build);
+    quit_in(&mut window, &mut player);
+}
+
+#[test]
+#[ignore = "the real program, real engine, network, token and audio output: run by hand; takes about 12 minutes"]
+fn a_window_opening_warms_the_engine() {
+    let exe = require_a_real_player();
+    let apple = Apple::require();
+    let home = Home::new("warm");
+    home.reset();
+    home.seed(&apple);
+    let vars = home.real_env(&apple, &[("PRESTISSIMO_ENGINE_IDLE_SECS", ENGINE_IDLE_SECS)]);
+    require_nothing_serves_the_pipe();
+
+    // The player warms its engine as it starts, and the engine exits on its own after its idle
+    // limit: that leaves a player with no window and no engine, which is where a window opens in
+    // a day's use. One player takes every window, as the user's does.
+    let started = Instant::now();
+    let mut player = Headless::start(&exe, &vars);
+    player.wait_until_it_answers();
+    let build = the_players_build();
+    wait_until_the_engine_has_come_and_gone(player.id());
+    let seed = home.local().join("warm-seed").join("segment.bin");
+    assert!(seed.exists(), "the engine kept no warm-up seed ({}): a warm-up with none is another, longer one, so no run would be like the user's", seed.display());
+
+    let log = home.local().join("engine.log");
+    let mut last_warm = started;
+    let (mut times, mut engine_times) = (Vec::new(), Vec::new());
+    for run in 0..RUNS {
+        // A window warms an engine that has exited, and only WARM_RETRY after the last warm-up.
+        wait_until_the_engine_is_gone(player.id());
+        sleep_until(last_warm + WARM_RETRY + WARM_MARGIN);
+        assert!(engines_of(player.id()).is_empty(), "run {run}: an engine runs before the window opens");
+        let from = engine_log_len(&log);
+        let attached = Instant::now();
+        let window = attach_window(&build);
+        let (warm, engine_ms) = wait_until_the_engine_is_warm(&log, from, attached);
+        last_warm = attached;
+        drop(window);
+        times.push(warm);
+        engine_times.push(Duration::from_millis(engine_ms));
+    }
+    report("window opens -> engine warm", &times);
+    report("the engine's own warm-up (it starts with the Warm)", &engine_times);
+
+    let mut window = attach_window(&build);
+    quit_in(&mut window, &mut player);
+}
+
+#[test]
+#[ignore = "the real program, real engine, network, token and audio output: run by hand; takes about 8 minutes"]
+fn a_new_build_takes_over_at_the_same_place() {
+    let exe = require_a_real_player();
+    let apple = Apple::require();
+    let song = apple.info();
+    let home = Home::new("take-over");
+    let newer = another_build(&home, &exe);
+    let (mut served, mut played) = (Vec::new(), Vec::new());
+    for run in 0..RUNS {
+        home.reset();
+        home.seed(&apple);
+        let vars = home.real_env(&apple, &[]);
+        require_nothing_serves_the_pipe();
+
+        // The player of this build plays a song, well into it.
+        let mut old = Headless::start(&exe, &vars);
+        old.wait_until_it_answers();
+        let old_build = the_players_build();
+        play(&song);
+        let before = wait_until_it_plays(&song, PLAYED_BEFORE_TAKE_OVER);
+        let seen = Instant::now();
+
+        // A player of another build starts as a window starts one (`--headless --ready <event>`).
+        // It asks the player that plays to hand over, prepares the song first, and plays it on.
+        let event = format!("prestissimo-ready-e2e-{}-{run}", std::process::id());
+        let ready = named_event(&event);
+        let args = player_args(&event, None);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let started = Instant::now();
+        let mut new = Headless::start_with(&newer, &args, &vars);
+        wait_until_ready(&ready, &mut new, TAKE_OVER_LIMIT);
+        served.push(started.elapsed());
+
+        // The first answer from the new player says its build. A window that started it attaches as
+        // it serves the pipe: without one, what comes after its first frame waits for one, up to
+        // `player::ATTACH_WAIT`, and that wait would be counted. Then it plays on.
+        let mut window: Option<Attached> = None;
+        let took = loop {
+            assert!(started.elapsed() < TAKE_OVER_LIMIT, "run {run}: the new build was not playing the song {TAKE_OVER_LIMIT:?} after it started");
+            if let Ok((now, Some(theirs))) = heard() {
+                let answered = started.elapsed();
+                if theirs != old_build {
+                    if window.is_none() {
+                        window = Some(attach_window(&theirs));
+                    }
+                    if let Some(now) = now.filter(|n| n.state == "playing" && n.song.catalog_id == song.catalog_id) {
+                        assert!(
+                            now.position >= before.position,
+                            "run {run}: the new build plays from {:.2} s, before the {:.2} s the old one had played to",
+                            now.position,
+                            before.position
+                        );
+                        let latest = before.position + seen.elapsed().as_secs_f64() + PLACE_SLACK;
+                        assert!(now.position <= latest, "run {run}: the new build plays from {:.2} s, past the {latest:.2} s that the time since allows", now.position);
+                        break answered;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        played.push(took);
+        assert!(old.exits_within(QUIT_LIMIT), "run {run}: the old player was still running {QUIT_LIMIT:?} after the new build took over");
+
+        let mut window = window.expect("a window attached to the new build");
+        quit_in(&mut window, &mut new);
+    }
+    report("new build -> serving the pipe", &served);
+    report("new build -> playing the song at the same place", &played);
+}
+
+#[test]
+#[ignore = "the real program, network and token: run by hand"]
+fn the_player_idles_within_45_mb() {
+    let exe = require_a_real_player();
+    let apple = Apple::require();
+    let home = Home::new("memory");
+    home.reset();
+    home.seed(&apple);
+    let vars = home.real_env(&apple, &[("PRESTISSIMO_ENGINE_IDLE_SECS", ENGINE_IDLE_SECS)]);
+    require_nothing_serves_the_pipe();
+
+    // A player with its engine exited, no window and nothing playing: it warms its engine as it
+    // starts, and the engine exits on its own after its idle limit.
+    let mut player = Headless::start(&exe, &vars);
+    player.wait_until_it_answers();
+    let build = the_players_build();
+    wait_until_the_engine_has_come_and_gone(player.id());
+    std::thread::sleep(IDLE_SETTLE);
+    assert!(engines_of(player.id()).is_empty(), "an engine runs: the player is not idle");
+    let memory = memory_of(HANDLE(player.0.as_raw_handle()));
+    let mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
+    let held = memory.working_set.unwrap_or(memory.private_bytes);
+    println!(
+        "idle player (its engine exited, no window, nothing playing): private working set {} MB, private bytes {:.1} MB",
+        memory.working_set.map_or_else(|| "not given by this Windows".to_owned(), |b| format!("{:.1}", mb(b))),
+        mb(memory.private_bytes)
+    );
+
+    let mut window = attach_window(&build);
+    quit_in(&mut window, &mut player);
+    assert!(mb(held) <= IDLE_LIMIT_MB, "the idle player holds {:.1} MB, more than the {IDLE_LIMIT_MB} MB the owner's figure allows", mb(held));
+}
+
+/// What the player cases read their figures with, checked where nothing of Prestissimo runs, so a
+/// slip in one shows here and not after twelve minutes of a case: the engine's warm-up line is read
+/// whole or not at all, a process's memory is read (this program's own), and a program with no
+/// engine for a child has none in the process list. It runs with the normal suite.
+#[test]
+fn the_player_cases_read_the_engine_log_the_process_list_and_memory() {
+    assert_eq!(warm_up_ms("prepared 1: lookup 5 ms\nseed warm-up done in 3100 ms\n"), Some(3100));
+    assert_eq!(warm_up_ms("seed warm-up done in 31"), None, "a line the engine is still writing is not read");
+    assert_eq!(warm_up_ms("seed warm-up done in 3100 ms"), None, "the line is whole once its end is written");
+    assert_eq!(warm_up_ms("prepared 1: lookup 5 ms\n"), None);
+    assert_eq!(warm_up_ms(""), None);
+
+    assert!(engines_of(std::process::id()).is_empty(), "this program started no engine");
+
+    // SAFETY: the pseudo handle for this process, which needs no closing.
+    let memory = memory_of(unsafe { GetCurrentProcess() });
+    let mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
+    println!("this program: private working set {:?} MB, private bytes {:.1} MB", memory.working_set.map(mb), mb(memory.private_bytes));
+    assert!(mb(memory.private_bytes) > 1.0, "a running program holds more than 1 MB of private bytes");
+    assert!(memory.working_set.is_none_or(|bytes| mb(bytes) > 1.0), "a running program has more than 1 MB of private working set");
 }
 
 /// The driver itself, on `cmd.exe`, with no Prestissimo and no control pipe. It runs with the
