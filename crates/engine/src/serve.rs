@@ -288,6 +288,11 @@ enum Msg {
 struct Pending {
     catalog_id: String,
     position: f64,
+    /// The song was prepared again at `position` once already, because what was prepared began
+    /// after it. Never a second time: a preparation that still begins after the place asked for
+    /// would otherwise be prepared again for ever, and each round is a stream lookup, a license
+    /// request and the first bytes from Apple.
+    reprepared: bool,
 }
 
 pub fn serve() -> Result<()> {
@@ -574,7 +579,7 @@ pub fn serve() -> Result<()> {
                                 inflight.insert(catalog_id.clone());
                                 spawn_prepare(catalog_id.clone(), position);
                             }
-                            pending = Some(Pending { catalog_id, position });
+                            pending = Some(Pending { catalog_id, position, reprepared: false });
                             announced_no_output = false;
                             last_device_check = Instant::now() - DEVICE_RECHECK;
                         }
@@ -680,10 +685,13 @@ pub fn serve() -> Result<()> {
                         eprintln!("prepared {id}: lookup {} ms, license {} ms, bytes {} ms", p.lookup_ms, p.license_ms, p.bytes_ms);
                         // A Play waits for it at a place before where it begins (it was prepared for a
                         // later place, and the Play came at an earlier one): prepared again at the Play's.
-                        let again = pending.as_ref().filter(|q| q.catalog_id == id && !serves(p.begins_at(), q.position)).map(|q| q.position);
+                        let again = pending.as_ref().filter(|q| q.catalog_id == id && !q.reprepared && !serves(p.begins_at(), q.position)).map(|q| q.position);
                         let waiting = pending.as_ref().map(|q| (q.catalog_id.as_str(), q.position));
                         if let Some(position) = again {
                             eprintln!("{id} was prepared from {:.1} s, after the {position:.1} s that is asked for: preparing it again there", p.begins_at());
+                            if let Some(q) = pending.as_mut() {
+                                q.reprepared = true;
+                            }
                             inflight.insert(id.clone());
                             spawn_prepare(id, position);
                         } else if !keeps_build(&id, p.begins_at(), &wanted, wanted_from.as_ref(), waiting) {
@@ -980,6 +988,38 @@ mod tests {
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A playlist of `count` segments of 16 s each, as Apple's live window is.
+    fn playlist(count: usize) -> crate::hls::MediaPlaylist {
+        let segment = |i: u64| crate::hls::Segment { duration: 16.0, offset: i * 100, len: 100 };
+        crate::hls::MediaPlaylist {
+            file: "https://h/f.mp4".into(),
+            key_uri: String::new(),
+            key_id: [0; 16],
+            init: crate::hls::Segment { duration: 0.0, offset: 0, len: 0 },
+            segments: (0..count as u64).map(segment).collect(),
+            urls: Vec::new(),
+        }
+    }
+
+    /// A live station is joined three segments behind the live edge (segment 7 of 10), and a Play of
+    /// it comes at 0:00. It begins at 0:00 whatever segment it starts in, so the Play is served by
+    /// the preparation: if it began at the segment's start (112 s), the Play would find it too late
+    /// and prepare the station again, for ever.
+    #[test]
+    fn a_live_station_begins_at_0_and_serves_a_play_at_0() {
+        let pl = playlist(10);
+        let live = crate::player::audio_begins_at(true, &pl, 7);
+        assert_eq!(live, 0.0);
+        assert!(begins_at_start(live));
+        assert!(serves(live, 0.0), "the Play at 0:00 is served");
+        // A song prepared at a place does begin where its segment starts, and serves from there on.
+        let song = crate::player::audio_begins_at(false, &pl, 7);
+        assert_eq!(song, 112.0);
+        assert!(!serves(song, 0.0));
+        assert!(serves(song, 120.0));
+        assert_eq!(crate::player::audio_begins_at(false, &pl, 0), 0.0);
     }
 
     #[test]

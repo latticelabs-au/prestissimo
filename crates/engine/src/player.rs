@@ -237,12 +237,24 @@ pub struct Prepared {
 // Foundation object; every engine thread joins the multithreaded apartment (`ensure_com`).
 unsafe impl Send for Prepared {}
 
+/// Where a stream's audio begins, in seconds: the start of the segment its first bytes are of. A
+/// song prepared from its start begins at 0:00; one prepared at a place (for a new player that
+/// takes over mid-song) begins there. A live station always begins at 0:00: its stream is joined a
+/// few segments behind the live edge, and counts from there, so the segment it starts in says
+/// nothing about where in a song it is. The one rule for [`Prepared::begins_at`] and
+/// [`Track::begins_at`], and for where a radio stream's first sample goes.
+pub(crate) fn audio_begins_at(live: bool, playlist: &MediaPlaylist, start_segment: usize) -> f64 {
+    if live {
+        0.0
+    } else {
+        playlist.start_of(start_segment)
+    }
+}
+
 impl Prepared {
-    /// Where the song's audio begins, in seconds: the start of the segment its first bytes are of. A
-    /// song prepared from its start begins at 0:00; one prepared at a place (for a new player that
-    /// takes over mid-song) begins there, and a track built from it starts there too.
+    /// Where the song's audio begins, in seconds (see [`audio_begins_at`]).
     pub fn begins_at(&self) -> f64 {
-        self.playlist.start_of(self.start_segment)
+        audio_begins_at(self.live.is_some(), &self.playlist, self.start_segment)
     }
 }
 
@@ -436,7 +448,7 @@ impl Track {
                 Output::Sample(id, s) if *id == track.id => Some(s.time),
                 _ => None,
             });
-            let origin = if live { 0.0 } else { p.playlist.start_of(p.start_segment) };
+            let origin = audio_begins_at(live, &p.playlist, p.start_segment);
             first_time.map_or(0, |t| t - (origin * 10_000_000.0) as i64)
         } else {
             0
@@ -629,7 +641,7 @@ impl Track {
             waiting: false,
             live,
             base,
-            begins_at: if live { 0.0 } else { p.playlist.start_of(p.start_segment) },
+            begins_at: audio_begins_at(live, &p.playlist, p.start_segment),
         })
     }
 
