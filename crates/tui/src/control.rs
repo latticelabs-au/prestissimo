@@ -44,6 +44,7 @@
 
 use crate::engine::{prepare_song, EngineLink};
 use crate::inbox::{Notifier, Update};
+use crate::output::Output;
 use crate::screen::WindowLink;
 use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
 use prestissimo_protocol::window::WindowInput;
@@ -53,6 +54,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -502,18 +504,28 @@ pub fn peek(name: &str, build: &str) -> Option<(SongInfo, f64)> {
 /// stop), and only then [`start_player`], whose hand-over answer carries the exact place. The events
 /// the engine said come back with it, for the app that takes `engine` over to hear.
 ///
+/// The song is prepared on the audio output chosen in Settings, read from the state file `state`
+/// only then: `engine` is told it first, and keeps it ([`crate::engine::EngineLink::has_output`]), so
+/// the app that reads Settings later has nothing to tell it.
+///
 /// Nothing is prepared when nothing plays there, when what plays has no catalogue id (a plugin's
 /// book) or is a station (radio is prepared by its Play only), when no player serves the pipe, or
 /// when the player there would refuse to hand over (see [`peek`]): a refusal comes as fast as it did
 /// before, and no engine starts for it.
-pub fn start_player_prepared<E: EngineLink + ?Sized>(name: &str, notifier: &Notifier, build: &str, link: WindowLink, engine: &mut E) -> (PlayerStart, Vec<Event>) {
+pub fn start_player_prepared<E: EngineLink + ?Sized>(name: &str, notifier: &Notifier, build: &str, link: WindowLink, engine: &mut E, state: &Path) -> (PlayerStart, Vec<Event>) {
     let playing = peek(name, build)
         .and_then(|(song, place)| song.catalog_id.map(|id| (id, place)))
         .filter(|(id, _)| !id.trim().is_empty() && !prestissimo_apple::radio::is_radio_id(id));
     // The engine builds the song at the place it plays at there, so the Play at the exact place the
     // answer gives (a little later, as the other player plays on meanwhile) is a short move on, whether
-    // the place is the first minute of the song or the last.
-    let heard = playing.map(|(id, place)| prepare_song(engine, &id, Some(place).filter(|p| p.is_finite() && *p > 0.0), PREPARE_WAIT)).unwrap_or_default();
+    // the place is the first minute of the song or the last. It builds it on the output the app plays
+    // on, as the app reads it from Settings ([`crate::output::Output::new`]).
+    let heard = playing
+        .map(|(id, place)| {
+            let output = Output::new(crate::state::load_output(state));
+            prepare_song(engine, &id, Some(place).filter(|p| p.is_finite() && *p > 0.0), output.device(), PREPARE_WAIT)
+        })
+        .unwrap_or_default();
     (start_player(name, notifier, build, link), heard)
 }
 
@@ -1877,18 +1889,36 @@ mod tests {
                 true
             }
         }
-        let name = unique_name();
-        let (n, its) = inbox();
-        // A player of another build, that keeps the pipe all the same (it is "busy").
-        let _looper = playing_loop(its, Some(now(Some("c3"), "playing")), Some("a"), NOT_HANDED_OVER);
-        let _serving = serve_on(&name, n).unwrap();
-        let mut engine = Prepares { inner: RecordingEngine::default(), waker: None };
-        let (n, _starting) = inbox();
-        let (started, heard) = start_player_prepared(&name, &n, "b", WindowLink::new(), &mut engine);
-        assert!(matches!(started, PlayerStart::Failed(_)), "it kept the pipe: {started:?}");
-        // The song is prepared at the place it plays at there (the look at it said 42.5 s).
-        assert_eq!(engine.inner.sent, [Command::Warm { catalog_id: "c3".into() }, Command::Prefetch { catalog_ids: vec!["c3".into()], from: Some(42.5) }]);
-        assert_eq!(heard, [Event::Prefetched { catalog_id: "c3".into() }]);
+        let prepare = [Command::Warm { catalog_id: "c3".into() }, Command::Prefetch { catalog_ids: vec!["c3".into()], from: Some(42.5) }];
+        // With no output chosen (no state file), and with one chosen in Settings.
+        let state = state_with_output("prepared");
+        for (path, output) in [(state.join("missing.json"), None), (state.join("state.json"), Some("{endpoint}"))] {
+            let name = unique_name();
+            let (n, its) = inbox();
+            // A player of another build, that keeps the pipe all the same (it is "busy").
+            let _looper = playing_loop(its, Some(now(Some("c3"), "playing")), Some("a"), NOT_HANDED_OVER);
+            let _serving = serve_on(&name, n).unwrap();
+            let mut engine = Prepares { inner: RecordingEngine::default(), waker: None };
+            let (n, _starting) = inbox();
+            let (started, heard) = start_player_prepared(&name, &n, "b", WindowLink::new(), &mut engine, &path);
+            assert!(matches!(started, PlayerStart::Failed(_)), "it kept the pipe: {started:?}");
+            // The song is prepared at the place it plays at there (the look at it said 42.5 s), on the
+            // output chosen: the engine is told it first, so the song is built on it.
+            let told = output.map(|device| Command::SetOutput { device: Some(device.to_owned()) });
+            assert_eq!(engine.inner.sent, told.into_iter().chain(prepare.clone()).collect::<Vec<_>>(), "{output:?}");
+            assert_eq!(heard, [Event::Prefetched { catalog_id: "c3".into() }]);
+        }
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A folder of the test's own holding `state.json`, with an audio output chosen in Settings.
+    fn state_with_output(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("prestissimo-control-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let choice = crate::output::Choice { id: "{endpoint}".into(), name: "Headphones".into() };
+        crate::state::save_output(&dir.join("state.json"), Some(&choice)).unwrap();
+        dir
     }
 
     /// What plays there is prepared only when it is a song with a catalogue id that the engine
@@ -1908,6 +1938,8 @@ mod tests {
             (Some("c3"), "playing", Some("b")),
             (Some("c3"), "playing", None),
         ];
+        // An output is chosen in Settings: it is not told to an engine that prepares nothing either.
+        let saved = state_with_output("nothing");
         for (id, state, build) in cases {
             let name = unique_name();
             let (n, its) = inbox();
@@ -1916,10 +1948,11 @@ mod tests {
             let mut engine = RecordingEngine::default();
             let (n, _starting) = inbox();
             let t = Instant::now();
-            let (started, heard) = start_player_prepared(&name, &n, "b", WindowLink::new(), &mut engine);
+            let (started, heard) = start_player_prepared(&name, &n, "b", WindowLink::new(), &mut engine, &saved.join("state.json"));
             assert!(t.elapsed() < Duration::from_secs(2), "{id:?} {state} {build:?}: {:?}", t.elapsed());
             assert!(matches!(started, PlayerStart::SameBuild), "{id:?} {state} {build:?}: {started:?}");
             assert!(engine.sent.is_empty() && heard.is_empty(), "{id:?} {state} {build:?}: {:?}", engine.sent);
         }
+        let _ = std::fs::remove_dir_all(&saved);
     }
 }

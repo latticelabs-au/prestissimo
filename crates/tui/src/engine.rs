@@ -54,6 +54,12 @@ pub trait EngineLink {
     fn generation(&self) -> u64 {
         0
     }
+    /// Whether the link plays on `device` already (None: the system default): it was told so, and
+    /// tells every engine it starts. Telling it again changes nothing, and the app then sends
+    /// nothing. False when the link does not know, so the app tells it.
+    fn has_output(&self, _device: Option<&str>) -> bool {
+        false
+    }
 }
 
 impl<T: EngineLink + ?Sized> EngineLink for Box<T> {
@@ -68,6 +74,9 @@ impl<T: EngineLink + ?Sized> EngineLink for Box<T> {
     }
     fn generation(&self) -> u64 {
         (**self).generation()
+    }
+    fn has_output(&self, device: Option<&str>) -> bool {
+        (**self).has_output(device)
     }
 }
 
@@ -106,15 +115,30 @@ impl EngineLink for RecordingEngine {
     }
 }
 
-/// Gets `engine` ready to play `catalog_id` at once: sends it `Warm` (the protected path's warm-up,
-/// at volume 0, which starts a stopped engine) and `Prefetch` (the stream, its license and its first
-/// bytes), then reads what it says until it reports the song prepared, or says it cannot, or `wait`
-/// is up. Returns the events read, in order, for the app that takes the engine over to hear
-/// ([`crate::app::App::on_engine_event`]).
+/// Gets `engine` ready to play `catalog_id` at once: tells it the audio output chosen in Settings
+/// (`output`, None for the system default, which needs no word), then sends it `Warm` (the protected
+/// path's warm-up, at volume 0, which starts a stopped engine) and `Prefetch` (the stream, its
+/// license and its first bytes), then reads what it says until it reports the song prepared, or
+/// says it cannot, or `wait` is up. Returns the events read, in order, for the app that takes the
+/// engine over to hear ([`crate::app::App::on_engine_event`]).
+///
+/// The output goes first so that the song is built on the output it plays on: the link keeps it
+/// for the engine it starts and tells it before anything else ([`ProcessEngine`]), and the app,
+/// which tells the link the same output once it has read Settings, finds the link has it already
+/// ([`EngineLink::has_output`]) and sends nothing that would make the engine build the song again.
 ///
 /// `from` is the place in the song, in seconds, that it plays at elsewhere: the engine builds the
 /// song there, with its first bytes from there, so the Play that follows at about that place only
 /// moves on a little, however far into the song it is. None builds it from its start.
+///
+/// The `Prefetched` the wait ends on is normally that of the song at the place: an engine that
+/// starts has its warm-up seed (kept by any engine that prepared a song from its start, the other
+/// player's included), so its `Warm` prepares nothing, and only the `Prefetch` does. With no seed
+/// (no engine of this user ever prepared a song from its start), the `Warm` prepares the song from
+/// its start for its warm-up, and that preparation ends the wait. That is never slower than taking
+/// over unprepared: the warm-up plays the song silently from its start, the Play takes it over when
+/// its download reaches the place, and for a place it does not reach the preparation at the place
+/// is under way by then.
 ///
 /// This is what a new build does to take over from a player that plays that song (see
 /// [`crate::control::start_player_prepared`]). It warms whatever Settings' warm-up says: the song
@@ -124,14 +148,16 @@ impl EngineLink for RecordingEngine {
 /// The wait sleeps until the link's waker says an event is ready, as the player's loop does. A link
 /// that cannot wake the caller (see [`EngineLink::set_waker`]) is not waited on: what it has
 /// ready is read once, and the call returns.
-pub fn prepare_song<E: EngineLink + ?Sized>(engine: &mut E, catalog_id: &str, from: Option<f64>, wait: Duration) -> Vec<Event> {
+pub fn prepare_song<E: EngineLink + ?Sized>(engine: &mut E, catalog_id: &str, from: Option<f64>, output: Option<&str>, wait: Duration) -> Vec<Event> {
     let deadline = Instant::now() + wait;
     let (wake, woken) = mpsc::channel::<()>();
     let wakes = engine.set_waker(Arc::new(move || {
         let _ = wake.send(());
     }));
     let mut heard = Vec::new();
-    for command in [Command::Warm { catalog_id: catalog_id.to_owned() }, Command::Prefetch { catalog_ids: vec![catalog_id.to_owned()], from }] {
+    let told = output.map(|device| Command::SetOutput { device: Some(device.to_owned()) });
+    let prepare = [Command::Warm { catalog_id: catalog_id.to_owned() }, Command::Prefetch { catalog_ids: vec![catalog_id.to_owned()], from }];
+    for command in told.into_iter().chain(prepare) {
         if engine.send(command).is_err() {
             return heard;
         }
@@ -740,6 +766,10 @@ impl EngineLink for ProcessEngine {
     fn generation(&self) -> u64 {
         self.generation
     }
+
+    fn has_output(&self, device: Option<&str>) -> bool {
+        self.output.as_ref().is_some_and(|told| told.as_deref() == device)
+    }
 }
 
 impl Drop for ProcessEngine {
@@ -977,11 +1007,44 @@ mod tests {
             says(event);
         }
         let t = Instant::now();
-        let heard = prepare_song(&mut engine, "7", Some(42.5), Duration::from_secs(5));
+        let heard = prepare_song(&mut engine, "7", Some(42.5), None, Duration::from_secs(5));
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         assert_eq!(engine.sent, warm_and_prefetch("7", Some(42.5)), "the song is prepared at the place it plays at elsewhere");
         assert_eq!(heard, [Event::Ready { startup_ms: 5 }, Event::Prefetched { catalog_id: "8".into() }, Event::Prefetched { catalog_id: "7".into() }]);
         assert_eq!(engine.queue.lock().unwrap().iter().cloned().collect::<Vec<_>>(), [warmed], "what came after is left for the app's loop");
+    }
+
+    /// The output chosen in Settings goes first, so the song is built on the output it plays on; the
+    /// system default needs no word. A link the output cannot be told to is not sent the rest.
+    #[test]
+    fn the_output_chosen_goes_before_the_song_is_prepared() {
+        let mut engine = Waking::default();
+        engine.says()(Event::Prefetched { catalog_id: "7".into() });
+        let heard = prepare_song(&mut engine, "7", Some(42.5), Some("{endpoint}"), Duration::from_secs(5));
+        assert_eq!(heard, [Event::Prefetched { catalog_id: "7".into() }]);
+        let mut sent = vec![Command::SetOutput { device: Some("{endpoint}".into()) }];
+        sent.extend(warm_and_prefetch("7", Some(42.5)));
+        assert_eq!(engine.sent, sent);
+
+        let mut engine = Waking { fail: true, ..Waking::default() };
+        assert!(prepare_song(&mut engine, "7", None, Some("{endpoint}"), Duration::from_secs(5)).is_empty());
+        assert!(engine.sent.is_empty());
+    }
+
+    /// The link keeps the output it was told, for the engine it starts: it has that output, and no
+    /// other, so the app need not tell it again. Before it is told, it does not say it has any.
+    #[test]
+    fn a_link_has_the_output_it_was_told() {
+        let missing = std::env::temp_dir().join("prestissimo-test-no-such-engine.exe");
+        let mut e = ProcessEngine::with_command(&missing, vec!["serve".into()], None);
+        assert!(!e.has_output(None) && !e.has_output(Some("{a}")), "told nothing yet");
+        e.send(Command::SetOutput { device: Some("{a}".into()) }).unwrap();
+        assert!(!e.is_running(), "telling the output starts nothing");
+        assert!(e.has_output(Some("{a}")));
+        assert!(!e.has_output(Some("{b}")) && !e.has_output(None));
+        e.send(Command::SetOutput { device: None }).unwrap();
+        assert!(e.has_output(None) && !e.has_output(Some("{a}")));
+        assert!(!RecordingEngine::default().has_output(None), "a link that keeps nothing says it has nothing");
     }
 
     /// An engine that cannot prepare the song, or has gone, is not waited on: nothing more would come.
@@ -994,14 +1057,14 @@ mod tests {
             let mut engine = Waking::default();
             engine.says()(event.clone());
             let t = Instant::now();
-            let heard = prepare_song(&mut engine, "7", None, Duration::from_secs(5));
+            let heard = prepare_song(&mut engine, "7", None, None, Duration::from_secs(5));
             assert!(t.elapsed() < Duration::from_secs(1), "{event:?}: {:?}", t.elapsed());
             assert_eq!(heard, [event]);
         }
         let mut engine = Waking::default();
         engine.says()(error(Some("8"), false));
         let t = Instant::now();
-        let heard = prepare_song(&mut engine, "7", None, Duration::from_millis(200));
+        let heard = prepare_song(&mut engine, "7", None, None, Duration::from_millis(200));
         assert!(t.elapsed() >= Duration::from_millis(200), "an error about another song is no answer: {:?}", t.elapsed());
         assert_eq!(heard, [error(Some("8"), false)]);
     }
@@ -1013,7 +1076,7 @@ mod tests {
         let mut engine = Waking::default();
         let looks = engine.looks.clone();
         let t = Instant::now();
-        let heard = prepare_song(&mut engine, "7", None, Duration::from_millis(300));
+        let heard = prepare_song(&mut engine, "7", None, None, Duration::from_millis(300));
         let took = t.elapsed();
         assert!(heard.is_empty());
         assert_eq!(engine.sent, warm_and_prefetch("7", None), "from its start when no place is given");
@@ -1022,7 +1085,7 @@ mod tests {
 
         let mut engine = Waking { fail: true, ..Waking::default() };
         let t = Instant::now();
-        assert!(prepare_song(&mut engine, "7", None, Duration::from_secs(5)).is_empty());
+        assert!(prepare_song(&mut engine, "7", None, None, Duration::from_secs(5)).is_empty());
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }
 
@@ -1037,7 +1100,7 @@ mod tests {
             says(Event::Prefetched { catalog_id: "7".into() });
         });
         let t = Instant::now();
-        let heard = prepare_song(&mut engine, "7", None, Duration::from_secs(10));
+        let heard = prepare_song(&mut engine, "7", None, None, Duration::from_secs(10));
         let took = t.elapsed();
         saying.join().unwrap();
         assert_eq!(heard, [Event::Prefetched { catalog_id: "7".into() }]);
@@ -1051,14 +1114,14 @@ mod tests {
     fn a_link_that_cannot_wake_is_read_once_and_not_waited_on() {
         let mut engine = RecordingEngine::default();
         let t = Instant::now();
-        assert!(prepare_song(&mut engine, "7", None, Duration::from_secs(5)).is_empty());
+        assert!(prepare_song(&mut engine, "7", None, None, Duration::from_secs(5)).is_empty());
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         assert_eq!(engine.sent, warm_and_prefetch("7", None), "from its start when no place is given");
 
         // What it has ready is heard, up to its word on the song.
         let mut engine = RecordingEngine::default();
         engine.events.extend([Event::Ready { startup_ms: 1 }, Event::Prefetched { catalog_id: "7".into() }, Event::Warmed { catalog_id: "7".into(), ms: 5 }]);
-        let heard = prepare_song(&mut engine, "7", None, Duration::from_secs(5));
+        let heard = prepare_song(&mut engine, "7", None, None, Duration::from_secs(5));
         assert_eq!(heard, [Event::Ready { startup_ms: 1 }, Event::Prefetched { catalog_id: "7".into() }]);
         assert_eq!(engine.events.len(), 1);
     }

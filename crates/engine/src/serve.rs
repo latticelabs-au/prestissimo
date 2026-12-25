@@ -15,7 +15,10 @@
 //! download goes on forward from it. The Play that follows, at that place a little further on, seeks
 //! the built track and starts it ([`starts_built`]) when the audio there is downloaded or comes with
 //! the download's next request, which is less work than preparing the song again. Only a Play at a
-//! place the build does not reach prepares the song at that place.
+//! place the build does not reach prepares the song at that place. A song built at a place has
+//! nothing before it, so it is never started as if from its start ([`starts_built`]), never starts
+//! by itself as the song before it ends ([`hands_over`]), and is let go once a Prefetch wants that
+//! song with no place it serves ([`keeps_build`]).
 //!
 //! Warm: Windows pays a protected-path warm-up of seconds on the first protected pipeline of a
 //! process. A Warm command runs one at volume 0 until it plays, then tears it down; the warmth
@@ -136,16 +139,51 @@ fn waits_for_speakers(prepared: bool, inflight: bool) -> bool {
 /// a Prefetch that names no later place builds the song from its start.
 const FROM_START: f64 = 1.0;
 
+/// Whether a song built or prepared with its audio beginning at `begins_at` seconds
+/// ([`Track::begins_at`], [`Prepared::begins_at`]) holds the song from its start. Every song is
+/// built so, except the one a new player that takes over mid-song names a place in: that one
+/// begins at the segment of the place, and has nothing before it.
+fn begins_at_start(begins_at: f64) -> bool {
+    begins_at <= 0.0
+}
+
 /// Whether a Play of `catalog_id` at `position` starts the track `built` ahead (the pre-built next
-/// track, or the warm-up) instead of preparing the song again: it is that song, and either it plays
-/// from the start (a place under [`FROM_START`] in, where the track is built to start), or the
-/// audio at `position` is downloaded or comes with the download's next request (`reaches_position`,
-/// asked only then), so that a seek there starts at once or after that one request. This is how a
-/// new player takes over from one that plays a song: it has the song built at about the place, and
-/// plays it on from the place it is told. A place the build does not reach is prepared as before:
-/// waiting for the download to come that far could be slower than preparing it.
-fn starts_built(built: Option<&str>, catalog_id: &str, position: f64, reaches_position: impl FnOnce() -> bool) -> bool {
-    built == Some(catalog_id) && (position < FROM_START || reaches_position())
+/// track, or the warm-up: its song, and where its audio begins) instead of preparing the song
+/// again: it is that song, and either it plays from the start (a place under [`FROM_START`] in) of
+/// a track that holds the start ([`begins_at_start`]), or the audio at `position` is downloaded or
+/// comes with the download's next request (`reaches_position`, asked only then), so that a seek
+/// there starts at once or after that one request. This is how a new player takes over from one
+/// that plays a song: it has the song built at about the place, and plays it on from the place it
+/// is told. A place the build does not reach is prepared as before: waiting for the download to
+/// come that far could be slower than preparing it. A track built at a place never reaches its
+/// song's start, which it has nothing of.
+fn starts_built(built: Option<(&str, f64)>, catalog_id: &str, position: f64, reaches_position: impl FnOnce() -> bool) -> bool {
+    built.is_some_and(|(id, begins_at)| id == catalog_id && ((position < FROM_START && begins_at_start(begins_at)) || reaches_position()))
+}
+
+/// Whether a song built or prepared ahead (a pre-built next track, or a prepared song), `catalog_id`
+/// with its audio beginning at `begins_at` seconds, is kept. One that holds the song's start serves
+/// any Play. One built at a place (for a new player that takes over mid-song, or by a Play at a
+/// place) has nothing before that place. It is let go once the last Prefetch (`wanted`) wants that
+/// song with no place it serves: as the next song, or the one under the cursor, it would be built
+/// ahead from there, and play from the middle when a song's end starts it by itself, or when it is
+/// played from its start. It stays while that song is named at a place it serves (`named`, see
+/// [`first_place`] and [`serves`]), while the Play that waits asks for it at such a place
+/// (`waiting`: its song and place), and while nothing wants it: only a Play at or after its place
+/// starts from it then.
+fn keeps_build(catalog_id: &str, begins_at: f64, wanted: &[String], named: Option<&(String, f64)>, waiting: Option<(&str, f64)>) -> bool {
+    begins_at_start(begins_at)
+        || named.is_some_and(|(id, place)| id == catalog_id && serves(begins_at, *place))
+        || waiting.is_some_and(|(id, place)| id == catalog_id && serves(begins_at, place))
+        || !wanted.iter().any(|id| id == catalog_id)
+}
+
+/// Whether a SetOutput for `asked` moves the engine to another output than `was`, the one it plays
+/// on: only then is what was built ahead built again on the new one. The player tells an engine
+/// the output it was told already (as a player that took over a song starts, say): that changes
+/// nothing, and the song built for the Play stays built.
+fn moves_output(was: Option<&str>, asked: Option<&str>) -> bool {
+    was != asked
 }
 
 /// The song a Prefetch builds at a place, and the place: the first of `catalog_ids` and `from`, when
@@ -169,12 +207,14 @@ fn serves(begins_at: f64, position: f64) -> bool {
     begins_at <= position
 }
 
-/// Whether the pre-built next track starts by itself as the current one goes: only after it
-/// played to its end, and only while the next is still the first wanted song. After a failure
-/// the app decides what plays: it shows the failed song stopped, and a song starting by itself
-/// would play under it (and Space would then replace it with the failed one).
-fn hands_over(end: Option<TrackEnd>, next: Option<&str>, first_wanted: Option<&str>) -> bool {
-    end == Some(TrackEnd::Ended) && next.is_some() && next == first_wanted
+/// Whether the pre-built next track (its song, and where its audio begins) starts by itself as
+/// the current one goes: only after it played to its end, only while the next is still the first
+/// wanted song, and only when it holds that song's start ([`begins_at_start`]): a next song starts
+/// from 0:00. After a failure the app decides what plays: it shows the failed song stopped, and a
+/// song starting by itself would play under it (and Space would then replace it with the failed
+/// one).
+fn hands_over(end: Option<TrackEnd>, next: Option<(&str, f64)>, first_wanted: Option<&str>) -> bool {
+    end == Some(TrackEnd::Ended) && next.is_some_and(|(id, begins_at)| begins_at_start(begins_at) && Some(id) == first_wanted)
 }
 
 /// How the playing track's events of one loop pass ended it.
@@ -424,7 +464,7 @@ pub fn serve() -> Result<()> {
                         }
                         let adopt = warm_track
                             .as_ref()
-                            .is_some_and(|w| starts_built(Some(w.catalog_id.as_str()), &catalog_id, position, || w.reaches(position)));
+                            .is_some_and(|w| starts_built(Some((w.catalog_id.as_str(), w.begins_at())), &catalog_id, position, || w.reaches(position)));
                         if adopt {
                             let mut w = warm_track.take().expect("checked above");
                             // It plays at volume 0: moved to the place first (from the start, or from
@@ -466,8 +506,10 @@ pub fn serve() -> Result<()> {
                         // reaches, and it moves there first (a new player taking over mid-song): one
                         // that cannot is let go, and the song is prepared at the place below.
                         let mut start_next = false;
-                        if !advanced && next.as_ref().is_some_and(|n| starts_built(Some(n.catalog_id.as_str()), &catalog_id, position, || n.reaches(position))) {
-                            let moved = next.as_ref().map_or(Ok(()), |n| if position < FROM_START { Ok(()) } else { n.seek(position) });
+                        if !advanced && next.as_ref().is_some_and(|n| starts_built(Some((n.catalog_id.as_str(), n.begins_at())), &catalog_id, position, || n.reaches(position))) {
+                            // A Play from the start of a track built from the start starts it where it
+                            // was built to start; any other is moved to the Play's place.
+                            let moved = next.as_ref().map_or(Ok(()), |n| if position < FROM_START && begins_at_start(n.begins_at()) { Ok(()) } else { n.seek(position) });
                             match moved {
                                 Ok(()) => start_next = true,
                                 Err(e) => {
@@ -560,11 +602,14 @@ pub fn serve() -> Result<()> {
                         }
                     }
                     Command::SetOutput { device } => {
-                        crate::player::set_output(device);
+                        let was = crate::player::set_output(device.clone());
                         // What was built ahead plays on the output it was built for: build it
                         // again on the new one (the song playing is started again by the player).
-                        if let Some(n) = next.take() {
-                            retire(n);
+                        // The output it plays on already changes nothing (see [`moves_output`]).
+                        if moves_output(was.as_deref(), device.as_deref()) {
+                            if let Some(n) = next.take() {
+                                retire(n);
+                            }
                         }
                     }
                     Command::SetVolume { volume: v } => {
@@ -590,8 +635,10 @@ pub fn serve() -> Result<()> {
                         for id in &wanted {
                             wanted_since.entry(id.clone()).or_insert(now);
                         }
-                        if next.as_ref().is_some_and(|n| wanted.first() != Some(&n.catalog_id)) {
-                            // No longer first: torn down off this thread (a teardown can block).
+                        // No longer first, or built at a place this Prefetch does not name (see
+                        // [`keeps_build`]): torn down off this thread (a teardown can block). A song
+                        // prepared at such a place goes below, before anything is built from it.
+                        if next.as_ref().is_some_and(|n| wanted.first() != Some(&n.catalog_id) || !keeps_build(&n.catalog_id, n.begins_at(), &wanted, wanted_from.as_ref(), None)) {
                             if let Some(n) = next.take() {
                                 retire(n);
                             }
@@ -634,10 +681,15 @@ pub fn serve() -> Result<()> {
                         // A Play waits for it at a place before where it begins (it was prepared for a
                         // later place, and the Play came at an earlier one): prepared again at the Play's.
                         let again = pending.as_ref().filter(|q| q.catalog_id == id && !serves(p.begins_at(), q.position)).map(|q| q.position);
+                        let waiting = pending.as_ref().map(|q| (q.catalog_id.as_str(), q.position));
                         if let Some(position) = again {
                             eprintln!("{id} was prepared from {:.1} s, after the {position:.1} s that is asked for: preparing it again there", p.begins_at());
                             inflight.insert(id.clone());
                             spawn_prepare(id, position);
+                        } else if !keeps_build(&id, p.begins_at(), &wanted, wanted_from.as_ref(), waiting) {
+                            // Prepared at a place, and its song is wanted from its start now: let go,
+                            // and prepared again from its start below.
+                            eprintln!("{id} was prepared from {:.1} s, and is wanted from its start now: letting it go", p.begins_at());
                         } else {
                             if !pending.as_ref().is_some_and(|q| q.catalog_id == id) {
                                 out.emit(Event::Prefetched { catalog_id: id.clone() });
@@ -807,7 +859,7 @@ pub fn serve() -> Result<()> {
             }
             // Near-gapless: start the pre-built next track now, without waiting for the TUI (only
             // after a song played to its end: see hands_over).
-            if hands_over(end, next.as_ref().map(|n| n.catalog_id.as_str()), wanted.first().map(String::as_str)) {
+            if hands_over(end, next.as_ref().map(|n| (n.catalog_id.as_str(), n.begins_at())), wanted.first().map(String::as_str)) {
                 track = next.take();
                 if let Some(t) = track.as_mut() {
                     play_asked = Instant::now();
@@ -830,9 +882,13 @@ pub fn serve() -> Result<()> {
             }
         }
 
-        // Keep the wanted set warm, a few at a time, and drop stale preparations.
+        // Keep the wanted set warm, a few at a time, and drop stale preparations, and those made at a
+        // place of a song that is wanted from its start now (see [`keeps_build`]): it is prepared
+        // again from its start, and nothing is built ahead from the middle.
+        let waiting = pending.as_ref().map(|q| (q.catalog_id.as_str(), q.position));
         prepared.retain(|id, p| {
             p.prepared_at.elapsed() < PREPARED_TTL
+                && keeps_build(id, p.begins_at(), &wanted, wanted_from.as_ref(), waiting)
                 && (wanted.contains(id)
                     || pending.as_ref().is_some_and(|q| &q.catalog_id == id)
                     || p.prepared_at.elapsed() < KEEP_UNWANTED)
@@ -929,19 +985,41 @@ mod tests {
     #[test]
     fn a_play_starts_the_song_built_ahead_from_the_start_or_from_a_place_its_download_reaches() {
         // Not that song, or none built: never.
-        assert!(!starts_built(Some("a"), "b", 0.0, || true));
+        assert!(!starts_built(Some(("a", 0.0)), "b", 0.0, || true));
         assert!(!starts_built(None, "a", 0.0, || true));
         assert!(!starts_built(None, "a", 42.0, || true));
-        // From the start it is just started.
-        assert!(starts_built(Some("a"), "a", 0.0, || false));
-        assert!(starts_built(Some("a"), "a", 0.99, || false));
+        // From the start of a song built from its start, it is just started.
+        assert!(starts_built(Some(("a", 0.0)), "a", 0.0, || false));
+        assert!(starts_built(Some(("a", 0.0)), "a", 0.99, || false));
         // Further in (a new player taking over mid-song): by a seek, when the audio there is
         // downloaded or comes with the download's next request, which is less work than preparing
         // the song again. Else the song is prepared at that place, as it always was.
-        assert!(starts_built(Some("a"), "a", 42.0, || true));
-        assert!(!starts_built(Some("a"), "a", 42.0, || false));
-        assert!(starts_built(Some("a"), "a", FROM_START, || true));
-        assert!(!starts_built(Some("a"), "a", FROM_START, || false));
+        assert!(starts_built(Some(("a", 0.0)), "a", 42.0, || true));
+        assert!(!starts_built(Some(("a", 0.0)), "a", 42.0, || false));
+        assert!(starts_built(Some(("a", 0.0)), "a", FROM_START, || true));
+        assert!(!starts_built(Some(("a", 0.0)), "a", FROM_START, || false));
+        // Built at a place (40 s, for a take-over): a Play there or after it that its download
+        // reaches starts it.
+        assert!(starts_built(Some(("a", 40.0)), "a", 42.0, || true));
+        assert!(!starts_built(Some(("a", 40.0)), "a", 42.0, || false));
+    }
+
+    /// A song built at a place has nothing before it: a Play from the start never starts it as if it
+    /// held the start (it would play from the place). Only its download could say so, and it never
+    /// reaches a place before the one it was built at.
+    #[test]
+    fn a_song_built_mid_song_is_never_started_from_the_start() {
+        assert!(!starts_built(Some(("a", 40.0)), "a", 0.0, || false));
+        assert!(!starts_built(Some(("a", 40.0)), "a", 0.99, || false));
+        // The download is asked, as for any place: a build at 40 s never reaches 0:00.
+        let asked = std::cell::Cell::new(false);
+        assert!(!starts_built(Some(("a", 40.0)), "a", 0.3, || {
+            asked.set(true);
+            false
+        }));
+        assert!(asked.get(), "a build that lacks the start is asked whether it reaches the place");
+        assert!(begins_at_start(0.0));
+        assert!(!begins_at_start(10.0) && !begins_at_start(40.0));
     }
 
     #[test]
@@ -954,12 +1032,55 @@ mod tests {
                 yes
             }
         };
-        assert!(starts_built(Some("a"), "a", 0.5, held(true)));
-        assert!(!starts_built(Some("a"), "b", 42.0, held(true)));
+        assert!(starts_built(Some(("a", 0.0)), "a", 0.5, held(true)));
+        assert!(!starts_built(Some(("a", 0.0)), "b", 42.0, held(true)));
         assert!(!starts_built(None, "a", 42.0, held(true)));
         assert_eq!(asked.get(), 0, "from the start, or another song, it is not asked");
-        assert!(starts_built(Some("a"), "a", 42.0, held(true)));
+        assert!(starts_built(Some(("a", 0.0)), "a", 42.0, held(true)));
         assert_eq!(asked.get(), 1);
+    }
+
+    /// What was built or prepared ahead stays while it can serve: from the song's start, always; at a
+    /// place (for a take-over, or a Play at a place), until a Prefetch wants that song with no place
+    /// it serves. Named at a place it serves, or asked for there by the Play that waits, or wanted by
+    /// nothing, it stays (only a Play at or after its place starts from it then).
+    #[test]
+    fn a_song_built_at_a_place_is_let_go_once_it_is_wanted_from_its_start() {
+        let named = |id: &str, place: f64| Some((id.to_string(), place));
+        let (a, ab, b) = (ids(&["a"]), ids(&["b", "a"]), ids(&["b"]));
+        // From the start: kept whatever is wanted.
+        assert!(keeps_build("a", 0.0, &a, None, None));
+        assert!(keeps_build("a", 0.0, &ab, named("b", 42.0).as_ref(), Some(("c", 5.0))));
+        // At a place, named by the Prefetch at that place or a later one.
+        assert!(keeps_build("a", 40.0, &a, named("a", 42.0).as_ref(), None));
+        assert!(keeps_build("a", 40.0, &a, named("a", 40.0).as_ref(), None));
+        assert!(keeps_build("a", 40.0, &a, named("a", 95.0).as_ref(), None));
+        // Wanted with no place (the player plays another song now, and wants this one next, from its
+        // start), or named only at an earlier place, or while another song is named: let go.
+        assert!(!keeps_build("a", 40.0, &a, None, None));
+        assert!(!keeps_build("a", 40.0, &ab, None, None));
+        assert!(!keeps_build("a", 40.0, &a, named("a", 12.0).as_ref(), None));
+        assert!(!keeps_build("a", 40.0, &ab, named("b", 42.0).as_ref(), None));
+        // The Play that waits for it at a place it serves keeps it; one before it, or for another
+        // song, does not.
+        assert!(keeps_build("a", 40.0, &a, None, Some(("a", 42.0))));
+        assert!(!keeps_build("a", 40.0, &a, None, Some(("a", 0.0))));
+        assert!(!keeps_build("a", 40.0, &a, None, Some(("b", 42.0))));
+        // Wanted by nothing: nothing is built ahead from it, and a Play at or after its place may
+        // still start from it.
+        assert!(keeps_build("a", 40.0, &b, None, None));
+        assert!(keeps_build("a", 40.0, &[], None, Some(("b", 0.0))));
+    }
+
+    /// Only a SetOutput that moves the engine to another output builds again what was built ahead: the
+    /// one it plays on already changes nothing.
+    #[test]
+    fn telling_the_engine_the_output_it_plays_on_changes_nothing() {
+        assert!(!moves_output(None, None));
+        assert!(!moves_output(Some("{a}"), Some("{a}")));
+        assert!(moves_output(None, Some("{a}")));
+        assert!(moves_output(Some("{a}"), None));
+        assert!(moves_output(Some("{a}"), Some("{b}")));
     }
 
     #[test]
@@ -1092,14 +1213,23 @@ mod tests {
     #[test]
     fn only_a_song_that_played_to_its_end_hands_over_to_the_next() {
         // Played to its end, the next is still first in line: it starts by itself.
-        assert!(hands_over(Some(TrackEnd::Ended), Some("b"), Some("b")));
+        assert!(hands_over(Some(TrackEnd::Ended), Some(("b", 0.0)), Some("b")));
         // A failed song stops there: the app shows it stopped and decides what plays.
-        assert!(!hands_over(Some(TrackEnd::Failed), Some("b"), Some("b")));
+        assert!(!hands_over(Some(TrackEnd::Failed), Some(("b", 0.0)), Some("b")));
         // Nothing ended, nothing pre-built, or the next is no longer first.
-        assert!(!hands_over(None, Some("b"), Some("b")));
+        assert!(!hands_over(None, Some(("b", 0.0)), Some("b")));
         assert!(!hands_over(Some(TrackEnd::Ended), None, Some("b")));
         assert!(!hands_over(Some(TrackEnd::Ended), None, None));
-        assert!(!hands_over(Some(TrackEnd::Ended), Some("b"), Some("c")));
+        assert!(!hands_over(Some(TrackEnd::Ended), Some(("b", 0.0)), Some("c")));
+    }
+
+    /// A next song starts from 0:00: one built at a place (for a take-over) never starts by itself as
+    /// a song ends, even while it is first in line.
+    #[test]
+    fn a_song_built_mid_song_never_starts_by_itself_as_the_one_before_ends() {
+        assert!(!hands_over(Some(TrackEnd::Ended), Some(("b", 40.0)), Some("b")));
+        assert!(!hands_over(Some(TrackEnd::Ended), Some(("b", 10.0)), Some("b")));
+        assert!(hands_over(Some(TrackEnd::Ended), Some(("b", 0.0)), Some("b")));
     }
 
     #[test]

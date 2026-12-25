@@ -884,16 +884,18 @@ type Stamps = Arc<Mutex<Vec<(Instant, Command)>>>;
 /// each song a `Prefetch` names. Like the real link, it wakes whoever asked to be woken as it
 /// queues an answer, so a wait on it sleeps until then, and a silent one is slept on for the whole
 /// wait.
+/// It keeps the output it is told, as the real link does for the engine it starts.
 struct StampedEngine {
     inner: RecordingEngine,
     stamps: Stamps,
     silent: bool,
     waker: Option<Waker>,
+    output: Option<Option<String>>,
 }
 
 impl StampedEngine {
     fn new(stamps: &Stamps) -> StampedEngine {
-        StampedEngine { inner: RecordingEngine::default(), stamps: Arc::clone(stamps), silent: false, waker: None }
+        StampedEngine { inner: RecordingEngine::default(), stamps: Arc::clone(stamps), silent: false, waker: None, output: None }
     }
 
     /// One that never says a word back.
@@ -905,6 +907,9 @@ impl StampedEngine {
 impl EngineLink for StampedEngine {
     fn send(&mut self, cmd: Command) -> anyhow::Result<()> {
         self.stamps.lock().unwrap().push((Instant::now(), cmd.clone()));
+        if let Command::SetOutput { device } = &cmd {
+            self.output = Some(device.clone());
+        }
         if !self.silent {
             match &cmd {
                 Command::Warm { .. } => self.inner.events.push_back(EngineEvent::Ready { startup_ms: 1 }),
@@ -926,11 +931,31 @@ impl EngineLink for StampedEngine {
         self.waker = Some(waker);
         true
     }
+
+    fn has_output(&self, device: Option<&str>) -> bool {
+        self.output.as_ref().is_some_and(|told| told.as_deref() == device)
+    }
 }
 
 /// The commands an engine was sent, without the times.
 fn commands(stamps: &Stamps) -> Vec<Command> {
     stamps.lock().unwrap().iter().map(|(_, c)| c.clone()).collect()
+}
+
+/// Whether `sent` begins as a new build prepares `id` at the place it plays at there: `Warm`, then a
+/// `Prefetch` at 42 s in, or a little after (the player there plays on while it is looked at).
+fn prepares_at_the_place(sent: &[Command], id: &str) -> bool {
+    match sent {
+        [Command::Warm { catalog_id: warmed }, Command::Prefetch { catalog_ids, from: Some(place) }, ..] => {
+            warmed == id && catalog_ids.as_slice() == [id.to_owned()] && (42.0..43.0).contains(place)
+        }
+        _ => false,
+    }
+}
+
+/// A state file no test writes: no audio output is chosen in it.
+fn no_state() -> PathBuf {
+    std::path::absolute(env!("CARGO_TARGET_TMPDIR")).expect("an absolute temp folder").join("tui-hand-over").join("no-state").join("state.json")
 }
 
 /// A headless player of build [`SERVING`] on the pipe `name`: its real loop, on a thread of its own,
@@ -980,7 +1005,7 @@ fn a_new_build_prepares_the_song_before_it_asks_to_take_over() {
     let new = Stamps::default();
     let mut engine = StampedEngine::new(&new);
     let (n, its) = inbox();
-    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine, &no_state());
     let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
     let handed = handed.expect("the player handed over");
     assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
@@ -988,7 +1013,7 @@ fn a_new_build_prepares_the_song_before_it_asks_to_take_over() {
     // Warm, then Prefetch, for the song that plays there, at the place it plays at (42 s): the first two
     // things its engine heard.
     let sent = new.lock().unwrap().clone();
-    assert_eq!(sent[..2].iter().map(|(_, c)| c.clone()).collect::<Vec<_>>(), [Command::Warm { catalog_id: id.clone() }, Command::Prefetch { catalog_ids: vec![id.clone()], from: Some(42.0) }]);
+    assert!(prepares_at_the_place(&commands(&new), &id), "{:?}", commands(&new));
     // Both before the other player received the hand-over: it is sent Shutdown as it carries it out.
     let received = old.lock().unwrap().iter().find(|(_, c)| *c == Command::Shutdown).map(|(at, _)| *at).expect("the other player carried out the hand-over");
     assert!(sent[0].0 < received && sent[1].0 < received, "prepared at {:?} and {:?}, the hand-over received at {received:?}", sent[0].0, sent[1].0);
@@ -1025,7 +1050,7 @@ fn a_window_that_attaches_before_the_take_over_leaves_the_song_prepared_for_the_
     let new = Stamps::default();
     let mut engine = StampedEngine::new(&new);
     let (n, its) = inbox();
-    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine, &no_state());
     let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
     let handed = handed.expect("the player handed over");
     assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
@@ -1045,11 +1070,7 @@ fn a_window_that_attaches_before_the_take_over_leaves_the_song_prepared_for_the_
 
     let sent = commands(&new);
     let played = sent.iter().position(|c| matches!(c, Command::Play { catalog_id, position: Some(p) } if *catalog_id == id && *p >= 42.0)).expect("the song plays on from its place");
-    assert_eq!(
-        sent[..2],
-        [Command::Warm { catalog_id: id.clone() }, Command::Prefetch { catalog_ids: vec![id.clone()], from: Some(42.0) }],
-        "the song was prepared at the place it plays at: {sent:?}"
-    );
+    assert!(prepares_at_the_place(&sent, &id), "the song was prepared at the place it plays at: {sent:?}");
     // Between that and the Play the engine is sent no Prefetch (the volume, which the app tells an engine
     // it takes over, does no harm to what is built).
     assert!(sent[2..played].iter().all(|c| !matches!(c, Command::Prefetch { .. } | Command::Warm { .. })), "{sent:?}");
@@ -1065,6 +1086,62 @@ fn a_window_that_attaches_before_the_take_over_leaves_the_song_prepared_for_the_
     other.on_engine_event(EngineEvent::Ready { startup_ms: 1 });
     other.window_attached(None);
     assert!(other.engine_mut().take_sent().iter().any(|c| matches!(c, Command::Prefetch { .. })), "the song under the cursor is prefetched");
+}
+
+/// A new build takes over with an audio output chosen in Settings. Its engine link is told that output
+/// before the song is prepared, so the song is built on the output it plays on. The player's start that
+/// follows, as `main.rs` runs it (the folder's plugins, which read Settings and apply the output, then
+/// what was handed over), sends the engine nothing between the take-over's Prefetch and the Play: no
+/// SetOutput, which would make the engine build the song again, and no Prefetch or Warm.
+#[test]
+fn a_new_build_prepares_the_song_on_the_output_chosen_and_plays_it_without_building_it_again() {
+    let root = folder("prepares_on_the_output");
+    let state = places(&root).state;
+    let chosen = prestissimo_tui::output::Choice { id: "{endpoint}".into(), name: "Headphones".into() };
+    prestissimo_tui::state::save_output(&state, Some(&chosen)).unwrap();
+    let name = unique_name();
+    let songs = ten_songs();
+    let id = songs[3].catalog_id.clone().unwrap();
+    let old = Stamps::default();
+    let headless = stand_in(&name, &songs, false, &old);
+
+    let new = Stamps::default();
+    let mut engine = StampedEngine::new(&new);
+    let (n, its) = inbox();
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine, &state);
+    let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
+    let handed = handed.expect("the player handed over");
+    assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
+
+    // As main.rs begins it, then as the loop's first pass goes on: the folder's plugins, which read
+    // Settings, then what was handed over.
+    let mut app = App::new(FakeCatalog::demo(100), engine, Saved::default());
+    app.resize(200, 60);
+    app.set_inbox(its);
+    app.hold_warm_up_for_hand_over();
+    for event in heard {
+        app.on_engine_event(event);
+    }
+    start_window_plugins(&mut app, &n, &places(&root), None, Some(handed));
+
+    let sent = commands(&new);
+    assert_eq!(sent.first(), Some(&Command::SetOutput { device: Some("{endpoint}".into()) }), "the output goes before anything else: {sent:?}");
+    assert!(prepares_at_the_place(&sent[1..], &id), "{sent:?}");
+    let played = sent.iter().position(|c| matches!(c, Command::Play { catalog_id, position: Some(p) } if *catalog_id == id && *p >= 42.0)).expect("the song plays on from its place");
+    assert!(
+        sent[3..played].iter().all(|c| !matches!(c, Command::SetOutput { .. } | Command::Prefetch { .. } | Command::Warm { .. })),
+        "nothing between the Prefetch and the Play builds the song again: {sent:?}"
+    );
+    assert!(app.engine().has_output(Some("{endpoint}")), "the output chosen stands");
+    drop(app);
+    serving.stop();
+
+    // So the test cannot pass because Settings sent nothing: a player whose engine link was not told
+    // the output tells it as it reads Settings.
+    let mut other = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+    other.engine_mut().take_sent();
+    other.set_output_state(state.clone());
+    assert_eq!(other.engine_mut().take_sent(), [Command::SetOutput { device: Some("{endpoint}".into()) }]);
 }
 
 /// A player of another build handed over a song that waits, paused: nothing was prepared for it, and a
@@ -1093,7 +1170,7 @@ fn a_new_build_prepares_nothing_when_nothing_plays_there() {
     let new = Stamps::default();
     let mut engine = StampedEngine::new(&new);
     let (n, _its) = inbox();
-    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine, &no_state());
     let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
     assert_eq!(handed.map(|h| (h.current, h.playing)), Some((Some(3), false)), "it took over all the same");
     assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
@@ -1115,7 +1192,7 @@ fn a_new_build_whose_engine_does_not_answer_takes_over_after_the_wait() {
     let mut engine = StampedEngine::silent(&new);
     let (n, _its) = inbox();
     let t = Instant::now();
-    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine, &no_state());
     let took = t.elapsed();
     let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
     assert!(handed.is_some(), "it took over all the same");
@@ -1134,7 +1211,7 @@ fn a_new_build_that_finds_the_pipe_free_prepares_nothing() {
     let mut engine = StampedEngine::new(&new);
     let (n, _its) = inbox();
     let t = Instant::now();
-    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine, &no_state());
     let took = t.elapsed();
     let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
     assert!(handed.is_none() && heard.is_empty());
@@ -1157,7 +1234,7 @@ fn a_new_build_prepares_nothing_for_a_player_of_its_own_build() {
     let mut engine = StampedEngine::new(&same);
     let (n, _its) = inbox();
     let t = Instant::now();
-    let (started, heard) = control::start_player_prepared(&name, &n, SERVING, WindowLink::new(), &mut engine);
+    let (started, heard) = control::start_player_prepared(&name, &n, SERVING, WindowLink::new(), &mut engine, &no_state());
     let took = t.elapsed();
     assert!(matches!(started, PlayerStart::SameBuild), "{started:?}");
     assert!(heard.is_empty() && commands(&same).is_empty(), "nothing was prepared: {heard:?} {:?}", commands(&same));
@@ -1166,10 +1243,10 @@ fn a_new_build_prepares_nothing_for_a_player_of_its_own_build() {
     // A player of another build is prepared for, and takes over.
     let other = Stamps::default();
     let mut engine = StampedEngine::new(&other);
-    let (started, _) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let (started, _) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine, &no_state());
     let PlayerStart::Serving { serving, handed } = started else { panic!("the starting player serves the pipe: {started:?}") };
     assert!(handed.is_some());
-    assert_eq!(commands(&other)[..2], [Command::Warm { catalog_id: id.clone() }, Command::Prefetch { catalog_ids: vec![id], from: Some(42.0) }]);
+    assert!(prepares_at_the_place(&commands(&other), &id), "{:?}", commands(&other));
     headless.join().unwrap().unwrap();
     serving.stop();
 }
@@ -1220,7 +1297,7 @@ fn a_new_build_prepares_nothing_for_a_player_that_does_not_say_its_build() {
     let new = Stamps::default();
     let mut engine = StampedEngine::new(&new);
     let t = Instant::now();
-    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine, &no_state());
     let took = t.elapsed();
     stop.store(true, Ordering::Release);
     assert_eq!(window.join().unwrap(), (1, 1), "it was looked at once and asked once, and played on");

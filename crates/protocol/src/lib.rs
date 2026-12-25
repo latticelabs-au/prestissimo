@@ -37,7 +37,8 @@ pub enum Command {
     /// default output for None. It is kept for the engine's life, and a process that starts later
     /// is told it first. The player starts the song playing again on the new output, from its
     /// place, so a change is heard at once. An endpoint that cannot be opened plays on the default
-    /// output instead.
+    /// output instead. The output the engine plays on already changes nothing: the song it built
+    /// ahead stays built.
     SetOutput { device: Option<String> },
     /// Stop playback; the engine stays up for its idle grace period.
     Stop,

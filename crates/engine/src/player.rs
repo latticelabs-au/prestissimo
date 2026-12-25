@@ -367,9 +367,10 @@ pub fn plain_error(message: &str) -> Option<&'static str> {
 /// output. Set by [`set_output`], for the engine's life.
 static OUTPUT: Mutex<Option<String>> = Mutex::new(None);
 
-/// Tracks started from now on play on this audio endpoint (see [`OUTPUT`]).
-pub fn set_output(device: Option<String>) {
-    *OUTPUT.lock().unwrap_or_else(|e| e.into_inner()) = device;
+/// Tracks started from now on play on this audio endpoint (see [`OUTPUT`]). Returns the one they
+/// played on until now.
+pub fn set_output(device: Option<String>) -> Option<String> {
+    std::mem::replace(&mut *OUTPUT.lock().unwrap_or_else(|e| e.into_inner()), device)
 }
 
 fn output() -> Option<String> {
@@ -399,6 +400,8 @@ pub struct Track {
     live: bool,
     /// How far sample times were moved (see [`shifted`]).
     base: i64,
+    /// Where its audio begins, in seconds (see [`Track::begins_at`]).
+    begins_at: f64,
 }
 
 impl Track {
@@ -626,6 +629,7 @@ impl Track {
             waiting: false,
             live,
             base,
+            begins_at: if live { 0.0 } else { p.playlist.start_of(p.start_segment) },
         })
     }
 
@@ -704,6 +708,14 @@ impl Track {
     pub fn set_volume(&self, volume: f64) -> Result<()> {
         // SAFETY: plain call on our engine.
         Ok(unsafe { self.engine.SetVolume(volume.clamp(0.0, 1.0)) }?)
+    }
+
+    /// Where its audio begins, in seconds: the start of the segment it was built from
+    /// ([`Prepared::begins_at`]). 0 for a song built from its start. A song built at a place (for a
+    /// new player that takes over mid-song) has nothing before it: its download goes forward from
+    /// there, so it can never play from the start.
+    pub fn begins_at(&self) -> f64 {
+        self.begins_at
     }
 
     /// Whether a [`Track::seek`] to `position` seconds starts at once, or after the download's next

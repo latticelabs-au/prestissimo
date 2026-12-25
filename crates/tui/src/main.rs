@@ -160,14 +160,16 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     // it asks: [`control::start_player_prepared`] hands back what it said. The app itself is built
     // after the start, not before it: the library opens only once the pipe is served and the ready
     // signal is out, so no start waits on it. What the engine said comes to the app in [`begin`].
-    // The demo's songs are not Apple Music's, so nothing is prepared for them.
+    // The demo's songs are not Apple Music's, so nothing is prepared for them. A song prepared is
+    // prepared on the audio output chosen in Settings, which is read from the state file then.
     let mut engine = ProcessEngine::new()?;
     let demo = cfg!(feature = "demo") || std::env::var_os("PRESTISSIMO_DEMO").is_some_and(|v| v == "1");
     let build = prestissimo_tui::build::id();
+    let state_path = prestissimo_tui::state::state_path();
     let (started, prepared) = if demo {
         (control::start_player(&pipe, &notifier, build, link.clone()), Vec::new())
     } else {
-        control::start_player_prepared(&pipe, &notifier, build, link.clone(), &mut engine)
+        control::start_player_prepared(&pipe, &notifier, build, link.clone(), &mut engine, &state_path)
     };
     let handed = match started {
         PlayerStart::Serving { handed, .. } => {
@@ -206,7 +208,6 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     // The loop learns that the icon shows from the inbox (`Update::TrayShown`).
     let media_keys = LazyMediaKeys::logging(notifier.clone(), log_headless);
     media_keys.add_tray();
-    let state_path = prestissimo_tui::state::state_path();
     if demo {
         // The demo has no Apple Music, so no Home: it starts on its songs.
         let saved = prestissimo_tui::Saved { view: prestissimo_tui::View::Songs, ..start_state(&state_path) };

@@ -947,7 +947,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// again there too, from its place, so the change is heard now.
     pub(crate) fn apply_output(&mut self, restart: bool) {
         let device = self.output.device().map(str::to_owned);
-        self.send(Command::SetOutput { device: device.clone() });
+        // An engine link told this output already (a player that took a song over told it before
+        // the song was prepared) is told nothing: the engine plays on it, and the song it built for
+        // the Play stays built.
+        if !self.engine.has_output(device.as_deref()) {
+            self.send(Command::SetOutput { device: device.clone() });
+        }
         if let Some(host) = &self.plugin_host {
             if let Err(why) = host.services.player().set_output(device) {
                 self.background_status(why);
@@ -3020,6 +3025,45 @@ mod tests {
         assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: Some("{b}".into()) }]);
         assert_eq!(app.settings_value(Item::Output(2)), ("In use".to_string(), Tone::Good));
         assert_eq!(app.settings_value(Item::Output(0)).0, "");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// An engine link that plays on the chosen output already (a player that took a song over told
+    /// it before the song was prepared) is not told it again as the player reads Settings: the
+    /// engine would build that song again. A link that plays on another output is told.
+    #[test]
+    fn an_engine_link_told_the_output_already_is_not_told_again() {
+        use crate::engine::EngineLink;
+        struct Told {
+            inner: RecordingEngine,
+            output: Option<String>,
+        }
+        impl EngineLink for Told {
+            fn send(&mut self, cmd: Command) -> anyhow::Result<()> {
+                if let Command::SetOutput { device } = &cmd {
+                    self.output = device.clone();
+                }
+                self.inner.send(cmd)
+            }
+            fn try_recv(&mut self) -> Option<prestissimo_protocol::Event> {
+                self.inner.try_recv()
+            }
+            fn has_output(&self, device: Option<&str>) -> bool {
+                self.output.as_deref() == device
+            }
+        }
+        let path = state_file("told");
+        crate::state::save_output(&path, Some(&crate::output::Choice { id: "{b}".into(), name: "Headphones (USB)".into() })).unwrap();
+        for (told, sent) in [(Some("{b}"), false), (Some("{a}"), true), (None, true)] {
+            let link = Told { inner: RecordingEngine::default(), output: told.map(str::to_owned) };
+            let mut app = App::new(FakeCatalog::new((0..12).map(|i| song(i, false)).collect()), link, Saved::default());
+            app.engine_mut().inner.take_sent();
+            app.set_output_state(path.clone());
+            let outputs: Vec<Command> = app.engine_mut().inner.take_sent().into_iter().filter(|c| matches!(c, Command::SetOutput { .. })).collect();
+            let want = if sent { vec![Command::SetOutput { device: Some("{b}".into()) }] } else { Vec::new() };
+            assert_eq!(outputs, want, "a link told {told:?}");
+            assert!(app.engine().has_output(Some("{b}")), "a link told {told:?} plays on the choice");
+        }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
