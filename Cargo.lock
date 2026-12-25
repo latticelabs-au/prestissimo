@@ -1629,7 +1629,7 @@ checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "prestissimo-apple"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "prestissimo-bookplayer"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "windows",
  "windows-core",
@@ -1661,7 +1661,7 @@ dependencies = [
 
 [[package]]
 name = "prestissimo-engine"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "prestissimo-library"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "prestissimo-apple",
@@ -1686,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "prestissimo-mcp"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "prestissimo-media"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "aes",
  "serde",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "prestissimo-plugin"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "prestissimo-plugin",
  "serde",
@@ -1727,18 +1727,18 @@ dependencies = [
 
 [[package]]
 name = "prestissimo-plugin-fixture"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "prestissimo-plugin",
 ]
 
 [[package]]
 name = "prestissimo-plugin-fixture-api2"
-version = "0.2.2"
+version = "0.3.0"
 
 [[package]]
 name = "prestissimo-pluginhost"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "libloading",
@@ -1760,7 +1760,7 @@ dependencies = [
 
 [[package]]
 name = "prestissimo-protocol"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "prestissimo-sources"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "prestissimo-apple",
@@ -1778,7 +1778,7 @@ dependencies = [
 
 [[package]]
 name = "prestissimo-tui"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "crossterm",
