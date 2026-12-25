@@ -15,7 +15,7 @@ use prestissimo_plugin::{HostAnswer, HostCall, PlaybackState, Playing};
 use prestissimo_pluginhost::{AudioOutput, NullOutput, Services};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse, NowPlaying, SongInfo};
 use prestissimo_protocol::{Command, Event as EngineEvent};
-use prestissimo_tui::control::{self, HandedOver, PlayerStart, Serving, COULD_NOT_HAND_OVER, HAS_A_WINDOW, SAME_BUILD};
+use prestissimo_tui::control::{self, HandedOver, PlayerStart, Serving, COULD_NOT_HAND_OVER, HANDING_OVER, HAS_A_WINDOW, SAME_BUILD};
 use prestissimo_tui::engine::Waker;
 use prestissimo_tui::plugin_bridge::TuiBridge;
 use prestissimo_tui::player::{self, Parts};
@@ -620,7 +620,8 @@ fn a_player_that_does_not_know_hand_over_is_left_alone_and_the_starting_player_s
     assert!(log(&root).is_empty(), "nothing loaded the plugin: {:?}", log(&root));
 }
 
-/// A player that handed over refuses what comes after, saying why, and goes quiet at once.
+/// A player that handed over refuses what comes after, saying why (in the words a starting
+/// player knows it by: `HANDING_OVER`), and goes quiet at once.
 #[test]
 fn once_a_player_has_handed_over_it_takes_no_more_requests() {
     let songs = ten_songs();
@@ -637,10 +638,7 @@ fn once_a_player_has_handed_over_it_takes_no_more_requests() {
     assert!(app.should_quit());
     assert_eq!(app.engine().sent.last(), Some(&Command::Shutdown), "quiet at once");
     for request in [ControlRequest::Pause, ControlRequest::NowPlaying, ControlRequest::HandOver { build: Some(STARTING.into()) }] {
-        match app.handle_control(request) {
-            ControlResponse::Error { message } => assert!(message.contains("window"), "{message}"),
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(app.handle_control(request.clone()), ControlResponse::Error { message: HANDING_OVER.into() }, "{request:?}");
     }
 }
 
