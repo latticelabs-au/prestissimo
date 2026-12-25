@@ -23,10 +23,11 @@
 //! Nothing else a plugin played crosses over.
 //!
 //! The asking player takes over like a prepared song: before it asks, it warms its engine and
-//! prepares the song that plays here, while this player plays on
-//! ([`crate::control::start_player_prepared`]). Its engine then has the song ready when the answer
-//! gives the exact place. It knows this player will hand over from the build that a `NowPlaying`
-//! answer carries ([`crate::control::peek`]): a player that would refuse is not prepared for.
+//! prepares the song that plays here, at the place it plays at, while this player plays on
+//! ([`crate::control::start_player_prepared`]). Its engine then has the song built there, and
+//! downloaded a little past it, when the answer gives the exact place a moment later. It knows this
+//! player will hand over from the build that a `NowPlaying` answer carries
+//! ([`crate::control::peek`]): a player that would refuse is not prepared for.
 //!
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's private state the way app.rs itself does.
@@ -65,7 +66,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// ([`App::take_handed_over`], after the first frame). Until it is, nothing warms the engine:
     /// a window that attaches first would warm it with the library's first song, and the warm-up
     /// the song handed over needs would then wait out [`crate::app::WARM_RETRY`]. The warm-up
-    /// starts once it has been taken in (see [`App::enable_auto_warm`]).
+    /// starts once it has been taken in (see [`App::enable_auto_warm`]). Nor does the engine hear a
+    /// new set of songs to prefetch: the song it built for the hand-over is the one it keeps until
+    /// the Play, and a set that leaves it out would make it drop that song.
     pub fn hold_warm_up_for_hand_over(&mut self) {
         self.hand_over_waiting = true;
     }
@@ -176,6 +179,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let current = current.filter(|&c| songs.get(c).is_some_and(playable)).map(|c| songs[..c].iter().filter(|s| playable(s)).count());
         let queue: Vec<Arc<Song>> = songs.into_iter().filter_map(Self::control_song).collect();
         if queue.is_empty() {
+            // Nothing for Apple Music to play on: what a window shows is prefetched, as it was not
+            // while this waited.
+            self.update_prefetch();
             return;
         }
         self.pending_fill = None;
@@ -202,6 +208,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
         }
         self.queue_cursor.fit(self.queue.len(), self.rows);
+        // Held while this waited ([`App::hold_warm_up_for_hand_over`]): the songs that come next, and
+        // the one under a window's cursor, go to the engine now. After the Play, so the engine has
+        // played the song it built by then.
+        self.update_prefetch();
         self.dirty = true;
     }
 }

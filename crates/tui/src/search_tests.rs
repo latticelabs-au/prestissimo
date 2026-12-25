@@ -100,7 +100,7 @@ fn play(id: &str) -> Command {
 }
 
 fn prefetch(ids: &[&str]) -> Command {
-    Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect() }
+    Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: None }
 }
 
 fn queue_ids(a: &TestApp) -> Vec<String> {

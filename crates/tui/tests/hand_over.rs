@@ -21,7 +21,7 @@ use prestissimo_tui::plugin_bridge::TuiBridge;
 use prestissimo_tui::player::{self, Parts};
 use prestissimo_tui::plugins_dll::{add_dll_plugins, load_plugins, start_window_plugins, PluginLog, PluginPlaces};
 use prestissimo_tui::screen::{WindowBackend, WindowLink, OTHER_BUILD};
-use prestissimo_tui::{inbox, App, EngineLink, FakeCatalog, Inbox, Notifier, RecordingEngine, Saved, Update};
+use prestissimo_tui::{inbox, App, EngineLink, FakeCatalog, Inbox, Notifier, RecordingEngine, Saved, Update, View};
 use ratatui::Terminal;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -908,7 +908,7 @@ impl EngineLink for StampedEngine {
         if !self.silent {
             match &cmd {
                 Command::Warm { .. } => self.inner.events.push_back(EngineEvent::Ready { startup_ms: 1 }),
-                Command::Prefetch { catalog_ids } => self.inner.events.extend(catalog_ids.iter().map(|id| EngineEvent::Prefetched { catalog_id: id.clone() })),
+                Command::Prefetch { catalog_ids, .. } => self.inner.events.extend(catalog_ids.iter().map(|id| EngineEvent::Prefetched { catalog_id: id.clone() })),
                 _ => {}
             }
             if let Some(wake) = &self.waker {
@@ -985,9 +985,10 @@ fn a_new_build_prepares_the_song_before_it_asks_to_take_over() {
     let handed = handed.expect("the player handed over");
     assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
 
-    // Warm, then Prefetch, for the song that plays there: the first two things its engine heard.
+    // Warm, then Prefetch, for the song that plays there, at the place it plays at (42 s): the first two
+    // things its engine heard.
     let sent = new.lock().unwrap().clone();
-    assert_eq!(sent[..2].iter().map(|(_, c)| c.clone()).collect::<Vec<_>>(), [Command::Warm { catalog_id: id.clone() }, Command::Prefetch { catalog_ids: vec![id.clone()] }]);
+    assert_eq!(sent[..2].iter().map(|(_, c)| c.clone()).collect::<Vec<_>>(), [Command::Warm { catalog_id: id.clone() }, Command::Prefetch { catalog_ids: vec![id.clone()], from: Some(42.0) }]);
     // Both before the other player received the hand-over: it is sent Shutdown as it carries it out.
     let received = old.lock().unwrap().iter().find(|(_, c)| *c == Command::Shutdown).map(|(at, _)| *at).expect("the other player carried out the hand-over");
     assert!(sent[0].0 < received && sent[1].0 < received, "prepared at {:?} and {:?}, the hand-over received at {received:?}", sent[0].0, sent[1].0);
@@ -1007,6 +1008,77 @@ fn a_new_build_prepares_the_song_before_it_asks_to_take_over() {
     let played = sent.iter().position(|c| matches!(c, Command::Play { catalog_id, position: Some(p) } if *catalog_id == id && *p >= 42.0)).expect("the song plays on from its place");
     assert!(played >= 2, "it plays after it was prepared: {sent:?}");
     serving.stop();
+}
+
+/// A window attaches in the loop's first pass, before the song handed over is taken in, and a song
+/// lies under its cursor. The app sends the engine nothing in between: a `Prefetch` for the song under
+/// the cursor would make the engine drop the song it has built at the place, and the Play would
+/// prepare it from nothing. After the Play, prefetching goes on as it does anywhere.
+#[test]
+fn a_window_that_attaches_before_the_take_over_leaves_the_song_prepared_for_the_play() {
+    let name = unique_name();
+    let songs = ten_songs();
+    let id = songs[3].catalog_id.clone().unwrap();
+    let old = Stamps::default();
+    let headless = stand_in(&name, &songs, false, &old);
+
+    let new = Stamps::default();
+    let mut engine = StampedEngine::new(&new);
+    let (n, its) = inbox();
+    let (started, heard) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
+    let PlayerStart::Serving { serving, handed } = started else { panic!("the new build serves the pipe: {started:?}") };
+    let handed = handed.expect("the player handed over");
+    assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
+
+    // As main.rs begins it: the app on the songs list, which holds a song under the cursor, told it
+    // takes over from a player, and told what its engine said while it prepared.
+    let mut app = App::new(FakeCatalog::demo(100), engine, Saved { view: View::Songs, ..Saved::default() });
+    app.set_inbox(its);
+    app.hold_warm_up_for_hand_over();
+    for event in heard {
+        app.on_engine_event(event);
+    }
+    // The loop's first pass: the window that started this player attaches, then the take-over comes
+    // after the first frame.
+    app.window_attached(None);
+    app.take_handed_over(handed);
+
+    let sent = commands(&new);
+    let played = sent.iter().position(|c| matches!(c, Command::Play { catalog_id, position: Some(p) } if *catalog_id == id && *p >= 42.0)).expect("the song plays on from its place");
+    assert_eq!(
+        sent[..2],
+        [Command::Warm { catalog_id: id.clone() }, Command::Prefetch { catalog_ids: vec![id.clone()], from: Some(42.0) }],
+        "the song was prepared at the place it plays at: {sent:?}"
+    );
+    // Between that and the Play the engine is sent no Prefetch (the volume, which the app tells an engine
+    // it takes over, does no harm to what is built).
+    assert!(sent[2..played].iter().all(|c| !matches!(c, Command::Prefetch { .. } | Command::Warm { .. })), "{sent:?}");
+    assert!(
+        sent[played + 1..].iter().any(|c| matches!(c, Command::Prefetch { .. })),
+        "what the window shows is prefetched once the song plays: {sent:?}"
+    );
+    serving.stop();
+
+    // The same app with no hand-over waiting does prefetch the song under the cursor as a window
+    // attaches, which is what the hold keeps from the engine here.
+    let mut other = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved { view: View::Songs, ..Saved::default() });
+    other.on_engine_event(EngineEvent::Ready { startup_ms: 1 });
+    other.window_attached(None);
+    assert!(other.engine_mut().take_sent().iter().any(|c| matches!(c, Command::Prefetch { .. })), "the song under the cursor is prefetched");
+}
+
+/// A player of another build handed over a song that waits, paused: nothing was prepared for it, and a
+/// window that attached first has the song under its cursor prefetched once the hand-over is taken in.
+#[test]
+fn what_a_window_shows_is_prefetched_once_a_paused_hand_over_is_taken_in() {
+    let songs = ten_songs();
+    let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved { view: View::Songs, ..Saved::default() });
+    app.on_engine_event(EngineEvent::Ready { startup_ms: 1 });
+    app.hold_warm_up_for_hand_over();
+    app.window_attached(None);
+    assert!(app.engine_mut().take_sent().iter().all(|c| !matches!(c, Command::Prefetch { .. })), "held while a hand-over waits");
+    app.take_handed_over(HandedOver { songs, current: Some(3), position: 42.0, playing: false, volume: 50, plugin: None });
+    assert!(app.engine_mut().take_sent().iter().any(|c| matches!(c, Command::Prefetch { .. })), "prefetched once it is taken in");
 }
 
 /// A song that waits, paused, is not prepared: the new build takes over as it did, and its engine
@@ -1097,7 +1169,7 @@ fn a_new_build_prepares_nothing_for_a_player_of_its_own_build() {
     let (started, _) = control::start_player_prepared(&name, &n, STARTING, WindowLink::new(), &mut engine);
     let PlayerStart::Serving { serving, handed } = started else { panic!("the starting player serves the pipe: {started:?}") };
     assert!(handed.is_some());
-    assert_eq!(commands(&other)[..2], [Command::Warm { catalog_id: id.clone() }, Command::Prefetch { catalog_ids: vec![id] }]);
+    assert_eq!(commands(&other)[..2], [Command::Warm { catalog_id: id.clone() }, Command::Prefetch { catalog_ids: vec![id], from: Some(42.0) }]);
     headless.join().unwrap().unwrap();
     serving.stop();
 }

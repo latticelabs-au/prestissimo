@@ -79,7 +79,7 @@ fn play(id: &str) -> Command {
 }
 
 fn prefetch(ids: &[&str]) -> Command {
-    Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect() }
+    Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: None }
 }
 
 fn queue_ids(app: &TestApp) -> Vec<String> {
@@ -163,7 +163,7 @@ fn shift_s_in_an_opened_playlist_turns_shuffle_on_and_shuffles_it_all_from_a_ran
         // The next two are prefetched (unless they are the ones already prefetched).
         assert!(cmds.len() <= 2, "{cmds:?}");
         if let Some(p) = cmds.get(1) {
-            assert_eq!(p, &Command::Prefetch { catalog_ids: next });
+            assert_eq!(p, &Command::Prefetch { catalog_ids: next, from: None });
         }
         assert_eq!(sorted(queue_ids(&a)), sorted(MIX.map(String::from).to_vec()), "the whole playlist, nothing else");
         firsts.insert(first);

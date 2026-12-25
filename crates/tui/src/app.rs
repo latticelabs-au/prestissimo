@@ -2312,6 +2312,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             // cannot prepare anything (and would ask Apple in vain).
             return;
         }
+        if self.hand_over_waiting {
+            // The engine has the song handed over built, at the place it plays at, for the Play that
+            // [`App::take_handed_over`] sends. A set that does not start with that song (the queue is
+            // empty yet, a window attaches and shows another) would make the engine drop the song, and
+            // the Play would prepare it from nothing. The set goes once the Play has, as the engine then
+            // plays the song and has nothing built to lose.
+            return;
+        }
         let mut ids = self.queue.upcoming_ids(PREFETCH_AHEAD);
         if self.prefetch_highlight {
             if let Some(h) = self.highlighted_id() {
@@ -2330,7 +2338,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if self.last_prefetch.as_ref() == Some(&ids) {
             return;
         }
-        if self.send(Command::Prefetch { catalog_ids: ids.clone() }) {
+        if self.send(Command::Prefetch { catalog_ids: ids.clone(), from: None }) {
             self.last_prefetch = Some(ids);
         }
     }
@@ -2937,7 +2945,7 @@ mod tests {
     }
 
     fn prefetch(ids: &[&str]) -> Command {
-        Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect() }
+        Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: None }
     }
 
     fn playing(app: &mut TestApp, id: &str, pos: f64) {
@@ -3352,7 +3360,7 @@ mod tests {
         assert_eq!(cur(&a), "c5");
         let next2 = a.queue().upcoming_ids(2);
         assert_ne!(next2, ["c6", "c7"]);
-        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: next2 }]);
+        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: next2, from: None }]);
         ch(&mut a, 's');
         assert!(!a.queue().shuffle());
         assert_eq!(cur(&a), "c5");
@@ -3872,7 +3880,7 @@ mod tests {
         assert_eq!(a.view(), View::Songs);
         sent(&mut a);
         key(&mut a, KeyCode::Down);
-        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: vec!["c1".into()] }]);
+        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: vec!["c1".into()], from: None }]);
         key(&mut a, KeyCode::Enter); // plays song 001; queue next: 002, 003
         a.on_engine_event(Event::Playing { catalog_id: "c1".into(), position: 0.0, duration: 200.0, first_audio_ms: Some(10) });
         sent(&mut a);
@@ -3880,7 +3888,7 @@ mod tests {
         key(&mut a, KeyCode::Down);
         key(&mut a, KeyCode::Down); // cursor on song 004
         let last = sent(&mut a).into_iter().filter(|c| matches!(c, Command::Prefetch { .. })).last();
-        assert_eq!(last, Some(Command::Prefetch { catalog_ids: vec!["c2".into(), "c3".into(), "c4".into()] }));
+        assert_eq!(last, Some(Command::Prefetch { catalog_ids: vec!["c2".into(), "c3".into(), "c4".into()], from: None }));
     }
 
     #[test]
@@ -3894,7 +3902,7 @@ mod tests {
         sent(&mut a);
         key(&mut a, KeyCode::Down); // song 001: not playable
         assert!(sent(&mut a).iter().all(|c| match c {
-            Command::Prefetch { catalog_ids } => !catalog_ids.iter().any(|id| id == "c1"),
+            Command::Prefetch { catalog_ids, .. } => !catalog_ids.iter().any(|id| id == "c1"),
             _ => true,
         }));
     }

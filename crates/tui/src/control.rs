@@ -20,11 +20,12 @@
 //!
 //! A new build takes over like a prepared song ([`start_player_prepared`]). Before it asks, it
 //! looks at what the player it takes over from plays ([`peek`]), and when a song plays and that
-//! player will hand over, warms its own engine and prepares that song
-//! ([`prepare_song`](crate::engine::prepare_song)), while the other player plays on. The answer to
-//! its hand-over then gives the exact place, and the song starts from it in an engine that has it
-//! ready. A player that would refuse (the same build, or a window of its own) is not prepared for:
-//! its refusal comes as fast as it ever did.
+//! player will hand over, warms its own engine and prepares that song at the place it plays at
+//! there ([`prepare_song`](crate::engine::prepare_song)), while the other player plays on. The
+//! answer to its hand-over then gives the exact place, a little further on, and the song starts
+//! from it in an engine that has the song built there and downloaded past it. A player that would
+//! refuse (the same build, or a window of its own) is not prepared for: its refusal comes as fast
+//! as it ever did.
 //!
 //! An `Attach` that the player answers `Ok` turns its connection into a window's screen, when the
 //! pipe is served with a [`WindowLink`] ([`serve_player`]): the connection's thread attaches the
@@ -496,18 +497,23 @@ pub fn peek(name: &str, build: &str) -> Option<(SongInfo, f64)> {
 }
 
 /// A player's start as a new build takes over from a player that plays: [`peek`] at what plays
-/// there, prepare that song in `engine` ([`crate::engine::prepare_song`], for at most
-/// [`PREPARE_WAIT`], the other player playing on meanwhile, so nothing is heard to stop), and only
-/// then [`start_player`], whose hand-over answer carries the exact place. The events the engine said
-/// come back with it, for the app that takes `engine` over to hear.
+/// there, prepare that song in `engine` at the place it plays at ([`crate::engine::prepare_song`],
+/// for at most [`PREPARE_WAIT`], the other player playing on meanwhile, so nothing is heard to
+/// stop), and only then [`start_player`], whose hand-over answer carries the exact place. The events
+/// the engine said come back with it, for the app that takes `engine` over to hear.
 ///
 /// Nothing is prepared when nothing plays there, when what plays has no catalogue id (a plugin's
 /// book) or is a station (radio is prepared by its Play only), when no player serves the pipe, or
 /// when the player there would refuse to hand over (see [`peek`]): a refusal comes as fast as it did
 /// before, and no engine starts for it.
 pub fn start_player_prepared<E: EngineLink + ?Sized>(name: &str, notifier: &Notifier, build: &str, link: WindowLink, engine: &mut E) -> (PlayerStart, Vec<Event>) {
-    let playing = peek(name, build).and_then(|(song, _)| song.catalog_id).filter(|id| !id.trim().is_empty() && !prestissimo_apple::radio::is_radio_id(id));
-    let heard = playing.map(|id| prepare_song(engine, &id, PREPARE_WAIT)).unwrap_or_default();
+    let playing = peek(name, build)
+        .and_then(|(song, place)| song.catalog_id.map(|id| (id, place)))
+        .filter(|(id, _)| !id.trim().is_empty() && !prestissimo_apple::radio::is_radio_id(id));
+    // The engine builds the song at the place it plays at there, so the Play at the exact place the
+    // answer gives (a little later, as the other player plays on meanwhile) is a short move on, whether
+    // the place is the first minute of the song or the last.
+    let heard = playing.map(|(id, place)| prepare_song(engine, &id, Some(place).filter(|p| p.is_finite() && *p > 0.0), PREPARE_WAIT)).unwrap_or_default();
     (start_player(name, notifier, build, link), heard)
 }
 
@@ -1855,7 +1861,7 @@ mod tests {
         }
         impl EngineLink for Prepares {
             fn send(&mut self, cmd: Command) -> Result<()> {
-                if let Command::Prefetch { catalog_ids } = &cmd {
+                if let Command::Prefetch { catalog_ids, .. } = &cmd {
                     self.inner.events.extend(catalog_ids.iter().map(|id| Event::Prefetched { catalog_id: id.clone() }));
                     if let Some(wake) = &self.waker {
                         wake();
@@ -1880,7 +1886,8 @@ mod tests {
         let (n, _starting) = inbox();
         let (started, heard) = start_player_prepared(&name, &n, "b", WindowLink::new(), &mut engine);
         assert!(matches!(started, PlayerStart::Failed(_)), "it kept the pipe: {started:?}");
-        assert_eq!(engine.inner.sent, [Command::Warm { catalog_id: "c3".into() }, Command::Prefetch { catalog_ids: vec!["c3".into()] }]);
+        // The song is prepared at the place it plays at there (the look at it said 42.5 s).
+        assert_eq!(engine.inner.sent, [Command::Warm { catalog_id: "c3".into() }, Command::Prefetch { catalog_ids: vec!["c3".into()], from: Some(42.5) }]);
         assert_eq!(heard, [Event::Prefetched { catalog_id: "c3".into() }]);
     }
 

@@ -43,7 +43,17 @@ pub enum Command {
     Stop,
     /// Warm these songs (stream lookup, license, first audio bytes) so playing them is instant.
     /// Replaces the previous prefetch set.
-    Prefetch { catalog_ids: Vec<String> },
+    ///
+    /// `from` is the place in the first song, in seconds, to build it at (None, or under a second:
+    /// from its start). A new player that takes over from one that plays a song sends it, so the
+    /// engine has that song ready at that place, and the Play that follows only moves on a little.
+    /// Engines from before it ignore it and build the song from its start; lines from players
+    /// that predate it read as None.
+    Prefetch {
+        catalog_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<f64>,
+    },
     /// Get ready without a sound: prepare this song and run its protected pipeline for a moment
     /// at volume 0, so Windows' one-time protected-path warm-up (seconds, once per engine
     /// process) is paid before the first real Play. A Play that arrives meanwhile takes over.
@@ -118,6 +128,21 @@ mod tests {
         assert_eq!(decode::<Command>(&encode(&default)).unwrap(), default);
         let d = Event::Warmed { catalog_id: "7".into(), ms: 3100 };
         assert_eq!(decode::<Event>(&encode(&d)).unwrap(), d);
+    }
+
+    #[test]
+    fn a_prefetch_line_says_the_place_of_its_first_song_only_when_it_has_one() {
+        // An ordinary prefetch reads and writes as it always did.
+        let plain = Command::Prefetch { catalog_ids: vec!["7".into(), "8".into()], from: None };
+        assert_eq!(encode(&plain), r#"{"cmd":"prefetch","catalog_ids":["7","8"]}"#);
+        assert_eq!(decode::<Command>(&encode(&plain)).unwrap(), plain);
+        // A new player taking over from one that plays the song names the place.
+        let taking_over = Command::Prefetch { catalog_ids: vec!["7".into()], from: Some(42.5) };
+        assert_eq!(encode(&taking_over), r#"{"cmd":"prefetch","catalog_ids":["7"],"from":42.5}"#);
+        assert_eq!(decode::<Command>(&encode(&taking_over)).unwrap(), taking_over);
+        // A line from a player that predates the field has none, and one that says null has none.
+        assert_eq!(decode::<Command>(r#"{"cmd":"prefetch","catalog_ids":["7"]}"#).unwrap(), Command::Prefetch { catalog_ids: vec!["7".into()], from: None });
+        assert_eq!(decode::<Command>(r#"{"cmd":"prefetch","catalog_ids":["7"],"from":null}"#).unwrap(), Command::Prefetch { catalog_ids: vec!["7".into()], from: None });
     }
 
     #[test]

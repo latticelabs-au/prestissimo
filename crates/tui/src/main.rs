@@ -18,7 +18,8 @@
 //! there, except that the player takes over from a player of another build: that player hands
 //! over what it plays and exits, and this one serves the pipe, loads the plugins and plays on from
 //! where it was. It takes over like a prepared song: while that player plays on, this one warms its
-//! engine and prepares the song, and only then asks (see [`control::start_player_prepared`]); it prepares
+//! engine and prepares the song at the place it plays at, and only then asks (see
+//! [`control::start_player_prepared`]); it prepares
 //! only for a player that will hand over, so a refusal comes as fast as ever. With no
 //! icon by the clock it exits after 15 minutes with no window, nothing playing and no request. Its
 //! failures go to `%LOCALAPPDATA%\prestissimo\headless.log`, since nobody sees its stderr.

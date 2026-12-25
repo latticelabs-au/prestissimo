@@ -170,7 +170,7 @@ fn playing_the_whole_50k_library_and_shuffling_it_stays_fast() {
     let enter = t.elapsed();
     let sent = app.engine_mut().take_sent();
     assert!(matches!(sent[0], Command::Play { .. }), "Play goes out first: {sent:?}");
-    assert!(matches!(&sent[1], Command::Prefetch { catalog_ids } if catalog_ids.len() == 2));
+    assert!(matches!(&sent[1], Command::Prefetch { catalog_ids, .. } if catalog_ids.len() == 2));
     assert!(app.has_deferred());
     let t = Instant::now();
     app.run_deferred();

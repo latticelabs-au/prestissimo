@@ -70,6 +70,19 @@ struct Store {
     nudges: u64,
 }
 
+impl Store {
+    /// Whether a seek into segment `k` is served at once, or by the download's next request: the
+    /// segment is downloaded already, or the streamer fetches it next (it goes forward in order,
+    /// [`SEGMENTS_PER_FETCH`] segments in a request). Waiting for that one request is less than the
+    /// stream lookup, license and first bytes that starting the song again at that place takes. Not
+    /// while the download keeps failing, which nobody should wait for, and never for a segment
+    /// before the one the song was built at (it is never fetched), or past the song.
+    fn reaches(&self, k: usize) -> bool {
+        self.segs.get(k).is_some_and(|s| s.is_some())
+            || (self.stalled.is_none() && k < self.segs.len() && (self.next_push..self.next_push + SEGMENTS_PER_FETCH).contains(&k))
+    }
+}
+
 /// The [`Store`] of a track, and the signal that wakes a streamer pausing between tries when the
 /// track is torn down.
 struct Download {
@@ -223,6 +236,15 @@ pub struct Prepared {
 // SAFETY: the only non-Send field is the license's PlayReady session, a free-threaded Media
 // Foundation object; every engine thread joins the multithreaded apartment (`ensure_com`).
 unsafe impl Send for Prepared {}
+
+impl Prepared {
+    /// Where the song's audio begins, in seconds: the start of the segment its first bytes are of. A
+    /// song prepared from its start begins at 0:00; one prepared at a place (for a new player that
+    /// takes over mid-song) begins there, and a track built from it starts there too.
+    pub fn begins_at(&self) -> f64 {
+        self.playlist.start_of(self.start_segment)
+    }
+}
 
 /// Stream lookup, license and the first audio bytes for one track, starting at `position` s.
 pub fn prepare(client: &Client, drm: &Drm, catalog_id: &str, position: f64) -> Result<Prepared> {
@@ -684,15 +706,15 @@ impl Track {
         Ok(unsafe { self.engine.SetVolume(volume.clamp(0.0, 1.0)) }?)
     }
 
-    /// Whether the audio at `position` seconds is downloaded already, so that a [`Track::seek`]
-    /// there starts at once instead of waiting for the download to reach it. Never for a live
-    /// station.
-    pub fn has_audio_at(&self, position: f64) -> bool {
+    /// Whether a [`Track::seek`] to `position` seconds starts at once, or after the download's next
+    /// request (see [`Store::reaches`]), instead of waiting for the download to come a long way. Never
+    /// for a live station.
+    pub fn reaches(&self, position: f64) -> bool {
         if self.live {
             return false;
         }
         let k = self.playlist.segment_at(position.clamp(0.0, self.duration.max(0.0)));
-        self.download.lock().segs.get(k).is_some_and(|s| s.is_some())
+        self.download.lock().reaches(k)
     }
 
     /// Seeks to `position` seconds. A far seek (over [`SEEK_REFILL_OVER`]) whose target segment
@@ -1043,7 +1065,7 @@ pub fn load_seed(drm: &Drm) -> Option<Prepared> {
 mod tests {
     use super::{
         at_gap, fetch_until, is_no_license, plain_error, range_spans, read_ahead_rest, retry_pause, shifted, Download, Store, EPISODE_AHEAD, EPISODE_LOW,
-        RETRY_PAUSE_MAX, TRIES_BEFORE_STALL,
+        RETRY_PAUSE_MAX, SEGMENTS_PER_FETCH, TRIES_BEFORE_STALL,
     };
     use std::cell::Cell;
     use std::sync::{Arc, Condvar, Mutex};
@@ -1054,6 +1076,50 @@ mod tests {
             store: Mutex::new(Store { init: Vec::new(), segs: Vec::new(), next_push: 0, stalled: None, closed: false, live_until: None, licenses: Vec::new(), nudges: 0 }),
             closed: Condvar::new(),
         })
+    }
+
+    /// A store of a song of twelve segments built at segment `start` (as a new player that takes over
+    /// mid-song has it built): that segment is downloaded, and the rest follow in order.
+    fn store_built_at(start: usize) -> Store {
+        let mut segs = vec![None; 12];
+        segs[start] = Some(Arc::new(vec![1u8]));
+        Store { init: Vec::new(), segs, next_push: start + 1, stalled: None, closed: false, live_until: None, licenses: Vec::new(), nudges: 0 }
+    }
+
+    #[test]
+    fn a_seek_is_served_by_what_is_downloaded_or_by_the_request_the_download_makes_next() {
+        let mut st = store_built_at(4);
+        // Downloaded already.
+        assert!(st.reaches(4));
+        // Never fetched: the download goes forward from where the song was built.
+        assert!(!st.reaches(3));
+        assert!(!st.reaches(0));
+        // In the next request (it fetches SEGMENTS_PER_FETCH segments at a time): a seek there waits
+        // for one request, which is less than the lookup, license and first bytes of a new start.
+        assert!(st.reaches(5));
+        assert!(st.reaches(4 + SEGMENTS_PER_FETCH));
+        // Two requests away: not served.
+        assert!(!st.reaches(5 + SEGMENTS_PER_FETCH));
+        assert!(!st.reaches(11));
+        // Past the song: nothing.
+        assert!(!st.reaches(12) && !st.reaches(99));
+        // The segments after the first fetch are downloaded as they arrive.
+        for k in 5..8 {
+            st.segs[k] = Some(Arc::new(vec![1u8]));
+        }
+        st.next_push = 8;
+        assert!(st.reaches(7), "downloaded");
+        assert!(st.reaches(10), "the next request now reaches this far");
+        assert!(!st.reaches(11));
+        // A download that keeps failing is never waited for; what it holds still serves.
+        st.stalled = Some("downloading the song failed".into());
+        assert!(st.reaches(7));
+        assert!(!st.reaches(8) && !st.reaches(10));
+        // The whole song downloaded: every place is served.
+        let mut done = store_built_at(0);
+        done.segs.iter_mut().for_each(|s| *s = Some(Arc::new(vec![1u8])));
+        done.next_push = 12;
+        assert!((0..12).all(|k| done.reaches(k)));
     }
 
     #[test]

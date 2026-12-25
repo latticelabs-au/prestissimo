@@ -8,9 +8,14 @@
 //! While a track plays, the next one (the first id of the last Prefetch) is built paused with
 //! preload, so skipping to it is just "start", and when a track ends the engine starts it at
 //! once without waiting for the TUI (near-gapless). The same goes for an idle engine and the song
-//! under the cursor. A Play of such a song at a place further in (a new player taking over from
-//! one that plays it) seeks the built track there when the audio at that place is downloaded
-//! already, and otherwise prepares the song at that place (see [`starts_built`]).
+//! under the cursor.
+//!
+//! A new player that takes over from one that plays a song names the place in it with the Prefetch
+//! (`from`): the first song is prepared and built there, with its first bytes from there, and the
+//! download goes on forward from it. The Play that follows, at that place a little further on, seeks
+//! the built track and starts it ([`starts_built`]) when the audio there is downloaded or comes with
+//! the download's next request, which is less work than preparing the song again. Only a Play at a
+//! place the build does not reach prepares the song at that place.
 //!
 //! Warm: Windows pays a protected-path warm-up of seconds on the first protected pipeline of a
 //! process. A Warm command runs one at volume 0 until it plays, then tears it down; the warmth
@@ -127,16 +132,41 @@ fn waits_for_speakers(prepared: bool, inflight: bool) -> bool {
     prepared || !inflight
 }
 
+/// A place under this many seconds in is the start of a song: a track is built to start there, and
+/// a Prefetch that names no later place builds the song from its start.
+const FROM_START: f64 = 1.0;
+
 /// Whether a Play of `catalog_id` at `position` starts the track `built` ahead (the pre-built next
 /// track, or the warm-up) instead of preparing the song again: it is that song, and either it plays
-/// from the start (a place under a second in, where the track is built to start), or the audio at
-/// `position` is downloaded already (`holds_position`, asked only then), so that a seek there
-/// starts at once. This is how a new player takes over from one that plays a song: it has the song
-/// built ahead, and plays it on from the place it is told. A song whose audio at `position` is
-/// still to come is prepared at that place as before, as a seek into it would wait for the
-/// download to reach it, and that must never be slower than preparing it.
-fn starts_built(built: Option<&str>, catalog_id: &str, position: f64, holds_position: impl FnOnce() -> bool) -> bool {
-    built == Some(catalog_id) && (position < 1.0 || holds_position())
+/// from the start (a place under [`FROM_START`] in, where the track is built to start), or the
+/// audio at `position` is downloaded or comes with the download's next request (`reaches_position`,
+/// asked only then), so that a seek there starts at once or after that one request. This is how a
+/// new player takes over from one that plays a song: it has the song built at about the place, and
+/// plays it on from the place it is told. A place the build does not reach is prepared as before:
+/// waiting for the download to come that far could be slower than preparing it.
+fn starts_built(built: Option<&str>, catalog_id: &str, position: f64, reaches_position: impl FnOnce() -> bool) -> bool {
+    built == Some(catalog_id) && (position < FROM_START || reaches_position())
+}
+
+/// The song a Prefetch builds at a place, and the place: the first of `catalog_ids` and `from`, when
+/// `from` is a place in it (finite, and past [`FROM_START`]). A new player that takes over from one that
+/// plays a song names the place; any other prefetch has none.
+fn first_place(catalog_ids: &[String], from: Option<f64>) -> Option<(String, f64)> {
+    let place = from.filter(|p| p.is_finite() && *p >= FROM_START)?;
+    Some((catalog_ids.first()?.clone(), place))
+}
+
+/// The place, in seconds, to prepare `catalog_id` at: the place named for it ([`first_place`]), else
+/// its start. A song after the first of a prefetch is never built at a place.
+fn prepare_place(named: Option<&(String, f64)>, catalog_id: &str) -> f64 {
+    named.filter(|(id, _)| id == catalog_id).map_or(0.0, |(_, place)| *place)
+}
+
+/// Whether a preparation whose audio begins at `begins_at` seconds ([`Prepared::begins_at`]) serves
+/// a Play at `position`: it does unless the Play is before it, where the track would wait for audio
+/// it never gets. A song prepared from its start begins at 0 and serves every place.
+fn serves(begins_at: f64, position: f64) -> bool {
+    begins_at <= position
 }
 
 /// Whether the pre-built next track starts by itself as the current one goes: only after it
@@ -325,6 +355,9 @@ pub fn serve() -> Result<()> {
     let mut prepared: HashMap<String, Prepared> = HashMap::new();
     let mut inflight: HashSet<String> = HashSet::new();
     let mut wanted: Vec<String> = Vec::new();
+    // The place in the first wanted song that the last Prefetch named, for a new player that takes
+    // over mid-song (see [`first_place`]): the song is prepared and built there.
+    let mut wanted_from: Option<(String, f64)> = None;
     // When each wanted id first became wanted (for the dwell).
     let mut wanted_since: HashMap<String, Instant> = HashMap::new();
     let mut pending: Option<Pending> = None;
@@ -391,23 +424,33 @@ pub fn serve() -> Result<()> {
                         }
                         let adopt = warm_track
                             .as_ref()
-                            .is_some_and(|w| starts_built(Some(w.catalog_id.as_str()), &catalog_id, position, || w.has_audio_at(position)));
+                            .is_some_and(|w| starts_built(Some(w.catalog_id.as_str()), &catalog_id, position, || w.reaches(position)));
                         if adopt {
-                            if let Some(old) = track.take() {
-                                retire(old);
-                            }
-                            out.emit(Event::Loading { catalog_id: catalog_id.clone() });
-                            play_asked = Instant::now();
                             let mut w = warm_track.take().expect("checked above");
-                            let _ = w.set_volume(volume);
-                            // From the start, or from the place a new player takes over at.
-                            let _ = w.seek(if position < 1.0 { 0.0 } else { position });
-                            if !w.is_playing() {
-                                let _ = w.resume();
+                            // It plays at volume 0: moved to the place first (from the start, or from
+                            // the place a new player takes over at), and heard only once it is there.
+                            match w.seek(if position < FROM_START { 0.0 } else { position }) {
+                                Ok(()) => {
+                                    if let Some(old) = track.take() {
+                                        retire(old);
+                                    }
+                                    out.emit(Event::Loading { catalog_id: catalog_id.clone() });
+                                    play_asked = Instant::now();
+                                    let _ = w.set_volume(volume);
+                                    if !w.is_playing() {
+                                        let _ = w.resume();
+                                    }
+                                    track = Some(w);
+                                    pending = None;
+                                    continue;
+                                }
+                                // Not in the place it should be: it is not played from the wrong one,
+                                // and the song is prepared at the place below, as without a warm-up.
+                                Err(e) => {
+                                    eprintln!("the warm-up could not move to {position:.1} s: {e:#}; preparing {catalog_id} there");
+                                    retire(w);
+                                }
                             }
-                            track = Some(w);
-                            pending = None;
-                            continue;
                         }
                         if !seed_warming {
                             if let Some(w) = warm_track.take() {
@@ -418,7 +461,24 @@ pub fn serve() -> Result<()> {
                             .as_ref()
                             .is_some_and(|(id, at)| id == &catalog_id && at.elapsed() < AUTO_ADVANCE_GRACE);
                         let is_current = track.as_ref().is_some_and(|t| t.catalog_id == catalog_id);
-                        if just_advanced && is_current && position < 1.0 {
+                        let advanced = just_advanced && is_current && position < FROM_START;
+                        // The song built ahead starts this Play when it is that song at a place it
+                        // reaches, and it moves there first (a new player taking over mid-song): one
+                        // that cannot is let go, and the song is prepared at the place below.
+                        let mut start_next = false;
+                        if !advanced && next.as_ref().is_some_and(|n| starts_built(Some(n.catalog_id.as_str()), &catalog_id, position, || n.reaches(position))) {
+                            let moved = next.as_ref().map_or(Ok(()), |n| if position < FROM_START { Ok(()) } else { n.seek(position) });
+                            match moved {
+                                Ok(()) => start_next = true,
+                                Err(e) => {
+                                    eprintln!("the song built ahead could not move to {position:.1} s: {e:#}; preparing {catalog_id} there");
+                                    if let Some(n) = next.take() {
+                                        retire(n);
+                                    }
+                                }
+                            }
+                        }
+                        if advanced {
                             // The TUI's auto-advance for the track we already started: keep it,
                             // playing (a Pause in between is undone by this Play, which would
                             // otherwise get no answer at all).
@@ -428,9 +488,9 @@ pub fn serve() -> Result<()> {
                                     out.emit(Event::Error { catalog_id: Some(t.catalog_id.clone()), message: format!("resume: {e:#}"), fatal: false });
                                 }
                             }
-                        } else if next.as_ref().is_some_and(|n| starts_built(Some(n.catalog_id.as_str()), &catalog_id, position, || n.has_audio_at(position))) {
-                            // Skipping to the pre-built next track: just start it, seeking to the
-                            // place first when it starts mid-song (a new player taking over).
+                        } else if start_next {
+                            // Skipping to the pre-built next track: just start it (at the place it
+                            // was moved to above).
                             out.emit(Event::Loading { catalog_id: catalog_id.clone() });
                             play_asked = Instant::now();
                             // Start the new track first; the old one is silenced and torn down
@@ -440,12 +500,7 @@ pub fn serve() -> Result<()> {
                                 let _ = o.set_volume(0.0);
                             }
                             track = next.take();
-                            let resumed = track.as_mut().map_or(Ok(()), |t| {
-                                if position >= 1.0 {
-                                    t.seek(position)?;
-                                }
-                                t.resume()
-                            });
+                            let resumed = track.as_mut().map_or(Ok(()), |t| t.resume());
                             if let Some(o) = old {
                                 retire(o);
                             }
@@ -458,10 +513,19 @@ pub fn serve() -> Result<()> {
                             if let Some(t) = track.take() {
                                 retire(t); // stop what was playing, without waiting for its teardown
                             }
+                            // The song built ahead, when it is this one and could not start this Play
+                            // (it does not reach the place), is let go: it would go on downloading
+                            // beside the preparation at the place.
+                            if next.as_ref().is_some_and(|n| n.catalog_id == catalog_id) {
+                                if let Some(n) = next.take() {
+                                    retire(n);
+                                }
+                            }
                             out.emit(Event::Loading { catalog_id: catalog_id.clone() });
                             play_asked = Instant::now();
-                            // A preparation past its time is not used (its license may lapse).
-                            if prepared.get(&catalog_id).is_some_and(|p| p.prepared_at.elapsed() >= PREPARED_TTL) {
+                            // A preparation past its time is not used (its license may lapse), nor
+                            // one that begins after the place asked for (see [`serves`]).
+                            if prepared.get(&catalog_id).is_some_and(|p| p.prepared_at.elapsed() >= PREPARED_TTL || !serves(p.begins_at(), position)) {
                                 prepared.remove(&catalog_id);
                             }
                             if !prepared.contains_key(&catalog_id) && !inflight.contains(&catalog_id) {
@@ -515,10 +579,12 @@ pub fn serve() -> Result<()> {
                         }
                         pending = None;
                     }
-                    Command::Prefetch { catalog_ids } => {
+                    Command::Prefetch { catalog_ids, from } => {
                         // Radio is prepared on Play only: a live window moves on, and a prepared
                         // one would start behind it.
                         wanted = catalog_ids.into_iter().filter(|id| !crate::apple::radio::is_radio_id(id)).collect();
+                        // A new player taking over mid-song names the place its first song is built at.
+                        wanted_from = first_place(&wanted, from);
                         let now = Instant::now();
                         wanted_since.retain(|id, _| wanted.contains(id));
                         for id in &wanted {
@@ -565,10 +631,19 @@ pub fn serve() -> Result<()> {
                         failed.remove(&id);
                         save_seed(&p);
                         eprintln!("prepared {id}: lookup {} ms, license {} ms, bytes {} ms", p.lookup_ms, p.license_ms, p.bytes_ms);
-                        if !pending.as_ref().is_some_and(|q| q.catalog_id == id) {
-                            out.emit(Event::Prefetched { catalog_id: id.clone() });
+                        // A Play waits for it at a place before where it begins (it was prepared for a
+                        // later place, and the Play came at an earlier one): prepared again at the Play's.
+                        let again = pending.as_ref().filter(|q| q.catalog_id == id && !serves(p.begins_at(), q.position)).map(|q| q.position);
+                        if let Some(position) = again {
+                            eprintln!("{id} was prepared from {:.1} s, after the {position:.1} s that is asked for: preparing it again there", p.begins_at());
+                            inflight.insert(id.clone());
+                            spawn_prepare(id, position);
+                        } else {
+                            if !pending.as_ref().is_some_and(|q| q.catalog_id == id) {
+                                out.emit(Event::Prefetched { catalog_id: id.clone() });
+                            }
+                            prepared.insert(id, p);
                         }
-                        prepared.insert(id, p);
                     }
                     Err(e) => {
                         failed.insert(id.clone(), Instant::now());
@@ -600,7 +675,8 @@ pub fn serve() -> Result<()> {
             if let Some((id, _)) = warming.as_ref().filter(|(id, _)| prepared.contains_key(id)) {
                 if meter::output_available() {
                     let prep = prepared.remove(id).expect("checked above");
-                    match Track::start(Some(&client), &drm, prep, 0.0, 0.0, true, Some(waker.clone())) {
+                    let at = prep.begins_at();
+                    match Track::start(Some(&client), &drm, prep, 0.0, at, true, Some(waker.clone())) {
                         Ok(t) => warm_track = Some(t),
                         Err(e) => {
                             eprintln!("warm-up failed to start: {e:#}");
@@ -810,7 +886,9 @@ pub fn serve() -> Result<()> {
         };
         for id in start {
             inflight.insert(id.clone());
-            spawn_prepare(id, 0.0);
+            // The first song a new player takes over mid-song is prepared at its place.
+            let place = prepare_place(wanted_from.as_ref(), &id);
+            spawn_prepare(id, place);
         }
 
         // Pre-build the first wanted track paused: the next one while a track plays, or the song
@@ -820,7 +898,10 @@ pub fn serve() -> Result<()> {
                 let not_current = track.as_ref().is_none_or(|t| &t.catalog_id != id);
                 if not_current {
                     let prep = prepared.remove(id).expect("checked above");
-                    match Track::start(Some(&client), &drm, prep, volume, 0.0, false, Some(waker.clone())) {
+                    // From the start, or from the place it was prepared at (the first song of a new
+                    // player that takes over mid-song): that is where its audio begins.
+                    let at = prep.begins_at();
+                    match Track::start(Some(&client), &drm, prep, volume, at, false, Some(waker.clone())) {
                         Ok(n) => next = Some(n),
                         Err(e) => eprintln!("pre-building {id} failed: {e:#}"),
                     }
@@ -846,7 +927,7 @@ mod tests {
     }
 
     #[test]
-    fn a_play_starts_the_song_built_ahead_from_the_start_or_from_audio_already_downloaded() {
+    fn a_play_starts_the_song_built_ahead_from_the_start_or_from_a_place_its_download_reaches() {
         // Not that song, or none built: never.
         assert!(!starts_built(Some("a"), "b", 0.0, || true));
         assert!(!starts_built(None, "a", 0.0, || true));
@@ -854,13 +935,13 @@ mod tests {
         // From the start it is just started.
         assert!(starts_built(Some("a"), "a", 0.0, || false));
         assert!(starts_built(Some("a"), "a", 0.99, || false));
-        // Further in (a new player taking over mid-song): by a seek, only when the audio there is
-        // downloaded, as a seek to audio still to come would wait for the download to reach it. Else
-        // the song is prepared at that place, as it always was.
+        // Further in (a new player taking over mid-song): by a seek, when the audio there is
+        // downloaded or comes with the download's next request, which is less work than preparing
+        // the song again. Else the song is prepared at that place, as it always was.
         assert!(starts_built(Some("a"), "a", 42.0, || true));
         assert!(!starts_built(Some("a"), "a", 42.0, || false));
-        assert!(starts_built(Some("a"), "a", 1.0, || true));
-        assert!(!starts_built(Some("a"), "a", 1.0, || false));
+        assert!(starts_built(Some("a"), "a", FROM_START, || true));
+        assert!(!starts_built(Some("a"), "a", FROM_START, || false));
     }
 
     #[test]
@@ -879,6 +960,39 @@ mod tests {
         assert_eq!(asked.get(), 0, "from the start, or another song, it is not asked");
         assert!(starts_built(Some("a"), "a", 42.0, held(true)));
         assert_eq!(asked.get(), 1);
+    }
+
+    #[test]
+    fn a_prefetch_builds_its_first_song_at_the_place_a_new_player_names_and_no_other() {
+        // No place, or one under a second in (the start), is nothing to say.
+        assert_eq!(first_place(&ids(&["a", "b"]), None), None);
+        assert_eq!(first_place(&ids(&["a"]), Some(0.0)), None);
+        assert_eq!(first_place(&ids(&["a"]), Some(FROM_START - 0.01)), None);
+        // A place that is no place.
+        assert_eq!(first_place(&ids(&["a"]), Some(f64::NAN)), None);
+        assert_eq!(first_place(&ids(&["a"]), Some(f64::INFINITY)), None);
+        assert_eq!(first_place(&ids(&["a"]), Some(-5.0)), None);
+        // No song to build.
+        assert_eq!(first_place(&[], Some(42.0)), None);
+        // A place in the first song, which is the only one built there.
+        let at = first_place(&ids(&["a", "b"]), Some(42.0));
+        assert_eq!(at, Some(("a".to_string(), 42.0)));
+        assert_eq!(prepare_place(at.as_ref(), "a"), 42.0);
+        assert_eq!(prepare_place(at.as_ref(), "b"), 0.0);
+        assert_eq!(prepare_place(None, "a"), 0.0, "an ordinary prefetch prepares from the start");
+    }
+
+    #[test]
+    fn a_preparation_serves_a_play_at_or_after_its_own_start_and_not_before_it() {
+        // Prepared from the start (as every prefetch was): serves any place.
+        assert!(serves(0.0, 0.0));
+        assert!(serves(0.0, 250.0));
+        // Prepared at a place (a new player taking over): serves that place and later ones, but a
+        // Play before it would wait for audio the source never gets.
+        assert!(serves(40.0, 40.0));
+        assert!(serves(40.0, 95.0));
+        assert!(!serves(40.0, 12.0));
+        assert!(!serves(40.0, 0.0));
     }
 
     #[test]
