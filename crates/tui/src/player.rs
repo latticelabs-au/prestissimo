@@ -25,7 +25,12 @@
 //!
 //! The first pass is the first frame. What comes after it ([`Parts::after_first_pass`]) is the
 //! plugins loading, and what a player of another build handed over, so that neither is on the
-//! first frame's path.
+//! first frame's path. A window that started this player attaches as soon as it hears the pipe is
+//! served ([`App::expect_window`]), which may be before the loop's first pass or just after it. The
+//! loop answers its `Attach` in a pass, the connection's thread attaches the window a moment after,
+//! and the frame is drawn at the pass that hears of it. So what comes after the first frame waits
+//! for a window that is on its way ([`App::attach_pending`]), for at most [`ATTACH_WAIT`] (a window
+//! that vanished on the way holds nothing back for long).
 //!
 //! The loop exits when the app quits, and (with no icon by the clock to quit it from) after
 //! [`IDLE_EXIT`] with no window, nothing playing and no request. What plugins send never holds off
@@ -64,6 +69,12 @@ pub const IDLE_EXIT: Duration = Duration::from_secs(15 * 60);
 /// stopped reading is not waited for longer).
 const GOODBYE_WAIT: Duration = Duration::from_millis(500);
 
+/// How long what comes after the first frame ([`Parts::after_first_pass`]) waits for a window that
+/// is on its way: one that started the player, or whose `Attach` the loop answered, and that has not
+/// attached yet. It attaches within a moment of the pipe being served; only a window that vanished
+/// on the way never does.
+pub const ATTACH_WAIT: Duration = Duration::from_secs(1);
+
 /// Why the loop ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -88,8 +99,10 @@ pub struct Parts<C, E> {
     /// The media keys and the Windows media overlay, started with the first song (see
     /// [`LazyMediaKeys`]). They are dropped as the player goes.
     pub media_keys: Option<LazyMediaKeys>,
-    /// Runs once, right after the loop's first pass (which draws when a window is attached): the
-    /// plugins load here, and what a player of another build handed over is taken on.
+    /// Runs once, right after the loop's first frame: the first pass in which a window is drawn
+    /// for, or the first pass when none is coming (a window the loop answered attaches a moment
+    /// later, and is waited for, see [`ATTACH_WAIT`]). The plugins load here, and what a player of
+    /// another build handed over is taken on.
     pub after_first_pass: Option<Box<dyn FnOnce(&mut App<C, E>)>>,
 }
 
@@ -136,9 +149,10 @@ fn wire<C: Catalog, E: EngineLink>(app: &mut App<C, E>, link: &WindowLink) -> Wi
 /// while a window is attached to `parts.link`. The terminal is the player's own, a ratatui
 /// terminal on a [`crate::screen::WindowBackend`] over that link (a test's on a `TestBackend`).
 /// Remote control reaches it through the app's inbox: set one with [`App::set_inbox`] and serve
-/// the matching notifier with [`crate::control::serve_player`].
+/// the matching notifier with [`crate::control::start_player`].
 ///
-/// As it goes, the window attached is told ([`Bye::Quit`]), the state is written (unless the
+/// As it goes, the window attached is told ([`Bye::Quit`], or [`Bye::Replaced`] when a player of
+/// another build took over), the state is written (unless the
 /// player handed over: the player that took over keeps it), the terminal drops (a backend that
 /// owns a console gives it back then, at once), the app drops (its engine shuts down and each
 /// plugin hears Quit and gets its limit to finish) and the goodbye is let reach the window.
@@ -205,6 +219,8 @@ where
     let mut save_due: Option<Instant> = None;
     let mut next_tick: Option<Instant> = None;
     let mut idle_since: Option<Instant> = None;
+    // Until when what comes after the first frame waits for a window that was answered.
+    let mut attach_due: Option<Instant> = None;
     // Whether a window had the screen at the last pass: one that has it now and had not is
     // drawn whole, however its attaching came to the loop.
     let mut was_attached = false;
@@ -241,15 +257,22 @@ where
         }
         if app.should_quit() {
             // The window is told, and ends on it. It is told too when another player took over:
-            // this one is going.
-            link.bye(Bye::Quit);
-            stats.exit = if app.handed_over() { Exit::HandedOver } else { Exit::Quit };
+            // this one is going, and the window (of this build) cannot pair with the new one.
+            let handed = app.handed_over();
+            link.bye(if handed { Bye::Replaced } else { Bye::Quit });
+            stats.exit = if handed { Exit::HandedOver } else { Exit::Quit };
             return Ok(stats);
         }
-        if let Some(first) = parts.after_first_pass.take() {
-            // The first frame is out: now the plugins load, and what was handed over plays on.
-            first(app);
-            continue;
+        // A window that started this player, or that this pass answered, attaches a moment later,
+        // and its frame is the first: until it has (or `ATTACH_WAIT` is up), the plugins wait.
+        let waiting_for = (parts.after_first_pass.is_some() && app.attach_pending()).then(|| *attach_due.get_or_insert_with(|| Instant::now() + ATTACH_WAIT));
+        let window_due = waiting_for.filter(|due| Instant::now() < *due);
+        if window_due.is_none() {
+            if let Some(first) = parts.after_first_pass.take() {
+                // The first frame is out: now the plugins load, and what was handed over plays on.
+                first(app);
+                continue;
+            }
         }
         if app.has_deferred() {
             // The frame is on screen; finish the rest of the work, then draw again.
@@ -295,7 +318,7 @@ where
             next_tick = None;
         }
         let quit_due = app.quit_prompt_due();
-        let first = match tick_due.into_iter().chain(save_due).chain(idle_due).chain(quit_due).min() {
+        let first = match tick_due.into_iter().chain(save_due).chain(idle_due).chain(quit_due).chain(window_due).min() {
             None => match w.rx.recv() {
                 Ok(()) => true,
                 Err(_) => return Ok(stats),
@@ -449,10 +472,10 @@ mod tests {
         }
     }
 
-    /// A test backend that counts the frames drawn on it, for a client that looks from another
-    /// thread.
-    struct Counting {
-        inner: TestBackend,
+    /// A backend that counts the frames drawn on it (on a `TestBackend` unless it wraps another),
+    /// for a client that looks from another thread.
+    struct Counting<B = TestBackend> {
+        inner: B,
         frames: Arc<AtomicU64>,
     }
 
@@ -462,8 +485,8 @@ mod tests {
         }
     }
 
-    impl Backend for Counting {
-        type Error = std::convert::Infallible;
+    impl<B: Backend> Backend for Counting<B> {
+        type Error = B::Error;
 
         fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
         where
@@ -1383,6 +1406,7 @@ mod tests {
         assert_eq!((stats.wakes, stats.ticks, stats.saves), (1, 0, 0), "asleep until the one update: {stats:?}");
     }
 
+    /// A window that is attached from the start has its frame drawn before the plugins load.
     #[test]
     fn plugins_load_after_the_first_frame() {
         let (mut app, n) = demo_app(10, Saved { keep_playing: false, ..Saved::default() });
@@ -1407,6 +1431,284 @@ mod tests {
         closer.join().unwrap();
         assert_eq!(runs.load(Ordering::Relaxed), 1, "once");
         assert_eq!(drawn.load(Ordering::Relaxed), 1, "after the first frame, and before any other");
+    }
+
+    /// The cold open as it really goes: the window that started the player attaches through the
+    /// pipe as soon as it is served, `delay` after the loop has started or, with none, before its
+    /// first pass. The loop answers it in a pass, and the connection's thread attaches the window a
+    /// moment after, so its frame is drawn at the pass that hears of it. The plugins wait for that
+    /// frame: without it they would load in the first pass and the window would be drawn only after
+    /// them. `expected` is what a player that a window started says of it
+    /// ([`App::expect_window`]).
+    fn cold_open_draws_before_the_plugins_load(expected: bool, delay: Option<Duration>) {
+        let name = unique_pipe_name();
+        let link = WindowLink::new();
+        let (n, inbox) = inbox();
+        let serving = serve_player_on(&name, n.clone(), link.clone()).expect("serving the pipe");
+        let (frame_read, first_frame) = mpsc::channel();
+        let window = {
+            let name = name.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(delay.unwrap_or_default());
+                let pipe = connect(&name);
+                let mut reader = BufReader::new(pipe.try_clone().unwrap());
+                let mut writer = pipe;
+                let mut attach = serde_json::to_string(&ControlRequest::Attach { build: "b".into(), width: 200, height: 60, open: None }).unwrap();
+                attach.push('\n');
+                writer.write_all(attach.as_bytes()).unwrap();
+                let mut answer = String::new();
+                reader.read_line(&mut answer).unwrap();
+                assert_eq!(serde_json::from_str::<ControlResponse>(&answer).unwrap(), ControlResponse::Ok, "{answer:?}");
+                match read_output(&mut reader).unwrap() {
+                    WindowOutput::Frame(bytes) => assert!(!bytes.is_empty()),
+                    other => panic!("{other:?}"),
+                }
+                let _ = frame_read.send(());
+                let mut line = serde_json::to_string(&WindowInput::Key(Key { code: KeyCode::Char('q'), modifiers: 0, kind: KeyKind::Press, pasted: false })).unwrap();
+                line.push('\n');
+                writer.write_all(line.as_bytes()).unwrap();
+                loop {
+                    match read_output(&mut reader).unwrap() {
+                        WindowOutput::Frame(_) => {}
+                        WindowOutput::Bye(why) => return why,
+                    }
+                }
+            })
+        };
+        if delay.is_none() {
+            // The window's request is in the inbox before the loop's first pass.
+            let t = Instant::now();
+            while inbox.queued() == 0 {
+                assert!(t.elapsed() < Duration::from_secs(10), "the window's Attach never came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let mut app = App::new(FakeCatalog::demo(10), RecordingEngine::default(), Saved::default());
+        app.resize(200, 60);
+        app.set_inbox(inbox);
+        app.set_headless();
+        app.set_build("b");
+        if expected {
+            app.expect_window();
+        }
+        let frames = Arc::new(AtomicU64::new(0));
+        let mut term = Terminal::new(Counting { inner: WindowBackend::new(link.clone()), frames: Arc::clone(&frames) }).unwrap();
+        let (runs, drawn) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(u64::MAX)));
+        let after = {
+            let (frames, runs, drawn) = (Arc::clone(&frames), Arc::clone(&runs), Arc::clone(&drawn));
+            Box::new(move |_: &mut TestApp| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                drawn.store(frames.load(Ordering::Relaxed), Ordering::Relaxed);
+            })
+        };
+        let stats = drive(&mut app, &mut term, Parts { after_first_pass: Some(after), ..parts(&link) }, NEVER);
+        assert_eq!(window.join().unwrap(), prestissimo_protocol::window::Bye::Quit);
+        first_frame.recv_timeout(Duration::from_secs(5)).expect("the window read its first frame");
+        assert_eq!(stats.exit, Exit::Quit);
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "once");
+        assert!(drawn.load(Ordering::Relaxed) >= 1, "the window was drawn before the plugins loaded: {} frames", drawn.load(Ordering::Relaxed));
+        serving.stop();
+    }
+
+    /// The window's `Attach` is in the inbox before the loop's first pass.
+    #[test]
+    fn a_window_that_attached_before_the_first_pass_is_drawn_before_the_plugins_load() {
+        cold_open_draws_before_the_plugins_load(true, None);
+        cold_open_draws_before_the_plugins_load(false, None);
+    }
+
+    /// The window comes after the loop's first pass (a busy machine, a window that was slow to
+    /// hear the pipe is served): the player was started by it, so the plugins wait for it all the
+    /// same.
+    #[test]
+    fn a_window_that_started_the_player_and_attaches_after_the_first_pass_is_drawn_before_the_plugins_load() {
+        cold_open_draws_before_the_plugins_load(true, Some(Duration::from_millis(300)));
+    }
+
+    /// A window the loop answered that never attaches (it vanished between the answer and the
+    /// attaching) holds the plugins back for [`ATTACH_WAIT`] and no longer.
+    #[test]
+    fn a_window_that_never_attaches_holds_the_plugins_back_only_for_the_wait() {
+        let (ready, is_ready) = mpsc::channel();
+        let (ran, after_wait) = mpsc::channel();
+        let player = std::thread::spawn(move || {
+            let (mut app, n) = app_with_inbox(10);
+            app.set_headless();
+            app.set_build("b");
+            ready.send(n).unwrap();
+            let link = WindowLink::new();
+            let mut term = terminal(200, 60);
+            let after = Box::new(move |_: &mut TestApp| {
+                let _ = ran.send(Instant::now());
+            });
+            drive(&mut app, &mut term, Parts { after_first_pass: Some(after), ..parts(&link) }, NEVER)
+        });
+        let n = is_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The loop answers: from then on it waits for a window that does not come.
+        let t = Instant::now();
+        assert_eq!(ask(&n, ControlRequest::Attach { build: "b".into(), width: 80, height: 24, open: None }), ControlResponse::Ok);
+        let ran_at = after_wait.recv_timeout(ATTACH_WAIT + Duration::from_secs(5)).expect("the plugins loaded after the wait");
+        let waited = ran_at.duration_since(t);
+        assert!(waited >= ATTACH_WAIT - Duration::from_millis(100), "they waited for the window: {waited:?}");
+        assert!(waited < ATTACH_WAIT + Duration::from_secs(3), "and no longer: {waited:?}");
+        press(&n, KeyCode::Char('q'));
+        assert_eq!(player.join().unwrap().exit, Exit::Quit);
+    }
+
+    /// An app that is quitting tells a window that asks to attach that it is shutting down, and a
+    /// window it answered `Ok` is pending until it attaches.
+    #[test]
+    fn a_quitting_player_refuses_an_attach_and_an_answered_window_is_pending_until_it_attaches() {
+        let (mut app, _n) = app_with_inbox(3);
+        app.set_build("b");
+        let attach = |build: &str| ControlRequest::Attach { build: build.into(), width: 80, height: 24, open: None };
+        assert_eq!(app.handle_control(attach("other")), ControlResponse::Error { message: crate::screen::OTHER_BUILD.into() });
+        assert!(!app.attach_pending(), "a window of another build is not waited for");
+        assert_eq!(app.handle_control(attach("b")), ControlResponse::Ok);
+        assert!(app.attach_pending());
+        app.window_attached(None);
+        assert!(!app.attach_pending(), "attached");
+        app.on_engine_event(Event::Ready { startup_ms: 1 });
+        app.window_input(WindowInput::Key(Key { code: KeyCode::Char('q'), modifiers: 0, kind: KeyKind::Press, pasted: false }));
+        assert!(app.should_quit());
+        assert_eq!(app.handle_control(attach("b")), ControlResponse::Error { message: crate::control::SHUTTING_DOWN.into() });
+        assert!(!app.attach_pending(), "a window refused is not waited for");
+    }
+
+    /// The window that has the screen is told when a player of another build took over, not that
+    /// the player quit: it says so and stays open to be read.
+    #[test]
+    fn a_player_that_handed_over_says_so_to_its_window() {
+        let (mut app, n) = app_with_inbox(10);
+        app.set_headless();
+        app.set_build("a");
+        let (reader, writer) = std::io::pipe().unwrap();
+        let link = WindowLink::new();
+        let id = link.attach(Box::new(writer), 120, 40);
+        let mut term = terminal(120, 40);
+        n.send(Update::WindowAttached { open: None });
+        let asker = {
+            let n = n.clone();
+            std::thread::spawn(move || {
+                let (reply, answer) = mpsc::channel();
+                let claim = crate::control::HandOverClaim::new();
+                n.send(Update::HandOver { claim, build: Some("b".into()), reply });
+                let answer = answer.recv_timeout(Duration::from_secs(5)).expect("the loop answers");
+                assert!(matches!(answer, ControlResponse::HandedOver { .. }), "{answer:?}");
+            })
+        };
+        let stats = drive(&mut app, &mut term, parts(&link), NEVER);
+        asker.join().unwrap();
+        assert_eq!(stats.exit, Exit::HandedOver);
+        let mut reader = reader;
+        let last = loop {
+            match read_within(&mut reader).expect("the window is told") {
+                WindowOutput::Frame(_) => {}
+                WindowOutput::Bye(why) => break why,
+            }
+        };
+        assert_eq!(last, prestissimo_protocol::window::Bye::Replaced);
+        let _ = link.detach(id);
+    }
+
+    /// An engine another thread feeds events to and wakes the loop for, as the real link does.
+    #[derive(Clone, Default)]
+    struct Feed(Arc<std::sync::Mutex<(std::collections::VecDeque<Event>, Option<Waker>)>>);
+
+    impl Feed {
+        fn push(&self, event: Event) {
+            let waker = {
+                let mut state = self.0.lock().unwrap();
+                state.0.push_back(event);
+                state.1.clone()
+            };
+            if let Some(wake) = waker {
+                wake();
+            }
+        }
+    }
+
+    struct Fed(Feed);
+
+    impl EngineLink for Fed {
+        fn send(&mut self, _cmd: Command) -> Result<()> {
+            Ok(())
+        }
+        fn try_recv(&mut self) -> Option<Event> {
+            (self.0).0.lock().unwrap().0.pop_front()
+        }
+        fn set_waker(&mut self, waker: Waker) -> bool {
+            (self.0).0.lock().unwrap().1 = Some(waker);
+            true
+        }
+    }
+
+    /// A window that stops reading never holds up the loop. While the writer is stuck in its write,
+    /// the loop handles 1,000 engine events and remote requests, each answered within its budget,
+    /// and every frame it cannot send is dropped. Once the window reads again, it is sent the whole
+    /// screen. (screen.rs holds the backend's own draw calls to the same.)
+    #[test]
+    fn a_window_that_stops_reading_never_holds_up_the_loop_and_gets_a_whole_redraw_when_it_reads() {
+        let feed = Feed::default();
+        let link = WindowLink::new();
+        let (ready, is_ready) = mpsc::channel();
+        let player = {
+            let (feed, link) = (feed.clone(), link.clone());
+            std::thread::spawn(move || {
+                let mut app = App::new(FakeCatalog::demo(1_000), Fed(feed), Saved { view: View::Songs, ..Saved::default() });
+                app.resize(200, 60);
+                let (n, inbox) = inbox();
+                app.set_inbox(inbox);
+                app.set_headless();
+                assert_eq!(app.handle_control(ControlRequest::Play { songs: (0..10).map(info).collect(), start: 0 }), ControlResponse::Ok);
+                app.on_engine_event(Event::Playing { catalog_id: "c0".into(), position: 0.0, duration: 200.0, first_audio_ms: None });
+                ready.send(n).unwrap();
+                let mut term = Terminal::new(WindowBackend::new(link.clone())).unwrap();
+                drive(&mut app, &mut term, parts(&link), NEVER)
+            })
+        };
+        let n = is_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        // A window whose end of the connection nobody reads: the pipe fills, and the writer stays in its write.
+        let (reader, writer) = std::io::pipe().unwrap();
+        let id = attach(&link, &n, writer, (200, 60), None);
+        let mut slowest = Duration::ZERO;
+        let all = Instant::now();
+        for i in 0..1_000u32 {
+            // An engine event that moves the bar, a key that moves the cursor, and a request.
+            feed.push(Event::Position { catalog_id: "c0".into(), position: f64::from(i), duration: 200.0 });
+            press(&n, KeyCode::Down);
+            let t = Instant::now();
+            assert!(matches!(ask(&n, ControlRequest::NowPlaying), ControlResponse::NowPlaying { .. }));
+            slowest = slowest.max(t.elapsed());
+        }
+        let all = all.elapsed();
+        eprintln!("1,000 events, keys and requests with a window that never reads: {all:?} in all, the slowest request {slowest:?}");
+        assert!(slowest < Duration::from_millis(500), "a request waited {slowest:?} for the loop");
+        assert!(all < Duration::from_secs(20), "1,000 rounds took {all:?}");
+
+        // It reads again: it gets the frame in hand, then the whole screen (cleared first).
+        let reading = std::thread::spawn(move || {
+            let mut reader = reader;
+            let mut clears = 0;
+            while let Ok(WindowOutput::Frame(bytes)) = read_output(&mut reader) {
+                clears += bytes.windows(4).filter(|w| *w == b"\x1b[2J").count();
+                if clears >= 2 {
+                    return clears;
+                }
+            }
+            clears
+        });
+        // The loop is woken for it when the writer has caught up: no key is needed.
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(reading.join().unwrap());
+        });
+        let clears = finished.recv_timeout(Duration::from_secs(10)).expect("the window was sent the whole screen once it read");
+        assert!(clears >= 2, "the attach's whole draw, then the whole redraw after the frames that were dropped: {clears}");
+        press(&n, KeyCode::Char('q'));
+        let stats = player.join().unwrap();
+        assert_eq!(stats.exit, Exit::Quit);
+        let _ = link.detach(id);
     }
 
     /// A made-up Home page, with a shelf of songs.

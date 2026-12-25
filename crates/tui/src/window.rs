@@ -47,6 +47,9 @@ pub const PLAYER_READY_WAIT: Duration = PEEK_WAIT.saturating_add(PREPARE_WAIT).s
 pub const OPENED_ELSEWHERE: &str = "Prestissimo opened in another window.";
 /// What the window says when the player's end of the connection went with no goodbye.
 pub const STOPPED_UNEXPECTEDLY: &str = r"Prestissimo stopped unexpectedly. See %LOCALAPPDATA%\prestissimo\headless.log.";
+/// What the window says when a player of another build took over from its player (an update): the
+/// music plays on in the new one, which this window cannot show.
+pub const REPLACED_BY_A_NEWER_BUILD: &str = "Prestissimo was replaced by a newer build. Open it again.";
 /// What the window says when a window from before this one holds the pipe.
 pub const OLDER_WINDOW: &str = "An older Prestissimo window is open. Close it and open Prestissimo again.";
 /// What the window says when the player it started was not ready in time.
@@ -91,6 +94,10 @@ pub enum Outcome {
     OlderWindow,
     /// The player the window started did not serve the pipe in time, or ended without saying why.
     DidNotStart,
+    /// The player's end of the connection closed before it answered the `Attach`: it died after it
+    /// served the pipe (its library or engine would not open, say), and its words are in
+    /// `headless.log`.
+    Stopped,
     /// Anything else, as a sentence.
     Failed(String),
 }
@@ -104,6 +111,8 @@ enum Attach {
     Start,
     /// The player's loop did not come to the request in time.
     Busy,
+    /// The player's end of the connection closed before it answered: it stopped.
+    Stopped,
     /// The player said no, or could not be reached: why, as a sentence.
     Refused(String),
 }
@@ -137,6 +146,8 @@ fn attach(name: &str, build: &str, (width, height): (u16, u16), open: Option<&st
     }
     let (answer, early) = match read_line(&pipe) {
         Ok(read) => read,
+        // The pipe closed with no answer: the player ended as it was asked (see `Outcome::Stopped`).
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Attach::Stopped,
         Err(e) => return Attach::Refused(format!("Prestissimo could not read its player's answer: {e}.")),
     };
     let answer = std::str::from_utf8(&answer).map_err(io::Error::other).and_then(|text| prestissimo_protocol::decode::<ControlResponse>(text).map_err(io::Error::other));
@@ -262,6 +273,7 @@ pub fn connect(name: &str, build: &str, size: (u16, u16), open: Option<&str>, st
             Attach::Start => break,
             Attach::Busy if Instant::now() < busy_until => {}
             Attach::Busy => return Outcome::Failed(PLAYER_BUSY.into()),
+            Attach::Stopped => return Outcome::Stopped,
             Attach::Refused(why) => return Outcome::Failed(why),
         }
     }
@@ -283,6 +295,7 @@ pub fn connect(name: &str, build: &str, size: (u16, u16), open: Option<&str>, st
             Attach::Attached(attached) => return Outcome::Attached(attached),
             Attach::Busy if Instant::now() < deadline => {}
             Attach::Busy | Attach::Start => return Outcome::DidNotStart,
+            Attach::Stopped => return Outcome::Stopped,
             Attach::Refused(why) => return Outcome::Failed(why),
         }
     }
@@ -583,6 +596,7 @@ pub fn run_on<C: Console>(
         },
         Outcome::OlderWindow => return stop(screen, &mut *said, OLDER_WINDOW),
         Outcome::DidNotStart => return stop(screen, &mut *said, DID_NOT_START),
+        Outcome::Stopped => return stop(screen, &mut *said, STOPPED_UNEXPECTEDLY),
         Outcome::Failed(why) => return stop(screen, &mut *said, &why),
     };
     let ending = relay(attached, out, keys);
@@ -593,6 +607,12 @@ pub fn run_on<C: Console>(
         Ending::Bye(Bye::OpenedElsewhere) => {
             say(&mut *said, OPENED_ELSEWHERE);
             0
+        }
+        // The tab stays open to be read: a window that vanished in an update would look like a
+        // crash, with the music still playing.
+        Ending::Bye(Bye::Replaced) => {
+            say(&mut *said, REPLACED_BY_A_NEWER_BUILD);
+            1
         }
         Ending::Lost => {
             say(&mut *said, STOPPED_UNEXPECTEDLY);
@@ -613,8 +633,8 @@ fn stop<C: Console>(screen: RawScreen<C>, said: &mut dyn Write, text: &str) -> i
 
 /// The window: attaches to the player, starting one when none runs, and shows it on this
 /// terminal until it ends. Returns the exit code: 0 when the player quit or another window took
-/// the screen, and 1 for anything that went wrong, so a terminal that closes its tab on success
-/// leaves what went wrong to be read.
+/// the screen, and 1 for anything that went wrong (a new build replacing the player included), so a
+/// terminal that closes its tab on success leaves what went wrong to be read.
 pub fn run(open: Option<String>) -> i32 {
     let size = match crossterm::terminal::size() {
         Ok(size) => size,

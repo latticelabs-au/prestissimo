@@ -16,7 +16,7 @@ use prestissimo_tui::player::{self, Parts};
 use prestissimo_tui::screen::{WindowBackend, WindowLink};
 use prestissimo_tui::window::{
     connect, run_on, to_input, Attached, Console, Io, Keys, Outcome, RawScreen, Started, DID_NOT_START, OLDER_WINDOW, OPENED_ELSEWHERE, PLAYER_BUSY, PLAYER_READY_WAIT,
-    STOPPED_UNEXPECTEDLY,
+    REPLACED_BY_A_NEWER_BUILD, STOPPED_UNEXPECTEDLY,
 };
 use prestissimo_tui::{inbox, App, FakeCatalog, Inbox, RecordingEngine, Saved, Update};
 use ratatui::Terminal;
@@ -90,6 +90,11 @@ enum StandIn {
 /// `ready` once it does, and runs the player's loop with no window until one attaches. Says which
 /// of the two it did.
 fn stand_in(name: &str, build: &'static str, ready: Option<String>) -> Receiver<StandIn> {
+    stand_in_of(name, build, ready, 100)
+}
+
+/// [`stand_in`] with a library of `songs` songs.
+fn stand_in_of(name: &str, build: &'static str, ready: Option<String>, songs: usize) -> Receiver<StandIn> {
     let (said, did) = channel();
     let name = name.to_owned();
     std::thread::spawn(move || {
@@ -101,7 +106,7 @@ fn stand_in(name: &str, build: &'static str, ready: Option<String>) -> Receiver<
                     control::signal_ready(&ready).expect("the window's event is there to set");
                 }
                 said.send(StandIn::Serving).unwrap();
-                let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+                let mut app = App::new(FakeCatalog::demo(songs), RecordingEngine::default(), Saved::default());
                 app.set_inbox(inbox);
                 app.set_headless();
                 app.set_build(build);
@@ -119,7 +124,12 @@ fn stand_in(name: &str, build: &'static str, ready: Option<String>) -> Receiver<
 
 /// A player is serving `name` and its loop answers: it is the one the tests attach to.
 fn running_player(name: &str, build: &'static str) {
-    assert_eq!(stand_in(name, build, None).recv_timeout(Duration::from_secs(10)), Ok(StandIn::Serving));
+    running_player_of(name, build, 100);
+}
+
+/// [`running_player`] with a library of `songs` songs.
+fn running_player_of(name: &str, build: &'static str, songs: usize) {
+    assert_eq!(stand_in_of(name, build, None, songs).recv_timeout(Duration::from_secs(10)), Ok(StandIn::Serving));
     // Answered by the loop, so the loop is up.
     assert!(matches!(ask(name, &ControlRequest::NowPlaying), ControlResponse::NowPlaying { .. }));
 }
@@ -176,12 +186,14 @@ fn next_frame(attached: &mut Attached) -> Vec<u8> {
 }
 
 /// A window joins a player that runs: the connection is the screen, and the first frame is
-/// there within the first frame's budget, from the window's connect to the frame read.
+/// there within the first frame's budget, from the window's connect to the frame read. The player
+/// holds the 50,000-song library the budget is held at (`tests/ui.rs`), so a cost that grows with
+/// the library shows.
 #[test]
 fn a_window_attaches_to_a_running_player_within_the_first_frame_budget() {
     within(Duration::from_secs(60), || {
         let name = unique_name();
-        running_player(&name, "a");
+        running_player_of(&name, "a", 50_000);
         let mut no_start = || -> io::Result<Started> { panic!("a player runs: the window starts none") };
         let t = Instant::now();
         let mut window = attached(connect(&name, "a", (120, 40), None, &mut no_start, PLAYER_READY_WAIT));
@@ -318,6 +330,13 @@ fn an_older_window_holding_the_pipe_is_named() {
 /// A player's loop that answers its `n`th control request (counting from 0) with `answer(n)`, on a
 /// thread of its own, and how many requests it was sent.
 fn answering(its: Inbox, answer: impl Fn(usize) -> ControlResponse + Send + 'static) -> Arc<AtomicUsize> {
+    answering_after(its, Duration::ZERO, answer)
+}
+
+/// [`answering`], each answer `delay` after its request came: a loop that is busy takes the pipe
+/// server's whole [`control::REPLY_TIMEOUT`] to say so, and a window that is told so asks again
+/// only then. An answer at once would have the window open connections in a tight loop.
+fn answering_after(its: Inbox, delay: Duration, answer: impl Fn(usize) -> ControlResponse + Send + 'static) -> Arc<AtomicUsize> {
     let (wake, woken) = channel::<()>();
     its.set_waker(Arc::new(move || {
         let _ = wake.send(());
@@ -328,6 +347,7 @@ fn answering(its: Inbox, answer: impl Fn(usize) -> ControlResponse + Send + 'sta
         while woken.recv_timeout(Duration::from_secs(30)).is_ok() {
             while let Some(update) = its.try_recv() {
                 if let Update::Control { reply, .. } = update {
+                    std::thread::sleep(delay);
                     let _ = reply.send(answer(counted.fetch_add(1, Ordering::SeqCst)));
                 }
             }
@@ -397,7 +417,9 @@ fn a_player_that_stays_busy_is_given_up_on_in_words() {
     within(Duration::from_secs(60), || {
         let name = unique_name();
         let (n, its) = inbox();
-        let _asked = answering(its, |_| ControlResponse::Error { message: BUSY_MESSAGE.into() });
+        // A busy loop says so after a delay, as the real server does, so the window asks a few
+        // times in its 300 ms and not as fast as it can.
+        let asked = answering_after(its, Duration::from_millis(100), |_| ControlResponse::Error { message: BUSY_MESSAGE.into() });
         let _serving = control::serve_player_on(&name, n, WindowLink::new()).unwrap();
         let mut start = || -> io::Result<Started> { panic!("a player that is busy is not replaced") };
         let t = Instant::now();
@@ -405,6 +427,61 @@ fn a_player_that_stays_busy_is_given_up_on_in_words() {
         assert!(matches!(&outcome, Outcome::Failed(why) if why == PLAYER_BUSY), "{outcome:?}");
         assert!(!PLAYER_BUSY.contains("request") && !PLAYER_BUSY.contains("may still take effect"), "{PLAYER_BUSY}");
         assert!(t.elapsed() >= Duration::from_millis(300), "{:?}", t.elapsed());
+        assert!(asked.load(Ordering::SeqCst) <= 6, "asked {} times in 300 ms: the window asks again only when it is told the player is busy", asked.load(Ordering::SeqCst));
+    });
+}
+
+/// A server of the pipe `name` that reads the window's request and hangs up, as a player does that
+/// dies right after it served the pipe (its library or its engine would not open). The pipe exists
+/// when this returns.
+fn hangs_up(name: &str) -> std::thread::JoinHandle<()> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{ReadFile, PIPE_ACCESS_DUPLEX};
+    use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT};
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call; the pipe has the default security.
+    let server = unsafe { CreateNamedPipeW(PCWSTR(wide.as_ptr()), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, None) };
+    assert!(!server.is_invalid(), "{}", io::Error::last_os_error());
+    // SAFETY: a valid handle we own from here on.
+    let server = unsafe { OwnedHandle::from_raw_handle(server.0) };
+    std::thread::spawn(move || {
+        use std::os::windows::io::AsRawHandle;
+        let handle = HANDLE(server.as_raw_handle());
+        // SAFETY: a valid pipe handle and a buffer that outlives the calls, which wait for them.
+        unsafe {
+            let _ = ConnectNamedPipe(handle, None);
+            let (mut buf, mut read) = ([0u8; 4096], 0u32);
+            let _ = ReadFile(handle, Some(&mut buf[..]), Some(&mut read as *mut u32), None);
+        }
+        drop(server);
+    })
+}
+
+/// A player that closes the connection before it answers the `Attach` has stopped: the window says
+/// so, pointing to `headless.log`, whether it found the player or started it, and does not say that
+/// it could not read an answer.
+#[test]
+fn a_player_that_hangs_up_before_it_answers_has_stopped_unexpectedly() {
+    within(Duration::from_secs(60), || {
+        // A player that runs.
+        let name = unique_name();
+        let server = hangs_up(&name);
+        let mut no_start = || -> io::Result<Started> { panic!("a player runs: the window starts none") };
+        let outcome = connect(&name, "a", (80, 24), None, &mut no_start, PLAYER_READY_WAIT);
+        assert!(matches!(outcome, Outcome::Stopped), "{outcome:?}");
+        server.join().unwrap();
+
+        // A player the window started, which serves the pipe, says it is ready, and then dies.
+        let name = unique_name();
+        let mut start = || {
+            let ready_name = unique_event();
+            let ready = event(Some(&ready_name));
+            let _server = hangs_up(&name);
+            control::signal_ready(&ready_name).expect("the window's event is there to set");
+            Ok(Started { ready, process: event(None) })
+        };
+        let outcome = connect(&name, "a", (80, 24), None, &mut start, PLAYER_READY_WAIT);
+        assert!(matches!(outcome, Outcome::Stopped), "{outcome:?}");
     });
 }
 
@@ -586,6 +663,23 @@ fn every_way_out_restores_the_terminal() {
 
     // The connection ended with no goodbye: the player stopped unexpectedly.
     let went = go(None, |_| Outcome::Attached(sent(&[frame()])));
+    assert_eq!(went.code, 1);
+    taken_once_and_given_back_once(&went);
+    assert_eq!(went.said.text(), format!("{STOPPED_UNEXPECTEDLY}\n"));
+    assert_eq!(*went.said.restores_at_first_word.lock().unwrap(), Some(1));
+
+    // A player of another build took over (an update): the window says so and stays to be read.
+    let went = go(None, |_| Outcome::Attached(sent(&[frame(), WindowOutput::Bye(Bye::Replaced)])));
+    assert_eq!(went.code, 1, "a window that closed without a word would look like a crash");
+    taken_once_and_given_back_once(&went);
+    assert_eq!(went.said.text(), format!("{REPLACED_BY_A_NEWER_BUILD}\n"));
+    assert_eq!(*went.said.restores_at_first_word.lock().unwrap(), Some(1));
+
+    // The player's end of the connection closed before it answered: it stopped unexpectedly.
+    let went = go(None, |start| {
+        start().unwrap();
+        Outcome::Stopped
+    });
     assert_eq!(went.code, 1);
     taken_once_and_given_back_once(&went);
     assert_eq!(went.said.text(), format!("{STOPPED_UNEXPECTEDLY}\n"));

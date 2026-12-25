@@ -8,11 +8,14 @@
 //! The loop never waits on the window. Each attach gets a writer thread, and a frame passes to it
 //! through a slot that holds one. The loop only swaps the slot; the writer thread alone writes to
 //! the connection. ratatui sends only what changed since the last frame, so a frame the window
-//! never got cannot simply be skipped: a frame that finds the slot still full drops both frames and
-//! asks for a whole redraw ([`WindowLink::take_redraw`]), and the loop then clears the screen and
-//! draws all of it. The loop is woken for that ([`WindowLink::set_waker`]) as soon as no write is
-//! under way: by the writer when a window that fell behind has caught up, and by the drop itself
-//! when the writer holds no frame, so the window is not left on a stale screen until the next key.
+//! never got cannot simply be skipped. A frame that finds one waiting that the writer has not taken
+//! yet (it has not been scheduled, the window is not behind) is added to its end, which is exact.
+//! A frame that finds the writer in the middle of a write with a frame waiting behind it drops both
+//! frames and asks for a whole redraw ([`WindowLink::take_redraw`]): the window is falling behind,
+//! and the loop then clears the screen and draws all of it. The loop is woken for that
+//! ([`WindowLink::set_waker`]) as soon as no write is under way: by the writer when a window that
+//! fell behind has caught up, and by the drop itself when the writer holds no frame, so the window
+//! is not left on a stale screen until the next key.
 //!
 //! The backend always writes ANSI. crossterm decides between ANSI and console calls by the state of
 //! the process's console, and the player has none that it may use, so the backend asks crossterm
@@ -31,7 +34,7 @@
 //! back into the event crossterm reported for it ([`key_event`]), so a key means what it means in
 //! a terminal of its own.
 
-use crate::engine::Waker;
+use crate::engine::{wake, Waker};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::style::{Attribute, Color as Term, Colors, SetAttribute, SetColors, SetUnderlineColor};
 use crossterm::terminal::{Clear, ClearType as TermClear};
@@ -109,8 +112,9 @@ impl Drop for Shared {
 enum Offer {
     /// It waits for the writer.
     Sent,
-    /// The slot was full: both frames are dropped. When `writer_idle`, the writer holds no frame
-    /// (it has not taken the first yet), so no write will end and wake the loop: the caller does.
+    /// The slot was full and the frame could not join the one that waits: both are dropped. When
+    /// `writer_idle`, the writer holds no frame (it has not taken the first yet), so no write will
+    /// end and wake the loop: the caller does.
     Dropped { writer_idle: bool },
     /// Nobody will write it: the window is gone or was told goodbye.
     Closed,
@@ -133,8 +137,9 @@ struct SlotState {
     writing: bool,
     /// No more messages are taken: the writer ends after the one waiting, if it is a goodbye.
     closed: bool,
-    /// A frame was dropped and the window has not caught up since: its writer wakes the loop when
-    /// it has.
+    /// A frame was dropped while the writer was in the middle of a write, and the window has not
+    /// caught up since: the writer wakes the loop when it has. (A frame dropped while the writer
+    /// holds none is told to the loop by the drop itself, see [`Offer::Dropped`].)
     dropped: bool,
 }
 
@@ -143,11 +148,23 @@ impl Slot {
         Slot { state: Mutex::new(SlotState::default()), to_write: Condvar::new(), idle: Condvar::new(), waker }
     }
 
-    /// Puts a frame in the slot, or drops it and the one that waits when the slot is full.
-    fn offer(&self, frame: Vec<u8>) -> Offer {
+    /// Puts a frame in the slot. A frame that finds one waiting that the writer has not taken yet
+    /// is added to its end, up to `limit` bytes: the writer has not been scheduled yet, the window
+    /// is not behind, and ratatui's diffs follow on from each other, so the two are exactly what
+    /// the window would have been sent one after the other (a whole-screen redraw is many times
+    /// the bytes for the terminal to parse, on the key path). When the writer is in the middle of a
+    /// write, or the two would pass `limit`, the frame and the one that waits are dropped.
+    fn offer(&self, frame: Vec<u8>, limit: usize) -> Offer {
         let mut slot = lock(&self.state);
         if slot.closed {
             return Offer::Closed;
+        }
+        let writing = slot.writing;
+        if let Some(WindowOutput::Frame(waiting)) = slot.next.as_mut() {
+            if !writing && waiting.len().saturating_add(frame.len()) <= limit {
+                waiting.extend_from_slice(&frame);
+                return Offer::Sent;
+            }
         }
         if slot.next.is_some() {
             // With a write under way, its end wakes the loop (see `write_to_window`). With none,
@@ -208,16 +225,10 @@ impl Slot {
         }
     }
 
+    /// Wakes the player's loop, if it has given a waker. Never called with a lock of the link or a
+    /// slot held.
     fn wake_loop(&self) {
         wake(&self.waker);
-    }
-}
-
-/// Wakes the player's loop, if it has given a waker. Never called with a lock of the link or a slot held.
-fn wake(waker: &Mutex<Option<Waker>>) {
-    let waker = lock(waker).clone();
-    if let Some(waker) = waker {
-        waker();
     }
 }
 
@@ -470,12 +481,18 @@ impl WindowLink {
         *lock(&self.0.waker) = Some(waker);
     }
 
-    /// Hands a frame to the writer: one swap of the slot, never a write.
+    /// Hands a frame to the writer: one swap of the slot (or a frame added to the one that waits),
+    /// never a write.
     fn send_frame(&self, frame: Vec<u8>) {
+        self.send_frame_within(frame, MAX_FRAME);
+    }
+
+    /// [`WindowLink::send_frame`], adding to a frame that waits only up to `limit` bytes.
+    fn send_frame_within(&self, frame: Vec<u8>, limit: usize) {
         let offer = {
             let state = lock(&self.0.state);
             let Some(slot) = state.window.as_ref().and_then(|w| w.slot.as_ref()) else { return };
-            slot.offer(frame)
+            slot.offer(frame, limit)
         };
         if let Offer::Dropped { writer_idle } = offer {
             self.0.redraw.store(true, Ordering::Release);
@@ -1040,24 +1057,59 @@ mod tests {
         woken
     }
 
+    /// The bytes that wait in the slot, taken as the writer takes them.
+    fn take_waiting(link: &WindowLink) -> Option<Vec<u8>> {
+        let slot = lock(&link.0.state).window.as_ref().and_then(|w| w.slot.clone())?;
+        let waiting = lock(&slot.state).next.take();
+        match waiting {
+            Some(WindowOutput::Frame(bytes)) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// The writer has not been scheduled when the loop draws a second frame (Enter's frame, then the
+    /// deferred fill's; a batch of keys, then the deferred work): the window is not behind, so the
+    /// second frame goes at the end of the first, as the window would have been sent them one after
+    /// the other, and nothing is dropped and no whole redraw asked for.
+    #[test]
+    fn a_frame_drawn_before_the_writer_took_the_last_joins_it_and_nothing_is_dropped() {
+        let (apart, together) = (WindowLink::new(), WindowLink::new());
+        attach_with_no_writer_yet(&apart, 200, 60);
+        attach_with_no_writer_yet(&together, 200, 60);
+        let woken = counting(&together);
+        assert!(apart.take_redraw() && together.take_redraw(), "an attach asks for a whole draw");
+        let (mut one, mut two) = (terminal(&apart), terminal(&together));
+        // What the window is sent as the writer takes each frame as it comes.
+        draw_full(&mut one, 0);
+        let first = take_waiting(&apart).expect("the first frame waited");
+        draw_full(&mut one, 1);
+        let second = take_waiting(&apart).expect("the second frame waited");
+        // The writer has taken neither: the two are one message, the same bytes in the same order.
+        draw_full(&mut two, 0);
+        draw_full(&mut two, 1);
+        assert_eq!(take_waiting(&together), Some([first, second].concat()));
+        assert_eq!(woken.load(Ordering::SeqCst), 0, "nothing was dropped, so nothing is owed a wake");
+        assert!(!together.take_redraw(), "and no whole redraw is asked for");
+    }
+
     #[test]
     fn a_frame_dropped_while_the_writer_holds_none_wakes_the_loop_at_once() {
         let link = WindowLink::new();
         attach_with_no_writer_yet(&link, 200, 60);
         let woken = counting(&link);
         assert!(link.take_redraw(), "an attach asks for a whole draw");
-        let mut terminal = terminal(&link);
-        draw_full(&mut terminal, 0); // waits in the slot: the writer has not taken it
+        // Two frames of 100 bytes do not fit in 150: the second finds the slot full.
+        link.send_frame_within(vec![b'a'; 100], 150); // waits in the slot: the writer has not taken it
         assert!(link.queued());
         assert!(!link.take_redraw(), "nothing was dropped yet");
         assert_eq!(woken.load(Ordering::SeqCst), 0);
-        draw_full(&mut terminal, 1); // finds the slot full: both are dropped, and no write is in hand
+        link.send_frame_within(vec![b'b'; 100], 150); // both are dropped, and no write is in hand
         assert!(!link.queued(), "neither frame waits");
         assert_eq!(woken.load(Ordering::SeqCst), 1, "no write will end to wake the loop, so the drop does");
         assert!(link.take_redraw(), "the dropped frames ask for a whole draw");
         assert!(!link.take_redraw(), "once");
         // The whole draw that follows waits for the writer as any frame, with no wake of its own.
-        draw_full(&mut terminal, 2);
+        link.send_frame_within(vec![b'c'; 100], 150);
         assert!(link.queued());
         assert_eq!(woken.load(Ordering::SeqCst), 1);
         assert!(!link.take_redraw());

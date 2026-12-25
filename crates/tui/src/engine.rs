@@ -804,7 +804,10 @@ fn write_commands(mut stdin: ChildStdin, lines: Receiver<String>, alive: &Atomic
     }
 }
 
-fn wake(waker: &Mutex<Option<Waker>>) {
+/// Calls the waker kept in `waker`, if one was given: the one way the player's loop is woken, from
+/// the engine's reader, the inbox's notifiers and the window's writer. It clones the waker out first,
+/// so no lock is held while it runs.
+pub(crate) fn wake(waker: &Mutex<Option<Waker>>) {
     let w = lock(waker).clone();
     if let Some(w) = w {
         w();

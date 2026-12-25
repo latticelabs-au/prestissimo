@@ -147,6 +147,9 @@ fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: bool, notifier:
 /// opens in.
 fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     let control::PlayerFlags { ready, open } = flags;
+    // A window started this player, and attaches as soon as the pipe is served: its first frame is
+    // the player's first frame (see [`App::expect_window`]).
+    let window_started_it = ready.is_some();
     let (notifier, inbox) = inbox();
     // Remote control first: a player that cannot have it stops before starting anything. A player
     // takes it over from a player of another build that has it, so its plugins load only after
@@ -216,6 +219,9 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         // The demo's songs are not Apple Music's: no warm-up and no prefetch for them.
         app.set_demo();
         begin(&mut app, handed.is_some(), &notifier, prepared);
+        if window_started_it {
+            app.expect_window();
+        }
         return launch(app, Launch { state_path, media_keys, link, notifier, handed, start_on: open });
     }
 
@@ -235,6 +241,9 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     // The player loads its plugins after its first frame, and takes in what a player of another
     // build handed over then.
     begin(&mut app, handed.is_some(), &notifier, prepared);
+    if window_started_it {
+        app.expect_window();
+    }
     // Started for a window that opens in a plugin's mode: Apple Music's sign-in and library sync
     // wait for its own mode. The plugin loads after the first frame ([`launch`]); should it not,
     // Apple Music's mode is what is on screen, and the sync is let go then.

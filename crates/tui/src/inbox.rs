@@ -217,9 +217,7 @@ impl Notifier {
             self.queued.fetch_sub(1, Ordering::SeqCst);
             return;
         }
-        if let Some(w) = self.wake.lock().ok().and_then(|g| g.clone()) {
-            w();
-        }
+        crate::engine::wake(&self.wake);
     }
 }
 

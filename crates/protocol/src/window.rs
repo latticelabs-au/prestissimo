@@ -10,7 +10,7 @@
 //!
 //! A frame on the wire is one tag byte (0 for a frame, 1 for a bye), a little-endian `u32`
 //! length, then that many payload bytes. A frame's payload is the terminal bytes. A bye's payload
-//! is one byte: 0 for [`Bye::Quit`] and 1 for [`Bye::OpenedElsewhere`].
+//! is one byte: 0 for [`Bye::Quit`], 1 for [`Bye::OpenedElsewhere`] and 2 for [`Bye::Replaced`].
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
@@ -96,6 +96,10 @@ pub enum Bye {
     Quit,
     /// Another window attached and has the screen now.
     OpenedElsewhere,
+    /// A player of another build took over from this one (an update, or a build run from
+    /// another folder): this player is going, and music plays on in the new one. A window of
+    /// this build cannot pair with it, so it says so and ends.
+    Replaced,
 }
 
 /// The longest frame, in bytes. A longer length on the wire is refused as the stream's error.
@@ -105,6 +109,7 @@ const TAG_FRAME: u8 = 0;
 const TAG_BYE: u8 = 1;
 const BYE_QUIT: u8 = 0;
 const BYE_OPENED_ELSEWHERE: u8 = 1;
+const BYE_REPLACED: u8 = 2;
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -127,6 +132,7 @@ pub fn write_output(w: &mut impl Write, out: &WindowOutput) -> io::Result<()> {
             wire[5] = match why {
                 Bye::Quit => BYE_QUIT,
                 Bye::OpenedElsewhere => BYE_OPENED_ELSEWHERE,
+                Bye::Replaced => BYE_REPLACED,
             };
             w.write_all(&wire)
         }
@@ -158,6 +164,7 @@ pub fn read_output(r: &mut impl Read) -> io::Result<WindowOutput> {
             match why[0] {
                 BYE_QUIT => Ok(WindowOutput::Bye(Bye::Quit)),
                 BYE_OPENED_ELSEWHERE => Ok(WindowOutput::Bye(Bye::OpenedElsewhere)),
+                BYE_REPLACED => Ok(WindowOutput::Bye(Bye::Replaced)),
                 _ => Err(invalid("a bye with a reason it does not know")),
             }
         }
@@ -212,11 +219,13 @@ mod tests {
         let frame = WindowOutput::Frame(vec![b'x'; 1 << 20]);
         write_output(&mut wire, &frame).unwrap();
         write_output(&mut wire, &WindowOutput::Bye(Bye::OpenedElsewhere)).unwrap();
+        write_output(&mut wire, &WindowOutput::Bye(Bye::Replaced)).unwrap();
         write_output(&mut wire, &WindowOutput::Bye(Bye::Quit)).unwrap();
         write_output(&mut wire, &WindowOutput::Frame(Vec::new())).unwrap();
         let mut r = Cursor::new(wire);
         assert_eq!(read_output(&mut r).unwrap(), frame);
         assert_eq!(read_output(&mut r).unwrap(), WindowOutput::Bye(Bye::OpenedElsewhere));
+        assert_eq!(read_output(&mut r).unwrap(), WindowOutput::Bye(Bye::Replaced));
         assert_eq!(read_output(&mut r).unwrap(), WindowOutput::Bye(Bye::Quit));
         assert_eq!(read_output(&mut r).unwrap(), WindowOutput::Frame(Vec::new()));
         assert_eq!(read_output(&mut r).unwrap_err().kind(), ErrorKind::UnexpectedEof, "then the stream ends");
@@ -241,6 +250,9 @@ mod tests {
         let mut wire = Vec::new();
         write_output(&mut wire, &WindowOutput::Bye(Bye::OpenedElsewhere)).unwrap();
         assert_eq!(wire, [1, 1, 0, 0, 0, 1]);
+        let mut wire = Vec::new();
+        write_output(&mut wire, &WindowOutput::Bye(Bye::Replaced)).unwrap();
+        assert_eq!(wire, [1, 1, 0, 0, 0, 2]);
     }
 
     #[test]
@@ -259,7 +271,7 @@ mod tests {
         assert_eq!(invalid(&[2, 0, 0, 0, 0]), ErrorKind::InvalidData, "an unknown tag");
         assert_eq!(invalid(&[1, 0, 0, 0, 0]), ErrorKind::InvalidData, "a bye with no reason");
         assert_eq!(invalid(&[1, 2, 0, 0, 0, 0, 0]), ErrorKind::InvalidData, "a bye with two bytes");
-        assert_eq!(invalid(&[1, 1, 0, 0, 0, 2]), ErrorKind::InvalidData, "a bye with an unknown reason");
+        assert_eq!(invalid(&[1, 1, 0, 0, 0, 3]), ErrorKind::InvalidData, "a bye with an unknown reason");
         assert_eq!(invalid(&[]), ErrorKind::UnexpectedEof, "nothing");
         assert_eq!(invalid(&[0, 4, 0]), ErrorKind::UnexpectedEof, "a header cut short");
         assert_eq!(invalid(&[0, 4, 0, 0, 0, b'a', b'b']), ErrorKind::UnexpectedEof, "a payload cut short");

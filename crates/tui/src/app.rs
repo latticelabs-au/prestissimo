@@ -468,6 +468,10 @@ pub struct App<C, E> {
     /// What a player of another build handed over is waiting to be taken in
     /// ([`App::hold_warm_up_for_hand_over`]).
     hand_over_waiting: bool,
+    /// A window is on its way: one started this player and has not attached yet
+    /// ([`App::expect_window`]), or one was answered `Ok` to its `Attach` and the connection's
+    /// thread attaches the link a moment after ([`App::attach_pending`]).
+    attach_pending: bool,
     /// The songs are generated ([`App::set_demo`]): Apple Music has none of them.
     demo: bool,
     /// The icon by the clock shows ([`App::set_icon_shown`]): nobody can see or quit a player
@@ -591,6 +595,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             open_wanted: None,
             plugins_loaded: false,
             hand_over_waiting: false,
+            attach_pending: false,
             demo: false,
             icon_shown: false,
             build: None,
@@ -748,6 +753,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// prepared too, while someone looks at the lists. Nothing the last window left is dropped:
     /// pages, search results and the clients behind them are all still here.
     pub fn window_attached(&mut self, open: Option<String>) {
+        self.attach_pending = false;
         self.window = true;
         self.dirty = true;
         let opened = open.as_deref().is_some_and(|id| self.open_plugin_by_id(id));
@@ -762,6 +768,22 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if !self.demo {
             self.enable_highlight_prefetch();
         }
+    }
+
+    /// A window started this player and will attach: it has not yet (it sets the player's ready
+    /// event, and attaches as it hears it). Its first frame is the player's first frame, and what
+    /// comes after it waits for the window (see [`App::attach_pending`]).
+    pub fn expect_window(&mut self) {
+        self.attach_pending = true;
+    }
+
+    /// Whether a window is on its way: one that started this player ([`App::expect_window`]) or one
+    /// that was answered `Ok` to its `Attach` and has not attached yet. The connection's thread
+    /// attaches the link right after it has written the answer, and tells the loop
+    /// ([`App::window_attached`]); the loop draws that window's first frame at the pass that hears
+    /// of it, so what comes after the first frame waits for it (see [`crate::player`]).
+    pub fn attach_pending(&self) -> bool {
+        self.attach_pending
     }
 
     /// The window that had the screen is gone, for any reason but another window taking the
@@ -1301,12 +1323,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// What this player answers a window that asks to attach (see
     /// [`prestissimo_protocol::control::ControlRequest::Attach`]), whose build is `build`: `Ok`
     /// when it is of this player's build, and an error otherwise. A window of another build is
-    /// answered [`crate::screen::OTHER_BUILD`], and starts a player of its own.
-    fn attach_answer(&self, build: &str) -> prestissimo_protocol::control::ControlResponse {
+    /// answered [`crate::screen::OTHER_BUILD`], and starts a player of its own, as does one that
+    /// asks as this player quits (a `q` or the icon's Quit came earlier in the same batch): it would
+    /// be told goodbye at once, or attach after the goodbye and wait for the process to end.
+    fn attach_answer(&mut self, build: &str) -> prestissimo_protocol::control::ControlResponse {
         use prestissimo_protocol::control::ControlResponse as Resp;
         if self.build.as_deref() != Some(build) {
             return Resp::Error { message: crate::screen::OTHER_BUILD.into() };
         }
+        if self.quit {
+            return Resp::Error { message: crate::control::SHUTTING_DOWN.into() };
+        }
+        self.attach_pending = true;
         Resp::Ok
     }
 
