@@ -1360,11 +1360,12 @@ mod tests {
             assert!(link.attached());
             assert_eq!(link.size(), (30, 4));
 
-            // The player draws: the frame reaches a window that has sent nothing.
+            // The player draws: the frame reaches a window that has sent nothing. (One word: a
+            // blank between two is not drawn, so a frame has the cursor move across it.)
             let mut terminal = Terminal::new(WindowBackend::new(link.clone())).unwrap();
-            terminal.draw(|f| f.render_widget(Paragraph::new("on screen"), f.area())).unwrap();
+            terminal.draw(|f| f.render_widget(Paragraph::new("screen"), f.area())).unwrap();
             match read_output(&mut c.reader).unwrap() {
-                WindowOutput::Frame(bytes) => assert!(String::from_utf8_lossy(&bytes).contains("on screen")),
+                WindowOutput::Frame(bytes) => assert!(String::from_utf8_lossy(&bytes).contains("screen")),
                 other => panic!("{other:?}"),
             }
 
