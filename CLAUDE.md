@@ -120,10 +120,12 @@ Other suites:
 CI and releases:
 - `.github/workflows/ci.yml` runs on every push to main and every pull request, on GitHub's Windows
   runner: `cargo build --release --workspace --locked`, then `cargo test --release --workspace --locked`
-  (the ignored tests stay ignored), then a dry run of the release zip, unpacked the way `install.ps1`
-  does. A newer push to a branch cancels the older run. Rust 1.98.1, nasm and cmake are set up in
-  `.github/actions/build-setup`, the one place the Rust version is named: move it there when the build
-  machine and the PC move. Every action is pinned by commit SHA.
+  with `--no-fail-fast -- --test-threads=1` (the ignored tests stay ignored; one test at a time, because
+  the wall-clock budgets must not share the runner's few cores with other tests; `release.yml` runs the
+  same), then a dry run of the release zip, unpacked the way `install.ps1` does. A newer push to a
+  branch cancels the older run. Rust 1.98.1, nasm and cmake are set up in `.github/actions/build-setup`,
+  the one place the Rust version is named: move it there when the build machine and the PC move. Every
+  action is pinned by commit SHA.
 - A release is made by pushing a tag, never by hand: bump `[workspace.package] version` in `Cargo.toml`,
   run `cargo update -w`, add `docs/releases/v<version>.md` (what changed for the user, ending with the
   one-line install command), merge that to main, then push the tag `v<version>`. `release.yml` fails

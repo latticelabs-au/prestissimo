@@ -78,8 +78,12 @@ jobs:
             cp "target/release/$program.exe" release-programs/
           done
 
+      # One test at a time (`--test-threads=1`): many tests hold a wall-clock budget (a sync of a
+      # big library, a key to its redraw within a frame), and the runner has few cores, so a budget
+      # must not share them with the tests that run beside it. Cargo already runs one test program
+      # after another; this makes each run its tests one after another too.
       - name: Test
-        run: cargo test --release --workspace --locked --no-fail-fast
+        run: cargo test --release --workspace --locked --no-fail-fast -- --test-threads=1
 
       - name: Package the release
         run: |
