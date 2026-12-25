@@ -170,25 +170,35 @@ pub(crate) fn click(event: u32) -> Option<Click> {
     }
 }
 
-/// A click that comes as two messages (the old one and the version 4 one) or twice in a double
-/// click is one action: opening twice would leave two windows.
+/// A click that comes as two messages (the old one and the version 4 one) is one action: the pair
+/// arrives within a few milliseconds, and a menu is never asked for twice this quickly.
 const ONE_CLICK: Duration = Duration::from_millis(300);
 
-/// Which clicks count. Pure: the clock is a parameter.
-#[derive(Debug, Default)]
+/// Which clicks count. Pure: the clock, and Windows' double-click time (see [`double_click_time`]),
+/// are parameters.
+#[derive(Debug)]
 pub(crate) struct Clicks {
     open: Option<Instant>,
     menu: Option<Instant>,
+    /// How soon after a click to open a second is part of the same one: the double-click time, which
+    /// the user sets (500 ms until they do), and never under [`ONE_CLICK`]. Opening twice would leave
+    /// two windows, and the first would close saying Prestissimo opened in another.
+    open_window: Duration,
 }
 
 impl Clicks {
+    /// Clicks for a user whose double click takes `double_click` at most.
+    pub(crate) fn new(double_click: Duration) -> Clicks {
+        Clicks { open: None, menu: None, open_window: double_click.max(ONE_CLICK) }
+    }
+
     /// Whether this click, at `at`, is a new one.
     pub(crate) fn accept(&mut self, click: Click, at: Instant) -> bool {
-        let last = match click {
-            Click::Open => &mut self.open,
-            Click::Menu => &mut self.menu,
+        let (last, window) = match click {
+            Click::Open => (&mut self.open, self.open_window),
+            Click::Menu => (&mut self.menu, ONE_CLICK),
         };
-        if last.is_some_and(|before| at.saturating_duration_since(before) < ONE_CLICK) {
+        if last.is_some_and(|before| at.saturating_duration_since(before) < window) {
             return false;
         }
         *last = Some(at);
@@ -203,7 +213,7 @@ impl Clicks {
 }
 
 #[cfg(windows)]
-pub(crate) use shell::{explorer, Icon, Shell};
+pub(crate) use shell::{double_click_time, explorer, Icon, Shell};
 
 /// The Windows part: the icon in Explorer's notification area and its menu.
 #[cfg(windows)]
@@ -214,6 +224,7 @@ mod shell {
     use windows::Win32::Foundation::{HINSTANCE, HWND, POINT};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
         NOTIFYICONDATAW, NOTIFYICON_VERSION_4, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE,
@@ -257,6 +268,14 @@ mod shell {
     /// The real shell, for a player (the tests give their own).
     pub(crate) fn explorer() -> Arc<dyn Shell> {
         Arc::new(Explorer)
+    }
+
+    /// How long the user's double click takes at most: Windows' setting (500 ms until it is changed).
+    /// Read once, as the player starts: a click that comes sooner after another than this is the
+    /// second of a double click.
+    pub(crate) fn double_click_time() -> std::time::Duration {
+        // SAFETY: a plain call with no arguments.
+        std::time::Duration::from_millis(u64::from(unsafe { GetDoubleClickTime() }))
     }
 
     /// The icon's one id: there is one icon per message window.
@@ -563,7 +582,9 @@ mod tests {
         }
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut clicks = Clicks::default();
+        // A user whose double click is quick: the one click is the pair of messages, and a double
+        // click that is quicker than the time.
+        let mut clicks = Clicks::new(Duration::from_millis(200));
         assert!(clicks.accept(Click::Open, at(0)));
         assert!(!clicks.accept(Click::Open, at(5)), "the same click sent twice");
         assert!(!clicks.accept(Click::Open, at(250)), "the second click of a double click");
@@ -573,6 +594,25 @@ mod tests {
         clicks.menu_closed(at(5_000));
         assert!(!clicks.accept(Click::Menu, at(5_100)), "a message queued behind the one that opened the menu");
         assert!(clicks.accept(Click::Menu, at(5_400)));
+    }
+
+    /// Windows' double click takes 500 ms until the user changes it, and many people double-click
+    /// the icon: a second click at 400 ms is part of it, and opens no second window. A slower
+    /// double click (the setting goes up to 900 ms) is longer still. The window is never short of
+    /// the pair of messages one click sends.
+    #[test]
+    fn a_double_click_opens_one_window_whatever_the_users_double_click_time() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        for (double_click, second, opens) in [(500, 400, false), (500, 499, false), (500, 500, true), (900, 800, false), (900, 900, true), (200, 250, false), (0, 250, false), (0, 300, true)] {
+            let mut clicks = Clicks::new(Duration::from_millis(double_click));
+            assert!(clicks.accept(Click::Open, at(0)));
+            assert_eq!(clicks.accept(Click::Open, at(second)), opens, "a double click time of {double_click} ms, the second click at {second} ms");
+        }
+        // The menu is not a double click: a right click is one pair of messages whatever the setting.
+        let mut clicks = Clicks::new(Duration::from_millis(900));
+        assert!(clicks.accept(Click::Menu, at(0)));
+        assert!(clicks.accept(Click::Menu, at(300)));
     }
 
     type TestApp = App<FakeCatalog, RecordingEngine>;

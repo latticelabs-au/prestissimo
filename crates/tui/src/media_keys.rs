@@ -4,7 +4,8 @@
 //!
 //! Keyboard media keys, Bluetooth headset buttons and the media controls of the Windows volume
 //! flyout reach a desktop app only through SMTC, which Windows ties to a window. The console
-//! window belongs to the terminal, not to prestissimo, so [`start`] gives prestissimo a window of its own:
+//! window belongs to the terminal, not to prestissimo, so [`LazyMediaKeys::logging`] gives the
+//! player a window of its own:
 //! an invisible top-level tool window (never shown, no taskbar or Alt+Tab entry) of a class of
 //! our own, `prestissimo-message-window`, on a thread of its own. The icon by the clock sends its
 //! messages to the same window, and so does Explorer when it restarts (`TaskbarCreated`, which
@@ -21,18 +22,17 @@
 //!
 //! The window and its thread start as the player starts ([`LazyMediaKeys::logging`]), but SMTC
 //! does not: it comes up on the thread with the first song, so that a prestissimo session with
-//! nothing in it (the TUI before its first song, or the headless player prestissimo-mcp starts to
-//! answer a player request such as what is playing or the queue) never takes the keyboard's
-//! play/pause key from the app the user paused. The icon is added when the player asks
-//! ([`MediaKeys::add_tray`]); keys that nobody asks for one (a test's) put none up.
+//! nothing in it (the headless player prestissimo-mcp starts to answer a player request such as what
+//! is playing or the queue) never takes the keyboard's play/pause key from the app the user
+//! paused. The icon is added when the player asks ([`MediaKeys::add_tray`]); keys that nobody asks
+//! for one (a test's) put none up.
 //!
-//! Two failures are possible. The window cannot be created: [`start`] returns the error. SMTC
-//! does not come up on the thread afterwards ([`start`] has returned by then, so the first song
-//! never waits for SMTC): the thread hands the reason on, and goes on with the icon.
-//! [`LazyMediaKeys::on`] (the TUI) shows either on the status line;
-//! [`LazyMediaKeys::logging`] (`prestissimo --headless`, which has none) logs either.
+//! Two failures are possible. The window cannot be created, or SMTC does not come up on the
+//! thread afterwards (the first song never waits for SMTC): the thread hands the reason on, and
+//! goes on with the icon. [`LazyMediaKeys::logging`] logs either: the player has no status line
+//! that anybody reads.
 
-use crate::inbox::{Notifier, Update};
+use crate::inbox::Notifier;
 use prestissimo_protocol::control::{NowPlaying, SongInfo};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -245,29 +245,26 @@ pub struct MediaKeys {
 /// Where the thread sends why SMTC did not come up (called at most once, on that thread).
 pub(crate) type Report = Box<dyn FnOnce(String) + Send>;
 
-/// Starts the message window's thread: presses arrive through `notifier` as
-/// [`Update::MediaKey`](crate::inbox::Update::MediaKey). Returns once the window exists (a few
-/// milliseconds: about 5 ms measured for a process's first window). SMTC comes up on the thread
-/// with the first song [`MediaKeys::update`] is given, and should it fail, the reason arrives as
-/// an [`Update::Status`](crate::inbox::Update::Status) message (media keys then do nothing,
-/// and [`MediaKeys::update`] costs next to nothing). The UI loops start them through
-/// [`LazyMediaKeys`].
-pub fn start(notifier: Notifier) -> anyhow::Result<MediaKeys> {
-    let report = status_report(notifier.clone());
-    start_in(notifier, report, Shared::default())
-}
-
-/// What [`start`] does with the reason: the status line.
-pub(crate) fn status_report(notifier: Notifier) -> Report {
-    Box::new(move |why| notifier.send(Update::Status(format!("Media keys are unavailable: {why}"))))
-}
-
+/// Starts the message window's thread for a test and waits until the window exists (a few
+/// milliseconds: about 5 ms measured for a process's first window): presses arrive through
+/// `notifier` as [`Update::MediaKey`](crate::inbox::Update::MediaKey). SMTC comes up on the thread
+/// with the first song [`MediaKeys::update`] is given, and should it fail, the reason goes to
+/// `report` (media keys then do nothing, and [`MediaKeys::update`] costs next to nothing). The
+/// player starts them through [`LazyMediaKeys::logging`].
+#[cfg(test)]
 pub(crate) fn start_in(notifier: Notifier, report: Report, shared: Shared) -> anyhow::Result<MediaKeys> {
     start_in_shared(notifier, report, Arc::new(shared))
 }
 
+/// A report that says why SMTC did not come up as a message for the status line (a test's).
+#[cfg(test)]
+pub(crate) fn status_report(notifier: Notifier) -> Report {
+    Box::new(move |why| notifier.send(crate::inbox::Update::Status(format!("Media keys are unavailable: {why}"))))
+}
+
 /// [`start_in`] with the shared state made first, so that something can be asked of the window
 /// ([`Shared::add_tray`]) before it exists.
+#[cfg(test)]
 pub(crate) fn start_in_shared(notifier: Notifier, report: Report, shared: Arc<Shared>) -> anyhow::Result<MediaKeys> {
     let (mut keys, rx, done) = MediaKeys::unstarted(shared);
     keys.thread = Some(platform::spawn(notifier, rx, keys.shared.clone(), done, report)?);
@@ -364,14 +361,15 @@ impl Drop for MediaKeys {
     }
 }
 
-/// [`MediaKeys`] for a UI loop to call on every pass. The TUI's ([`on`](LazyMediaKeys::on)) start
-/// the first time something is in the player (a song loading, playing, paused or stopped:
-/// [`App::now_playing`](crate::App::now_playing) is Some), not before. The player's
-/// ([`logging`](LazyMediaKeys::logging)) start with the player, window and all. Either way, SMTC
-/// comes up with the first song, not before: until then prestissimo registers no media session
-/// that could take the play/pause key from another app (see the module docs). Once started they
-/// stay up until dropped. A pass never waits for the window's thread: what it says while the
-/// thread starts is kept for the window, which shows it as it comes up.
+/// [`MediaKeys`] for the player's loop to call on every pass. The player's
+/// ([`logging`](LazyMediaKeys::logging)) start with the player, window and all. SMTC comes up with
+/// the first song, not before: until then prestissimo registers no media session that could take
+/// the play/pause key from another app (see the module docs). Keys made with
+/// [`new`](LazyMediaKeys::new) start only the first time something is in the player (a song
+/// loading, playing, paused or stopped: [`App::now_playing`](crate::App::now_playing) is Some), as
+/// the tests of the loop have them. Once started they stay up until dropped. A pass never waits
+/// for the window's thread: what it says while the thread starts is kept for the window, which
+/// shows it as it comes up.
 pub struct LazyMediaKeys {
     state: Lazy,
 }
@@ -420,13 +418,6 @@ impl LazyMediaKeys {
         LazyMediaKeys { state: Lazy::Waiting(Box::new(start)) }
     }
 
-    /// Media keys whose presses arrive through `notifier` ([`start`]), started when first needed.
-    /// A failed start comes back from [`update`](LazyMediaKeys::update); SMTC failing to come up
-    /// afterwards arrives as a status message.
-    pub fn on(notifier: Notifier) -> LazyMediaKeys {
-        LazyMediaKeys::new(move || start(notifier))
-    }
-
     /// The player's (`prestissimo --headless`, which has no status line): the message window
     /// starts now, on a thread of its own so that nothing waits for it, and `log` gets one line
     /// for either failure, a failed start or SMTC not coming up on the thread with the first song,
@@ -464,8 +455,7 @@ impl LazyMediaKeys {
     }
 
     /// Asks for the icon by the clock (see [`MediaKeys::add_tray`]); it never waits. Media keys
-    /// that start with the first song ([`on`](LazyMediaKeys::on), [`new`](LazyMediaKeys::new)) are
-    /// not asked, and have no icon.
+    /// that start with the first song ([`new`](LazyMediaKeys::new)) are not asked, and have no icon.
     pub fn add_tray(&self) {
         match &self.state {
             Lazy::Running(keys) | Lazy::Starting { keys, .. } => keys.add_tray(),
@@ -492,8 +482,9 @@ impl LazyMediaKeys {
     }
 
     /// [`MediaKeys::update`], for every pass of a UI loop. While nothing is in the player and
-    /// nothing has been, it does nothing at all (no media session, and for the TUI's no thread and
-    /// no window); the first time something is, it starts the media keys and shows it. Returns
+    /// nothing has been, it does nothing at all (no media session, and for keys made with
+    /// [`new`](LazyMediaKeys::new) no thread and no window); the first time something is, it starts
+    /// the media keys and shows it. Returns
     /// why starting failed, once: the media keys then stay off.
     pub fn update(&mut self, now: Option<&NowPlaying>) -> Option<anyhow::Error> {
         self.settle();
@@ -516,8 +507,8 @@ impl LazyMediaKeys {
         }
     }
 
-    /// The media keys once started; None before the first song (the TUI's), while they start, and
-    /// after a failed start.
+    /// The media keys once started; None before the first song (keys made with
+    /// [`new`](LazyMediaKeys::new)), while they start, and after a failed start.
     pub fn running(&self) -> Option<&MediaKeys> {
         match &self.state {
             Lazy::Running(keys) => Some(keys),
@@ -750,7 +741,7 @@ mod platform {
                 playing: Cell::new(false),
                 told: Cell::new(false),
                 later: Later::default(),
-                clicks: RefCell::new(Clicks::default()),
+                clicks: RefCell::new(Clicks::new(tray::double_click_time())),
                 menu_open: Cell::new(false),
                 taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             }
@@ -1477,7 +1468,7 @@ mod tests {
         assert!(dropped < Duration::from_millis(250), "drop took {dropped:?}");
     }
 
-    /// [`start`] (the TUI): the reason goes to the status line instead.
+    /// A report that says it as a message for the status line ([`status_report`]).
     #[cfg(windows)]
     #[test]
     fn smtc_failing_after_start_shows_on_the_status_line_through_start() {
@@ -1563,7 +1554,7 @@ mod tests {
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW};
         let (n, inbox) = crate::inbox::inbox();
         let t = Instant::now();
-        let keys = start(n).expect("media keys start");
+        let keys = start_in(n.clone(), status_report(n), Shared::default()).expect("media keys start");
         let started = t.elapsed();
         let window = (*lock(&keys.shared.window)).expect("the window exists once start returns");
         let hwnd = HWND(window as *mut core::ffi::c_void);
