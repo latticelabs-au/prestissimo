@@ -140,7 +140,7 @@ mod tests {
         let e = ControlResponse::Error { message: "x".into() };
         assert_eq!(serde_json::from_str::<ControlResponse>(&serde_json::to_string(&e).unwrap()).unwrap(), e);
         assert!(pipe_name().starts_with(r"\\.\pipe\prestissimo-control-"));
-        // The window taking over from a headless player.
+        // A player taking over from a headless player of another build.
         let line = serde_json::to_string(&ControlRequest::HandOver { build: None }).unwrap();
         assert_eq!(line, r#"{"op":"hand_over","build":null}"#);
         assert_eq!(serde_json::from_str::<ControlRequest>(&line).unwrap(), ControlRequest::HandOver { build: None });

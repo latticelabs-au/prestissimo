@@ -1067,7 +1067,7 @@ fn a_plugin_settings_page_shows_its_form_and_sends_the_values() {
     assert!(!p.screen().iter().any(|l| l.contains("hunter")), "the secret sent is gone from the page");
     assert!(p.logs.lock().unwrap().iter().all(|(_, l)| !l.contains("hunter")), "a secret reached the log");
 
-    // Esc goes back to the plugins, where Space still turns it off from the next start.
+    // Esc goes back to the plugins, where Space still turns it off after a restart.
     p.key(KeyCode::Esc);
     assert!(p.app.settings_open());
     assert_eq!(p.app.settings_selected(), Some(Item::Plugin(0)));
@@ -1100,12 +1100,12 @@ fn turning_a_plugin_off_is_saved_and_it_is_not_loaded_next_start() {
     p.select(Item::Plugin(0));
     let row = p.line_with("Stand-in fixture");
     assert!(row.contains("On") && row.contains("1.0.0") && row.contains("latticelabs-au"), "{row}");
-    assert!(p.line_with("Turning one on or off").contains("takes effect at the next start"));
+    assert!(p.line_with("Turning one on or off").contains("takes effect after a restart"));
     assert!(p.line_with("Plugins folder").contains(&folder.plugins().display().to_string()));
 
     p.key(KeyCode::Enter);
     assert_eq!(state::load_plugins_off(&path), ["fixture"]);
-    assert!(p.line_with("Stand-in fixture").contains("Off at the next start"));
+    assert!(p.line_with("Stand-in fixture").contains("Off after a restart"));
     // The rest of the state is saved as before, and the list stays.
     state::save(&path, &p.app.saved()).unwrap();
     assert_eq!(state::load_plugins_off(&path), ["fixture"]);
@@ -1123,7 +1123,7 @@ fn turning_a_plugin_off_is_saved_and_it_is_not_loaded_next_start() {
     // And on again, from the start after.
     next.key(KeyCode::Enter);
     assert!(state::load_plugins_off(&path).is_empty());
-    assert!(next.line_with("Stand-in fixture").contains("On at the next start"));
+    assert!(next.line_with("Stand-in fixture").contains("On after a restart"));
 }
 
 /// Two windows list the same plugins (one runs them, the other does not): each turns one on or
@@ -1145,14 +1145,14 @@ fn two_windows_turning_plugins_on_and_off_keep_each_others_changes() {
     two.select(Item::Plugin(1));
     two.key(KeyCode::Enter);
     assert_eq!(state::load_plugins_off(&path), ["a", "b"], "the first window's change stays");
-    assert!(two.line_with("Stand-in a").contains("Off at the next start"), "the second window sees it now");
+    assert!(two.line_with("Stand-in a").contains("Off after a restart"), "the second window sees it now");
 
     // The first window turns its plugin on again: the second window's change stays.
     one.select(Item::Plugin(0));
     one.key(KeyCode::Enter);
     assert_eq!(state::load_plugins_off(&path), ["b"]);
     assert!(one.line_with("Stand-in a").contains("On"), "{}", one.line_with("Stand-in a"));
-    assert!(one.line_with("Stand-in b").contains("Off at the next start"), "{}", one.line_with("Stand-in b"));
+    assert!(one.line_with("Stand-in b").contains("Off after a restart"), "{}", one.line_with("Stand-in b"));
 }
 
 /// What the player says about plugins as it starts (one could not load, or plugins are off)
@@ -1290,18 +1290,18 @@ fn a_folder_skipped_for_an_in_process_plugins_id_shows_off_once_turned_off() {
     assert!(matches!(&p.status[0].1, LoadState::Failed(why) if why.contains("already has a plugin with the id fixture")));
     p.select(Item::Plugin(0));
     assert!(p.line_with("Stand-in fixture").contains("Could not load"));
-    // Turned off: it is off, not "off at the next start", though a plugin with its id runs.
+    // Turned off: it is off, not "off after a restart", though a plugin with its id runs.
     p.key(KeyCode::Enter);
     assert_eq!(state::load_plugins_off(&path), ["fixture"]);
     let row = p.line_with("Stand-in fixture");
-    assert!(row.contains("Off · 1.0.0") && !row.contains("next start"), "{row}");
+    assert!(row.contains("Off · 1.0.0") && !row.contains("restart"), "{row}");
     drop(p);
-    // And after the next start too.
+    // And after the restart too.
     let mut next = start(&state::load_plugins_off(&path));
     assert_eq!(next.status[0].1, LoadState::Off);
     next.select(Item::Plugin(0));
     let row = next.line_with("Stand-in fixture");
-    assert!(row.contains("Off · 1.0.0") && !row.contains("next start"), "{row}");
+    assert!(row.contains("Off · 1.0.0") && !row.contains("restart"), "{row}");
 }
 
 #[test]
@@ -1336,9 +1336,10 @@ fn a_plugin_that_panics_shows_it_stopped_and_the_player_carries_on() {
     p.key(KeyCode::Esc);
     assert!(!p.app.settings_open());
 
-    // Its mode still says it stopped.
+    // Its mode still says it stopped, and how it starts again.
     p.key(KeyCode::Char('0'));
     p.until_shown("stopped after an error", Duration::from_secs(1));
+    p.until_shown("It starts again once Prestissimo restarts", Duration::from_secs(1));
 }
 
 #[test]

@@ -108,8 +108,11 @@ Other suites:
 Running and diagnostics:
 - `powershell -ExecutionPolicy Bypass -File .\install.ps1` builds and installs to
   `%LOCALAPPDATA%\Programs\prestissimo`; `-NoBuild` installs what is already in `target\release`.
-  A player that runs is replaced, not stopped: after replacing the programs the installer starts the
+  A player that runs is replaced, not stopped: after replacing every program the installer starts the
   new player, detached and with the installer's environment, and it takes over from the old one.
+  It does so only for a `--headless` player running from the install folder, and never as an
+  administrator (it would run as one too): then it only says to open Prestissimo, which starts a
+  player of the new build that takes over the same way.
 - `powershell -ExecutionPolicy Bypass -File plugins\audiobooks\install-dev.ps1` builds the
   Audiobooks plugin and copies `manifest.toml` and `audiobooks.dll` into
   `%LOCALAPPDATA%\prestissimo\plugins\audiobooks\`. It refuses while any Prestissimo runs
@@ -128,16 +131,17 @@ Four executables, all built into `target\release` and expected to sit in one fol
   - **The window** (`window.rs`) is `prestissimo` with no subcommand (`prs` is the same program, and
     `prestissimo <plugin id>`, for example `audiobooks`, names a plugin's mode to open in). It is a
     view and nothing more: it opens no library, starts no engine and loads no plugin, and closing it
-    stops nothing. It asks the player on the control pipe to show its screen
-    (`ControlRequest::Attach`: the window's build, size and mode). That connection then carries the
-    terminal's keys and size up (`WindowInput`, one JSON line each) and the player's drawing down
-    (`WindowOutput`: ANSI bytes in frames, and a last word, `Bye`), both in
+    stops nothing (with `keep_playing` on, the default). It asks the player on the control pipe to
+    show its screen (`ControlRequest::Attach`: the window's build, size and mode). That connection
+    then carries the terminal's keys and size up (`WindowInput`, one JSON line each) and the
+    player's drawing down (`WindowOutput`: ANSI bytes in frames, and a last word, `Bye`), both in
     `prestissimo_protocol::window`. Two threads, each asleep until there is work. With no player
     running it starts one first thing (`prestissimo --headless --ready <event> [--open <id>]`
     through `prestissimo_protocol::spawn`, the one way the window, the icon and prestissimo-mcp
-    start a program detached), sets up the terminal while that starts, and waits on the event and
-    the process: nothing polls. It gives the terminal back on every way out and says why it ended
-    (`window.rs` holds the words and the exit codes).
+    start a program: detached, or in a console of its own for a window the icon opens), sets up the
+    terminal while that starts, and waits on the event and the process: nothing polls. It gives the
+    terminal back on every way out and says why it ended (`window.rs` holds the words and the exit
+    codes).
   - **The player** is `prestissimo --headless` (`player.rs`, `screen.rs`, `tray.rs`): the one process
     that plays, with a window open or not. It owns the engine, the plugins, the control pipe, the
     library, the state file, the media keys and the icon by the clock. It runs until Quit (`q`,
@@ -175,17 +179,22 @@ Four executables, all built into `target\release` and expected to sit in one fol
     pipe, or asks the one that does to hand over. That player (`hand_over.rs`) answers
     `ControlRequest::HandOver` with its queue, place and volume (and the id of the plugin playing, if
     one is), goes quiet, lets its plugins quit and exits. The new player then serves the pipe, loads
-    the plugins and plays on, and the plugin named hears `Event::PlayOn` after `Started`. A player of
-    the asker's own build exits at once (`EXIT_SAME_BUILD`) and the window attaches to the one
-    running; one with a window of its own (a release from before the window became a view) refuses
-    (`EXIT_OLDER_WINDOW`, and the window says so). A player too busy to come to the request within
-    the pipe server's 3 s wait drops it (`HandOverClaim`) and keeps the pipe. A player on its way out
-    answers at once that it is shutting down, and the starter waits for its pipe (`HAND_OVER_WAIT`).
+    the plugins and plays on, and the plugin named hears `Event::PlayOn` after `Started`. A new player
+    that finds its own build serving the pipe exits at once (`EXIT_SAME_BUILD`; the running player
+    answers `SAME_BUILD` and keeps the pipe), and the window attaches to the running player. One
+    that finds a window of its own holding the pipe (a release from before the window became a
+    view) is refused with `HAS_A_WINDOW` and exits with `EXIT_OLDER_WINDOW`, and the window says
+    so. A player too busy to come to the request within the pipe server's 3 s wait drops it
+    (`HandOverClaim`) and keeps the pipe. A player on its way out answers at once that it is
+    shutting down, and the starter waits for its pipe (`HAND_OVER_WAIT`).
     The new player prepares the song before it asks (`control::start_player_prepared`): it looks at
     what plays (`peek`), warms its engine and builds that song at the place it plays at while the
     old player plays on, so the switch is a prepared start. A player that would refuse is never
     prepared for, so a refusal comes as fast as ever. `install.ps1` starts the new player after it
-    replaces the programs, so an old player never runs long beside new programs.
+    replaces the programs, but only when a player from the install folder was running and the
+    installer is not elevated. Otherwise the old player runs on beside the new programs until
+    Prestissimo is opened (the window's player is then of the new build and takes over) or the old
+    player is quit.
 - **`prestissimo-engine`** (`crates/engine`): the playback process. The TUI drives
   `prestissimo-engine serve` over stdin/stdout, one JSON object per line (`prestissimo_protocol::Command`
   in, `Event` out, stderr is free-form logging). It is a separate process because Windows' PlayReady
@@ -308,8 +317,8 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   (Settings › Plugins › Marketplace, `crate::app::settings::market`: the list asked for only by
   Browse plugins, and the kept one once for the update marks; installs, updates and removals on
   the settings worker), `plugin_cli.rs` (`prestissimo plugin list | install | update |
-  remove`, branched off in `main.rs`; Settings says the same sentences) and `hand_over.rs` (the
-  older player's side of a take-over by another build).
+  remove`, branched off in `main.rs`; Settings says the same sentences) and `hand_over.rs` (both
+  sides of a take-over by another build: the older player's answer and the new player's start).
   `crates/tui/tests/dll_plugins.rs` and `hand_over.rs` load the stand-in's DLL.
 - How plugins load: only the player that serves the control pipe runs DLL plugins, so none runs
   twice, and it runs them with a window attached or not. They load right after the player's first

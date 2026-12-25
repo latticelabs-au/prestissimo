@@ -154,7 +154,7 @@ A busy or stuck plugin only holds itself up.
 | `Watch(Playing)` | What plays changed, from any source, while the plugin watches. |
 | `Transport(TransportCommand)` | A media key or an AI client's transport, for a plugin that plays its own audio. |
 | `Settings { values }` | Its settings page was submitted. |
-| `Quit` | Prestissimo is quitting, or a player is handing over to a newer one. Note your place and finish quickly. |
+| `Quit` | Prestissimo is quitting, or a player is handing over to a player of another build. Note your place and finish quickly. |
 
 The Debug form of `Event::Form` and `Event::Settings` names the fields and never shows their
 values, so a password typed on a form never reaches a log through `{:?}`.
@@ -559,8 +559,9 @@ without one cannot be played). Anything that cannot be done is `ControlAnswer::E
 
 One player per user runs plugins: the one that serves remote control (its control pipe). The
 window is only a view of it, so a plugin runs the same with a window open or with none, and
-closing the window stops nothing. A player an AI client started when no window was open runs the
-same plugins, so a plugin that watches hears what an AI client plays.
+closing the window stops nothing (with Settings' "Keep playing when the window closes" on, as it is
+by default). A player an AI client started when no window was open runs the same plugins, so a
+plugin that watches hears what an AI client plays.
 
 - The player loads the plugins right after its first frame, so none holds up the first draw. A
   window opened on a plugin's mode (`prestissimo <id>`) opens that mode as soon as the plugin is up.

@@ -62,7 +62,7 @@ pub enum Event {
         #[serde(default)]
         values: BTreeMap<String, String>,
     },
-    /// Prestissimo is quitting, or a player is handing over to a newer one. Finish quickly: it
+    /// Prestissimo is quitting, or a player is handing over to a player of another build. Finish quickly: it
     /// waits at most a short while. Note your place: a plugin that was playing as a player handed
     /// over hears [`Event::PlayOn`] in the player that took over.
     Quit,

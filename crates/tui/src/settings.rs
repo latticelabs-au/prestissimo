@@ -827,7 +827,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Item::Sidebar => flag(self.sidebar.on),
             Item::OpenOn => text(s.open_on.label(), Tone::Choice),
             Item::Plugin(i) => self.plugin_value(i),
-            Item::PluginsNote => text("takes effect at the next start", Tone::Muted),
+            Item::PluginsNote => text("takes effect after a restart", Tone::Muted),
             Item::PluginsFolder => match &s.plugins.folder {
                 Some(folder) => (folder.display().to_string(), Tone::Muted),
                 None => text("Not known: %LOCALAPPDATA% is not set to a full path", Tone::Warn),
@@ -2833,6 +2833,16 @@ mod tests {
         assert!(matches!(update_verdict(403, "rate limited", "0.2.0"), UpdateCheck::Failed(m) if m.contains("try again")));
         assert_eq!(update_verdict(404, "{}", "0.2.0"), UpdateCheck::NoRelease);
         assert_eq!(Version::parse(VERSION).map(|_| ()), Some(()), "this build's own version reads");
+    }
+
+    /// A plugin that has no description of its own says, under the page, that a change to the
+    /// plugins takes effect once Prestissimo restarts, and how to restart it.
+    #[test]
+    fn a_plugin_with_no_description_says_how_a_change_takes_effect() {
+        assert_eq!(
+            Item::Plugin(0).about(),
+            "Enter or Space turns it on or off, x removes it; changes take effect once Prestissimo restarts (quit it with q or from its icon, then open it again)"
+        );
     }
 
     #[test]

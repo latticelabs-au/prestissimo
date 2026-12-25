@@ -57,8 +57,8 @@ pub mod question;
 #[path = "source.rs"]
 pub mod source;
 
-/// The window taking over from a headless player, both sides: the headless player's answer and
-/// the window's playing on.
+/// A player taking over from a headless player of another build, both sides: the older player's
+/// answer and the new player's playing on.
 #[path = "hand_over.rs"]
 mod hand_over;
 
@@ -476,9 +476,9 @@ pub struct App<C, E> {
     /// This player's build (see [`crate::build::id`]): a hand-over is refused to an asker of the
     /// same one. None until [`App::set_build`]: no asker has the same build then.
     build: Option<String>,
-    /// It handed over to a window: until when it waits for the answer to reach the window.
+    /// It handed over to a player of another build: until when it waits for the answer to reach it.
     handing_over: Option<Instant>,
-    /// The answer to the hand-over has reached the window.
+    /// The answer to the hand-over has reached the asking player.
     hand_over_sent: bool,
     last_prefetch: Option<Vec<String>>,
     /// The link's process generation when we last played: a change means a fresh engine process
@@ -1226,7 +1226,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// song, as the shuffle key does; turning shuffle off restores the list's order.
     pub fn handle_control(&mut self, request: prestissimo_protocol::control::ControlRequest) -> prestissimo_protocol::control::ControlResponse {
         use prestissimo_protocol::control::{ControlRequest as Req, ControlResponse as Resp};
-        // Once it handed over to a window, a headless player takes no more requests.
+        // Once it handed over to a player of another build, a headless player takes no more requests.
         if self.handing_over.is_some() {
             return Resp::Error { message: crate::control::HANDING_OVER.into() };
         }

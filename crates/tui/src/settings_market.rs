@@ -774,9 +774,9 @@ mod tests {
         key(&mut app, KeyCode::Esc);
         assert!(app.settings.plugins.market.is_none());
         let alpha = line_with(&app, "Plugin alpha");
-        assert!(alpha.contains("From the next start · 1.0.0 · someone"), "{alpha}");
+        assert!(alpha.contains("On after a restart · 1.0.0 · someone"), "{alpha}");
         let beta = line_with(&app, "Plugin beta");
-        assert!(beta.contains("From the next start · 2.0.0 · someone") && !beta.contains("update"), "{beta}");
+        assert!(beta.contains("On after a restart · 2.0.0 · someone") && !beta.contains("update"), "{beta}");
         // The line under the page says what restarts it.
         select(&mut app, Item::Plugin(0));
         let about = app.settings_about();
@@ -806,7 +806,7 @@ mod tests {
         ch(&mut app, 'y');
         pump(&mut app, "the removal", |a| a.settings.plugins.working.is_empty() && jobs.asked().iter().any(|c| c == "remove beta"));
         pump(&mut app, "the row", |a| a.settings.plugins.entries.iter().any(|e| e.removed));
-        assert!(line_with(&app, "Plugin beta").contains("Removed: it goes at the next start"));
+        assert!(line_with(&app, "Plugin beta").contains("Removed: it goes after a restart"));
         select(&mut app, Item::Plugin(0));
         ch(&mut app, 'x');
         assert_eq!(app.status.as_deref(), Some("Plugin beta is removed already: it goes once Prestissimo restarts (quit it with q or from its icon, then open it again)"));
@@ -924,9 +924,9 @@ mod tests {
         assert!(text.contains("update 1.3.0 (u)"), "{text}");
         // The about text takes up to three lines and nothing is cut.
         let words = lines.iter().flat_map(|l| l.split_whitespace()).collect::<Vec<_>>().join(" ");
-        assert!(words.contains("Version 1.3.0 is out. u updates it. A made-up plugin that tells you what it plays and keeps the last few things it showed you in a list. Enter turns it on or off from the next start; x removes it."), "{words}");
+        assert!(words.contains("Version 1.3.0 is out. u updates it. A made-up plugin that tells you what it plays and keeps the last few things it showed you in a list. Enter turns it on or off after a restart; x removes it."), "{words}");
         assert!(!text.contains('…'), "{text}");
-        let about_rows = lines.iter().filter(|l| ["Version 1.3.0 is out", "what it plays", "next start"].iter().any(|p| l.contains(p))).count();
+        let about_rows = lines.iter().filter(|l| ["Version 1.3.0 is out", "what it plays", "restart"].iter().any(|p| l.contains(p))).count();
         assert!((1..=3).contains(&about_rows), "{about_rows} rows:\n{text}");
 
         // A host's error text is a sentence, then the key.

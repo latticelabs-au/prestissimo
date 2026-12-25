@@ -74,7 +74,7 @@ pub enum Update {
     /// loop can take `claim`, that is while the pipe server still waits for the answer (see
     /// [`crate::control::HandOverClaim`]).
     HandOver { claim: crate::control::HandOverClaim, build: Option<String>, reply: std::sync::mpsc::Sender<prestissimo_protocol::control::ControlResponse> },
-    /// The answer to a window's hand-over has been read whole by the window (see
+    /// The answer to a player's hand-over has been read whole by the asking player (see
     /// [`crate::control`]): the headless player that handed over may go.
     HandOverSent,
     /// A window attached and has the screen (see [`crate::screen::WindowLink`]): the player draws it

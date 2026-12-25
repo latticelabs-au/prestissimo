@@ -147,7 +147,7 @@ pub const EXIT_SAME_BUILD: i32 = 2;
 /// one: it refuses to hand over).
 pub const EXIT_OLDER_WINDOW: i32 = 3;
 /// What a headless player that handed over answers a request that comes after.
-pub const HANDING_OVER: &str = "Prestissimo's window is taking over from this player: ask again in a moment.";
+pub const HANDING_OVER: &str = "Another build of Prestissimo is taking over from this player: ask again in a moment.";
 /// What a starting player is told when the other player's loop did not come to its hand-over
 /// within [`REPLY_TIMEOUT`]. Unlike [`BUSY_MESSAGE`], the request is dropped: the player plays on
 /// and keeps the pipe.

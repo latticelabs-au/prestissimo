@@ -85,8 +85,10 @@ engine binary the first time it plays protected audio.
 Installing again over a Prestissimo that is running updates it in place: the installer starts the
 new version, which takes over from the old one and plays on from the same place after a short gap
 (a plugin that was playing plays on too). An open window closes as the old player goes; `prs` or
-the icon by the clock opens it again. A window opened while an older build's player runs (after an
-update, say) starts a player of its own build, which takes over the same way.
+the icon by the clock opens it again. The installer does this for a player that runs from the
+install folder, and not when it runs as an administrator: then the old player keeps running beside
+the new programs until you open Prestissimo (a window opened while an older build's player runs
+starts a player of its own build, which takes over the same way) or quit it.
 
 ## Keys
 
@@ -183,8 +185,9 @@ game has focus.
 ### Closing the window
 
 The window is only a screen for the player, a background process that holds your queue, runs the
-plugins and plays. Closing the window (its X, its tab, the terminal) never interrupts the music:
-Apple Music or a plugin plays on from the same place, with nothing skipped or restarted. `prs`, or
+plugins and plays. With Settings' "Keep playing when the window closes" on, as it is by default, closing the window (its
+X, its tab, the terminal) never interrupts the music: Apple Music or a plugin plays on from the same
+place, with nothing skipped or restarted. `prs`, or
 the icon by the clock, opens a window again, and it shows the player as it was: the same screen,
 queue, search results and plugins. One window has the screen at a time: opening another takes it,
 and the first says "Prestissimo opened in another window." and closes.
@@ -339,7 +342,8 @@ another repository, with the listed one (its settings stay). The list is fetched
 for a day. Making a plugin starts with "Use this template" on [latticelabs-au/prestissimo-plugin](https://github.com/latticelabs-au/prestissimo-plugin).
 
 Plugins run in the player, one per user, with a window open or not: a player an AI client started
-runs them too, and a window that opens shows them as they were. Closing the window stops none.
+runs them too, and a window that opens shows them as they were. Closing the window stops none (with Keep playing when
+the window closes on, the default).
 An update that starts a new player over the running one restarts them: they stop in the old
 player and start again in the new, and a plugin that was playing is told to play on. A plugin is
 native code with the run of your PC, as any program you install, so add

@@ -350,17 +350,17 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// The id of the plugin heard now: the one with the transport, while it plays or is about
     /// to. None while Apple Music has the transport, or the plugin with it is paused. A headless
-    /// player handing over names it, so that it plays on in the window.
+    /// player handing over names it, so that it plays on in the player that takes over.
     pub(super) fn plugin_playing(&self) -> Option<String> {
         let i = self.transport_plugin()?;
         let playing = self.plugins[i].now_playing(Instant::now()).is_some_and(|n| n.state == "playing" || n.state == "loading");
         playing.then(|| self.plugins[i].id().to_owned())
     }
 
-    /// After this window took over from a headless player in which DLL plugin `id` was playing:
-    /// that plugin hears [`Event::PlayOn`], after the Started it heard as it loaded here, and
-    /// plays on from the place it noted at Quit there. False when no DLL plugin with that id runs
-    /// here (it did not load, or this window runs no plugins).
+    /// After this player took over from a headless player of another build in which DLL plugin
+    /// `id` was playing: that plugin hears [`Event::PlayOn`], after the Started it heard as it
+    /// loaded here, and plays on from the place it noted at Quit there. False when no DLL plugin
+    /// with that id runs here (it did not load, or this player runs no plugins).
     pub(super) fn play_on(&self, id: &str) -> bool {
         let Some(i) = self.plugins.iter().position(|p| p.id() == id) else { return false };
         self.plugin_host.as_ref().is_some_and(|host| host.services.hosts(i)) && self.send_to_plugin(i, Event::PlayOn)
@@ -492,7 +492,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             ControlResponse::NowPlaying { now, .. } => ControlAnswer::NowPlaying(now.map(|now| self.watched_now(now))),
             ControlResponse::Queue { current, songs } => ControlAnswer::Songs { current, songs: songs.into_iter().map(song_ref).collect() },
             ControlResponse::Error { message } => ControlAnswer::Error(message),
-            // Only a window's hand-over gets this, and no plugin asks for one.
+            // Only a hand-over gets this, and no plugin asks for one.
             ControlResponse::HandedOver { .. } => ControlAnswer::Error("The player answered something a plugin never asks for.".into()),
         }
     }

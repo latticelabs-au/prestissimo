@@ -323,7 +323,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub(super) fn plugin_value(&self, i: usize) -> (String, Tone) {
         let Some(e) = self.plugin_entry(i) else { return (String::new(), Tone::Muted) };
         if e.removed {
-            return ("Removed: it goes at the next start".into(), Tone::Warn);
+            return ("Removed: it goes after a restart".into(), Tone::Warn);
         }
         let with_details = |state: &str| {
             let mut text = state.to_string();
@@ -335,12 +335,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         };
         let (mut text, tone) = match (self.plugin_off(&e.key), &e.state) {
             (false, LoadState::Failed(why)) => return (format!("Could not load: {why}"), Tone::Muted),
-            (true, LoadState::Loaded) => ("Off at the next start".into(), Tone::Warn),
+            (true, LoadState::Loaded) => ("Off after a restart".into(), Tone::Warn),
             (true, _) => (with_details("Off"), Tone::Off),
             (false, LoadState::Loaded) if e.stopped.is_some() => (with_details("Stopped"), Tone::Warn),
             (false, LoadState::Loaded) => (with_details("On"), Tone::On),
-            (false, LoadState::Off) => ("On at the next start".into(), Tone::On),
-            (false, LoadState::NextStart) => (with_details("From the next start"), Tone::Warn),
+            (false, LoadState::Off) => ("On after a restart".into(), Tone::On),
+            (false, LoadState::NextStart) => (with_details("On after a restart"), Tone::Warn),
         };
         if let Some(version) = self.plugin_update(i) {
             text.push_str(&format!(" · update {version} (u)"));
@@ -368,14 +368,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             (LoadState::Failed(why), _) if !off => format!("{} Enter turns it off.", super::sentence(why)),
             (LoadState::Loaded, Some(why)) if !off => format!("{} It starts again once Prestissimo restarts (quit it with q or from its icon, then open it again). Enter turns it off.", super::sentence(why)),
             _ if self.plugin_form(i).is_some() => {
-                let keys = "Enter opens its settings; Space turns it on or off from the next start";
+                let keys = "Enter opens its settings; Space turns it on or off after a restart";
                 match e.description.trim().trim_end_matches('.') {
                     "" => keys.into(),
                     what => format!("{what}. {keys}"),
                 }
             }
             _ if e.description.trim().is_empty() => Item::Plugin(i).about().into(),
-            _ => format!("{}. Enter turns it on or off from the next start; x removes it", e.description.trim().trim_end_matches('.')),
+            _ => format!("{}. Enter turns it on or off after a restart; x removes it", e.description.trim().trim_end_matches('.')),
         }
     }
 
@@ -398,7 +398,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.status = Some(match plugins.state.as_ref().map_or(Ok(()), |path| save_plugins_off(path, &list)) {
             Ok(()) => {
                 plugins.off = list;
-                format!("{name} {} at the next start", if off { "turns off" } else { "turns on" })
+                format!("{name} {} after a restart", if off { "turns off" } else { "turns on" })
             }
             Err(e) => format!("{name} could not be turned {}: {e:#}", if off { "off" } else { "on" }),
         });
