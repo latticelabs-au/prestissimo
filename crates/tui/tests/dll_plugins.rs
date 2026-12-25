@@ -1661,6 +1661,10 @@ fn plugins_flooding_the_inbox_never_hold_up_the_player() {
                     n += 1;
                     bridge.screen(plugin, text_screen(&format!("flood {n}")));
                     bridge.notice(plugin, format!("notice {n}"));
+                    // The flood goes on at full rate, but a thread that never gives up its core
+                    // starves the loop's thread on a machine with few cores (a CI runner), which
+                    // would measure the scheduler, not the player. Real plugin threads do not spin.
+                    std::thread::yield_now();
                 }
                 n
             })
