@@ -336,7 +336,7 @@ fn pipe_is_served() -> bool {
 fn require_nothing_serves_the_pipe() {
     assert!(
         !pipe_is_served(),
-        "Something already serves Prestissimo's control pipe, so a run here would measure that player: quit Prestissimo first (its window, a player started for an AI client, an installed prs), then run this again"
+        "Something already serves Prestissimo's control pipe, so a run here would measure that player: quit Prestissimo first (q in its window, or Quit on its icon by the clock; closing the window leaves it running; a player started for an AI client or an installed prs counts too), then run this again"
     );
 }
 
@@ -351,15 +351,73 @@ fn wait_until_the_pipe_is_free() {
 
 /// Ends a run: `q` in the window quits the player (the window only shows it, and closing the
 /// window stops nothing), the window ends with it, and the pipe goes.
-fn quit_the_player(mut window: conpty::Pty) {
+fn quit_the_player(mut window: Window) {
     window.send(b"q").expect("q into the pseudo console");
     wait_until_the_pipe_is_free();
-    window.kill();
+    window.finish();
+}
+
+/// The window of a run, in a pseudo console, and the guarantee that its player goes whatever
+/// happens. The player outlives its window and, with the icon by the clock showing, never idles out:
+/// a run that fails before [`quit_the_player`] (a first frame that never comes) would leave it
+/// serving the pipe for good, every later run would stop with "quit Prestissimo first", and a stray
+/// player would sit by the clock. So a window dropped without `quit_the_player` sends `q` itself
+/// and waits for the pipe, and failing that ends the players whose program is this test's `exe`
+/// (the path is unique to the target folder, so an installed player is never touched).
+struct Window {
+    pty: Option<conpty::Pty>,
+    exe: PathBuf,
+}
+
+impl Window {
+    /// The window's pseudo console is closed: the run came out as it should.
+    fn finish(mut self) {
+        if let Some(pty) = self.pty.take() {
+            pty.kill();
+        }
+    }
+}
+
+impl std::ops::Deref for Window {
+    type Target = conpty::Pty;
+
+    fn deref(&self) -> &conpty::Pty {
+        self.pty.as_ref().expect("the window is open until it is finished")
+    }
+}
+
+impl std::ops::DerefMut for Window {
+    fn deref_mut(&mut self) -> &mut conpty::Pty {
+        self.pty.as_mut().expect("the window is open until it is finished")
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let Some(mut pty) = self.pty.take() else { return };
+        // A failed run: quit the player the way a person does, and wait for the pipe.
+        let _ = pty.send(b"q");
+        let deadline = Instant::now() + QUIT_LIMIT;
+        while pipe_is_served() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pty.kill();
+        if pipe_is_served() {
+            end_players_of(&self.exe);
+        }
+    }
+}
+
+/// Ends every running `prestissimo.exe` whose program file is `exe` (see [`Window`]).
+fn end_players_of(exe: &Path) {
+    let script = "Get-Process prestissimo -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:PRESTISSIMO_E2E_EXE } | Stop-Process -Force";
+    let _ = Command::new("powershell").args(["-NoProfile", "-Command", script]).env("PRESTISSIMO_E2E_EXE", exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 /// The window, in a pseudo console.
-fn start_window(exe: &Path, vars: &[(&'static str, OsString)]) -> conpty::Pty {
-    conpty::launch(exe, &[], &env_of(vars), COLS, ROWS).unwrap_or_else(|e| panic!("could not start {} in a pseudo console: {e}", exe.display()))
+fn start_window(exe: &Path, vars: &[(&'static str, OsString)]) -> Window {
+    let pty = conpty::launch(exe, &[], &env_of(vars), COLS, ROWS).unwrap_or_else(|e| panic!("could not start {} in a pseudo console: {e}", exe.display()));
+    Window { pty: Some(pty), exe: exe.to_path_buf() }
 }
 
 /// The time to the first frame, or a failure that says what was waited for.
@@ -534,14 +592,17 @@ fn the_pseudo_console_driver_times_output_and_takes_keys() {
 
     // The environment on top of this one's reaches the program, and the time counts from the launch.
     let launched = Instant::now();
-    let mut pty = open(&["/Q", "/C", "echo", "%PRESTISSIMO_PTY_CHECK%-seen"], &[("PRESTISSIMO_PTY_CHECK", OsStr::new("env"))]);
+    // `/D` skips cmd.exe's AutoRun commands (clink, say), which would print into the output and
+    // change the prompt this check waits for.
+    let mut pty = open(&["/D", "/Q", "/C", "echo", "%PRESTISSIMO_PTY_CHECK%-seen"], &[("PRESTISSIMO_PTY_CHECK", OsStr::new("env"))]);
     let took = pty.wait_for(b"env-seen", limit).expect("cmd.exe printed the word its environment gave it");
     assert!(took <= launched.elapsed(), "the time is from the launch, so it cannot be longer than the time since it: {took:?}");
     pty.kill();
 
     // A key typed in, and the output it causes. This one keeps cmd.exe's echo on: `/Q` turns it
-    // off, and cmd.exe then shows no prompt to wait for.
-    let mut pty = open(&[], &[]);
+    // off, and cmd.exe then shows no prompt to wait for. The prompt is set to the drive and folder
+    // and `>` (`$P$G`, cmd.exe's own default), as a user's own `PROMPT` setting might not end in `>`.
+    let mut pty = open(&["/D"], &[("PROMPT", OsStr::new("$P$G"))]);
     pty.wait_for(b">", limit).expect("cmd.exe showed its prompt");
     let sent = Instant::now();
     pty.send(b"echo typed-here\r").unwrap();

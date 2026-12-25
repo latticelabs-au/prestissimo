@@ -37,8 +37,10 @@ about 2 seconds with `--lib`, and about 9 seconds with its doc tests (they are c
 - On the PC it needs only what Windows ships: `ssh.exe` (key login, no prompts), `C:\Windows\System32\tar.exe`
   and git. Not Git Bash, rsync or WSL.
 - On the build machine: Linux with bash, rsync not needed, rustup with the PC's exact stable version
-  (`rustc --version` here), `cargo-xwin`, clang, lld, cmake and nasm, and at least 10 GB free (the
-  build refuses below that). The script adds the `x86_64-pc-windows-msvc` target to that toolchain
+  (`rustc --version` here), `cargo-xwin`, clang, lld, cmake and nasm, `llvm-rc` on the PATH by that
+  name (the `llvm` package, or set `RC` to `llvm-rc-18`: `embed-resource` compiles the icon resources
+  with it, and `prestissimo-tui` does not build without it), and at least 10 GB free (the build
+  refuses below that). The script adds the `x86_64-pc-windows-msvc` target to that toolchain
   when it is missing and accepts the Xwin licence (`XWIN_ACCEPT_LICENSE=1`).
 - The tree goes to the PC's own path minus the drive letter (`C:\Users\me\src\prestissimo` becomes
   `/Users/me/src/prestissimo`, so create `/Users/me` there or make it writable). Tests bake paths in
@@ -77,7 +79,14 @@ Ignored tests, run by hand only:
 - `crates/apple/tests/live.rs`, `live_browse.rs`: the live Apple Music API, need `PRESTISSIMO_USER_TOKEN`
   (or a saved sign-in). Usage notes are in each file's header (`--test-threads=1`, which to skip).
 - `crates/tui/tests/e2e_real_engine.rs`: the real engine; needs the token, network and an active
-  audio output. Build `prestissimo-engine` first.
+  audio output. Build `prestissimo-engine` first. It also holds three cases that open the real
+  program in a pseudo console (the cold open, the open with a player running, a key to its redraw):
+  they need no token, network or audio output, but a build of the whole workspace
+  (`.\build.ps1 build --release --workspace`), no other Prestissimo running (q in its window, or
+  Quit on its icon: closing the window leaves it running) and `'--' --ignored --test-threads=1`. And
+  a check of the pseudo console driver itself, on `cmd.exe`, which is not ignored and runs with the
+  normal suite. `docs/speed.md` records how each published figure is measured, and the figures
+  before and after soft close.
 - `crates/mcp/tests/wrangler_dev.rs`: the real Worker under `wrangler dev` (Node and `npm ci` in `relay/`).
 - `plugins/audiobooks/tests/live.rs`: a real Audiobookshelf server, through the plugin. Needs
   `PRESTISSIMO_ABS_SERVER`, `_USER`, `_PASSWORD` and `_BOOK` (a book nobody is listening to: it
@@ -118,7 +127,10 @@ Running and diagnostics:
   `%LOCALAPPDATA%\prestissimo\plugins\audiobooks\`. It refuses while any Prestissimo runs
   (`prestissimo.exe` or `prs.exe`, the installer's hard link to it): Windows keeps a loaded DLL
   locked. The player runs on after its window closes, so quit it first (`q`, or Quit on its icon).
-- `PRESTISSIMO_DEMO=1` (or `--features demo` on `prestissimo-tui`) runs a generated 50,000-song library.
+- `PRESTISSIMO_DEMO=1` (or `--features demo` on `prestissimo-tui`) runs a generated 50,000-song
+  library. It applies to a player that the window starts, and a window attaches to whatever player
+  runs: with one already running (the player stays after its window closes), it shows that
+  player's library, so quit it first (`q`, or Quit on its icon).
 - `prestissimo-engine play <song id | ra. id | search terms> --seconds 20`, `prestissimo-engine devices`.
 - `PRESTISSIMO_TRACE=1` gives millisecond-stamped engine traces.
 
@@ -157,8 +169,11 @@ Four executables, all built into `target\release` and expected to sit in one fol
     - `screen.rs` joins the loop to the window (`WindowLink`). The loop never waits on a window: a
       frame passes to the link's writer thread through a one-slot handoff, and a window that falls
       behind is sent a whole redraw (the loop clears the screen and draws all of it) once it catches
-      up. One window has the screen at a time: a new `Attach` takes it, and the first is told
+      up (a frame that finds one waiting that the writer has not taken yet is added to its end, which
+      is exact). One window has the screen at a time: a new `Attach` takes it, and the first is told
       `Bye::OpenedElsewhere`. A window attaching also warms a stopped engine (when Settings' warm-up is on).
+      The first frame is drawn before the plugins load: a window answered in the first pass is waited
+      for (`App::attach_pending`, at most `ATTACH_WAIT`) so the plugins come after its frame.
     - Closing the window is one more update (`App::window_gone`). Nothing it had is dropped (pages,
       search results, the Apple Music clients, the prepared next song, each plugin's state), and the
       player plays on. The setting `keep_playing` ("Keep playing when the window closes", on by
@@ -178,8 +193,10 @@ Four executables, all built into `target\release` and expected to sit in one fol
     build. `control::start_player` (it replaces `take_over`) is how a player starts: it serves the
     pipe, or asks the one that does to hand over. That player (`hand_over.rs`) answers
     `ControlRequest::HandOver` with its queue, place and volume (and the id of the plugin playing, if
-    one is), goes quiet, lets its plugins quit and exits. The new player then serves the pipe, loads
-    the plugins and plays on, and the plugin named hears `Event::PlayOn` after `Started`. A new player
+    one is), goes quiet, lets its plugins quit and exits (its window, if one is open, is told
+    `Bye::Replaced` and says so). The new player waits for that process to end, asleep on its handle,
+    then serves the pipe, loads the plugins and plays on, and the plugin named hears `Event::PlayOn`
+    after `Started`. A new player
     that finds its own build serving the pipe exits at once (`EXIT_SAME_BUILD`; the running player
     answers `SAME_BUILD` and keeps the pipe), and the window attaches to the running player. One
     that finds a window of its own holding the pipe (a release from before the window became a
@@ -188,8 +205,12 @@ Four executables, all built into `target\release` and expected to sit in one fol
     (`HandOverClaim`) and keeps the pipe. A player on its way out answers at once that it is
     shutting down, and the starter waits for its pipe (`HAND_OVER_WAIT`).
     The new player prepares the song before it asks (`control::start_player_prepared`): it looks at
-    what plays (`peek`), warms its engine and builds that song at the place it plays at while the
-    old player plays on, so the switch is a prepared start. A player that would refuse is never
+    what plays and the song after it (`peek`), warms its engine and builds that song at the place it
+    plays at (the next one from its start) while the old player plays on, so the switch is a
+    prepared start. It sends the engine the Play as the answer arrives (`HandedOver::started`), not
+    once the old player has exited and this one has started: the old engine is muted the moment it
+    answers. The app then takes the song in with no second Play, and what the engine said waits in
+    the link until it has (`App::hold_engine_events_for_started_play`). A player that would refuse is never
     prepared for, so a refusal comes as fast as ever. `install.ps1` starts the new player after it
     replaces the programs, but only when a player from the install folder was running and the
     installer is not elevated. Otherwise the old player runs on beside the new programs until
@@ -231,7 +252,9 @@ Library crates:
   stay as vendored, bar the changes that file lists. The rest of the repo is AGPL-3.0-only with the plugin exception
   (`PLUGIN-EXCEPTION.md`), except the MIT crates, each with its own `LICENSE`: the SDK
   (`crates/plugin`), the stand-in plugin (`crates/plugin-fixture`) and the Audiobooks plugin
-  (`plugins/audiobooks`), which depends on nothing AGPL, dev-dependencies included.
+  (`plugins/audiobooks`), which depends on nothing AGPL, dev-dependencies included, and except the
+  Prestissimo mark in `assets/icon`, which is Lattice Labs' and all rights reserved, not under the
+  AGPL (`assets/icon/NOTICE.md`; it is built into `prestissimo.exe`, and a fork replaces it).
 
 Plugins (the player is a harness; Apple Music is its built-in source). Every plugin is a DLL
 plugin, found in `%LOCALAPPDATA%\prestissimo\plugins\<id>\` (a `manifest.toml` and the DLL) and
@@ -408,6 +431,8 @@ kept a day) and `plugins\` (the plugins, with `.incoming\` for downloads under w
 - Speed is the product. The README publishes measured latencies, and tests assert wall-clock budgets
   against a 50,000-song library. Keep that pattern for anything on a hot path. Budget tests in
   `prestissimo-mcp` take `budget_lock()` so they never share the CPU with another heavy test.
+  `docs/speed.md` records how each published figure is measured, and the figures before and after
+  soft close; nothing may get slower than the "before" figures.
 - The Apple user token is never printed, logged or returned. Lyrics never reach AI clients, the
   relay or plugins. Live tests print counts and field presence only. Relay logs never hold message
   bodies, tool arguments or secrets, and no Debug form of a plugin type shows a secret, a form's

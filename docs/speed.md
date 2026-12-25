@@ -7,9 +7,12 @@ the same way and held against them.
 
 ## Rules for a measurement
 
-- The PC is otherwise idle: no game, no other build, no other Prestissimo (the window, a player
-  an AI client started, an installed `prs`). The cases that open the real program check the last
-  one themselves and stop with "quit Prestissimo first".
+- The PC is otherwise idle: no game, no other build, no other Prestissimo (a window, a player
+  an AI client started, an installed `prs`). Closing a window leaves its player running: quit it
+  with `q` in the window, or Quit on its icon by the clock. The cases that open the real program
+  check for one themselves and stop with "quit Prestissimo first". A case that fails before it
+  quits its player quits it as it unwinds (`q` into its window, or ending the player of the program
+  under test), so one failure does not leave the next run stopped.
 - Tests run with `--release`. The real-program cases run one at a time (`--test-threads=1`),
   because the control pipe is per Windows user.
 - Programs come from `.\build.ps1 build --release --workspace`. The test programs find
@@ -37,23 +40,26 @@ the same before and after.
 | Figure | Test | Command |
 |---|---|---|
 | Cold open to the first frame, nothing running | `opening_the_window_cold_draws_its_first_frame` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine opening_the_window_cold '--' --ignored --nocapture --test-threads=1` |
-| Open to the first frame with a player already running (the window takes over from it) | `opening_the_window_with_a_player_running_draws_its_first_frame` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine with_a_player_running '--' --ignored --nocapture --test-threads=1` |
+| Open to the first frame with a player already running (the window attaches to it; in the `ccefab5` build it takes over from it, see below) | `opening_the_window_with_a_player_running_draws_its_first_frame` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine with_a_player_running '--' --ignored --nocapture --test-threads=1` |
 | A key to its redraw (the Down arrow, 20 keys 300 ms apart, after a 1 s rest) | `a_key_in_the_window_redraws` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine a_key_in_the_window '--' --ignored --nocapture --test-threads=1` |
 
 Each prints one line: `cold open -> first frame: median N ms, p95 N ms`,
 `open with a player running -> first frame: median N ms, p95 N ms` and
 `key -> frame: median N ms, p95 N ms`.
 
-The case with a player running also checks, after it takes the time, that the window took over:
-the headless player has exited and the window serves the control pipe. A run where the take-over
-failed would measure a window without the pipe or its plugins, so it fails instead of counting.
+What the case with a player running checks after it takes the time depends on the build:
+- In the `ccefab5` build (see "Before soft close"), where the window is the player and takes over
+  from the headless one: it checks that the window took over, that is that the headless player has
+  exited and the window serves the control pipe. A run where the take-over failed would measure a
+  window without the pipe or its plugins, so it fails instead of counting.
+- From soft close on, where the window is a view of the player: it checks that the player that was
+  started first still runs and serves the pipe, so the window attached to it and started none.
 
-That is how the "before" figures were taken. Since the window became a view of the player, the
-cases measure the new paths with the same commands and the same marker:
+Since the window became a view of the player, the cases measure the new paths with the same
+commands and the same marker:
 - The cold open starts the player too (the window starts it), so its figure is still from nothing
   running to the first frame.
-- With a player running, the window attaches to it. The case checks, after it takes the time,
-  that the player that was started first still runs and serves the pipe.
+- With a player running, the window attaches to it.
 - Closing the window stops nothing, so each case ends by pressing `q` in the window, which quits
   the player, and waits for the pipe to go before the next run.
 
@@ -109,9 +115,13 @@ next song (README: 3 ms and 42 ms) have no committed case that prints them.
 
 Today's build, before any soft close change, on an idle PC. Filled in by the baseline run (the
 commands above, in the order: the three real-program cases, the playback cases, then the in-process
-and library tests, and the MCP handshake). The run is made from a build of the commit that added
-these cases, before any later soft close task merges, and the table is filled in by a commit of its
-own. Until then every cell says "to be measured".
+and library tests, and the MCP handshake). The run is made from a build of commit `ccefab5`: the
+program as it was before soft close (every product file is the one of `ed44435`, the commit before
+the design), with the measuring harness of the cases above and the fix that makes its pseudo console
+driver start the program with no handles inherited (`STARTF_USESTDHANDLES`). Build it from a
+worktree at that commit with `.\build.ps1 build --release --workspace`, and run that commit's own
+`e2e_real_engine.rs` (not the later one, which checks the new paths). The table is filled in by a
+commit of its own. Until then every cell says "to be measured".
 
 | Figure | Median | p95 | Notes |
 |---|---|---|---|

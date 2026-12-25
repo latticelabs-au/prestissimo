@@ -166,11 +166,12 @@ queue.
 Settings (`,`, or the sidebar's Settings row) is one page of sections: `Up` / `Down` pick an item,
 `Enter` or `Space` runs or toggles it, `Left` / `Right` change an option, `Esc` goes back.
 Account: signed in or not, your storefront, Sign in again, Sign out (asked first: `y` signs
-out). Playback: Autoplay, the warm-up at start, Keep playing when the window closes, lyrics open at start, Hide explicit songs (left
-out of search, pages, Autoplay and stations), the audio output (the outputs Windows has, "System
-default" first: the one you pick plays Apple Music and every plugin's audio at once, is remembered,
-and when it goes away the system default plays, the status line says so, and the choice plays again when the output is back), and Windows' sound
-settings. Library: when it last synced, how many songs, Sync now, and
+out). Playback: Autoplay, the warm-up at start, "Keep playing when the window closes", lyrics open
+at start, Hide explicit songs (left out of search, pages, Autoplay and stations), the audio output
+(the outputs Windows has, "System default" first: the one you pick plays Apple Music and every
+plugin's audio at once, is remembered, and when it goes away the system default plays, the status
+line says so, and the choice plays again when the output is back), and Windows' sound settings.
+Library: when it last synced, how many songs, Sync now, and
 Auto sync every 1, 6 or 24 hours. AI assistants: Claude Code, Codex, Claude Desktop and claude.ai,
 connected or not; `Enter` connects or disconnects one (claude.ai is set up in a terminal: `Enter`
 copies the command). Interface: the sidebar, and the screen Prestissimo opens on (Home, Search,
@@ -185,12 +186,14 @@ game has focus.
 ### Closing the window
 
 The window is only a screen for the player, a background process that holds your queue, runs the
-plugins and plays. With Settings' "Keep playing when the window closes" on, as it is by default, closing the window (its
-X, its tab, the terminal) never interrupts the music: Apple Music or a plugin plays on from the same
-place, with nothing skipped or restarted. `prs`, or
-the icon by the clock, opens a window again, and it shows the player as it was: the same screen,
-queue, search results and plugins. One window has the screen at a time: opening another takes it,
-and the first says "Prestissimo opened in another window." and closes.
+plugins and plays. With Settings' "Keep playing when the window closes" on, as it is by default,
+closing the window (its X, its tab, the terminal) never interrupts the music: Apple Music or a
+plugin plays on from the same place, with nothing skipped or restarted. `prs`, or the icon by the
+clock, opens a window again, and it shows the player as it was: the same screen, queue, search
+results and plugins. One window has the screen at a time: opening another takes it, and the first
+says "Prestissimo opened in another window." and closes. When an update starts a new player over
+the running one, an open window says "Prestissimo was replaced by a newer build. Open it again."
+and stays open to be read; the music plays on in the new player.
 
 While the player runs, an icon by the clock shows it, with a window open or not. A left click opens
 a window. A right click shows a menu: Open, Play (Pause while it plays), Next, Previous and Quit.
@@ -342,12 +345,12 @@ another repository, with the listed one (its settings stay). The list is fetched
 for a day. Making a plugin starts with "Use this template" on [latticelabs-au/prestissimo-plugin](https://github.com/latticelabs-au/prestissimo-plugin).
 
 Plugins run in the player, one per user, with a window open or not: a player an AI client started
-runs them too, and a window that opens shows them as they were. Closing the window stops none (with Keep playing when
-the window closes on, the default).
-An update that starts a new player over the running one restarts them: they stop in the old
-player and start again in the new, and a plugin that was playing is told to play on. A plugin is
-native code with the run of your PC, as any program you install, so add
-only plugins you trust. Writing and publishing one: docs/plugins.md.
+runs them too, and a window that opens shows them as they were. Closing the window stops none
+(with "Keep playing when the window closes" on, the default). An update that starts a new player
+over the running one restarts them: they stop in the old player and start again in the new, and a
+plugin that was playing is told to play on. A plugin is native code with the run of your PC, as
+any program you install, so add only plugins you trust. Writing and publishing one:
+docs/plugins.md.
 
 ## AI clients (MCP)
 
@@ -370,7 +373,10 @@ songs. Diagnostics: `prestissimo-engine play <id or search terms> --seconds 20`,
 
 prestissimo is free software under the GNU Affero General Public License v3.0 (AGPL-3.0-only); see
 LICENSE. The files in crates/media come from snowlark and stay under the Mozilla Public License
-2.0 (see crates/media/NOTICE.md); MPL-2.0 allows them to be part of this AGPL work.
+2.0 (see crates/media/NOTICE.md); MPL-2.0 allows them to be part of this AGPL work. The Prestissimo
+mark in assets/icon (the icon by the clock, and the one `prestissimo.exe` carries) is Lattice Labs'
+and all rights are reserved: it is not under the AGPL; see assets/icon/NOTICE.md, and a fork
+replaces it with its own.
 
 Plugins may use any licence: the AGPL here carries a plugin exception (PLUGIN-EXCEPTION.md) for a
 plugin that talks to Prestissimo only through the plugin interface. The plugin SDK (crates/plugin)

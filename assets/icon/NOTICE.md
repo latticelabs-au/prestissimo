@@ -2,8 +2,8 @@
 
 `prestissimo-dark-bg.ico` and `prestissimo-light-bg.ico` hold the Prestissimo mark: the Lattice
 Labs hexagon lattice and LL monogram in Prestissimo's rose. It is made by Lattice Labs, and all
-rights are reserved. It is not under the AGPL-3.0-only licence that covers the rest of this
-repository, and it is not under the plugin exception either. You may not use it for anything
+rights are reserved. It is not under the AGPL-3.0-only licence that covers Prestissimo's code (see
+the README's License section), and it is not under the plugin exception either. You may not use it for anything
 else without Lattice Labs' permission.
 
 If you fork Prestissimo, replace these two files with your own mark. The program takes whatever
