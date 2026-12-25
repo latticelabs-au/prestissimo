@@ -12,14 +12,16 @@ mobile), `prestissimo-relay` serves the same tools through a relay in your own C
 ## How it works
 
 - Playback goes to the running player over its control pipe (`\\.\pipe\prestissimo-control-<user>`,
-  local connections only). That player is the `prestissimo` TUI when it is open.
+  local connections only). The `prestissimo` window is a view of that same player.
 - When no player is running, a playback tool starts one: `prestissimo.exe --headless` (the player
-  without a window), found next to `prestissimo-mcp.exe` or at the path in the `PRESTISSIMO_PLAYER` environment
-  variable. It keeps playing after the AI client closes, and exits by itself after 15 minutes
-  with nothing playing and no request. Its startup failures go to
-  `%LOCALAPPDATA%\prestissimo\headless.log`. Opening `prestissimo` while it runs takes over: the
-  headless player hands over its queue and place, and exits, and the window plays on and serves
-  the pipe. A request that reaches the headless player in that moment is refused, saying so.
+  with no window), found next to `prestissimo-mcp.exe` or at the path in the `PRESTISSIMO_PLAYER` environment
+  variable. It keeps playing after the AI client closes, with its icon by the clock, and runs until
+  you quit it (`q` in a window, or Quit on its icon). Only a player with no icon exits by itself,
+  after 15 minutes with nothing playing and no request. Its startup failures go to
+  `%LOCALAPPDATA%\prestissimo\headless.log`. Opening `prestissimo` while it runs shows that player
+  in a window, with its queue, place and plugins as they were and nothing interrupted. Only a
+  player of another build (after an update) takes over from it, and a request that reaches the
+  older player in that moment is refused, saying so.
 - Searches never go through the player: the local library (`%LOCALAPPDATA%\prestissimo\library.db`,
   synced by `prestissimo`) is read directly, and the catalogue is asked directly.
 - Nothing is touched at startup. The handshake is answered in milliseconds; the library is

@@ -10,7 +10,7 @@
 //! - `remove <id>`: the plugin's files. Its data and settings stay.
 //!
 //! Each answers in plain lines and gives 0. A failure gives 1 and says why in a sentence; anything
-//! else prints the usage and gives 2. What changes takes effect the next time Prestissimo starts.
+//! else prints the usage and gives 2. What changes takes effect once Prestissimo restarts (quit it with q or from its icon, then open it again).
 //! What it prints holds no control characters: a downloaded manifest's name or version could
 //! hold a terminal's escape sequences, and each becomes a space.
 
@@ -27,7 +27,7 @@ const USAGE: &str = "Usage: prestissimo plugin <command>
   install <owner/repo>   the latest release of a plugin's GitHub repository
   update [<id>]          one plugin, or every one installed
   remove <id>            a plugin's files (its settings stay)
-What changes takes effect the next time Prestissimo starts.
+What changes takes effect once Prestissimo restarts (quit it with q or from its icon, then open it again).
 ";
 
 /// `prestissimo plugin <args>`, with the standard plugins folder, plugin list and state file,
@@ -112,7 +112,7 @@ pub fn install_plugin(market: &Market, what: &str) -> Result<String, String> {
         let entry = index.get(what).ok_or_else(|| format!("No plugin {what} is in the plugin list."))?;
         market.install(entry)?
     };
-    Ok(format!("Installed {} {}. It starts the next time Prestissimo starts.", installed.name, installed.version))
+    Ok(format!("Installed {} {}. It starts once Prestissimo restarts (quit it with q or from its icon, then open it again).", installed.name, installed.version))
 }
 
 /// Replaces the plugin installed as `id` (by hand, or from another repository) with the plugin
@@ -122,7 +122,7 @@ pub fn replace_plugin(market: &Market, id: &str) -> Result<String, String> {
     let index = fetch(market)?;
     let entry = index.get(id).ok_or_else(|| format!("No plugin {id} is in the plugin list."))?;
     let done = market.replace(entry)?;
-    Ok(format!("Replaced {id} with {} {}. It starts the next time Prestissimo starts.", done.name, done.version))
+    Ok(format!("Replaced {id} with {} {}. It starts once Prestissimo restarts (quit it with q or from its icon, then open it again).", done.name, done.version))
 }
 
 /// Updates plugin `id`, in a sentence.
@@ -158,8 +158,8 @@ fn update_all(market: &Market) -> Result<String, String> {
 
 fn update_one(market: &Market, id: &str, index: &Index) -> Result<String, String> {
     match market.update(id, index)? {
-        Some(Installed { name, version, before: Some(before), .. }) => Ok(format!("Updated {name} from {before} to {version}. It starts the next time Prestissimo starts.")),
-        Some(Installed { name, version, before: None, .. }) => Ok(format!("Installed {name} {version}. It starts the next time Prestissimo starts.")),
+        Some(Installed { name, version, before: Some(before), .. }) => Ok(format!("Updated {name} from {before} to {version}. It starts once Prestissimo restarts (quit it with q or from its icon, then open it again).")),
+        Some(Installed { name, version, before: None, .. }) => Ok(format!("Installed {name} {version}. It starts once Prestissimo restarts (quit it with q or from its icon, then open it again).")),
         None => {
             let m = market.installed(id)?;
             Ok(format!("{} {} is the newest.", m.name, m.version))
@@ -173,7 +173,7 @@ pub fn remove_plugin(market: &Market, id: &str) -> Result<String, String> {
     let name = market.installed(id).map_or_else(|_| id.to_owned(), |m| m.name);
     match market.remove(id)? {
         Removed::Gone => Ok(format!("Removed {name}.")),
-        Removed::AtNextStart => Ok(format!("{name} goes the next time Prestissimo starts.")),
+        Removed::AtNextStart => Ok(format!("{name} goes once Prestissimo restarts (quit it with q or from its icon, then open it again).")),
     }
 }
 

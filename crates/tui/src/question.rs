@@ -108,13 +108,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     Confirm::RemovePlugin { .. } => (
                         "Remove a plugin",
                         removing,
-                        "Its files go from the plugins folder; its settings stay. A plugin running now goes the next time Prestissimo starts.",
+                        "Its files go from the plugins folder; its settings stay. A plugin running now goes once Prestissimo restarts (quit it with q or from its icon, then open it again).",
                         "y remove  esc keep it",
                     ),
                     Confirm::ReplacePlugin { .. } => (
                         "Replace a plugin",
                         removing,
-                        "Its settings stay. A plugin running now is replaced the next time Prestissimo starts.",
+                        "Its settings stay. A plugin running now is replaced once Prestissimo restarts (quit it with q or from its icon, then open it again).",
                         "y replace  esc keep it",
                     ),
                 };

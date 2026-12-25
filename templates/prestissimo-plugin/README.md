@@ -45,8 +45,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install-dev.ps1
 ```
 
 `install-dev.ps1` builds the plugin and copies `manifest.toml` and the DLL into
-`%LOCALAPPDATA%\prestissimo\plugins\<id>\`. Quit Prestissimo first: Windows keeps a loaded DLL
-locked until Prestissimo exits, and the script refuses while one runs.
+`%LOCALAPPDATA%\prestissimo\plugins\<id>\`. Quit Prestissimo first (`q`, or Quit from its icon by
+the clock: closing the window leaves it running): Windows keeps a loaded DLL locked until
+Prestissimo exits, and the script refuses while one runs.
 
 Then start Prestissimo. `prestissimo <id>` starts in your plugin's mode, and `0` moves between
 modes. Settings › Plugins says whether it loaded, and why not, and turns it on or off.

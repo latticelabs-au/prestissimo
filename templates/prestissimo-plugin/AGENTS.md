@@ -34,7 +34,8 @@ cargo test --release                                                        # ev
 powershell -NoProfile -ExecutionPolicy Bypass -File install-dev.ps1         # build and install on this PC
 ```
 
-Prestissimo must be quit before `install-dev.ps1`: Windows keeps a loaded DLL locked. What the
+Prestissimo must be quit before `install-dev.ps1` (`q`, or Quit from its icon by the clock: closing
+the window leaves it running): Windows keeps a loaded DLL locked. What the
 plugin logs is in `%LOCALAPPDATA%\prestissimo\plugins.log`.
 
 ## What done means

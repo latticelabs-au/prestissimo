@@ -14,7 +14,7 @@ users and their music.
 ## The design: a relay each user deploys to their own Cloudflare account
 
 ```
-claude.ai  --HTTPS + OAuth-->  Worker (user's own *.workers.dev)  <--outbound WebSocket--  prestissimo-relay  -->  prestissimo / prestissimo --headless
+claude.ai  --HTTPS + OAuth-->  Worker (user's own *.workers.dev)  <--outbound WebSocket--  prestissimo-relay  -->  the player (prestissimo --headless)
 ```
 
 - **Worker** (`relay/`, TypeScript, Cloudflare free plan): terminates MCP Streamable HTTP at
@@ -27,7 +27,9 @@ claude.ai  --HTTPS + OAuth-->  Worker (user's own *.workers.dev)  <--outbound We
   alternative for people without Node.js.
 - **`prestissimo-relay`** (no console window, started at sign-in): connects out to the Worker over a
   WebSocket authenticated with the relay secret and serves the same tools as `prestissimo-mcp` over stdio.
-  Outbound only, so it works behind any NAT or carrier network.
+  Outbound only, so it works behind any NAT or carrier network. Like `prestissimo-mcp`, it drives
+  the player, starting one with no window when none runs. A window opened later shows that same
+  player, with nothing interrupted.
 - **Approval**: the OAuth consent page asks for an approval code that only the PC shows
   (`prestissimo connect claude-web --code`), so only the person at the PC can let an AI client in.
   `--revoke` signs every client out; tokens expire.

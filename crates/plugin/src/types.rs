@@ -15,13 +15,12 @@ use std::path::PathBuf;
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Event {
-    /// The first event, once the plugin is running. It comes at every start, in a headless player
-    /// too: it never means play on by itself.
+    /// The first event, once the plugin is running. It comes at every start of the player, with a
+    /// window open or not: it never means play on by itself.
     Started,
-    /// Right after [`Event::Started`], in a window that took over from a headless player (one an
-    /// AI client started) while this plugin was playing there. Play on from the place noted at
-    /// [`Event::Quit`] there. It comes only then: never at an ordinary start, and never in a
-    /// headless player.
+    /// Right after [`Event::Started`], in a player that took over from a player of another build
+    /// (an update) while this plugin was playing there. Play on from the place noted at
+    /// [`Event::Quit`] there. It comes only then, never at an ordinary start.
     PlayOn,
     /// Its mode came on screen. Publish a screen with [`crate::Host::show`].
     ModeOpened,
@@ -63,9 +62,9 @@ pub enum Event {
         #[serde(default)]
         values: BTreeMap<String, String>,
     },
-    /// Prestissimo is quitting, or a headless player is handing over to a window. Finish quickly:
-    /// it waits at most a short while. Note your place: a plugin that was playing as a headless
-    /// player handed over hears [`Event::PlayOn`] in the window.
+    /// Prestissimo is quitting, or a player is handing over to a newer one. Finish quickly: it
+    /// waits at most a short while. Note your place: a plugin that was playing as a player handed
+    /// over hears [`Event::PlayOn`] in the player that took over.
     Quit,
 }
 

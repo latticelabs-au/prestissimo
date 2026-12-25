@@ -1332,7 +1332,7 @@ fn a_plugin_that_panics_shows_it_stopped_and_the_player_carries_on() {
     p.select(Item::Plugin(0));
     let row = p.line_with("Stand-in fixture");
     assert!(row.contains("Stopped · 1.0.0") && !row.contains("On"), "{row}");
-    p.line_with("Stand-in fixture stopped after an error in its code. It starts again the next time Prestissimo starts.");
+    p.line_with("Stand-in fixture stopped after an error in its code. It starts again once Prestissimo restarts (quit it with q or from its icon, then open it again).");
     p.key(KeyCode::Esc);
     assert!(!p.app.settings_open());
 

@@ -429,7 +429,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub(super) fn ask_remove_plugin(&mut self, i: usize) {
         let Some(e) = self.settings.plugins.entries.get(i) else { return };
         if e.removed {
-            self.status = Some(format!("{} is removed already: it goes the next time Prestissimo starts", e.name));
+            self.status = Some(format!("{} is removed already: it goes once Prestissimo restarts (quit it with q or from its icon, then open it again)", e.name));
         } else {
             self.settings.confirm = Some(super::Confirm::RemovePlugin { key: e.key.clone(), name: e.name.clone() });
         }
@@ -582,7 +582,7 @@ mod tests {
             }
             let version = self.version_listed(id);
             self.folder.lock().unwrap().push(found(id, &version));
-            Ok(format!("Installed Plugin {id} {version}. It starts the next time Prestissimo starts."))
+            Ok(format!("Installed Plugin {id} {version}. It starts once Prestissimo restarts (quit it with q or from its icon, then open it again)."))
         }
         fn update_plugin(&mut self, id: &str) -> Result<String, String> {
             self.note(format!("update {id}"));
@@ -594,7 +594,7 @@ mod tests {
             let before = folder.iter().position(|f| f.manifest.as_ref().is_ok_and(|m| m.id == id)).unwrap();
             let old = folder[before].manifest.as_ref().unwrap().version.clone();
             folder[before] = found(id, &version);
-            Ok(format!("Updated Plugin {id} from {old} to {version}. It starts the next time Prestissimo starts."))
+            Ok(format!("Updated Plugin {id} from {old} to {version}. It starts once Prestissimo restarts (quit it with q or from its icon, then open it again)."))
         }
         fn remove_plugin(&mut self, id: &str) -> Result<String, String> {
             self.note(format!("remove {id}"));
@@ -614,7 +614,7 @@ mod tests {
             let mut folder = self.folder.lock().unwrap();
             folder.retain(|f| !f.manifest.as_ref().is_ok_and(|m| m.id == id));
             folder.push(Found { source: Some(Source::List { repository: listed.repository, repo_id: None }), ..found(id, &version) });
-            Ok(format!("Replaced {id} with Plugin {id} {version}. It starts the next time Prestissimo starts."))
+            Ok(format!("Replaced {id} with Plugin {id} {version}. It starts once Prestissimo restarts (quit it with q or from its icon, then open it again)."))
         }
         fn plugins_found(&mut self) -> Vec<Found> {
             self.folder.lock().unwrap().clone()
@@ -749,7 +749,7 @@ mod tests {
         ch(&mut app, 'i');
         assert!(screen(&app).contains("Installing Plugin alpha..."), "{}", screen(&app));
         pump(&mut app, "the install", |a| a.settings.plugins.working.is_empty());
-        assert!(screen(&app).contains("Installed Plugin alpha 1.0.0. It starts the next time Prestissimo starts."), "{}", screen(&app));
+        assert!(screen(&app).contains("Installed Plugin alpha 1.0.0. It starts once Prestissimo restarts (quit it with q or from its icon, then open it again)."), "{}", screen(&app));
         assert!(line_with(&app, "Plugin alpha").contains("installed"));
         ch(&mut app, 'i');
         assert!(screen(&app).contains("Plugin alpha is installed already."));
@@ -777,6 +777,10 @@ mod tests {
         assert!(alpha.contains("From the next start · 1.0.0 · someone"), "{alpha}");
         let beta = line_with(&app, "Plugin beta");
         assert!(beta.contains("From the next start · 2.0.0 · someone") && !beta.contains("update"), "{beta}");
+        // The line under the page says what restarts it.
+        select(&mut app, Item::Plugin(0));
+        let about = app.settings_about();
+        assert!(about.contains("it runs once Prestissimo restarts (quit it with q or from its icon, then open it again). x removes it (asked first)."), "{about}");
     }
 
     #[test]
@@ -788,6 +792,9 @@ mod tests {
         // Asked first; anything but y keeps it.
         ch(&mut app, 'x');
         assert!(screen(&app).contains("Remove Plugin beta?"), "{}", screen(&app));
+        // A plugin running now goes when Prestissimo restarts, and the box says how.
+        let note = app.ask().expect("the question is open").note;
+        assert!(note.ends_with("A plugin running now goes once Prestissimo restarts (quit it with q or from its icon, then open it again)."), "{note}");
         ch(&mut app, 'n');
         assert!(!screen(&app).contains("Remove Plugin beta?"));
         std::thread::sleep(Duration::from_millis(50));
@@ -802,7 +809,7 @@ mod tests {
         assert!(line_with(&app, "Plugin beta").contains("Removed: it goes at the next start"));
         select(&mut app, Item::Plugin(0));
         ch(&mut app, 'x');
-        assert!(app.status.as_deref().is_some_and(|s| s.contains("removed already")), "{:?}", app.status);
+        assert_eq!(app.status.as_deref(), Some("Plugin beta is removed already: it goes once Prestissimo restarts (quit it with q or from its icon, then open it again)"));
 
         // One that was off goes at once.
         let gamma = app.settings.plugins.entries.iter().position(|e| e.key == "gamma").unwrap();
@@ -839,7 +846,7 @@ mod tests {
         let text = screen(&app);
         let ask = app.ask().unwrap_or_else(|| panic!("{text}"));
         assert_eq!(ask.question, "Replace Plugin beta, from another repository, with the listed one?");
-        assert!(ask.note.starts_with("Its settings stay."), "{ask:?}");
+        assert!(ask.note.starts_with("Its settings stay.") && ask.note.ends_with("A plugin running now is replaced once Prestissimo restarts (quit it with q or from its icon, then open it again)."), "{ask:?}");
         assert!(text.contains("Replace a plugin"), "the box is drawn, titled: {text}");
         key(&mut app, KeyCode::Esc);
         assert!(app.settings.confirm.is_none() && app.market_open());

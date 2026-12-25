@@ -8,8 +8,8 @@
     %LOCALAPPDATA%\prestissimo\plugins\<id>\, where Prestissimo finds it at its next start.
 
     Windows keeps a loaded plugin's DLL locked until the program that loaded it exits, so this
-    refuses while any Prestissimo runs (prestissimo.exe or prs.exe: the window, or one an AI
-    client started without a window). It never ends one itself.
+    refuses while any Prestissimo runs (prestissimo.exe or prs.exe: the player, which runs on
+    after its window closes). It never ends one itself.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File install-dev.ps1
@@ -45,7 +45,7 @@ $dll = Join-Path $target "release\$dllName"
 function Assert-NoPrestissimo {
     $running = @(Get-Process -Name 'prestissimo', 'prs' -ErrorAction SilentlyContinue)
     if ($running.Count -gt 0) {
-        Write-Host 'Prestissimo is running, and Windows keeps a loaded plugin locked: quit it (and any Prestissimo an AI client started), then run this again.'
+        Write-Host 'Prestissimo is running, and Windows keeps a loaded plugin locked: quit it (q in its window, or Quit from its icon by the clock; closing the window leaves it running), then run this again.'
         exit 1
     }
 }

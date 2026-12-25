@@ -716,7 +716,7 @@ function Invoke-PrestissimoUninstall {
         $gone = Uninstall-PrestissimoFiles -TargetDir $TargetDir
     }
     catch {
-        throw "Could not remove prestissimo from $TargetDir ($($_.Exception.Message)). Close prestissimo and any AI client using it, then run this again."
+        throw "Could not remove prestissimo from $TargetDir ($($_.Exception.Message)). Quit prestissimo (q in its window, or Quit from its icon by the clock; closing the window leaves it running) and any AI client using it, then run this again."
     }
     Remove-PrestissimoShortcut
     if ($gone) { Write-Host "Removed $TargetDir" }

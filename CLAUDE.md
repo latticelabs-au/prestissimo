@@ -108,12 +108,13 @@ Other suites:
 Running and diagnostics:
 - `powershell -ExecutionPolicy Bypass -File .\install.ps1` builds and installs to
   `%LOCALAPPDATA%\Programs\prestissimo`; `-NoBuild` installs what is already in `target\release`.
+  A player that runs is replaced, not stopped: after replacing the programs the installer starts the
+  new player, detached and with the installer's environment, and it takes over from the old one.
 - `powershell -ExecutionPolicy Bypass -File plugins\audiobooks\install-dev.ps1` builds the
   Audiobooks plugin and copies `manifest.toml` and `audiobooks.dll` into
   `%LOCALAPPDATA%\prestissimo\plugins\audiobooks\`. It refuses while any Prestissimo runs
   (`prestissimo.exe` or `prs.exe`, the installer's hard link to it): Windows keeps a loaded DLL
-  locked. A window runs plugins only while it serves the control pipe, so another Prestissimo
-  already open (an installed `prs`, say) leaves a new window without them.
+  locked. The player runs on after its window closes, so quit it first (`q`, or Quit on its icon).
 - `PRESTISSIMO_DEMO=1` (or `--features demo` on `prestissimo-tui`) runs a generated 50,000-song library.
 - `prestissimo-engine play <song id | ra. id | search terms> --seconds 20`, `prestissimo-engine devices`.
 - `PRESTISSIMO_TRACE=1` gives millisecond-stamped engine traces.
@@ -122,19 +123,69 @@ Running and diagnostics:
 
 Four executables, all built into `target\release` and expected to sit in one folder:
 
-- **`prestissimo`** (`crates/tui`): the ratatui TUI. Subcommands `setup`, `connect` and `signin`
-  branch off in `main.rs`, and `prestissimo <plugin id>` (for example `audiobooks`) starts on a
-  plugin's screen. `--headless` is the same player with no terminal, started by
-  the MCP server when no player runs; remote control is all it has, and it exits after 15 idle minutes.
-  A window that starts while a headless player serves the control pipe takes over
-  (`control::take_over`, `hand_over.rs`): the headless player answers `ControlRequest::HandOver`
-  with its queue, place and volume (and the id of the plugin playing, if one is), goes quiet,
-  lets its plugins quit and exits; the window then serves the pipe, loads the plugins and plays
-  on, and the plugin named hears `Event::PlayOn` after `Started`. A player that does not hand
-  over (one with a window, an older one, or one whose loop does not come to the request within
-  the pipe server's 3 s wait, which then drops it: `HandOverClaim`) keeps the pipe, and the
-  window runs without it and without plugins. A player on its way out answers at once that it is shutting down, and the
-  window waits for its pipe (`HAND_OVER_WAIT`, the longest a headless player's exit takes).
+- **`prestissimo`** (`crates/tui`): the player and the window that shows it, one program with two
+  roles. Subcommands `setup`, `connect`, `signin` and `plugin` branch off in `main.rs`.
+  - **The window** (`window.rs`) is `prestissimo` with no subcommand (`prs` is the same program, and
+    `prestissimo <plugin id>`, for example `audiobooks`, names a plugin's mode to open in). It is a
+    view and nothing more: it opens no library, starts no engine and loads no plugin, and closing it
+    stops nothing. It asks the player on the control pipe to show its screen
+    (`ControlRequest::Attach`: the window's build, size and mode). That connection then carries the
+    terminal's keys and size up (`WindowInput`, one JSON line each) and the player's drawing down
+    (`WindowOutput`: ANSI bytes in frames, and a last word, `Bye`), both in
+    `prestissimo_protocol::window`. Two threads, each asleep until there is work. With no player
+    running it starts one first thing (`prestissimo --headless --ready <event> [--open <id>]`
+    through `prestissimo_protocol::spawn`, the one way the window, the icon and prestissimo-mcp
+    start a program detached), sets up the terminal while that starts, and waits on the event and
+    the process: nothing polls. It gives the terminal back on every way out and says why it ended
+    (`window.rs` holds the words and the exit codes).
+  - **The player** is `prestissimo --headless` (`player.rs`, `screen.rs`, `tray.rs`): the one process
+    that plays, with a window open or not. It owns the engine, the plugins, the control pipe, the
+    library, the state file, the media keys and the icon by the clock. It runs until Quit (`q`,
+    Ctrl+C answered yes, the icon's Quit, or the window closing with Settings' `keep_playing` off),
+    with no idle exit while its icon shows: only a player whose icon could not be added exits, after
+    `IDLE_EXIT` (15 minutes with no window, nothing playing and no request). Its failures go to
+    `headless.log`.
+    - One loop (`player::run`, #12). It sleeps until the engine or the inbox has something (remote
+      control, background results, a plugin's traffic, the window's keys and size, the icon's
+      clicks) or a timer is due, and draws through a ratatui `Terminal` on `screen::WindowBackend`
+      (which always writes ANSI: the player has no console to use) only while a window is attached.
+      With none it only resets the dirty flag.
+    - `screen.rs` joins the loop to the window (`WindowLink`). The loop never waits on a window: a
+      frame passes to the link's writer thread through a one-slot handoff, and a window that falls
+      behind is sent a whole redraw (the loop clears the screen and draws all of it) once it catches
+      up. One window has the screen at a time: a new `Attach` takes it, and the first is told
+      `Bye::OpenedElsewhere`. A window attaching also warms a stopped engine (when Settings' warm-up is on).
+    - Closing the window is one more update (`App::window_gone`). Nothing it had is dropped (pages,
+      search results, the Apple Music clients, the prepared next song, each plugin's state), and the
+      player plays on. The setting `keep_playing` ("Keep playing when the window closes", on by
+      default) off quits it instead.
+    - `tray.rs` is the icon by the clock. A left click opens a window (`launch::open_window_in_background`,
+      as the Start menu entry does: Windows Terminal, or a console of its own). A right click shows
+      Open, Play or Pause, Next, Previous and Quit, and the tooltip names what is heard. The mark
+      (`assets/icon`, built into the program by `crates/tui/build.rs` and `prestissimo.rc` with
+      embed-resource, which uses llvm-rc under `cargo xwin`) follows the taskbar's theme. It lives on
+      the one message window thread that also holds the media keys and the overlay
+      (`media_keys.rs`); its clicks reach the loop through the inbox (`Update::Tray`, and
+      `Update::TrayShown` for whether the icon shows). Its tests go through a stand-in `Shell`.
+  - **Taking over** is only for a player that replaces one of another build. A build is the
+    program's version plus its file's size and write time (`build.rs`; `prs.exe` is a hard link, so
+    the same build), and `Attach` and `HandOver` carry it: a window and a player pair only when their
+    builds are equal, so a window that finds another build's player starts a new one of its own
+    build. `control::start_player` (it replaces `take_over`) is how a player starts: it serves the
+    pipe, or asks the one that does to hand over. That player (`hand_over.rs`) answers
+    `ControlRequest::HandOver` with its queue, place and volume (and the id of the plugin playing, if
+    one is), goes quiet, lets its plugins quit and exits. The new player then serves the pipe, loads
+    the plugins and plays on, and the plugin named hears `Event::PlayOn` after `Started`. A player of
+    the asker's own build exits at once (`EXIT_SAME_BUILD`) and the window attaches to the one
+    running; one with a window of its own (a release from before the window became a view) refuses
+    (`EXIT_OLDER_WINDOW`, and the window says so). A player too busy to come to the request within
+    the pipe server's 3 s wait drops it (`HandOverClaim`) and keeps the pipe. A player on its way out
+    answers at once that it is shutting down, and the starter waits for its pipe (`HAND_OVER_WAIT`).
+    The new player prepares the song before it asks (`control::start_player_prepared`): it looks at
+    what plays (`peek`), warms its engine and builds that song at the place it plays at while the
+    old player plays on, so the switch is a prepared start. A player that would refuse is never
+    prepared for, so a refusal comes as fast as ever. `install.ps1` starts the new player after it
+    replaces the programs, so an old player never runs long beside new programs.
 - **`prestissimo-engine`** (`crates/engine`): the playback process. The TUI drives
   `prestissimo-engine serve` over stdin/stdout, one JSON object per line (`prestissimo_protocol::Command`
   in, `Event` out, stderr is free-form logging). It is a separate process because Windows' PlayReady
@@ -145,8 +196,9 @@ Four executables, all built into `target\release` and expected to sit in one fol
 - **`prestissimo-mcp`** (`crates/mcp`): the stdio MCP server for local AI clients. Player and queue
   operations go to the running player over the named pipe `\\.\pipe\prestissimo-control-<user>`
   (`prestissimo_protocol::control`). Searches never go through the player: it opens `library.db`
-  read-only per call and asks Apple directly. It starts `prestissimo --headless` when needed
-  (`PRESTISSIMO_PLAYER` overrides where it looks). There is no lyrics tool, on purpose.
+  read-only per call and asks Apple directly. It starts `prestissimo --headless` when needed,
+  the same player a window shows (`PRESTISSIMO_PLAYER` overrides where it looks). There is no
+  lyrics tool, on purpose.
 - **`prestissimo-relay`** (`crates/mcp/src/bin`, `crates/mcp/src/relay`): the PC end of claude.ai
   access. It holds an outbound WebSocket to the user's own Worker (`relay/`) and answers each message
   with the same handler the stdio server uses (`crates/mcp/src/dispatch.rs`). `tests/parity.rs`
@@ -155,8 +207,10 @@ Four executables, all built into `target\release` and expected to sit in one fol
 
 Library crates:
 
-- `prestissimo-protocol`: the engine protocol (`lib.rs`) and the control-pipe protocol (`control.rs`).
-  This is the contract between tui, engine and mcp; change both ends in the same commit.
+- `prestissimo-protocol`: the engine protocol (`lib.rs`), the control-pipe protocol (`control.rs`),
+  what an attached window and the player say to each other (`window.rs`) and starting a program
+  detached (`spawn.rs`). This is the contract between tui, engine and mcp; change both ends in the
+  same commit.
 - `prestissimo-apple`: Apple Music over HTTP (music.apple.com's web endpoints and the web player's
   public developer token): catalogue, library, pages and shelves, radio, lyrics (TTML), the stream
   source and the license endpoint.
@@ -254,14 +308,18 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   (Settings › Plugins › Marketplace, `crate::app::settings::market`: the list asked for only by
   Browse plugins, and the kept one once for the update marks; installs, updates and removals on
   the settings worker), `plugin_cli.rs` (`prestissimo plugin list | install | update |
-  remove`, branched off in `main.rs`; Settings says the same sentences) and `hand_over.rs`.
+  remove`, branched off in `main.rs`; Settings says the same sentences) and `hand_over.rs` (the
+  older player's side of a take-over by another build).
   `crates/tui/tests/dll_plugins.rs` and `hand_over.rs` load the stand-in's DLL.
 - How plugins load: only the player that serves the control pipe runs DLL plugins, so none runs
-  twice. That is the window or a headless player (no mode opens there; a question is answered no
-  at once). A window takes the pipe over from a headless player before it loads any. A window
-  without the pipe lists the plugins in Settings as not running here. Plugins turned off are kept
-  in the state file (`plugins_off`), and a folder plugin with the id of one the player has
-  already is skipped. `prestissimo <id>` starts in the mode of a plugin in the folder that has one.
+  twice, and it runs them with a window attached or not. They load right after the player's first
+  frame (`Parts::after_first_pass`, `plugins_dll::start_window_plugins`), so none holds up the first
+  draw; a plugin mode a window names (`prestissimo <id>`, `--open`) opens once its plugin is up. A
+  new player takes the pipe from one of another build before it loads any. With no window attached
+  no mode is on screen, so a plugin's question is answered no at once. Plugins turned off are kept
+  in the state file (`plugins_off`), and a folder plugin with the id of one the player has already
+  is skipped. What is turned on or off, installed, updated or removed takes effect once the player
+  restarts (quit it with `q` or from its icon, then open it again).
 - Budgets the plugin tests hold: start with 20 plugins within 150 ms; a 5,000-row list block
   scrolls and searches within 16 ms per key, frame included; a key in a plugin's mode to its
   redrawn screen within 16 ms; a watch event reaches 20 watchers within 16 ms; a downloaded book
@@ -320,10 +378,12 @@ Inside the TUI:
   uses the real catalogue and `ProcessEngine`.
 - `app.rs` pulls in `actions`, `pages`, `search`, `settings`, `plugins`, `blocks`, `blocks_ui` and
   `hand_over` as child modules via `#[path]`; most have a `*_ui.rs` file for their drawing.
-- The event loop sleeps until a key, a resize, an engine event or an inbox update (background
-  threads such as `browse_worker` and `online` post to the inbox via a `Notifier`). It ticks at 4 Hz
-  only while a song plays, redraws only on change and draws only visible rows. The UI thread never
-  waits on the network, and idle CPU is 0%: do not add polling timers.
+- The player's loop (`player.rs`) sleeps until an engine event or an inbox update: the window's keys
+  and size arrive through the inbox, as do remote control, the icon's clicks and what background
+  threads such as `browse_worker` and `online` post via a `Notifier`. It ticks at 4 Hz only while a
+  song plays, redraws only on change and only while a window is attached, and draws only visible
+  rows. The UI thread never waits on the network or on a window, and idle CPU is 0%: do not add
+  polling timers.
 
 User data: `%APPDATA%\prestissimo\` holds `user-token.txt` (readable only by the user's account;
 `PRESTISSIMO_USER_TOKEN` overrides it), `relay.json`, and `plugin-data\<id>\` for each plugin

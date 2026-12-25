@@ -1,4 +1,4 @@
-//! Remote control of a running player (the `prestissimo` TUI, or `prestissimo --headless`) over a local named pipe,
+//! Remote control of a running player (`prestissimo --headless`, which a window shows) over a local named pipe,
 //! one JSON object per line: a [`ControlRequest`] in, a [`ControlResponse`] out. `prestissimo-mcp` uses it
 //! to let AI clients (Claude Code, Codex, Claude Desktop, claude.ai) drive playback.
 //!
@@ -57,13 +57,14 @@ pub enum ControlRequest {
     SetVolume { percent: u8 },
     /// The queue from the current song on, at most `limit` songs.
     Queue { limit: usize },
-    /// A window that starts asks the headless player serving the pipe to hand over: one player
-    /// per user runs plugins, the one that serves the pipe. The headless player answers
+    /// A player that starts asks the player serving the pipe to hand over: one player per user
+    /// runs plugins, the one that serves the pipe. A player of another build answers
     /// [`ControlResponse::HandedOver`], goes quiet, lets its plugins quit and exits, and the
-    /// window takes the pipe and plays on. A player with a window of its own refuses with an
-    /// error, and a player too old to know the request answers that it could not read it. A
-    /// player too busy to come to the request within its server's wait answers that it did not
-    /// hand over, drops the request and plays on.
+    /// asking player takes the pipe and plays on. A player with a window of its own (a release
+    /// from before the window became a view of the player) refuses with an error, and a player
+    /// too old to know the request answers that it could not read it. A player too busy to come
+    /// to the request within its server's wait answers that it did not hand over, drops the
+    /// request and plays on.
     ///
     /// `build` is the asker's build (see [`ControlRequest::Attach`]), when it has one. A player
     /// hands over only to a player of another build, so an asker with none, or of the same build,
@@ -110,17 +111,17 @@ pub enum ControlResponse {
     /// `current` indexes `songs` (the queue from the current song on starts at 0).
     Queue { current: Option<usize>, songs: Vec<SongInfo> },
     Error { message: String },
-    /// What a headless player played as it handed over ([`ControlRequest::HandOver`]): its queue
-    /// in the order it plays, the current song's index in `songs`, the place in that song in
-    /// seconds, whether it was playing (a song still loading counts), and the volume in percent.
+    /// What a player played as it handed over ([`ControlRequest::HandOver`]): its queue in the
+    /// order it plays, the current song's index in `songs`, the place in that song in seconds,
+    /// whether it was playing (a song still loading counts), and the volume in percent.
     HandedOver {
         songs: Vec<SongInfo>,
         current: Option<usize>,
         position: f64,
         playing: bool,
         volume: u8,
-        /// The id of the plugin that was playing instead of Apple Music, when one was: the window
-        /// tells that plugin to play on. Missing from an older player's answer.
+        /// The id of the plugin that was playing instead of Apple Music, when one was: the player
+        /// that took over tells that plugin to play on. Missing from an older player's answer.
         #[serde(default)]
         plugin: Option<String>,
     },

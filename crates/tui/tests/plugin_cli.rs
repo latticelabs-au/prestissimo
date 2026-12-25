@@ -132,7 +132,7 @@ fn install_list_update_and_remove_through_the_command_line() {
     fake.list(vec![fake.release("someone/prestissimo-fixture", "fixture", "1.0.0")]);
 
     assert_eq!(plugin(&["list"], &market, &folder), (0, "No plugins are installed.\n".into()));
-    assert_eq!(plugin(&["install", "fixture"], &market, &folder), (0, "Installed Plugin fixture 1.0.0. It starts the next time Prestissimo starts.\n".into()));
+    assert_eq!(plugin(&["install", "fixture"], &market, &folder), (0, "Installed Plugin fixture 1.0.0. It starts once Prestissimo restarts (quit it with q or from its icon, then open it again).\n".into()));
     assert_eq!(plugin(&["list"], &market, &folder), (0, "Plugin fixture 1.0.0 (fixture), on.\n".into()));
     state::save_plugins_off(&folder.state(), &["fixture".to_string()]).unwrap();
     assert_eq!(plugin(&["list"], &market, &folder), (0, "Plugin fixture 1.0.0 (fixture), off.\n".into()));
@@ -143,12 +143,12 @@ fn install_list_update_and_remove_through_the_command_line() {
     std::fs::remove_file(folder.cache()).unwrap();
     market.index(SystemTime::now()).unwrap();
     assert_eq!(plugin(&["list"], &market, &folder), (0, "Plugin fixture 1.0.0 (fixture), off. Version 1.1.0 is out.\n".into()));
-    assert_eq!(plugin(&["update"], &market, &folder), (0, "Updated Plugin fixture from 1.0.0 to 1.1.0. It starts the next time Prestissimo starts.\n".into()));
+    assert_eq!(plugin(&["update"], &market, &folder), (0, "Updated Plugin fixture from 1.0.0 to 1.1.0. It starts once Prestissimo restarts (quit it with q or from its icon, then open it again).\n".into()));
     assert_eq!(plugin(&["update"], &market, &folder), (0, "Plugin fixture 1.1.0 is the newest.\n".into()));
 
     // By owner/repo, for a plugin not in the list.
     fake.release("someone/prestissimo-other", "other", "0.3.0");
-    assert_eq!(plugin(&["install", "someone/prestissimo-other"], &market, &folder), (0, "Installed Plugin other 0.3.0. It starts the next time Prestissimo starts.\n".into()));
+    assert_eq!(plugin(&["install", "someone/prestissimo-other"], &market, &folder), (0, "Installed Plugin other 0.3.0. It starts once Prestissimo restarts (quit it with q or from its icon, then open it again).\n".into()));
     assert_eq!(plugin(&["list"], &market, &folder), (0, "Plugin fixture 1.1.0 (fixture), off.\nPlugin other 0.3.0 (other), on.\n".into()));
 
     // Removed, and what fails says why and gives 1.
@@ -244,6 +244,7 @@ fn an_unknown_command_prints_the_usage_and_fails() {
         let (code, said) = plugin(words, &market, &folder);
         assert_eq!(code, 2, "{words:?}");
         assert!(said.starts_with("Usage: prestissimo plugin <command>\n"), "{words:?}: {said}");
+        assert!(said.ends_with("What changes takes effect once Prestissimo restarts (quit it with q or from its icon, then open it again).\n"), "{words:?}: {said}");
         for command in ["list", "install <id>", "install <owner/repo>", "update [<id>]", "remove <id>"] {
             assert!(said.contains(command), "{words:?}: {said}");
         }

@@ -138,8 +138,8 @@ A busy or stuck plugin only holds itself up.
 
 | Event | When |
 |---|---|
-| `Started` | First, once the plugin runs. It comes at every start, in a headless player too. |
-| `PlayOn` | Right after `Started`, only in a window that took over from a headless player while this plugin played there. Play on from the place you noted at `Quit`. |
+| `Started` | First, once the plugin runs. It comes at every start of the player, with a window open or not. |
+| `PlayOn` | Right after `Started`, only in a player that took over from a player of another build (an update) while this plugin played there. Play on from the place you noted at `Quit`. |
 | `ModeOpened` | Its mode came on screen (only for a plugin whose manifest has `mode = true`). Publish a screen with `Host::show`. A later opening needs none when nothing changed since the last screen you showed: Prestissimo draws your last screen. |
 | `ModeClosed` | Another mode came on screen. What the plugin plays plays on. |
 | `Row { list, row }` | Enter on a row of a list. |
@@ -154,7 +154,7 @@ A busy or stuck plugin only holds itself up.
 | `Watch(Playing)` | What plays changed, from any source, while the plugin watches. |
 | `Transport(TransportCommand)` | A media key or an AI client's transport, for a plugin that plays its own audio. |
 | `Settings { values }` | Its settings page was submitted. |
-| `Quit` | Prestissimo is quitting, or a headless player is handing over to a window. Note your place and finish quickly. |
+| `Quit` | Prestissimo is quitting, or a player is handing over to a newer one. Note your place and finish quickly. |
 
 The Debug form of `Event::Form` and `Event::Settings` names the fields and never shows their
 values, so a password typed on a form never reaches a log through `{:?}`.
@@ -380,7 +380,7 @@ before its first. On a form, `Tab` and `Enter` stay longest. With a search box o
 
 A question waits in the mode until the user answers it; while another mode is on screen, a notice
 there says the plugin asks. A newer question replaces one still waiting, which then gets no
-answer. A plugin without a mode, or one running in a headless player, gets `no` at once.
+answer. A plugin without a mode, or one that asks while no window is open, gets `no` at once.
 
 ## The player service
 
@@ -557,24 +557,29 @@ without one cannot be played). Anything that cannot be done is `ControlAnswer::E
 
 ## Where plugins run
 
-One Prestissimo per user runs plugins: the one that serves remote control (its control pipe).
-That is the window, or a headless player that an AI client started when no window was open.
+One player per user runs plugins: the one that serves remote control (its control pipe). The
+window is only a view of it, so a plugin runs the same with a window open or with none, and
+closing the window stops nothing. A player an AI client started when no window was open runs the
+same plugins, so a plugin that watches hears what an AI client plays.
 
-- A headless player runs the plugins too, so a plugin that watches hears what an AI client plays.
-  No mode ever opens there, so every question is answered no at once.
-- When a window starts while a headless player runs, the window takes over. The headless player
-  hands over Apple Music's queue, place and volume, and the id of the plugin playing, if one is.
-  Every plugin there hears `Quit`, as at any exit, and what it plays stops. The headless player
-  then exits, the window loads the plugins again, and Apple Music carries on there as it was. A
-  plugin never runs twice at once.
-- The plugin that was playing hears `PlayOn` in the window, right after `Started`. On `Quit`,
+- The player loads the plugins right after its first frame, so none holds up the first draw. A
+  window opened on a plugin's mode (`prestissimo <id>`) opens that mode as soon as the plugin is up.
+- A plugin hears `Started` once, as the player starts it, and `Quit` once, as the player quits:
+  `q`, Quit on its icon by the clock, or closing the window when Settings turns off "Keep playing
+  when the window closes". Opening or closing a window sends a plugin nothing of its own.
+- With no window open no mode is on screen, so every question is answered no at once.
+- When a player of another build takes over from the one running, as an update does, the older
+  player hands over Apple Music's queue, place and volume, and the id of the plugin playing, if
+  one is. Every plugin there hears `Quit`, as at any exit, and what it plays stops. The older
+  player then exits, the new one loads the plugins again, and Apple Music carries on there as it
+  was. A plugin never runs twice at once.
+- The plugin that was playing hears `PlayOn` in the new player, right after `Started`. On `Quit`,
   note your place (`Host::position` gives it while the player service plays for you); on
-  `PlayOn`, play on from there. Nothing else means play on: `Started` comes at every start, in a
-  headless player too, so never start playing on `Started` alone. A plugin that was paused, or
-  that played nothing, hears no `PlayOn`.
-- A window started while another window runs lists the plugins in Settings without running them.
-- Plugins load once, as Prestissimo starts. Turning one on or off in Settings › Plugins takes
-  effect at the next start.
+  `PlayOn`, play on from there. Nothing else means play on: `Started` comes at every start, so
+  never start playing on `Started` alone. A plugin that was paused, or that played nothing, hears
+  no `PlayOn`.
+- Plugins load once, as the player starts. Turning one on or off in Settings › Plugins takes
+  effect once Prestissimo restarts (quit it with `q` or from its icon, then open it again).
 
 ## The development loop
 
@@ -584,8 +589,9 @@ That is the window, or a headless player that an AI client started when no windo
    the crate so the DLL is `<id>.dll`, or rename it as you copy it, or set `dll` in the manifest.
    The template's `install-dev.ps1` builds the plugin and does this, and refuses while a
    Prestissimo runs.
-3. Start Prestissimo (or quit it and start it again: a loaded DLL stays loaded, and Windows keeps
-   it locked, until Prestissimo exits). `prestissimo <id>` starts in the plugin's mode.
+3. Start Prestissimo, or quit it and start it again (`q`, or Quit from its icon by the clock).
+   Closing the window leaves the player running, and a loaded DLL stays loaded, and Windows keeps
+   it locked, until the player exits. `prestissimo <id>` starts in the plugin's mode.
 4. Settings › Plugins says whether it loaded, and why not. What it logs, and its panics, are in
    `%LOCALAPPDATA%\prestissimo\plugins.log`.
 
@@ -733,9 +739,10 @@ settings stay, so what you type there reaches the new plugin: answer yes only fo
 trust. A plugin folder that is a link to one elsewhere (your build folder, say)
 is never written to: removing it removes the link alone.
 
-Plugins load once, as Prestissimo starts, so what is installed, updated or removed takes effect
-at the next start, and Settings says so. Windows keeps a loaded DLL locked, so a plugin updated
-or removed while Prestissimo runs is finished as the next one starts, before any plugin loads.
+Plugins load once, as the player starts, so what is installed, updated or removed takes effect
+once Prestissimo restarts (quit it with `q` or from its icon, then open it again), and Settings
+says so. Windows keeps a loaded DLL locked, so a plugin updated or removed while Prestissimo
+runs is finished as the player next starts, before any plugin loads.
 
 The list is fetched only when the marketplace opens or a command needs it, never in the
 background, and kept for a day in `%LOCALAPPDATA%\prestissimo\plugin-index.json`. When a fetch
@@ -781,7 +788,7 @@ some other way.
 - On `Event::Quit`, finish quickly: note your place, stop your threads. Every plugin hears Quit at
   once, and Prestissimo waits at most 2 seconds in all, then exits anyway. After Quit, `act` is
   refused, and what the player service plays for you stops once you have handled Quit.
-- A panic stops your plugin: its mode says so until the next start, and Prestissimo carries on.
+- A panic stops your plugin: its mode says so until Prestissimo restarts, and Prestissimo carries on.
   Anything worse (an access violation) ends Prestissimo, as with any native code.
 - Messages are at most 16 MiB.
 - The host API never hands out the Apple user token or lyrics. Do not go looking for them.

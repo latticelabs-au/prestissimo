@@ -621,7 +621,7 @@ impl Worker {
         });
     }
 
-    /// Quitting (or handing over to a window): the place goes to the server on a short thread,
+    /// Quitting (or handing over to a newer player): the place goes to the server on a short thread,
     /// waited for no longer than the quit limit. A book playing is kept in `play_on`, to play on
     /// after a hand-over; any other quit forgets it.
     pub(crate) fn quit_playback(&mut self) {

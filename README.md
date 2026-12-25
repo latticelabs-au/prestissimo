@@ -34,7 +34,9 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
 
 ## How it works
 
-- `prestissimo` (crates/tui): the terminal UI (ratatui). It reads a local SQLite copy of your library
+- `prestissimo` (crates/tui): the player and its terminal UI (ratatui). The player runs in the
+  background and plays; the window you type in is only a screen for it (see Closing the window).
+  It reads a local SQLite copy of your library
   (crates/library), so browsing and search never wait on the network. Search also shows Apple
   Music's Top Results and its artists, albums, songs, playlists, stations and radio shows, one
   request fetched in the background once you pause typing, so anything on Apple Music is one
@@ -79,6 +81,12 @@ player's public developer token, so an Apple change can break it until it is upd
 An audio output must be active (Windows renders protected audio only to a real endpoint). The
 very first song after installing or updating takes a few seconds longer: Windows checks a new
 engine binary the first time it plays protected audio.
+
+Installing again over a Prestissimo that is running updates it in place: the installer starts the
+new version, which takes over from the old one and plays on from the same place after a short gap
+(a plugin that was playing plays on too). An open window closes as the old player goes; `prs` or
+the icon by the clock opens it again. A window opened while an older build's player runs (after an
+update, say) starts a player of its own build, which takes over the same way.
 
 ## Keys
 
@@ -156,7 +164,7 @@ queue.
 Settings (`,`, or the sidebar's Settings row) is one page of sections: `Up` / `Down` pick an item,
 `Enter` or `Space` runs or toggles it, `Left` / `Right` change an option, `Esc` goes back.
 Account: signed in or not, your storefront, Sign in again, Sign out (asked first: `y` signs
-out). Playback: Autoplay, the warm-up at start, lyrics open at start, Hide explicit songs (left
+out). Playback: Autoplay, the warm-up at start, Keep playing when the window closes, lyrics open at start, Hide explicit songs (left
 out of search, pages, Autoplay and stations), the audio output (the outputs Windows has, "System
 default" first: the one you pick plays Apple Music and every plugin's audio at once, is remembered,
 and when it goes away the system default plays, the status line says so, and the choice plays again when the output is back), and Windows' sound
@@ -172,13 +180,36 @@ choices are saved.
 The keyboard's media keys, headset buttons and the Windows media overlay work too, also while a
 game has focus.
 
+### Closing the window
+
+The window is only a screen for the player, a background process that holds your queue, runs the
+plugins and plays. Closing the window (its X, its tab, the terminal) never interrupts the music:
+Apple Music or a plugin plays on from the same place, with nothing skipped or restarted. `prs`, or
+the icon by the clock, opens a window again, and it shows the player as it was: the same screen,
+queue, search results and plugins. One window has the screen at a time: opening another takes it,
+and the first says "Prestissimo opened in another window." and closes.
+
+While the player runs, an icon by the clock shows it, with a window open or not. A left click opens
+a window. A right click shows a menu: Open, Play (Pause while it plays), Next, Previous and Quit.
+Its tooltip names what you hear. The media keys and AI clients work with or without a window.
+
+`q`, a second `Ctrl+C` within 2 seconds, or Quit on the icon quits Prestissimo: the music stops, the
+plugins finish, the icon goes and an open window closes. Until then the player stays, so the next
+open finds it warm. Idle it costs memory and no CPU, and the playback engine still exits after 10
+idle minutes. With no icon (no Explorer in the session, say) a player with no window, nothing
+playing and no request for 15 minutes exits.
+
+Settings › Playback has "Keep playing when the window closes", on by default. Off, closing the
+window quits Prestissimo, as closing it did before.
+
 ### Audiobooks
 
 The Audiobooks plugin plays audiobooks from an [Audiobookshelf](https://www.audiobookshelf.org)
 server, with a mode of its own: a whole screen apart from Apple Music's. It is a plugin like any
 other (see Plugins below), no longer part of Prestissimo itself: its folder goes in
 `%LOCALAPPDATA%\prestissimo\plugins\audiobooks\`, and it is built from `plugins/audiobooks` in
-this repository. From a checkout, with Prestissimo quit,
+this repository. From a checkout, with Prestissimo quit (`q`, or Quit from its icon: closing the
+window leaves it running),
 `powershell -ExecutionPolicy Bypass -File plugins\audiobooks\install-dev.ps1` builds it and puts it
 there. `0` switches between Apple Music and Audiobooks (`Alt+0` while typing in a search
 box), and `prestissimo audiobooks` starts in Audiobooks. The top right names the modes, lights
@@ -274,7 +305,8 @@ the one volume and mute, `,` is Settings and `?` the keys. The play bar and the 
 Prestissimo's.
 
 Settings › Plugins lists each plugin with its version and author, and why one did not load.
-`Space` turns a plugin on or off, from the next start. `Enter` opens a plugin's own settings page
+`Space` turns a plugin on or off, once Prestissimo restarts (quit it with `q` or from its icon,
+then open it again). `Enter` opens a plugin's own settings page
 when it has one (otherwise it turns the plugin on or off too), and on the folder's row opens the
 plugins folder. `u` updates a plugin when the plugin list has a newer version (its row says so),
 and `x` removes it, asked first (`y` removes). A plugin that fails stops alone,
@@ -294,8 +326,9 @@ prestissimo plugin update                # every plugin, or one: prestissimo plu
 prestissimo plugin remove audiobooks     # its files; its settings stay
 ```
 
-A plugin installed, updated or removed takes effect the next time Prestissimo starts: one that
-runs is swapped or removed then, before any plugin loads. Installing checks the plugin's API
+A plugin installed, updated or removed takes effect once Prestissimo restarts (quit it with `q`
+or from its icon, then open it again): one that runs is swapped or removed then, before any
+plugin loads. Installing checks the plugin's API
 version, and that its DLL is the one the plugin list names (its SHA-256). The list holds only
 plugins built and attested by their own repository's release workflow; `owner/repo` installs
 check the manifest and the API version alone. A plugin updates only from where it came from:
@@ -305,17 +338,20 @@ only when you ask: `i` on it asks first, and `y` replaces the plugin installed b
 another repository, with the listed one (its settings stay). The list is fetched only when the marketplace opens or a command needs it, and kept
 for a day. Making a plugin starts with "Use this template" on [latticelabs-au/prestissimo-plugin](https://github.com/latticelabs-au/prestissimo-plugin).
 
-Plugins run in one Prestissimo at a time: the window, or the one an AI client started without a
-window. Opening the window takes over from that one: its plugins stop there and start again in
-the window, and a plugin that was playing is told to play on. A plugin is native code with the run of your PC, as any program you install, so add
+Plugins run in the player, one per user, with a window open or not: a player an AI client started
+runs them too, and a window that opens shows them as they were. Closing the window stops none.
+An update that starts a new player over the running one restarts them: they stop in the old
+player and start again in the new, and a plugin that was playing is told to play on. A plugin is
+native code with the run of your PC, as any program you install, so add
 only plugins you trust. Writing and publishing one: docs/plugins.md.
 
 ## AI clients (MCP)
 
 `prestissimo-mcp` (crates/mcp) lets Claude Code, Codex and Claude Desktop play, search and queue music:
-"play something from my Chill playlist", "what's playing?", "skip this". If the player is not
-open, it starts one without a window. Opening Prestissimo then takes over from that one: the queue
-plays on in the window from where it was, after a short gap. Measured: handshake 3 ms, library search 3 ms, next song
+"play something from my Chill playlist", "what's playing?", "skip this". If Prestissimo is
+not running, it starts the player with no window, and its icon by the clock. Opening Prestissimo
+then shows that same player in a window: the queue, the place and the plugins are as they were,
+and nothing is interrupted. Measured: handshake 3 ms, library search 3 ms, next song
 42 ms. Lyrics are never exposed to AI clients. Setup: `prestissimo connect claude-code` (or `codex`,
 `claude-desktop`); details in crates/mcp/README.md. Access from claude.ai
 (web and mobile) is experimental: `prestissimo connect claude-web`, see docs/remote-mcp.md.

@@ -98,7 +98,8 @@ prestissimo setup --sign-out
 This deletes the saved token (`%APPDATA%\prestissimo\user-token.txt`) and the sign-in window's
 browser data (`%LOCALAPPDATA%\prestissimo\login-webview`, normally already gone once the window
 closes), and says so in one line. Nothing else changes: your settings and the local copy of your
-library stay. A player that is open keeps the token it read until you close it. If
+library stay. A player that is running keeps the token it read until you quit it (`q`, or Quit on its icon by
+the clock). If
 `PRESTISSIMO_USER_TOKEN` is set, prestissimo still uses it, and the command says so: remove the
 variable to sign out fully. The next `prestissimo setup` (or the next start of the player) signs you
 in again.
@@ -225,8 +226,9 @@ a dropped link, waiting 1 second, then 2, 4 and so on up to a minute.
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 ```
 
-This stops `prestissimo-relay`, removes its sign-in entry, the programs, the `relay` folder and the PATH
-entry. Your token, settings and library stay in
+Quit Prestissimo first (`q`, or Quit on its icon by the clock: closing the window leaves the player
+running), as Windows does not remove a program that runs. This stops `prestissimo-relay`, removes its
+sign-in entry, the programs, the `relay` folder and the PATH entry. Your token, settings and library stay in
 `%APPDATA%\prestissimo` and `%LOCALAPPDATA%\prestissimo`; add `-RemoveData` to delete them too:
 
 ```powershell
@@ -255,8 +257,9 @@ before uninstalling, and remove the connector in claude.ai.
   `prestissimo-engine`, `prestissimo-mcp`, `prestissimo-relay`) in one folder; reinstall with `install.ps1`.
 - **`prestissimo` is not found**: open a new terminal window (the one you installed from keeps its old
   PATH), or check that `%LOCALAPPDATA%\Programs\prestissimo` is on your user PATH.
-- **The install says a file is in use**: close prestissimo and any AI client using it, then run
-  `install.ps1` again.
+- **The install says a file is in use**: quit prestissimo (`q`, or Quit on its icon by the clock:
+  closing the window leaves the player running) and any AI client using it, then run `install.ps1`
+  again.
 - **`prestissimo connect claude-web` says Node.js is needed**: install the LTS version from
   https://nodejs.org, open a new terminal, and run it again.
 - **"More than one account available"** (when setting a secret or deploying): your Cloudflare

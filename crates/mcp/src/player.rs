@@ -1,5 +1,5 @@
 //! The player end: one JSON line per [`ControlRequest`] over the control pipe of the running
-//! player (the `prestissimo` TUI, or `prestissimo --headless`), one [`ControlResponse`] line back.
+//! player (`prestissimo --headless`, which a window shows), one [`ControlResponse`] line back.
 //!
 //! The connection is opened on the first request and kept. When no player is running, one is
 //! started (`prestissimo.exe --headless` next to this executable, or `PRESTISSIMO_PLAYER`), detached, without a

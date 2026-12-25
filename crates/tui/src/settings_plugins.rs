@@ -352,7 +352,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub(super) fn plugin_about(&self, i: usize) -> String {
         let Some(e) = self.plugin_entry(i) else { return String::new() };
         if e.removed {
-            return "Removed here: it goes the next time Prestissimo starts.".into();
+            return "Removed here: it goes once Prestissimo restarts (quit it with q or from its icon, then open it again).".into();
         }
         let about = super::sentence(&self.plugin_about_now(i, e));
         match self.plugin_update(i) {
@@ -364,9 +364,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     fn plugin_about_now(&self, i: usize, e: &PluginEntry) -> String {
         let off = self.plugin_off(&e.key);
         match (&e.state, &e.stopped) {
-            (LoadState::NextStart, _) if !off => "Installed or updated here: it runs from the next time Prestissimo starts. x removes it (asked first).".into(),
+            (LoadState::NextStart, _) if !off => "Installed or updated here: it runs once Prestissimo restarts (quit it with q or from its icon, then open it again). x removes it (asked first).".into(),
             (LoadState::Failed(why), _) if !off => format!("{} Enter turns it off.", super::sentence(why)),
-            (LoadState::Loaded, Some(why)) if !off => format!("{} It starts again the next time Prestissimo starts. Enter turns it off.", super::sentence(why)),
+            (LoadState::Loaded, Some(why)) if !off => format!("{} It starts again once Prestissimo restarts (quit it with q or from its icon, then open it again). Enter turns it off.", super::sentence(why)),
             _ if self.plugin_form(i).is_some() => {
                 let keys = "Enter opens its settings; Space turns it on or off from the next start";
                 match e.description.trim().trim_end_matches('.') {

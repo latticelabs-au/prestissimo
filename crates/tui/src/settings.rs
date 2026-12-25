@@ -207,7 +207,7 @@ impl Item {
             Item::CopyUpdateCommand => "Puts the one-line update on the clipboard: paste it into PowerShell",
             Item::Keys => "Every key, also with ? from anywhere",
             Item::Help => "Opens Prestissimo's README in your browser",
-            Item::Plugin(_) => "Enter or Space turns it on or off, x removes it; changes take effect at the next start",
+            Item::Plugin(_) => "Enter or Space turns it on or off, x removes it; changes take effect once Prestissimo restarts (quit it with q or from its icon, then open it again)",
             Item::BrowsePlugins => "The plugin list, to search, install and update plugins: fetched now and kept on this PC for a day",
             Item::PluginsFolder => "Each plugin is a folder here, named after its id, with its manifest.toml and DLL; enter opens it",
             Item::PluginsNote => "Plugins load when Prestissimo starts",

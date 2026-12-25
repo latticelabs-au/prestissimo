@@ -119,7 +119,7 @@ impl DllPlugin {
                 self.stopped = true;
                 let header = self.view.screen().header.clone();
                 self.view.clear();
-                let body = Body::Text(vec![line(&why, Tone::Warn), line("It starts again the next time Prestissimo starts.", Tone::Muted)]);
+                let body = Body::Text(vec![line(&why, Tone::Warn), line("It starts again once Prestissimo restarts (quit it with q or from its icon, then open it again).", Tone::Muted)]);
                 self.view.set(Screen { header, body, actions: Vec::new(), back: None, ..Screen::default() });
             }
         }

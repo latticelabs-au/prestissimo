@@ -26,9 +26,9 @@
 //!   ([`PlayerEvent::Speed`], [`PlayerEvent::Volume`]). The play bar and the status line are the
 //!   player's too: a plugin draws only its content area.
 //! - On [`Event::Quit`], finish quickly. Prestissimo waits at most 2 seconds, then exits anyway.
-//!   Note your place there: a plugin that was playing when a window took over from a headless
-//!   player hears [`Event::PlayOn`] in the window, right after [`Event::Started`]. Nothing else
-//!   means play on: `Started` comes at every start, in a headless player too.
+//!   Note your place there: a plugin that was playing when a player took over from a player of
+//!   another build (an update) hears [`Event::PlayOn`] in the new player, right after
+//!   [`Event::Started`]. Nothing else means play on: `Started` comes at every start.
 //! - A panic in plugin code stops that plugin, and Prestissimo carries on. The panic's message
 //!   goes to the plugin's log as one line, never to the console. A worse crash ends Prestissimo,
 //!   as with any native code.
