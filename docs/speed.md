@@ -140,3 +140,64 @@ commit of its own. Until then every cell says "to be measured".
 | Jump to 3 s before the end, next song | to be measured | | one run |
 | Pause | to be measured | | one run |
 | Resume | to be measured | | one run |
+
+## After soft close
+
+The same figures on the finished soft close build, plus the new paths, run the way "Before soft
+close" was: the PC otherwise idle, `--release`, one real-program case at a time. First the whole
+suite must pass with every budget in it (`.\build.ps1 test --release --workspace`), then the
+cases, in the order of the tables below. Each figure of the first table is held against its row
+in "Before soft close": a median counts as slower only when it is above the baseline by more than
+the gap between the two baseline runs.
+
+The tables are filled in by a commit of their own, from the PC's runs. Until then every cell says
+"to be measured", and nothing here is a measurement.
+
+Build: to be filled in with the figures (the commit the program was built from).
+
+### The figures of the baseline
+
+The same cases and commands as "How each figure is measured", unchanged.
+
+| Figure | Median | p95 | Notes |
+|---|---|---|---|
+| Cold open to the first frame | to be measured | to be measured | median and p95 of 20 |
+| Open to the first frame with a player running | to be measured | to be measured | median and p95 of 20; the window attaches |
+| A key to its redraw | to be measured | to be measured | median and p95 of 20 keys |
+| First frame, in process (`ui.rs`) | to be measured | | per view |
+| Search keystroke, in process (`ui.rs`) | to be measured | to be measured | |
+| Paging, in process (`ui.rs`) | to be measured | to be measured | |
+| Library open and search (`library.rs`) | to be measured | | |
+| Library read-only open and search, as a client does it (`read_only.rs`) | to be measured | to be measured | open, then search |
+| MCP handshake, start to `initialize` answered (`handshake.rs`) | to be measured | | one run |
+| Cold start, playing at once | to be measured | | one run |
+| New song, cursor rested | to be measured | | one run |
+| Next song (queued) | to be measured | | one run |
+| Jump to 3 s before the end, next song | to be measured | | one run |
+| Pause | to be measured | | one run |
+| Resume | to be measured | | one run |
+
+### The new paths
+
+Four more real-program cases, in `crates/tui/tests/e2e_real_engine.rs`, run the real player
+(`prestissimo.exe --headless`, with its own library and the real engine) and look at it from
+outside, through its control pipe and its processes. They need the saved sign-in, the network and
+a synced library, and play at volume 0 (all but the memory case need an active audio output). A
+check of the helpers they read their figures with needs none of that and runs with the normal
+suite.
+
+| Figure | Test | Command |
+|---|---|---|
+| Helpers the cases read with (the engine's log, the process list, the memory call) | `the_player_cases_read_the_engine_log_the_process_list_and_memory` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine the_player_cases_read '--' --nocapture` |
+| Idle memory of the player | `the_player_idles_within_45_mb` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine the_player_idles_within_45_mb '--' --ignored --nocapture --test-threads=1` |
+| Closing the window keeps playing | `closing_the_window_keeps_playing` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine closing_the_window_keeps_playing '--' --ignored --nocapture --test-threads=1` |
+| A new build takes over at the same place | `a_new_build_takes_over_at_the_same_place` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine a_new_build_takes_over_at_the_same_place '--' --ignored --nocapture --test-threads=1` |
+| A window opening warms the engine | `a_window_opening_warms_the_engine` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine a_window_opening_warms_the_engine '--' --ignored --nocapture --test-threads=1` |
+
+| Figure | Median | p95 | Notes |
+|---|---|---|---|
+| Idle memory: private working set of `prestissimo.exe --headless` | to be measured | | One run, in MB, expected 30 to 45 and at most 45. Read 11 minutes after the player started, with its engine idle shortened to 10 s (`PRESTISSIMO_ENGINE_IDLE_SECS=10`, so the engine had exited long before the read), no window and nothing playing. The case also prints the private bytes, which are at least as much. Prints `idle player, read N s after it started ...` |
+| Closing the window: how far the place moved on in the 3 s after it closed | to be measured | | One run, at least 2.5 s, the same engine process, no "waiting for data" in the engine's log, the place never more than 0.5 s behind its furthest. Prints `closing the window: the place moved on N s ...` |
+| A window opens, to the engine warm | to be measured | to be measured | median and p95 of 20, one player, the engine exited before each window (about 12 minutes). Prints `window opens -> engine warm`, and the engine's own figure as `the engine's own warm-up` |
+| A new build starts, to serving the pipe | to be measured | to be measured | median and p95 of 20 (about 8 minutes). Prints `new build -> serving the pipe` |
+| A new build starts, to playing the song at the same place | to be measured | to be measured | median and p95 of 20. Prints `new build -> playing the song at the same place`. It is the time until the new player answers with the song playing, not the silence heard, and not the README's 63 ms, which is the engine's start of a prepared song |
