@@ -40,7 +40,7 @@ the same before and after.
 | Figure | Test | Command |
 |---|---|---|
 | Cold open to the first frame, nothing running | `opening_the_window_cold_draws_its_first_frame` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine opening_the_window_cold '--' --ignored --nocapture --test-threads=1` |
-| Open to the first frame with a player already running (the window attaches to it; in the `ccefab5` build it takes over from it, see below) | `opening_the_window_with_a_player_running_draws_its_first_frame` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine with_a_player_running '--' --ignored --nocapture --test-threads=1` |
+| Open to the first frame with a player already running (the window attaches to it; in the `81f69ce` build it takes over from it, see below) | `opening_the_window_with_a_player_running_draws_its_first_frame` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine with_a_player_running '--' --ignored --nocapture --test-threads=1` |
 | A key to its redraw (the Down arrow, 20 keys 300 ms apart, after a 1 s rest) | `a_key_in_the_window_redraws` | `.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine a_key_in_the_window '--' --ignored --nocapture --test-threads=1` |
 
 Each prints one line: `cold open -> first frame: median N ms, p95 N ms`,
@@ -48,7 +48,7 @@ Each prints one line: `cold open -> first frame: median N ms, p95 N ms`,
 `key -> frame: median N ms, p95 N ms`.
 
 What the case with a player running checks after it takes the time depends on the build:
-- In the `ccefab5` build (see "Before soft close"), where the window is the player and takes over
+- In the `81f69ce` build (see "Before soft close"), where the window is the player and takes over
   from the headless one: it checks that the window took over, that is that the headless player has
   exited and the window serves the control pipe. A run where the take-over failed would measure a
   window without the pipe or its plugins, so it fails instead of counting.
@@ -115,7 +115,7 @@ next song (README: 3 ms and 42 ms) have no committed case that prints them.
 
 Today's build, before any soft close change, on an idle PC. Filled in by the baseline run (the
 commands above, in the order: the three real-program cases, the playback cases, then the in-process
-and library tests, and the MCP handshake). The run is made from a build of commit `ccefab5`: the
+and library tests, and the MCP handshake). The run is made from a build of commit `81f69ce`: the
 program as it was before soft close (every product file is the one of `ed44435`, the commit before
 the design), with the measuring harness of the cases above and the fix that makes its pseudo console
 driver start the program with no handles inherited (`STARTF_USESTDHANDLES`). Build it from a
