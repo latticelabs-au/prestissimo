@@ -31,16 +31,19 @@
 //! - `a_new_build_takes_over_at_the_same_place`: a second player of another build, a copy of the
 //!   program with another write time, takes over from the player that plays; the times to serving
 //!   the pipe and to playing the song on from the same place are printed (20 runs).
-//! - `the_player_idles_within_45_mb`: with its engine exited, the player holds at most 45 MB.
+//! - `the_player_idles_within_45_mb`: 11 minutes after it started, with its engine exited, the
+//!   player holds at most 45 MB (the case takes 11 minutes).
 //!
 //! They need the saved sign-in, the network, a synced library and, for all but the last, an active
 //! audio output:
 //!
 //!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine closing_the_window '--' --ignored --nocapture --test-threads=1
 //!
-//! One more test here is not ignored: the check of the pseudo console driver itself (the one with
-//! `pseudo_console_driver` in its name). It starts `cmd.exe`, not Prestissimo, needs no token, network,
-//! audio output or control pipe, and runs with the normal suite.
+//! Two more tests here are not ignored, and run with the normal suite. Neither starts Prestissimo,
+//! and neither needs a token, network, audio output or control pipe. One checks the pseudo console
+//! driver itself (the one with `pseudo_console_driver` in its name), on `cmd.exe`. The other
+//! (`the_player_cases_read`) checks the helpers the player cases read their figures with: the
+//! engine's log, the process list and the memory call.
 //!
 //! Prints timings only (never lyrics or library contents beyond the queried word).
 
@@ -52,12 +55,12 @@ use prestissimo_tui::app::search::Section;
 use prestissimo_tui::app::{CatalogState, PlayState, WARM_RETRY};
 use prestissimo_tui::control::player_args;
 use prestissimo_tui::state::{self, OpenOn};
-use prestissimo_tui::window::{self, Attached, Outcome, Started, PLAYER_READY_WAIT};
+use prestissimo_tui::window::{self, Attached, Outcome, Started, Waited, PLAYER_READY_WAIT};
 use prestissimo_tui::{App, FakeCatalog, ProcessEngine, Saved, View};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -68,7 +71,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows::Win32::System::Pipes::WaitNamedPipeW;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2};
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForMultipleObjects, WaitForSingleObject};
+use windows::Win32::System::Threading::{GetCurrentProcess, WaitForSingleObject};
 
 #[path = "support/conpty.rs"]
 mod conpty;
@@ -631,11 +634,12 @@ fn a_key_in_the_window_redraws() {
 //
 // Three of them play a real song at volume 0 and need the saved sign-in, the network and an active
 // audio output; they take the song from the library the user has synced, read only. The memory
-// case needs the sign-in only. Each runs in the same isolated folders as the cases above, and the
-// player is given only what it needs of the user's setup: the sign-in in its environment (never
-// printed), a library of that one song synced just now (so nothing syncs), Apple's cached
-// developer token and the engine's warm-up seed when the user has them, and a saved state with
-// the volume at 0. Every program a case starts ends as the case does, whatever way it ends.
+// case needs the sign-in and that synced library, and no audio output. Each runs in the same
+// isolated folders as the cases above, and the player is given only what it needs of the user's
+// setup: the sign-in in its environment (never printed), a library of that one song synced just
+// now (so nothing syncs), Apple's cached developer token and the engine's warm-up seed when the
+// user has them, and a saved state with the volume at 0. Every program a case starts ends as the
+// case does, whatever way it ends.
 
 /// A song at least this long is played, so it cannot end during a case.
 const MIN_SONG_MS: u32 = 90_000;
@@ -647,6 +651,11 @@ const WINDOW_OPEN: Duration = Duration::from_secs(1);
 const AFTER_CLOSE: Duration = Duration::from_secs(3);
 /// The least a song's place moves on in [`AFTER_CLOSE`]: the player reports it every 250 ms.
 const LEAST_ADVANCE: f64 = 2.5;
+/// How often the case asks what plays while it looks for a gap, and how far the place may step back
+/// between answers: the player's bar runs ahead of the engine's last report and snaps to the next,
+/// so it can step back a little, never by the second or more that a restart of the song would.
+const SAMPLE_EVERY: Duration = Duration::from_millis(100);
+const STEP_BACK_SLACK: f64 = 0.5;
 /// A song plays this long before a new build takes over from the player that plays it, so the
 /// take-over is at a place well into it.
 const PLAYED_BEFORE_TAKE_OVER: f64 = 3.0;
@@ -668,9 +677,9 @@ const WARM_LIMIT: Duration = Duration::from_secs(60);
 /// A window opening warms the engine only this long after the last warm-up (`app::WARM_RETRY`),
 /// and the case waits this much longer than that.
 const WARM_MARGIN: Duration = Duration::from_secs(2);
-/// The player rests this long once its engine has exited, so what it does as it starts is done
-/// before its memory is read.
-const IDLE_SETTLE: Duration = Duration::from_secs(5);
+/// The player's memory is read this long after it started, as the plan asks (11 idle minutes), by
+/// which time its engine has long since exited.
+const IDLE_READ_AT: Duration = Duration::from_secs(11 * 60);
 /// The owner's figure for the idle player, in megabytes.
 const IDLE_LIMIT_MB: f64 = 45.0;
 
@@ -852,6 +861,29 @@ fn now_playing_of(song: &SongInfo, when: &str) -> NowPlaying {
     }
 }
 
+/// Asks what plays every [`SAMPLE_EVERY`] for `how_long` after `from` (an answer given before), and
+/// fails the case when the song is not playing at any answer or its place steps back by more than
+/// [`STEP_BACK_SLACK`] from the furthest it has been. The protocol has no gap event and the engine
+/// logs neither a pause and resume nor a restart of the song, so this is what shows them. Returns
+/// the last answer.
+fn watch_it_play_on(song: &SongInfo, from: &NowPlaying, how_long: Duration, when: &str) -> NowPlaying {
+    let until = Instant::now() + how_long;
+    let mut furthest = from.position;
+    loop {
+        std::thread::sleep(SAMPLE_EVERY);
+        let now = now_playing_of(song, when);
+        assert!(
+            now.position >= furthest - STEP_BACK_SLACK,
+            "the place went back from {furthest:.2} s to {:.2} s {when}: the song restarted, or stopped and played again",
+            now.position
+        );
+        furthest = furthest.max(now.position);
+        if Instant::now() >= until {
+            return now;
+        }
+    }
+}
+
 /// A window attached the way `window::run` does it: `window::connect` to the player serving the
 /// pipe, which is never to start one here. The player draws for it until it is dropped.
 fn attach_window(build: &str) -> Attached {
@@ -892,8 +924,8 @@ fn quit_in(window: &mut Attached, player: &mut Headless) {
     wait_until_the_pipe_is_free();
 }
 
-/// The ids of the `prestissimo-engine.exe` processes that the process `parent` started.
-fn engines_of(parent: u32) -> Vec<u32> {
+/// The ids of the processes named `name` (letters of any case) that the process `parent` started.
+fn children_named(parent: u32, name: &str) -> Vec<u32> {
     // SAFETY: a snapshot of the running programs, closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.expect("a list of the running programs");
     let mut found = Vec::new();
@@ -902,7 +934,7 @@ fn engines_of(parent: u32) -> Vec<u32> {
     let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
     while more {
         let name_end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-        if entry.th32ParentProcessID == parent && String::from_utf16_lossy(&entry.szExeFile[..name_end]).eq_ignore_ascii_case("prestissimo-engine.exe") {
+        if entry.th32ParentProcessID == parent && String::from_utf16_lossy(&entry.szExeFile[..name_end]).eq_ignore_ascii_case(name) {
             found.push(entry.th32ProcessID);
         }
         // SAFETY: as above.
@@ -911,6 +943,11 @@ fn engines_of(parent: u32) -> Vec<u32> {
     // SAFETY: the snapshot handle is ours, and not used again.
     let _ = unsafe { CloseHandle(snapshot) };
     found
+}
+
+/// The ids of the `prestissimo-engine.exe` processes that the player `parent` started.
+fn engines_of(parent: u32) -> Vec<u32> {
+    children_named(parent, "prestissimo-engine.exe")
 }
 
 /// Waits until the player `pid` has no engine running.
@@ -936,14 +973,34 @@ fn wait_until_the_engine_has_come_and_gone(pid: u32) {
     wait_until_the_engine_is_gone(pid);
 }
 
-/// The text the engine has written to its log since it held `from` bytes.
-fn engine_log_since(log: &Path, from: usize) -> String {
-    std::fs::read(log).map(|bytes| String::from_utf8_lossy(bytes.get(from..).unwrap_or_default()).into_owned()).unwrap_or_default()
+/// What the engine writes to its log from the moment this is made (the log's length then) on. The
+/// log is opened once, and each read takes only what was appended since, so a case that times the
+/// engine's warm-up does not read the whole file every few milliseconds beside the engine. The
+/// engine appends to it, and rotates it only past 4 MB, which a case does not reach.
+struct EngineLog {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    from: u64,
+    said: Vec<u8>,
 }
 
-/// The size of the engine's log now.
-fn engine_log_len(log: &Path) -> usize {
-    std::fs::metadata(log).map_or(0, |m| m.len() as usize)
+impl EngineLog {
+    /// The log at `path` as it is now: what it holds is not read, what is appended is.
+    fn at(path: &Path) -> EngineLog {
+        EngineLog { path: path.to_path_buf(), file: None, from: std::fs::metadata(path).map_or(0, |m| m.len()), said: Vec::new() }
+    }
+
+    /// Everything the engine has written since [`EngineLog::at`], as text. A line the engine is
+    /// still writing is in it as far as it is written. A log that does not exist yet has nothing.
+    fn new_text(&mut self) -> String {
+        if self.file.is_none() {
+            self.file = std::fs::File::open(&self.path).ok().and_then(|mut file| file.seek(SeekFrom::Start(self.from)).ok().map(|_| file));
+        }
+        if let Some(file) = self.file.as_mut() {
+            let _ = file.read_to_end(&mut self.said);
+        }
+        String::from_utf8_lossy(&self.said).into_owned()
+    }
 }
 
 /// What the engine's own line says its warm-up took, in milliseconds, once the line is whole (the
@@ -954,12 +1011,12 @@ fn warm_up_ms(log: &str) -> Option<u64> {
     line.trim_start_matches("warm-up done in ").split_whitespace().next()?.parse().ok()
 }
 
-/// Waits until the engine says it is warm (it says so in its log, from `from` on), and returns the
-/// time since `since` and the engine's own figure. A warm-up that fails or is given up is a failure
-/// of the case, with the engine's line.
-fn wait_until_the_engine_is_warm(log: &Path, from: usize, since: Instant) -> (Duration, u64) {
+/// Waits until the engine says it is warm (it says so in its log, after the point `log` was made
+/// at), and returns the time since `since` and the engine's own figure. A warm-up that fails or is
+/// given up is a failure of the case, with the engine's line.
+fn wait_until_the_engine_is_warm(log: &mut EngineLog, since: Instant) -> (Duration, u64) {
     loop {
-        let said = engine_log_since(log, from);
+        let said = log.new_text();
         if let Some(ms) = warm_up_ms(&said) {
             return (since.elapsed(), ms);
         }
@@ -997,29 +1054,15 @@ fn memory_of(process: HANDLE) -> Memory {
     Memory { working_set: None, private_bytes: counters.PrivateUsage }
 }
 
-/// A named manual-reset event, not set: a player started with `--ready <its name>` sets it once it
-/// serves the pipe, as a window's player does.
-fn named_event(name: &str) -> OwnedHandle {
-    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: `wide` is NUL-terminated and outlives the call; the handle it returns is ours.
-    let event = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) }.expect("an event for the player to set when it is ready");
-    // SAFETY: a valid handle we own from here on.
-    unsafe { OwnedHandle::from_raw_handle(event.0) }
-}
-
-/// Waits until `event` is set, and fails when `player` ends first or `limit` passes.
-fn wait_until_ready(event: &OwnedHandle, player: &mut Headless, limit: Duration) {
-    let handles = [HANDLE(event.as_raw_handle()), HANDLE(player.0.as_raw_handle())];
-    let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
-    // SAFETY: both handles are open for the call, which only waits.
-    let woke = unsafe { WaitForMultipleObjects(&handles, false, millis) };
-    if woke == WAIT_OBJECT_0 {
-        // Both can be set at once (a player that served and ended): the event wins, as in the window.
-        return;
-    }
-    match player.0.try_wait() {
-        Ok(Some(status)) => panic!("the new player ended ({status}) before it served the pipe: it did not take over (exit code 2 is its own build serving, 3 an older window holding the pipe)"),
-        _ => panic!("the new player did not serve the pipe within {limit:?}"),
+/// Waits until the player `new`, started with `--ready <the event's name>`, serves the pipe: the
+/// way a window waits for the player it started (`window::wait_for`, which ends on the event the
+/// player sets or on the player's end). Fails when the player ends first or `limit` passes.
+fn wait_until_ready(ready: OwnedHandle, new: &Headless, limit: Duration) {
+    let process = new.0.as_handle().try_clone_to_owned().expect("a handle of the new player's process");
+    match window::wait_for(&Started { ready, process }, Instant::now() + limit) {
+        Waited::Ready => {}
+        Waited::Exited(code) => panic!("the new player ended (exit code {code}) before it served the pipe: it did not take over (exit code 2 is its own build serving, 3 an older window holding the pipe)"),
+        other => panic!("the new player did not serve the pipe within {limit:?} ({other:?})"),
     }
 }
 
@@ -1061,23 +1104,23 @@ fn closing_the_window_keeps_playing() {
     assert_eq!(engines.len(), 1, "one engine plays the song: {engines:?}");
 
     // A window attaches as window.rs does, is drawn for, stays a moment and closes.
-    let log = home.local().join("engine.log");
-    let from = engine_log_len(&log);
+    let mut log = EngineLog::at(&home.local().join("engine.log"));
     let window = draws_its_first_frame(attach_window(&build));
     std::thread::sleep(WINDOW_OPEN);
     let at_close = now_playing_of(&song, "as the window closes");
     drop(window);
 
-    // Three seconds on, it plays on: the place has moved on, by about the time that passed, and it
-    // is the same engine (nothing stopped or started one).
-    std::thread::sleep(AFTER_CLOSE);
-    let after = now_playing_of(&song, &format!("{AFTER_CLOSE:?} after the window closed"));
+    // Three seconds on, it plays on: asked every 100 ms, it is playing at each answer and its place
+    // never steps back (a pause and resume, or a restart of the song, would show), the place has
+    // moved on by about the time that passed, and it is the same engine (nothing stopped or
+    // started one).
+    let after = watch_it_play_on(&song, &at_close, AFTER_CLOSE, "in the seconds after the window closed");
     let advanced = after.position - at_close.position;
     println!("closing the window: the place moved on {advanced:.2} s in the {:.1} s after it closed, {}", AFTER_CLOSE.as_secs_f64(), after.state);
     assert!(advanced >= LEAST_ADVANCE, "the place moved on {advanced:.2} s in {AFTER_CLOSE:?}, less than {LEAST_ADVANCE} s: the music did not play on when the window closed");
     assert_eq!(engines_of(player.id()), engines, "the engine that played before the window closed is not the one that plays after it");
     // No gap: the engine logs a wait for data when the audio ran short of it, and logged none.
-    let said = engine_log_since(&log, from);
+    let said = log.new_text();
     assert!(!said.contains("waiting for data"), "the engine waited for data while the window opened and closed, which is a gap in the audio (or the network's)");
 
     let mut window = attach_window(&build);
@@ -1098,27 +1141,29 @@ fn a_window_opening_warms_the_engine() {
     // The player warms its engine as it starts, and the engine exits on its own after its idle
     // limit: that leaves a player with no window and no engine, which is where a window opens in
     // a day's use. One player takes every window, as the user's does.
-    let started = Instant::now();
     let mut player = Headless::start(&exe, &vars);
     player.wait_until_it_answers();
+    // The player answers only once it has set up its auto-warm, so its first warm-up was sent
+    // before now: counting the retry wait from here is never too early.
+    let mut last_warm = Instant::now();
     let build = the_players_build();
     wait_until_the_engine_has_come_and_gone(player.id());
     let seed = home.local().join("warm-seed").join("segment.bin");
     assert!(seed.exists(), "the engine kept no warm-up seed ({}): a warm-up with none is another, longer one, so no run would be like the user's", seed.display());
 
     let log = home.local().join("engine.log");
-    let mut last_warm = started;
     let (mut times, mut engine_times) = (Vec::new(), Vec::new());
     for run in 0..RUNS {
         // A window warms an engine that has exited, and only WARM_RETRY after the last warm-up.
         wait_until_the_engine_is_gone(player.id());
         sleep_until(last_warm + WARM_RETRY + WARM_MARGIN);
         assert!(engines_of(player.id()).is_empty(), "run {run}: an engine runs before the window opens");
-        let from = engine_log_len(&log);
+        let mut warm_log = EngineLog::at(&log);
         let attached = Instant::now();
         let window = attach_window(&build);
-        let (warm, engine_ms) = wait_until_the_engine_is_warm(&log, from, attached);
-        last_warm = attached;
+        // The player warms as it takes the window, so the next window waits out the retry from here.
+        last_warm = Instant::now();
+        let (warm, engine_ms) = wait_until_the_engine_is_warm(&mut warm_log, attached);
         drop(window);
         times.push(warm);
         engine_times.push(Duration::from_millis(engine_ms));
@@ -1156,12 +1201,12 @@ fn a_new_build_takes_over_at_the_same_place() {
         // A player of another build starts as a window starts one (`--headless --ready <event>`).
         // It asks the player that plays to hand over, prepares the song first, and plays it on.
         let event = format!("prestissimo-ready-e2e-{}-{run}", std::process::id());
-        let ready = named_event(&event);
+        let ready = window::named_event(&event).expect("an event for the player to set when it is ready");
         let args = player_args(&event, None);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let started = Instant::now();
         let mut new = Headless::start_with(&newer, &args, &vars);
-        wait_until_ready(&ready, &mut new, TAKE_OVER_LIMIT);
+        wait_until_ready(ready, &new, TAKE_OVER_LIMIT);
         served.push(started.elapsed());
 
         // The first answer from the new player says its build. A window that started it attaches as
@@ -1202,7 +1247,7 @@ fn a_new_build_takes_over_at_the_same_place() {
 }
 
 #[test]
-#[ignore = "the real program, network and token: run by hand"]
+#[ignore = "the real program, network and token: run by hand; takes 11 minutes"]
 fn the_player_idles_within_45_mb() {
     let exe = require_a_real_player();
     let apple = Apple::require();
@@ -1213,18 +1258,25 @@ fn the_player_idles_within_45_mb() {
     require_nothing_serves_the_pipe();
 
     // A player with its engine exited, no window and nothing playing: it warms its engine as it
-    // starts, and the engine exits on its own after its idle limit.
+    // starts, and the engine exits on its own, here after its idle limit of ENGINE_IDLE_SECS
+    // seconds and not the default ten minutes (the player's own memory does not depend on which).
+    // Its memory is then read 11 minutes after the player started, as the plan asks.
+    let started = Instant::now();
     let mut player = Headless::start(&exe, &vars);
     player.wait_until_it_answers();
     let build = the_players_build();
     wait_until_the_engine_has_come_and_gone(player.id());
-    std::thread::sleep(IDLE_SETTLE);
+    let engine_gone = started.elapsed();
+    sleep_until(started + IDLE_READ_AT);
     assert!(engines_of(player.id()).is_empty(), "an engine runs: the player is not idle");
+    let read_at = started.elapsed();
     let memory = memory_of(HANDLE(player.0.as_raw_handle()));
     let mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
     let held = memory.working_set.unwrap_or(memory.private_bytes);
     println!(
-        "idle player (its engine exited, no window, nothing playing): private working set {} MB, private bytes {:.1} MB",
+        "idle player, read {:.0} s after it started (its engine had exited after {:.0} s of that; no window, nothing playing): private working set {} MB, private bytes {:.1} MB",
+        read_at.as_secs_f64(),
+        engine_gone.as_secs_f64(),
         memory.working_set.map_or_else(|| "not given by this Windows".to_owned(), |b| format!("{:.1}", mb(b))),
         mb(memory.private_bytes)
     );
@@ -1236,8 +1288,9 @@ fn the_player_idles_within_45_mb() {
 
 /// What the player cases read their figures with, checked where nothing of Prestissimo runs, so a
 /// slip in one shows here and not after twelve minutes of a case: the engine's warm-up line is read
-/// whole or not at all, a process's memory is read (this program's own), and a program with no
-/// engine for a child has none in the process list. It runs with the normal suite.
+/// whole or not at all, the engine's log is read from where it was and no earlier, the process list
+/// finds a program started by this one by its name (and by no other parent or name), and a
+/// process's memory is read (this program's own). It runs with the normal suite.
 #[test]
 fn the_player_cases_read_the_engine_log_the_process_list_and_memory() {
     assert_eq!(warm_up_ms("prepared 1: lookup 5 ms\nseed warm-up done in 3100 ms\n"), Some(3100));
@@ -1246,14 +1299,51 @@ fn the_player_cases_read_the_engine_log_the_process_list_and_memory() {
     assert_eq!(warm_up_ms("prepared 1: lookup 5 ms\n"), None);
     assert_eq!(warm_up_ms(""), None);
 
-    assert!(engines_of(std::process::id()).is_empty(), "this program started no engine");
+    // The log is read from the length it had, as the engine appends to it.
+    let log = std::env::temp_dir().join(format!("prestissimo-e2e-log-check-{}.log", std::process::id()));
+    std::fs::write(&log, "an earlier run: warm-up done in 9 ms\n").expect("a log of the test's own");
+    let mut tail = EngineLog::at(&log);
+    assert_eq!(tail.new_text(), "", "nothing is new yet: what the log held when it was opened is not read");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&log).expect("the log, to append to it as the engine does");
+    file.write_all(b"seed warm-up done in 31").expect("a line begun");
+    assert_eq!(warm_up_ms(&tail.new_text()), None, "a line still being written is not read");
+    file.write_all(b"00 ms\n").expect("the line finished");
+    let said = tail.new_text();
+    assert_eq!(said, "seed warm-up done in 3100 ms\n", "only what was appended since the log was opened, both pieces");
+    assert_eq!(warm_up_ms(&said), Some(3100), "the earlier run's line is not the figure");
+    drop((file, tail));
+    let _ = std::fs::remove_file(&log);
+    let mut absent = EngineLog::at(&log);
+    assert_eq!(absent.new_text(), "", "a log that does not exist yet has nothing in it");
+
+    // The process list finds a child of this program by its name, whatever the case of the letters,
+    // and no other: not under another parent, not under another name.
+    let system = std::env::var_os("SystemRoot").expect("Windows sets SystemRoot");
+    let cmd = Path::new(&system).join("System32").join("cmd.exe");
+    // `pause` waits for a key on its piped input, which this program never sends, so it stays.
+    let child = Command::new(&cmd).args(["/D", "/C", "pause"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("cmd.exe, as a child to find");
+    // `Headless` ends it (kill, then wait) at the `drop` below, before anything is asserted, and
+    // on a panic before that.
+    let child = Headless(child);
+    let (me, it) = (std::process::id(), child.id());
+    let by_name = children_named(me, "cmd.exe");
+    let by_upper_case = children_named(me, "CMD.EXE");
+    let under_itself = children_named(it, "cmd.exe");
+    let other_name = children_named(me, "prestissimo-engine.exe");
+    drop(child);
+    assert!(by_name.contains(&it), "cmd.exe is a child of this program, and the process list found {by_name:?}, not {it}");
+    assert!(by_upper_case.contains(&it), "the name is matched whatever the case of its letters");
+    assert!(!under_itself.contains(&it), "a program is not its own child: the parent is matched too");
+    assert!(!other_name.contains(&it), "a child of another name is not an engine");
+    assert!(engines_of(me).is_empty(), "this program started no engine");
 
     // SAFETY: the pseudo handle for this process, which needs no closing.
     let memory = memory_of(unsafe { GetCurrentProcess() });
     let mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
     println!("this program: private working set {:?} MB, private bytes {:.1} MB", memory.working_set.map(mb), mb(memory.private_bytes));
-    assert!(mb(memory.private_bytes) > 1.0, "a running program holds more than 1 MB of private bytes");
-    assert!(memory.working_set.is_none_or(|bytes| mb(bytes) > 1.0), "a running program has more than 1 MB of private working set");
+    // The call works and fills its fields. What a lean test program holds is not asserted.
+    assert!(memory.private_bytes > 0, "a running program holds private bytes");
+    assert!(memory.working_set.is_none_or(|bytes| bytes > 0), "a private working set that is given is not zero");
 }
 
 /// The driver itself, on `cmd.exe`, with no Prestissimo and no control pipe. It runs with the

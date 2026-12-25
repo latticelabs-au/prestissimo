@@ -33,7 +33,9 @@ ratatui = "0.30"
 serde_json = "1"
 # Settings' update check: one GET to GitHub's latest release (the same HTTP client prestissimo-apple uses).
 ureq = "3"
-windows = { version = "0.62", features = ["Foundation", "Media", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_WinRT", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# ToolHelp and ProcessStatus are for tests/e2e_real_engine.rs (a process list, a player's memory). They are
+# here and not in the dev-dependencies so that a test build and a normal build share one variant of `windows`.
+windows = { version = "0.62", features = ["Foundation", "Media", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_WinRT", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.dependencies]
 # Apple's sign-in window in `prestissimo setup`, and only there (crates/tui/src/login.rs): Microsoft Edge
@@ -52,5 +54,3 @@ prestissimo-plugin-fixture = { path = "../plugin-fixture" }
 serde = { version = "1", features = ["derive"] }
 # tests/plugin_cli.rs gives its fake plugin list each DLL's SHA-256.
 sha2 = "0.11"
-# tests/e2e_real_engine.rs finds the engine a player started (a process list) and reads a player's memory.
-windows = { version = "0.62", features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus"] }

@@ -210,7 +210,8 @@ impl Write for Writer {
 }
 
 /// What the wait for a player ended on.
-enum Waited {
+#[derive(Debug)]
+pub enum Waited {
     /// It serves the pipe.
     Ready,
     /// It ended with this exit code.
@@ -223,8 +224,9 @@ enum Waited {
 
 /// Waits for the player to say it serves the pipe, or to end, until `deadline`. Asleep until one
 /// of them happens. The wait is never short of the time: one that the system's clock ended a tick
-/// early waits out the rest.
-fn wait_for(started: &Started, deadline: Instant) -> Waited {
+/// early waits out the rest. Public for the real-program test (`tests/e2e_real_engine.rs`), which
+/// starts a player of another build and waits for it as a window does.
+pub fn wait_for(started: &Started, deadline: Instant) -> Waited {
     let handles = [HANDLE(started.ready.as_raw_handle()), HANDLE(started.process.as_raw_handle())];
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -302,8 +304,8 @@ pub fn connect(name: &str, build: &str, size: (u16, u16), open: Option<&str>, st
 }
 
 /// A named manual-reset event, not set. A player started with its name sets it
-/// ([`control::signal_ready`]).
-fn named_event(name: &str) -> io::Result<OwnedHandle> {
+/// ([`control::signal_ready`]). Public for the real-program test (`tests/e2e_real_engine.rs`).
+pub fn named_event(name: &str) -> io::Result<OwnedHandle> {
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     // SAFETY: `wide` is NUL-terminated and outlives the call; the handle it returns is ours.
     let event = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) }.map_err(io::Error::from)?;
