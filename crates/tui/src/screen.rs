@@ -531,6 +531,11 @@ impl fmt::Debug for WindowLink {
 ///
 /// After [`WindowLink::take_redraw`] the loop must clear the terminal, as ratatui's way of drawing
 /// everything again: that also makes the backend forget what it knows of the window's cursor.
+///
+/// A frame clears the window's screen once at most. ratatui clears again when the window's size
+/// changed since it last drew (the clear the loop asks for, then the one a new size brings), and
+/// again when the window got narrower; a clear that follows another with nothing drawn between is
+/// not sent.
 pub struct WindowBackend {
     link: WindowLink,
     /// The ANSI text of the draw in progress.
@@ -539,11 +544,14 @@ pub struct WindowBackend {
     cursor_shown: Option<bool>,
     /// Where the window's cursor is, when known.
     cursor_at: Option<Position>,
+    /// Whether the draw in progress clears the whole screen and has drawn nothing since: the
+    /// window's screen is blank at that point of the frame, and a second clear would do nothing.
+    blank: bool,
 }
 
 impl WindowBackend {
     pub fn new(link: WindowLink) -> WindowBackend {
-        WindowBackend { link, frame: Vec::new(), cursor_shown: None, cursor_at: None }
+        WindowBackend { link, frame: Vec::new(), cursor_shown: None, cursor_at: None, blank: false }
     }
 }
 
@@ -612,6 +620,7 @@ impl Backend for WindowBackend {
         if content.peek().is_none() {
             return Ok(());
         }
+        self.blank = false;
         let out = &mut self.frame;
         let (mut fg, mut bg, mut underline) = (Color::Reset, Color::Reset, Color::Reset);
         let mut modifier = Modifier::empty();
@@ -697,11 +706,17 @@ impl Backend for WindowBackend {
             ClearType::CurrentLine => TermClear::CurrentLine,
             ClearType::UntilNewLine => TermClear::UntilNewLine,
         };
-        put(&mut self.frame, Clear(region));
+        let whole = matches!(clear_type, ClearType::All);
+        // A whole clear of a screen this frame has already cleared, and drawn nothing on since,
+        // changes nothing in the window: it is left out.
+        if !(whole && self.blank) {
+            put(&mut self.frame, Clear(region));
+        }
         self.cursor_at = None;
-        if matches!(clear_type, ClearType::All) {
+        if whole {
             // A whole clear is where a window that attached, or fell behind, starts again.
             self.cursor_shown = None;
+            self.blank = true;
         }
         Ok(())
     }
@@ -719,7 +734,9 @@ impl Backend for WindowBackend {
         if self.frame.is_empty() {
             return Ok(());
         }
-        // The next frame is about as long as this one.
+        // The next frame is about as long as this one. It clears the screen if it needs to: this
+        // one may never reach the window.
+        self.blank = false;
         let next = Vec::with_capacity(self.frame.len().min(1 << 20));
         self.link.send_frame(std::mem::replace(&mut self.frame, next));
         Ok(())
@@ -943,6 +960,54 @@ mod tests {
         let text = frame_text(&mut reader);
         assert!(text.contains("hello"), "{text:?}");
         assert!(text.contains("\x1b["), "cursor moves and colours are escape sequences: {text:?}");
+    }
+
+    /// A whole redraw clears the window's screen once. The loop clears the terminal for it, and
+    /// ratatui clears again when the window is not the size it last drew at (and once more when
+    /// the window is narrower): what follows the first clear, with nothing drawn between, is not
+    /// sent. A frame is its own: the one after has its clear too.
+    #[test]
+    fn a_whole_redraw_clears_the_screen_once_at_any_size() {
+        let clears = |text: &str| text.matches("\x1b[2J").count();
+        // The terminal is made at the link's size before a window attaches (80 by 24): the window
+        // is the same size, wider, taller, narrower and shorter.
+        for (width, height) in [(80, 24), (200, 60), (80, 40), (30, 5), (40, 24)] {
+            let (mut reader, writer) = pipe();
+            let link = WindowLink::new();
+            let mut terminal = terminal(&link);
+            link.attach(Box::new(writer), width, height);
+            assert!(link.take_redraw(), "an attach asks for a whole draw");
+            terminal.clear().unwrap();
+            terminal.draw(|f| f.render_widget(Paragraph::new("hello"), f.area())).unwrap();
+            let text = frame_text(&mut reader);
+            assert!(text.contains("hello"), "{width}x{height}: {text:?}");
+            assert_eq!(clears(&text), 1, "{width}x{height}: {text:?}");
+        }
+
+        let (mut reader, writer) = pipe();
+        let link = WindowLink::new();
+        link.attach(Box::new(writer), 40, 5);
+        let mut backend = WindowBackend::new(link);
+        let cell = Cell::new("x");
+        backend.clear_region(ClearType::All).unwrap();
+        backend.clear_region(ClearType::All).unwrap();
+        backend.draw(std::iter::once((0, 0, &cell))).unwrap();
+        // Something was drawn since the clear: this one is sent.
+        backend.clear_region(ClearType::All).unwrap();
+        backend.flush().unwrap();
+        let text = frame_text(&mut reader);
+        assert_eq!(clears(&text), 2, "{text:?}");
+        backend.clear_region(ClearType::All).unwrap();
+        backend.clear_region(ClearType::All).unwrap();
+        backend.flush().unwrap();
+        let text = frame_text(&mut reader);
+        assert_eq!(clears(&text), 1, "the frame after has its own clear: {text:?}");
+        // Other clears are never left out.
+        backend.clear_region(ClearType::All).unwrap();
+        backend.clear_region(ClearType::CurrentLine).unwrap();
+        backend.flush().unwrap();
+        let text = frame_text(&mut reader);
+        assert_eq!((clears(&text), text.matches("\x1b[2K").count()), (1, 1), "{text:?}");
     }
 
     #[test]

@@ -1770,6 +1770,10 @@ mod tests {
         assert!(asked.albums.borrow().is_empty(), "no album fetched: {:?}", asked.albums.borrow());
         // (The words of a title are apart in a frame: a blank between them is not drawn.)
         assert!(String::from_utf8_lossy(&one).contains("Picks"), "the page is on the first window");
+        // Each first frame clears the screen once (the first window's size is not the one the
+        // terminal was made at, which asks for a second clear that has nothing to do).
+        let clears = |frame: &[u8]| frame.windows(4).filter(|w| *w == b"\x1b[2J").count();
+        assert_eq!((clears(&one), clears(&two)), (1, 1), "the screen is cleared once for each window");
         assert_eq!(one, two, "and the second window's first frame is the same screen");
     }
 
