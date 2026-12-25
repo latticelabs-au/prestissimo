@@ -1,0 +1,44 @@
+# What both workflows (ci.yml and release.yml) need on GitHub's Windows runner before cargo runs:
+# the Rust toolchain the build machine pins, and the native tools the dependencies build with.
+#
+# The Rust version is set here and nowhere else. To move to a newer Rust, change it here, after the
+# build machine (rustc --version there) and the PC have moved.
+name: Set up the Windows build
+description: Rust (MSVC), nasm and cmake
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust
+      shell: bash
+      run: |
+        toolchain=1.98.1-x86_64-pc-windows-msvc
+        rustup toolchain install "$toolchain" --profile minimal --no-self-update
+        # Every later step, cargo and rustc through rustup alike, uses this toolchain and no other.
+        echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+
+    # nasm and cmake build the C code in aws-lc-sys (TLS), which ureq and rustls pull in. The runner
+    # image usually has both; this installs what it lacks, and puts a tool that is installed but
+    # not on PATH on it for the steps after this one.
+    - name: Make sure nasm and cmake are there
+      shell: bash
+      run: |
+        ensure() { # ensure <tool> <folder the tool's installer puts it in>
+          if command -v "$1" > /dev/null 2>&1; then
+            return
+          fi
+          if [ ! -f "$2/$1.exe" ]; then
+            choco install "$1" --no-progress -y
+          fi
+          echo "$2" >> "$GITHUB_PATH"
+        }
+        ensure nasm 'C:\Program Files\NASM'
+        ensure cmake 'C:\Program Files\CMake\bin'
+
+    - name: Show the tools the build uses
+      shell: bash
+      run: |
+        rustc -vV
+        cargo -V
+        nasm -v
+        cmake --version

@@ -1,0 +1,137 @@
+# Publishes a release when a tag v<version> is pushed. The tag must be v plus the workspace version
+# in Cargo.toml, and docs/releases/v<version>.md must hold the release notes. The workflow builds
+# on GitHub's Windows runner, runs the tests, packages prestissimo-windows-x64.zip with the layout
+# install.ps1 reads, attests how the zip and the four programs were built, and publishes the
+# release with install.ps1, the zip and its SHA-256, so `releases/latest/download/install.ps1`
+# keeps working. Anyone can check a download:
+#
+#   gh attestation verify prestissimo-windows-x64.zip --repo latticelabs-au/prestissimo
+#
+# To make a release: bump the version in Cargo.toml (and Cargo.lock), add docs/releases/v<version>.md,
+# merge that to main, then push the tag: git tag v<version>; git push origin v<version>.
+#
+# Actions are pinned by commit SHA, with the version in a comment. There is no build cache here:
+# a release is built from the tagged commit and what cargo downloads, with nothing restored from
+# an earlier run.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+# Two tags pushed together release one after the other; a release already under way is never cut off.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '10'
+  RUST_BACKTRACE: '1'
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Check out the tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # First, so a wrong tag or missing notes fail in seconds and not after the build.
+      - name: Check the tag and the release notes
+        id: check
+        run: bash .github/scripts/check-release.sh
+
+      - name: Check that Python is there to package with
+        run: python --version
+
+      - name: Set up Rust, nasm and cmake
+        uses: ./.github/actions/build-setup
+
+      - name: Build
+        run: |
+          if ! cargo build --release --workspace --locked; then
+            echo "::error::The build failed. If cargo says Cargo.lock needs to be updated, run cargo build, commit Cargo.lock, and move the tag to that commit: git tag -f $GITHUB_REF_NAME, then git push -f origin $GITHUB_REF_NAME."
+            exit 1
+          fi
+
+      # What the zip and the attestations carry is what this step copies: the build, before the
+      # tests (cargo test may link the programs again with the tests' own dependency features).
+      - name: Keep the four programs
+        run: |
+          mkdir release-programs
+          for program in prestissimo prestissimo-engine prestissimo-mcp prestissimo-relay; do
+            cp "target/release/$program.exe" release-programs/
+          done
+
+      - name: Test
+        run: cargo test --release --workspace --locked --no-fail-fast
+
+      - name: Package the release
+        run: |
+          python .github/scripts/package-release.py \
+            --programs release-programs \
+            --out dist \
+            --source-url "https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_REF_NAME/crates/media"
+
+      - name: Unpack it as install.ps1 does
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .github/scripts/check-release-zip.ps1 -Dist dist
+
+      - name: Attest how the zip and the programs were built
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/prestissimo-windows-x64.zip
+            release-programs/prestissimo.exe
+            release-programs/prestissimo-engine.exe
+            release-programs/prestissimo-mcp.exe
+            release-programs/prestissimo-relay.exe
+
+      - name: Publish the release
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+          PRERELEASE: ${{ steps.check.outputs.prerelease }}
+        run: |
+          flags=()
+          if [ "$PRERELEASE" = true ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            dist/install.ps1 \
+            dist/prestissimo-windows-x64.zip \
+            dist/prestissimo-windows-x64.zip.sha256 \
+            --verify-tag \
+            --title "Prestissimo $VERSION" \
+            --notes-file "docs/releases/v$VERSION.md" \
+            "${flags[@]}"
+
+      # After the release is out. The attestation can take a moment to be readable, so each file is
+      # tried a few times. A failure here leaves the release published and the run red.
+      - name: Verify the attestations as a user would
+        run: |
+          for file in dist/prestissimo-windows-x64.zip release-programs/*.exe; do
+            for attempt in 1 2 3 4 5 6; do
+              if gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"; then
+                break
+              fi
+              if [ "$attempt" -eq 6 ]; then
+                echo "::error::gh attestation verify does not accept $file."
+                exit 1
+              fi
+              sleep 10
+            done
+          done

@@ -1,3 +1,6 @@
 # Shell scripts keep LF line endings in every checkout. scripts/make-icons.sh is piped from a
 # Windows checkout into bash over ssh, and a CRLF breaks `set -euo pipefail` on its first line.
 *.sh text eol=lf
+# The workflows, the local action and the release scripts are read by GitHub's runner and by bash on
+# it: LF in every checkout, a Windows one included.
+.github/** text eol=lf

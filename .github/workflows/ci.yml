@@ -1,0 +1,72 @@
+# Builds the workspace and runs its tests on GitHub's Windows runner, for every push to main and
+# every pull request. Prestissimo builds on Windows only (PlayReady, Media Foundation, named pipes).
+#
+# It runs what `.\build.ps1 test --release --workspace` runs on the PC: the tests marked ignored
+# (the live Apple Music API, the real engine, WebView2, PlayReady) stay ignored. It also packages
+# a release zip from the build and unpacks it the way install.ps1 does, so a change that would
+# break a release fails here, in the pull request, and not on a tag.
+#
+# Actions are pinned by commit SHA, with the version in a comment. The Rust version and the native
+# tools are set up in .github/actions/build-setup, the one place the version is named.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to a branch (or to a pull request) cancels the run still going for the older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '10'
+  RUST_BACKTRACE: '1'
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust, nasm and cmake
+        uses: ./.github/actions/build-setup
+
+      # Only a push to main saves the cache; a pull request reads it. Cargo's registry and the
+      # dependencies' build output are kept, not this workspace's own crates.
+      - name: Restore the cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Test the release scripts
+        run: bash tests/release.tests.sh
+
+      - name: Build
+        run: cargo build --release --workspace --locked
+
+      - name: Test
+        run: cargo test --release --workspace --locked --no-fail-fast
+
+      - name: Package a release, as a dry run
+        run: |
+          python .github/scripts/package-release.py \
+            --programs target/release \
+            --out dist \
+            --source-url "https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/crates/media"
+
+      - name: Unpack it as install.ps1 does
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .github/scripts/check-release-zip.ps1 -Dist dist

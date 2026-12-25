@@ -113,6 +113,25 @@ Other suites:
 - Relay Worker (in `relay/`): `npm ci`, `npm test` (vitest inside workerd), `npx tsc --noEmit`,
   `npx wrangler dev` (needs a `.dev.vars`, see `.dev.vars.example`). After editing `wrangler.jsonc`,
   run `npm run types` to regenerate `worker-configuration.d.ts`.
+- The release scripts: `bash tests/release.tests.sh` (bash, git and Python 3, no network). It tests the
+  tag and release notes check and the zip's layout and checksum, and packages this repository's own
+  committed revision, so a release that lacks a file `install.ps1` needs fails here.
+
+CI and releases:
+- `.github/workflows/ci.yml` runs on every push to main and every pull request, on GitHub's Windows
+  runner: `cargo build --release --workspace --locked`, then `cargo test --release --workspace --locked`
+  (the ignored tests stay ignored), then a dry run of the release zip, unpacked the way `install.ps1`
+  does. A newer push to a branch cancels the older run. Rust 1.98.1, nasm and cmake are set up in
+  `.github/actions/build-setup`, the one place the Rust version is named: move it there when the build
+  machine and the PC move. Every action is pinned by commit SHA.
+- A release is made by pushing a tag, never by hand: bump `[workspace.package] version` in `Cargo.toml`,
+  run `cargo update -w`, add `docs/releases/v<version>.md` (what changed for the user, ending with the
+  one-line install command), merge that to main, then push the tag `v<version>`. `release.yml` fails
+  unless the tag is `v` plus the workspace version and the notes exist. It builds, tests, packages
+  `prestissimo-windows-x64.zip` (`.github/scripts/package-release.py`: the layout `install.ps1` reads,
+  with `NOTICE-MPL.md` made from `crates/media/NOTICE.md`), attests the zip and the four programs, and
+  publishes `install.ps1`, the zip and its `.sha256`. Check a download with
+  `gh attestation verify prestissimo-windows-x64.zip --repo latticelabs-au/prestissimo`.
 
 Running and diagnostics:
 - `powershell -ExecutionPolicy Bypass -File .\install.ps1` builds and installs to
