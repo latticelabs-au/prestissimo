@@ -119,13 +119,23 @@ Other suites:
 
 CI and releases:
 - `.github/workflows/ci.yml` runs on every push to main and every pull request, on GitHub's Windows
-  runner: `cargo build --release --workspace --locked`, then `cargo test --release --workspace --locked`
-  with `--no-fail-fast -- --test-threads=1` (the ignored tests stay ignored; one test at a time, because
-  the wall-clock budgets must not share the runner's few cores with other tests; `release.yml` runs the
-  same), then a dry run of the release zip, unpacked the way `install.ps1` does. A newer push to a
-  branch cancels the older run. Rust 1.98.1, nasm and cmake are set up in `.github/actions/build-setup`,
-  the one place the Rust version is named: move it there when the build machine and the PC move. Every
-  action is pinned by commit SHA.
+  runner: `cargo build --release --workspace --locked`, then the tests through cargo-nextest,
+  `cargo nextest run --release --workspace --locked --profile ci` (the ignored tests stay ignored),
+  then the doc tests, `cargo test --doc --release --workspace --locked --no-fail-fast -- --test-threads=1`
+  (nextest does not run them), then a dry run of the release zip, unpacked the way `install.ps1` does.
+  `release.yml` runs the same tests. A newer push to a branch cancels the older run. Rust 1.98.1, nasm
+  and cmake are set up in `.github/actions/build-setup`, the one place the Rust version is named: move
+  it there when the build machine and the PC move. Every action is pinned by commit SHA.
+- The `ci` profile in `.config/nextest.toml` runs one test at a time, because the wall-clock budgets
+  must not share the runner's few cores with other tests, and runs a failed test again, twice at most.
+  The runner is shared, and its own noise now and then makes one budget miss (a sync at 2.8 s, a key
+  at 20 ms against 16 ms) that passes on the next try. No budget is loosened: a real slowdown misses
+  on every try and fails the run. A test that passed on a retry is listed as flaky in nextest's
+  summary, so a budget that keeps needing retries shows there: look at that list in a run's log and
+  find out why. nextest runs each test in a process of its own, and the PC's `.\build.ps1 test` is
+  still cargo test, with no retries. nextest is installed from a prebuilt release by
+  `taiki-e/install-action`, pinned by commit SHA and to one version, which the action checks against
+  the SHA-256 in its manifest. Both workflows name that version: change both together.
 - A release is made by pushing a tag, never by hand: bump `[workspace.package] version` in `Cargo.toml`,
   run `cargo update -w`, add `docs/releases/v<version>.md` (what changed for the user, ending with the
   one-line install command), merge that to main, then push the tag `v<version>`. `release.yml` fails

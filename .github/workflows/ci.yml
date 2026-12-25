@@ -1,13 +1,15 @@
 # Builds the workspace and runs its tests on GitHub's Windows runner, for every push to main and
 # every pull request. Prestissimo builds on Windows only (PlayReady, Media Foundation, named pipes).
 #
-# It runs what `.\build.ps1 test --release --workspace` runs on the PC: the tests marked ignored
-# (the live Apple Music API, the real engine, WebView2, PlayReady) stay ignored. It also packages
-# a release zip from the build and unpacks it the way install.ps1 does, so a change that would
-# break a release fails here, in the pull request, and not on a tag.
+# It runs what `.\build.ps1 test --release --workspace` runs on the PC, through cargo-nextest with
+# retries (see the Test step): the tests marked ignored (the live Apple Music API, the real engine,
+# WebView2, PlayReady) stay ignored. It also packages a release zip from the build and unpacks it
+# the way install.ps1 does, so a change that would break a release fails here, in the pull request,
+# and not on a tag.
 #
 # Actions are pinned by commit SHA, with the version in a comment. The Rust version and the native
-# tools are set up in .github/actions/build-setup, the one place the version is named.
+# tools are set up in .github/actions/build-setup, the one place the version is named. cargo-nextest
+# is installed below, and its version is named here and in release.yml.
 name: ci
 
 on:
@@ -58,12 +60,34 @@ jobs:
       - name: Build
         run: cargo build --release --workspace --locked
 
-      # One test at a time (`--test-threads=1`): many tests hold a wall-clock budget (a sync of a
-      # big library, a key to its redraw within a frame), and the runner has few cores, so a budget
-      # must not share them with the tests that run beside it. Cargo already runs one test program
-      # after another; this makes each run its tests one after another too.
+      # cargo-nextest from a prebuilt release, not built from source. The action is pinned by commit
+      # SHA, the tool by version, and the action checks the download against the SHA-256 in its own
+      # manifest (`checksum`); `fallback: none` fails the step where it would compile or fetch the
+      # tool another way. Keep the version the same in ci.yml and release.yml.
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-nextest@0.9.154
+          checksum: true
+          fallback: none
+
+      # One test at a time (`test-threads = 1` in the ci profile of .config/nextest.toml): many tests
+      # hold a wall-clock budget (a sync of a big library, a key to its redraw within a frame), and
+      # the runner has few cores, so a budget must not share them with the tests that run beside it.
+      # nextest runs the tests one after another, across every test program, each in a process of
+      # its own.
+      #
+      # Retries (`retries = 2` there): the runner is shared, and its own noise now and then makes
+      # one budget miss on one run (a sync that took 2.8 s, a key at 20 ms against 16 ms) while the
+      # same test passes on the next. A miss from noise passes on a retry. No budget is loosened: a
+      # real slowdown misses on every try and fails the run. A test that passed on a retry is shown
+      # as flaky in nextest's summary, so a budget that keeps needing retries can be seen.
       - name: Test
-        run: cargo test --release --workspace --locked --no-fail-fast -- --test-threads=1
+        run: cargo nextest run --release --workspace --locked --profile ci
+
+      # nextest does not run doc tests. They hold no budgets; they still run one at a time.
+      - name: Test the documentation examples
+        run: cargo test --doc --release --workspace --locked --no-fail-fast -- --test-threads=1
 
       - name: Package a release, as a dry run
         run: |

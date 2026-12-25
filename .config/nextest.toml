@@ -1,0 +1,28 @@
+# Settings for cargo-nextest, which runs the tests in CI and in the release workflow
+# (.github/workflows/ci.yml and release.yml): cargo nextest run --release --workspace --locked --profile ci
+#
+# Only the ci profile is set. On the PC the tests run with `.\build.ps1 test`, which is cargo test,
+# and this file does not apply there.
+
+[profile.ci]
+# One test at a time. Many tests hold a wall-clock budget (a sync of a big library, a key to its
+# redraw within a frame), and the runner has few cores, so a budget must not share them with the
+# tests that run beside it. nextest runs each test in a process of its own, one after another.
+test-threads = 1
+
+# A test that fails is run again, up to two more times. The runner is shared, and its own noise now
+# and then makes one budget miss on one run, while the same test passes on the next. No budget is
+# loosened for this: a real slowdown misses on every try and fails the run.
+retries = 2
+
+# Every test runs, so one failure does not hide another.
+fail-fast = false
+
+# The slowest test program (plugins/audiobooks/tests/speed.rs, 8 tests) took about 90 s in CI as a
+# whole, so no one test comes near this. A test that hangs is killed after 6 minutes (3 periods of
+# 2 minutes), then retried like any other failure.
+slow-timeout = { period = "120s", terminate-after = 3 }
+
+# A test that passed only on a retry is marked flaky in nextest's output and in its summary, and is
+# listed again after the run. A budget that keeps appearing there is going slow.
+final-status-level = "flaky"
