@@ -22,6 +22,7 @@ $parseErrors = $null
 # processes (the safety net below replaces their names).
 $script:RealStartDetached = ${function:Start-PrestissimoDetached}
 $script:RealGetRunningPlayer = ${function:Get-PrestissimoRunningPlayer}
+$script:RealQuickCommand = ${function:Invoke-PrestissimoQuickCommand}
 
 # Safety net: nothing below may write the real PATH, touch the Run key or a running prestissimo-relay,
 # or look for or start a player.
@@ -35,6 +36,7 @@ function Start-PrestissimoRelay { throw 'a test tried to start prestissimo-relay
 function Get-PrestissimoRunningPlayer { throw 'a test tried to look for a running player' }
 function Start-PrestissimoPlayer { throw 'a test tried to start the player' }
 function Start-PrestissimoDetached { throw 'a test tried to start a program' }
+function Invoke-PrestissimoQuickCommand { throw 'a test tried to run a program' }
 function Test-PrestissimoElevated { throw 'a test tried to read whether it runs as an administrator' }
 
 $script:Passed = 0
@@ -725,6 +727,64 @@ try {
     Assert-True (-not (Test-Path -LiteralPath $lnk)) 'uninstalling removes the entry'
     Remove-PrestissimoShortcut -ShortcutPath $lnk
     Assert-True $true 'removing it twice is fine'
+
+    # -- why a program would not start -----------------------------------------------------------
+    # The sentences are the Rust ones: the file that holds them is read here, and a test in that
+    # crate reads install.ps1, so a sentence or a code that differs fails one of the two.
+    $failureText = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $here) 'crates\protocol\src\failure.rs'))
+    $rustSentence = @{}
+    foreach ($m in [regex]::Matches($failureText, '(?m)^pub const ([A-Z_]+): &str = "([^"]*)";\s*$')) { $rustSentence[$m.Groups[1].Value] = $m.Groups[2].Value }
+    $rustCode = @{}
+    foreach ($m in [regex]::Matches($failureText, '(?m)^pub const (STATUS_[A-Z_]+): u32 = 0x([0-9A-Fa-f_]+);')) { $rustCode[$m.Groups[1].Value] = '0x' + ($m.Groups[2].Value -replace '_', '').ToUpperInvariant() }
+    $namedExits = @([regex]::Matches($failureText, '(?m)^\s*\((STATUS_[A-Z_]+), ([A-Z_]+)\),\s*$'))
+    Assert-True ($namedExits.Count -ge 5) "the named exit codes are read from the Rust file ($($namedExits.Count))"
+    foreach ($m in $namedExits) {
+        $hex = $rustCode[$m.Groups[1].Value]
+        $sentence = $rustSentence[$m.Groups[2].Value]
+        Assert-True (-not [string]::IsNullOrEmpty($sentence)) "the Rust sentence for $hex is found"
+        Assert-Equal $sentence (Get-PrestissimoExitSentence ([Convert]::ToInt64($hex.Substring(2), 16))) "the sentence for $hex is the Rust one"
+    }
+    # As PowerShell holds a program's exit code: a signed number, so a failure code is negative.
+    Assert-Equal $rustSentence['MISSING_DLL'] (Get-PrestissimoExitSentence -1073741515) 'a missing DLL (0xC0000135, as $LASTEXITCODE has it) says a DLL is missing'
+    Assert-True ($rustSentence['MISSING_DLL'].Contains('Reinstall Prestissimo')) 'and what to do'
+    Assert-Equal $rustSentence['CRASHED'] (Get-PrestissimoExitSentence -1073741819) 'a crash (0xC0000005)'
+    foreach ($code in @(1, 101, -1073741510, 0)) {
+        $hex = ConvertTo-PrestissimoExitHex $code
+        Assert-Equal ($rustSentence['OTHER_EXIT'].Replace('{code}', $hex)) (Get-PrestissimoExitSentence $code) "any other code ($hex) is given in hex"
+    }
+    Assert-Equal '0x00000001' (ConvertTo-PrestissimoExitHex 1) 'one is eight digits'
+    Assert-Equal '0xFFFFFFFF' (ConvertTo-PrestissimoExitHex -1) 'minus one is as Windows has it'
+    Assert-Equal '0xC0000135' (ConvertTo-PrestissimoExitHex 3221225781) 'a code above the signed range'
+
+    # The installer's check starts the installed prestissimo.exe with a quick command that starts no
+    # player, and names a program that would not start. The command is stubbed here.
+    $checkDir = 'C:\Users\Jane Doe\AppData\Local\Programs\prestissimo'
+    $script:QuickCalls = New-Object System.Collections.Generic.List[string]
+    $script:QuickExit = 0
+    function Invoke-PrestissimoQuickCommand {
+        param([string]$Program, [string[]]$Arguments)
+        $script:QuickCalls.Add("$Program $($Arguments -join ' ')")
+        if ($script:QuickExit -is [string]) { throw $script:QuickExit }
+        return $script:QuickExit
+    }
+    Assert-Equal '' (Get-PrestissimoStartProblem -TargetDir $checkDir) 'a program that runs is no problem'
+    Assert-Equal "$checkDir\prestissimo.exe plugin list" $script:QuickCalls[0] 'the check runs prestissimo plugin list of the installed program'
+    Assert-Equal 1 $script:QuickCalls.Count 'once'
+    $script:QuickExit = -1073741515
+    Assert-Equal $rustSentence['MISSING_DLL'] (Get-PrestissimoStartProblem -TargetDir $checkDir) 'a program that cannot find a DLL is told with the sentence for its code'
+    $script:QuickExit = -1073741701
+    Assert-Equal $rustSentence['DAMAGED_FILE'] (Get-PrestissimoStartProblem -TargetDir $checkDir) 'a damaged program file (0xC000007B)'
+    $script:QuickExit = 1
+    Assert-True ((Get-PrestissimoStartProblem -TargetDir $checkDir).StartsWith('Prestissimo stopped with code 0x00000001. ')) 'any other non-zero exit gives its code'
+    $script:QuickExit = 'Program ''prestissimo.exe'' failed to run: Access is denied'
+    $problem = Get-PrestissimoStartProblem -TargetDir $checkDir
+    Assert-True ($problem.StartsWith('Windows would not start ') -and $problem.Contains('Access is denied') -and $problem.Contains('security program')) 'a program Windows would not start at all is told, with what Windows said'
+    Assert-True (-not $problem.Contains([string][char]0x2014)) 'no em dash'
+    function Invoke-PrestissimoQuickCommand { throw 'a test tried to run a program' }
+    # The real command reads the exit code of a real program, negative as Windows gives a failure.
+    $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    Assert-Equal -1073741515 (& $script:RealQuickCommand -Program $cmdExe -Arguments @('/c', 'exit', '-1073741515')) 'the real command gives the exit code of a program that could not load'
+    Assert-Equal 0 (& $script:RealQuickCommand -Program $cmdExe -Arguments @('/c', 'exit', '0')) 'and 0 for one that ran'
 }
 finally {
     Remove-Item -LiteralPath $script:TempRoot -Recurse -Force -ErrorAction SilentlyContinue

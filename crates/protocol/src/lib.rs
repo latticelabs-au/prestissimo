@@ -8,6 +8,9 @@
 use serde::{Deserialize, Serialize};
 
 pub mod control;
+/// The words for why Prestissimo could not start or stopped, written once for every part that
+/// reports it.
+pub mod failure;
 /// Starting the player detached, and a window in a console of its own, with the process handle
 /// from the spawn.
 pub mod spawn;

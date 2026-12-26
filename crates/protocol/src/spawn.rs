@@ -73,6 +73,43 @@ pub fn spawn_in_new_console(program: &Path, args: &[&str]) -> std::io::Result<Sp
     detached::spawn_plain(program, args, CREATE_NEW_CONSOLE)
 }
 
+/// How the process ended, if it has within `wait`: the exit code Windows gave it (a program that
+/// could not load gives one such as `0xC0000135`, a DLL it needs is missing: see
+/// [`crate::failure`]). `None` when it still runs after `wait`. It sleeps until the process ends or
+/// the time is up, and costs nothing while nothing fails; a `wait` of zero only looks. The wait is
+/// on the process itself, not on the code, so a process that ended with 259 (`STILL_ACTIVE`) is
+/// still told from one that runs.
+#[cfg(windows)]
+pub fn exit_code(process: &mut Process, wait: std::time::Duration) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    // Rounded up, at least 0, and short of INFINITE (`u32::MAX`).
+    let millis = wait.as_nanos().div_ceil(1_000_000).min(u128::from(u32::MAX - 1)) as u32;
+    let handle = process.as_raw_handle();
+    // SAFETY: a valid process handle that lives as long as `process`; the call only waits.
+    if unsafe { detached::WaitForSingleObject(handle, millis) } != detached::WAIT_OBJECT_0 {
+        return None;
+    }
+    let mut code = 0u32;
+    // SAFETY: a valid process handle and an out pointer to a local.
+    (unsafe { detached::GetExitCodeProcess(handle, &mut code) } != 0).then_some(code)
+}
+
+/// Off Windows (so the protocol crate builds and tests anywhere): the child's exit code, if it has
+/// ended within `wait`. A child killed by a signal has none. (It takes the process by `&mut`, as
+/// the Windows one does, though only this one needs to: one signature serves both.)
+#[cfg(not(windows))]
+pub fn exit_code(process: &mut Process, wait: std::time::Duration) -> Option<u32> {
+    use std::time::Instant;
+    let deadline = Instant::now() + wait;
+    loop {
+        match process.try_wait() {
+            Ok(Some(status)) => return status.code().map(|code| code as u32),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(2)),
+            Ok(None) | Err(_) => return None,
+        }
+    }
+}
+
 /// Off Windows (so the protocol crate builds and tests anywhere): a plain spawn.
 #[cfg(not(windows))]
 pub fn spawn_in_new_console(program: &Path, args: &[&str]) -> std::io::Result<Spawned> {
@@ -161,7 +198,12 @@ mod detached {
         ) -> i32;
         fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
+        pub(super) fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
+        pub(super) fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     }
+
+    /// `WaitForSingleObject` returns this when the object is signalled: a process that ended.
+    pub(super) const WAIT_OBJECT_0: u32 = 0;
 
     const HANDLE_FLAG_INHERIT: u32 = 1;
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
@@ -583,5 +625,43 @@ mod tests {
         // SAFETY: a valid handle and an out pointer to a local.
         assert_ne!(unsafe { win::GetHandleInformation(process.as_raw_handle(), &mut flags) }, 0, "{}", std::io::Error::last_os_error());
         assert_eq!(flags & 1, 0, "HANDLE_FLAG_INHERIT is clear");
+    }
+
+    /// A program that ends has its exit code read, one that runs has none, and a wait that ends
+    /// at once for a program that ended already (a failure to load is such a program).
+    #[cfg(windows)]
+    #[test]
+    fn the_exit_code_of_a_program_that_ended_is_read() {
+        use std::path::PathBuf;
+        use std::time::{Duration, Instant};
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let cmd = system.join("System32").join("cmd.exe");
+        // What Windows gives a program that could not load a DLL it needs, as `cmd` reads it.
+        let mut started = spawn_detached(&cmd, &["/C", "exit -1073741515"], None).expect("starting cmd");
+        assert_eq!(exit_code(&mut started.process, Duration::from_secs(10)), Some(crate::failure::STATUS_DLL_NOT_FOUND));
+        let t = Instant::now();
+        assert_eq!(exit_code(&mut started.process, Duration::from_secs(10)), Some(crate::failure::STATUS_DLL_NOT_FOUND), "asked again");
+        assert!(t.elapsed() < Duration::from_secs(1), "an ended program is not waited for: {:?}", t.elapsed());
+        let mut started = spawn_detached(&cmd, &["/C", "exit 7"], None).expect("starting cmd");
+        assert_eq!(exit_code(&mut started.process, Duration::from_secs(10)), Some(7));
+
+        // One that runs has none, after the wait given.
+        let (_child, mut process) = stand_in();
+        let t = Instant::now();
+        assert_eq!(exit_code(&mut process, Duration::from_millis(100)), None);
+        assert!(t.elapsed() >= Duration::from_millis(90), "the wait is kept: {:?}", t.elapsed());
+        assert_eq!(exit_code(&mut process, Duration::ZERO), None, "a look alone");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_exit_code_of_a_child_that_ended_is_read() {
+        use std::time::Duration;
+        let mut started = spawn_detached(Path::new("sh"), &["-c", "exit 7"], None).expect("starting sh");
+        assert_eq!(exit_code(&mut started.process, Duration::from_secs(10)), Some(7));
+        let mut running = spawn_detached(Path::new("sleep"), &["30"], None).expect("starting sleep");
+        assert_eq!(exit_code(&mut running.process, Duration::from_millis(20)), None, "one that runs has none");
+        let _ = running.process.kill();
+        let _ = running.process.wait();
     }
 }

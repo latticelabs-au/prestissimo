@@ -606,6 +606,67 @@ function Write-PrestissimoNextSteps {
     foreach ($line in (Get-PrestissimoNextSteps -TokenOk $TokenOk -TargetDir $TargetDir)) { Write-Host $line }
 }
 
+# The words for a program that ended with an exit code, the same as crates/protocol/src/failure.rs
+# (PowerShell cannot read that crate): a program that cannot load (a DLL it needs is missing, a
+# file is damaged) fails before any of its own code runs, so what started it says why. The key is
+# the code in hex, as Windows gives it. A test in that crate reads this file and
+# tests/install.tests.ps1 reads that one, and each fails if a sentence or a code differs.
+$script:PrestissimoCrashed = 'Prestissimo crashed. Open it again. If it keeps happening, report it at github.com/latticelabs-au/prestissimo/issues.'
+$script:PrestissimoExitSentences = @{
+    '0xC0000135' = 'A DLL that Prestissimo needs is missing. Reinstall Prestissimo. If it still will not start, install Microsoft''s Visual C++ Redistributable.'
+    '0xC0000139' = 'A DLL that Prestissimo needs is the wrong version. Reinstall Prestissimo. If it still will not start, update Windows.'
+    '0xC000007B' = 'A Prestissimo program file is damaged, or is for another kind of PC. Reinstall Prestissimo from the 64-bit Windows download.'
+    '0xC0000005' = $script:PrestissimoCrashed
+    '0xC00000FD' = $script:PrestissimoCrashed
+    '0xC0000409' = $script:PrestissimoCrashed
+    '0xC0000374' = $script:PrestissimoCrashed
+    '0xC0000142' = 'Windows could not start Prestissimo. Restart your PC and try again. If it keeps happening, reinstall Prestissimo.'
+    '0xC0000022' = 'Windows did not let Prestissimo run. Check that a security program has not blocked it, then open it again.'
+}
+$script:PrestissimoOtherExit = 'Prestissimo stopped with code {code}. Open it again. If it keeps happening, report it at github.com/latticelabs-au/prestissimo/issues.'
+
+# An exit code as Windows gives it, in hex, eight digits: 0xC0000135. PowerShell holds a program's
+# exit code as a signed number, so a failure code such as 0xC0000135 is negative.
+function ConvertTo-PrestissimoExitHex {
+    param([long]$Code)
+    if ($Code -lt 0) { $Code = $Code + 4294967296 }
+    return ('0x{0:X8}' -f $Code)
+}
+
+# What to tell someone about a program that ended with this exit code: what went wrong and what to
+# do. A code with no sentence of its own is given in hex.
+function Get-PrestissimoExitSentence {
+    param([long]$Code)
+    $hex = ConvertTo-PrestissimoExitHex $Code
+    if ($script:PrestissimoExitSentences.ContainsKey($hex)) { return $script:PrestissimoExitSentences[$hex] }
+    return $script:PrestissimoOtherExit.Replace('{code}', $hex)
+}
+
+# Runs a program with arguments and gives its exit code. Its output is dropped: the check below
+# only asks whether it starts.
+function Invoke-PrestissimoQuickCommand {
+    param([string]$Program, [string[]]$Arguments)
+    & $Program @Arguments | Out-Null
+    return $LASTEXITCODE
+}
+
+# Starts the installed prestissimo.exe once, with a quick command that starts no player
+# (`prestissimo plugin list`, which never reaches the network), and says why it would not: '' when it
+# ran, else the sentence for the code it ended with. A program that cannot load fails before any of
+# its own code runs, so it cannot say why; this does, before the install says it is installed.
+function Get-PrestissimoStartProblem {
+    param([string]$TargetDir)
+    $program = Join-Path $TargetDir 'prestissimo.exe'
+    try {
+        $code = Invoke-PrestissimoQuickCommand -Program $program -Arguments @('plugin', 'list')
+    }
+    catch {
+        return "Windows would not start $program ($($_.Exception.Message)). Check that a security program has not blocked it, then run this again."
+    }
+    if ($null -eq $code -or $code -eq 0) { return '' }
+    return (Get-PrestissimoExitSentence $code)
+}
+
 function Invoke-PrestissimoInstall {
     param([string]$TargetDir, [switch]$SkipBuild)
     $ErrorActionPreference = 'Stop'
@@ -626,6 +687,10 @@ function Invoke-PrestissimoInstall {
     }
     $source = Get-PrestissimoSourceDir $root
     Update-PrestissimoInstallFolder -SourceDir $source -TargetDir $TargetDir -RelaySource (Get-PrestissimoRelaySource $root)
+    $problem = Get-PrestissimoStartProblem -TargetDir $TargetDir
+    if ($problem) {
+        throw "The programs were copied to $TargetDir, but prestissimo.exe would not start. $problem"
+    }
     try {
         Install-PrestissimoShortcut -TargetDir $TargetDir
         Write-Host 'Added Prestissimo to the Start menu.'

@@ -1,0 +1,258 @@
+//! The words for why Prestissimo could not start or stopped, written once.
+//!
+//! Every part that reports a failure reads them from here, so the window, the icon by the clock,
+//! the status line, `prestissimo-mcp` (and so an AI client) and the installer say the same thing:
+//! what went wrong, and what to do.
+//!
+//! A program that cannot load (a DLL it needs is missing, a file is damaged) fails before any of
+//! its own code runs, so it cannot explain itself. What started it explains it, from the exit
+//! code Windows gives it: [`exit_sentence`]. The sentences hold no other words of their own, so
+//! `install.ps1`, which is PowerShell and keeps a copy of them, can be checked against this file:
+//! a test here reads `install.ps1` and `tests/install.tests.ps1` reads this file, and each fails
+//! if a sentence differs.
+//!
+//! Each sentence is one plain line in a constant, in the user's words. A sentence that must name a
+//! code has `{code}` in it, which [`exit_sentence`] fills with the code in hex.
+
+/// What Windows gives as the exit code of a program whose DLL it needs is not found.
+pub const STATUS_DLL_NOT_FOUND: u32 = 0xC000_0135;
+/// A DLL it needs is there but lacks a function it calls: the wrong version.
+pub const STATUS_ENTRYPOINT_NOT_FOUND: u32 = 0xC000_0139;
+/// A program file or a DLL that is damaged, or built for another kind of PC.
+pub const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xC000_007B;
+/// The program crashed on a bad memory access.
+pub const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+/// A DLL of the program failed as it started, so Windows could not start the program.
+pub const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
+/// Windows (or a security program) would not let the program run.
+pub const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
+/// Other ways a program crashes: a stack that ran out, a failed safety check, a damaged heap.
+pub const STATUS_STACK_OVERFLOW: u32 = 0xC000_00FD;
+pub const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
+pub const STATUS_HEAP_CORRUPTION: u32 = 0xC000_0374;
+
+/// A DLL the program needs is missing. Windows does not say which one, so neither do we.
+pub const MISSING_DLL: &str = "A DLL that Prestissimo needs is missing. Reinstall Prestissimo. If it still will not start, install Microsoft's Visual C++ Redistributable.";
+/// A DLL the program needs is there, but it is not the version the program was made for.
+pub const WRONG_DLL: &str = "A DLL that Prestissimo needs is the wrong version. Reinstall Prestissimo. If it still will not start, update Windows.";
+/// A program file is damaged, or is not for this kind of PC.
+pub const DAMAGED_FILE: &str = "A Prestissimo program file is damaged, or is for another kind of PC. Reinstall Prestissimo from the 64-bit Windows download.";
+/// The program crashed.
+pub const CRASHED: &str = "Prestissimo crashed. Open it again. If it keeps happening, report it at github.com/latticelabs-au/prestissimo/issues.";
+/// Windows could not start the program.
+pub const NOT_STARTED: &str = "Windows could not start Prestissimo. Restart your PC and try again. If it keeps happening, reinstall Prestissimo.";
+/// Windows would not let the program run.
+pub const ACCESS_DENIED: &str = "Windows did not let Prestissimo run. Check that a security program has not blocked it, then open it again.";
+/// Any other exit code: the code, in hex, for whoever reports it.
+pub const OTHER_EXIT: &str = "Prestissimo stopped with code {code}. Open it again. If it keeps happening, report it at github.com/latticelabs-au/prestissimo/issues.";
+
+/// The exit code of a player that started and found its own build serving the pipe: nothing went
+/// wrong, and whoever started it attaches to the player that serves.
+pub const EXIT_SAME_BUILD: i32 = 2;
+/// The exit code of a player that started and found a window of its own holding the pipe (an older
+/// one: it refuses to hand over).
+pub const EXIT_OLDER_WINDOW: i32 = 3;
+/// The exit code of a player whose start failed in its own code (its library would not open, say):
+/// it said why in `headless.log` first.
+pub const EXIT_FAILED: i32 = 1;
+
+/// What the window and `prestissimo-mcp` say when a window from before the window became a view of
+/// the player holds the control pipe ([`EXIT_OLDER_WINDOW`]).
+pub const OLDER_WINDOW: &str = "An older Prestissimo window is open. Close it and open Prestissimo again.";
+/// What they say when the player ended with [`EXIT_FAILED`]: its own words are in the log.
+pub const PLAYER_FAILED: &str = r"Prestissimo's player could not start. See %LOCALAPPDATA%\prestissimo\headless.log for why.";
+/// What the window and `prestissimo-mcp` say when a player they started was not ready in time.
+pub const DID_NOT_START: &str = r"Prestissimo did not start in time. See %LOCALAPPDATA%\prestissimo\headless.log.";
+/// What the window says when the player's end of the connection went with no goodbye.
+pub const STOPPED_UNEXPECTEDLY: &str = r"Prestissimo stopped unexpectedly. See %LOCALAPPDATA%\prestissimo\headless.log.";
+
+/// The sentences for the exit codes that have one, as (code, sentence). Several codes share one
+/// (the ways a program crashes). The installer's copy has the same list.
+pub const NAMED_EXITS: [(u32, &str); 9] = [
+    (STATUS_DLL_NOT_FOUND, MISSING_DLL),
+    (STATUS_ENTRYPOINT_NOT_FOUND, WRONG_DLL),
+    (STATUS_INVALID_IMAGE_FORMAT, DAMAGED_FILE),
+    (STATUS_ACCESS_VIOLATION, CRASHED),
+    (STATUS_STACK_OVERFLOW, CRASHED),
+    (STATUS_STACK_BUFFER_OVERRUN, CRASHED),
+    (STATUS_HEAP_CORRUPTION, CRASHED),
+    (STATUS_DLL_INIT_FAILED, NOT_STARTED),
+    (STATUS_ACCESS_DENIED, ACCESS_DENIED),
+];
+
+/// The exit code as a Windows program reports it: Rust gives an `i32` where a `u32` is meant, and a
+/// failure code such as `0xC0000135` is negative then.
+pub fn code_from_i32(code: i32) -> u32 {
+    code as u32
+}
+
+/// The code in hex as it is written in the sentences: `0xC0000135`, always eight digits.
+pub fn hex(code: u32) -> String {
+    format!("{code:#010X}")
+}
+
+/// What to tell someone about a program that ended with `code`, in plain words: what went wrong
+/// and what to do. A code that has no sentence of its own gets [`OTHER_EXIT`] with the code in it.
+pub fn exit_sentence(code: u32) -> String {
+    match NAMED_EXITS.iter().find(|(named, _)| *named == code) {
+        Some((_, sentence)) => (*sentence).to_owned(),
+        None => OTHER_EXIT.replace("{code}", &hex(code)),
+    }
+}
+
+/// What to tell someone about the player they started, which ended with `code` before it served
+/// the control pipe (or as it did): [`exit_sentence`] for the codes Windows gives, and the words
+/// for the player's own codes. [`EXIT_SAME_BUILD`] is no failure, and is never asked about: the
+/// player that serves the pipe is the one to attach to.
+pub fn player_exit_sentence(code: u32) -> String {
+    match i32::try_from(code) {
+        Ok(0) => STOPPED_UNEXPECTEDLY.to_owned(),
+        Ok(EXIT_FAILED) => PLAYER_FAILED.to_owned(),
+        Ok(EXIT_OLDER_WINDOW) => OLDER_WINDOW.to_owned(),
+        _ => exit_sentence(code),
+    }
+}
+
+/// Whether a program ended with `code` because it could not start at all, so that starting it
+/// again changes nothing until something is repaired: a DLL is missing or the wrong version, a
+/// file is damaged, Windows could not start it or would not let it run. A crash is not one.
+pub fn cannot_start(code: u32) -> bool {
+    matches!(code, STATUS_DLL_NOT_FOUND | STATUS_ENTRYPOINT_NOT_FOUND | STATUS_INVALID_IMAGE_FORMAT | STATUS_DLL_INIT_FAILED | STATUS_ACCESS_DENIED)
+}
+
+/// The longest text a balloon from the icon by the clock holds, in UTF-16 units (Windows keeps 256
+/// including the end mark). Every sentence here fits.
+pub const BALLOON_UNITS: usize = 255;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The five codes the issue names, and what each says to do.
+    #[test]
+    fn each_named_exit_code_has_its_own_sentence() {
+        assert_eq!(exit_sentence(0xC000_0135), MISSING_DLL);
+        assert!(MISSING_DLL.contains("DLL") && MISSING_DLL.contains("missing") && MISSING_DLL.contains("Reinstall Prestissimo"), "{MISSING_DLL}");
+
+        assert_eq!(exit_sentence(0xC000_0139), WRONG_DLL);
+        assert!(WRONG_DLL.contains("DLL") && WRONG_DLL.contains("wrong version") && WRONG_DLL.contains("Reinstall Prestissimo"), "{WRONG_DLL}");
+
+        assert_eq!(exit_sentence(0xC000_007B), DAMAGED_FILE);
+        assert!(DAMAGED_FILE.contains("damaged") && DAMAGED_FILE.contains("another kind of PC") && DAMAGED_FILE.contains("Reinstall Prestissimo"), "{DAMAGED_FILE}");
+
+        assert_eq!(exit_sentence(0xC000_0005), CRASHED);
+        assert!(CRASHED.contains("crashed") && CRASHED.contains("Open it again"), "{CRASHED}");
+
+        assert_eq!(exit_sentence(0xC000_0142), NOT_STARTED);
+        assert!(NOT_STARTED.contains("Windows could not start Prestissimo") && NOT_STARTED.contains("Restart your PC"), "{NOT_STARTED}");
+
+        assert_eq!(exit_sentence(0xC000_0022), ACCESS_DENIED);
+        assert!(ACCESS_DENIED.contains("security program"), "{ACCESS_DENIED}");
+    }
+
+    /// The other ways a program crashes read as a crash.
+    #[test]
+    fn the_other_ways_to_crash_say_it_crashed() {
+        for code in [STATUS_STACK_OVERFLOW, STATUS_STACK_BUFFER_OVERRUN, STATUS_HEAP_CORRUPTION] {
+            assert_eq!(exit_sentence(code), CRASHED, "{}", hex(code));
+        }
+    }
+
+    /// A code with no sentence of its own is given in hex, eight digits, and says what to do.
+    #[test]
+    fn any_other_code_is_given_in_hex() {
+        for (code, shown) in [(1, "0x00000001"), (0xC000_0094, "0xC0000094"), (0xFFFF_FFFF, "0xFFFFFFFF"), (101, "0x00000065")] {
+            let said = exit_sentence(code);
+            assert!(said.starts_with(&format!("Prestissimo stopped with code {shown}. ")), "{said}");
+            assert!(said.contains("Open it again."), "{said}");
+            assert!(!said.contains("{code}"), "{said}");
+        }
+    }
+
+    /// The code reaches the words as Windows gives it: Rust reads a program's exit code as an `i32`,
+    /// so `0xC0000135` arrives as -1073741515.
+    #[test]
+    fn an_exit_code_that_is_negative_in_rust_is_the_code_windows_gave() {
+        assert_eq!(code_from_i32(-1_073_741_515), 0xC000_0135);
+        assert_eq!(exit_sentence(code_from_i32(-1_073_741_515)), MISSING_DLL);
+        assert_eq!(code_from_i32(2), 2);
+        assert_eq!(code_from_i32(-1), 0xFFFF_FFFF);
+        assert_eq!(hex(0xC000_0135), "0xC0000135");
+        assert_eq!(hex(0), "0x00000000");
+    }
+
+    /// Only a program that could not load, or start, or run, says "reinstall" or "restart": a crash
+    /// and an ordinary exit are not that.
+    #[test]
+    fn only_a_start_that_cannot_work_again_is_one_that_cannot_start() {
+        for code in [STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND, STATUS_INVALID_IMAGE_FORMAT, STATUS_DLL_INIT_FAILED, STATUS_ACCESS_DENIED] {
+            assert!(cannot_start(code), "{}", hex(code));
+        }
+        for code in [0, 1, 2, 3, STATUS_ACCESS_VIOLATION, STATUS_STACK_OVERFLOW, STATUS_STACK_BUFFER_OVERRUN, STATUS_HEAP_CORRUPTION, 0xC000_013A, u32::MAX] {
+            assert!(!cannot_start(code), "{}", hex(code));
+        }
+    }
+
+    /// The words follow the house style: plain sentences, no em dash, no placeholder left, each
+    /// short enough for a balloon from the icon by the clock, and each ending in a full stop.
+    #[test]
+    fn every_sentence_is_plain_and_fits_a_balloon() {
+        let em_dash = '\u{2014}';
+        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, OTHER_EXIT, DID_NOT_START, STOPPED_UNEXPECTEDLY, OLDER_WINDOW, PLAYER_FAILED] {
+            assert!(!sentence.contains(em_dash), "{sentence}");
+            assert!(sentence.ends_with('.'), "{sentence}");
+            assert!(sentence.is_ascii(), "{sentence}");
+            assert!(sentence.encode_utf16().count() <= BALLOON_UNITS, "{} units: {sentence}", sentence.encode_utf16().count());
+        }
+        // The one that has a code in it fits with the longest code filled in.
+        assert!(exit_sentence(0xFFFF_FFFF).encode_utf16().count() <= BALLOON_UNITS);
+        // A sentence that names a place to look names one that is there for what it reports: a
+        // program that could not load wrote no log, so none of its sentences points to one.
+        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, OTHER_EXIT] {
+            assert!(!sentence.contains("headless.log"), "{sentence}");
+        }
+    }
+
+    /// The player's own codes: it started and ended with 0 (it quit as it started), 1 (its start
+    /// failed, and `headless.log` says why), or 3 (an older window holds the pipe). Windows' codes
+    /// are the ones above.
+    #[test]
+    fn the_players_own_exit_codes_have_their_own_words() {
+        assert_eq!(player_exit_sentence(0), STOPPED_UNEXPECTEDLY);
+        assert_eq!(player_exit_sentence(1), PLAYER_FAILED);
+        assert!(PLAYER_FAILED.contains("headless.log"), "{PLAYER_FAILED}");
+        assert_eq!(player_exit_sentence(3), OLDER_WINDOW);
+        assert_eq!(player_exit_sentence(0xC000_0135), MISSING_DLL);
+        assert_eq!(player_exit_sentence(0xC000_0005), CRASHED);
+        assert!(player_exit_sentence(101).starts_with("Prestissimo stopped with code 0x00000065. "), "a panic");
+        assert_eq!((EXIT_SAME_BUILD, EXIT_OLDER_WINDOW, EXIT_FAILED), (2, 3, 1), "the codes a starter has always read");
+        // The installer's quick command has code 1 of its own, and says why itself: `exit_sentence`,
+        // which it uses, has no log to point to for it.
+        assert!(exit_sentence(1).starts_with("Prestissimo stopped with code 0x00000001. "));
+    }
+
+    /// The list and the match agree: each code in the list gives its own sentence.
+    #[test]
+    fn the_list_of_named_codes_is_what_exit_sentence_reads() {
+        let mut seen = std::collections::HashSet::new();
+        for (code, sentence) in NAMED_EXITS {
+            assert!(seen.insert(code), "{} is listed twice", hex(code));
+            assert_eq!(exit_sentence(code), sentence);
+        }
+    }
+
+    /// `install.ps1` keeps its own copy of the sentences (PowerShell cannot read this crate), and
+    /// the two must not drift: every sentence here is in it word for word, and every code in
+    /// [`NAMED_EXITS`] too. `tests/install.tests.ps1` checks the other way, that its function gives
+    /// each of these.
+    #[test]
+    fn the_installers_copy_of_the_words_is_the_same() {
+        let script = include_str!("../../../install.ps1");
+        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, OTHER_EXIT] {
+            assert!(script.contains(&format!("'{}'", sentence.replace('\'', "''"))), "install.ps1 has no copy of: {sentence}");
+        }
+        for (code, _) in NAMED_EXITS {
+            assert!(script.contains(&format!("0x{code:08X}")), "install.ps1 does not name {}", hex(code));
+        }
+    }
+}
