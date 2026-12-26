@@ -188,10 +188,13 @@ pub(crate) struct Shared {
     tray_wanted: AtomicBool,
     /// The icon shows. Changes of the tooltip are forwarded for it even while SMTC is off.
     tray_up: AtomicBool,
-    /// The failures the icon was asked to say ([`Shared::notify`]), each by its words: one is said
-    /// once while the player runs, so a failure that comes again is not.
+    /// The failures the icon has said ([`Shared::notify`]), each by its words: one is said once
+    /// while the player runs, so a failure that comes again is not. A failure is here only once a
+    /// balloon was shown for it. Locked before [`Shared::notices`] when both are.
     told: Mutex<HashSet<String>>,
-    /// What the icon is to say by a balloon, for the window's thread to take.
+    /// What the icon is to say by a balloon and has not yet, for the window's thread to take: it
+    /// stays here while the icon does not show (Explorer is not up yet, the add was refused), until
+    /// it does.
     notices: Mutex<VecDeque<String>>,
     /// Explorer's side of the icon; None is the real one. The tests give their own, so that none
     /// of them puts an icon in the real notification area.
@@ -221,16 +224,38 @@ impl Shared {
 
     /// Asks the icon to say a failure of the player by a balloon: once per cause (the same words
     /// are never said twice while the player runs), and only while no window is attached (a window
-    /// shows the failure on its status line). It never waits: the window thread shows it. Whether
-    /// the icon was asked.
+    /// shows the failure on its status line). It never waits: the window thread shows it, now or as
+    /// soon as the icon shows (a cause is used up only by a balloon that was shown). Whether the
+    /// icon was newly asked: false for words that were said or already wait.
     pub(crate) fn notify(&self, text: &str, window_attached: bool) -> bool {
-        if window_attached || !lock(&self.told).insert(text.to_owned()) {
+        if window_attached {
             return false;
         }
-        lock(&self.notices).push_back(text.to_owned());
+        {
+            let told = lock(&self.told);
+            let mut notices = lock(&self.notices);
+            if told.contains(text) || notices.iter().any(|waiting| waiting == text) {
+                return false;
+            }
+            notices.push_back(text.to_owned());
+        }
         // No window yet: the thread takes what waits as its window comes up.
         self.post(platform::WM_TRAY_NOTICE);
         true
+    }
+
+    /// The words that wait to be said, the first of them: None when none wait.
+    fn waiting_notice(&self) -> Option<String> {
+        lock(&self.notices).front().cloned()
+    }
+
+    /// A balloon was shown for `text`: its cause is used up. Marked said before it leaves the line, so
+    /// a repeat that comes between finds it in one of the two.
+    fn notice_said(&self, text: &str) {
+        let mut told = lock(&self.told);
+        let mut notices = lock(&self.notices);
+        told.insert(text.to_owned());
+        notices.retain(|waiting| waiting != text);
     }
 
     /// Why SMTC must fail to come up (tests only); None: bring it up.
@@ -661,11 +686,10 @@ mod platform {
                 // (A request made after the window was set posts a message; one made before it was
                 // set is seen here, as the flag is set before the window is looked at.)
                 state.show();
+                // (Adding the icon says what it was asked to say before the window existed.)
                 if shared.tray_wanted.load(Ordering::Acquire) {
                     state.add_tray();
                 }
-                // What the icon was asked to say before the window existed.
-                state.show_notices();
                 pump();
                 // No message may reach the handle from now on.
                 *lock(&shared.window) = None;
@@ -857,6 +881,10 @@ mod platform {
                 drop(icon);
                 if let Some(added) = added {
                     self.tell(added);
+                    // The icon is back: what it could not say while it was gone.
+                    if added {
+                        self.say_waiting();
+                    }
                 }
             }
         }
@@ -906,17 +934,32 @@ mod platform {
         fn add_tray(&self) {
             let added = self.icon.borrow_mut().add();
             self.tell(added);
+            // What was asked to be said while there was no icon.
+            if added {
+                self.say_waiting();
+            }
             self.catch_up();
         }
 
-        /// Says what the icon was asked to say, one balloon each, under the player's name. A
-        /// balloon is the shell's to show or not (a quiet hour, an icon that is hidden): there is
-        /// nothing to do when it does not, and the failure is on the status line and in the log.
-        fn show_notices(&self) {
-            let waiting: Vec<String> = lock(&self.shared.notices).drain(..).collect();
-            for text in waiting {
-                let _ = self.icon.borrow_mut().balloon(tray::BALLOON_TITLE, &text);
+        /// Says what the icon was asked to say, one balloon each, under the player's name, in the
+        /// order it was asked. A balloon that could not be shown (the icon is not up, the shell
+        /// refused) stays asked, with what comes after it, and is shown as the icon shows (see
+        /// [`State::add_tray`]): the cause is used up only by a balloon that was shown. A balloon
+        /// the shell takes may still not be seen (a quiet hour, an icon that is hidden): that is the
+        /// shell's, and the failure is on the status line and in the log besides.
+        fn say_waiting(&self) {
+            while let Some(text) = self.shared.waiting_notice() {
+                if !self.icon.borrow_mut().balloon(tray::BALLOON_TITLE, &text) {
+                    return;
+                }
+                self.shared.notice_said(&text);
             }
+        }
+
+        /// The icon was asked to say a failure: says what waits, and does what came while the icon
+        /// was busy.
+        fn show_notices(&self) {
+            self.say_waiting();
             self.catch_up();
         }
 

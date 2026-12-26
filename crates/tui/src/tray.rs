@@ -59,8 +59,9 @@ pub fn tray_action(menu_id: u16) -> Option<TrayAction> {
 /// The longest tooltip, in UTF-16 units: Windows keeps 128 including the end mark.
 pub const TOOLTIP_UNITS: usize = 127;
 
-/// The longest balloon text, in UTF-16 units: Windows keeps 256 including the end mark.
-pub const BALLOON_UNITS: usize = 255;
+/// The longest balloon text, in UTF-16 units: Windows keeps 256 including the end mark. It is
+/// written once, with the sentences that must fit it ([`prestissimo_protocol::failure`]).
+pub use prestissimo_protocol::failure::BALLOON_UNITS;
 /// The longest balloon title: 64 including the end mark.
 pub const BALLOON_TITLE_UNITS: usize = 63;
 /// What a balloon from the icon is titled.
@@ -1151,6 +1152,67 @@ mod tests {
             let said = balloons(&hook).remove(0).info;
             assert_eq!(said.encode_utf16().count(), crate::tray::BALLOON_UNITS, "cut to what a balloon holds");
             assert!(said.chars().all(|c| c == 'w'));
+            drop(keys);
+        }
+
+        /// A failure told while the icon does not show (Explorer is not up as the player starts at
+        /// sign-in, or the add was refused) is not lost: it waits, once however often it is told, and
+        /// is said the moment the icon shows, and only then is its cause used up.
+        #[test]
+        fn a_failure_told_while_the_icon_does_not_show_is_said_when_it_does() {
+            use prestissimo_protocol::failure::{CRASHED, MISSING_DLL};
+            let hook = Arc::new(Hook::default());
+            hook.refuse.store(true, Ordering::Relaxed);
+            let (keys, inbox, hwnd) = window(&hook);
+            keys.add_tray();
+            wait_until("the refused add", || hook.count(NIM_ADD) == 1);
+            assert!(keys.notify(MISSING_DLL, false), "asked, with no icon to say it by");
+            assert!(!keys.notify(MISSING_DLL, false), "it waits already");
+            assert!(keys.notify(CRASHED, false), "another cause waits too");
+
+            // Explorer comes up and tells every top-level window: the icon is added, and says what it
+            // could not. Window messages come in the order they were posted, so the notice was seen
+            // (and had nothing to say it by) before this.
+            hook.refuse.store(false, Ordering::Relaxed);
+            // SAFETY: posts to our own window.
+            unsafe { PostMessageW(Some(hwnd), taskbar_created(), WPARAM(0), LPARAM(0)) }.expect("posted");
+            wait_until("both balloons", || balloons(&hook).len() == 2);
+            let said: Vec<String> = balloons(&hook).into_iter().map(|c| c.info).collect();
+            assert_eq!(said, [MISSING_DLL, CRASHED], "in the order they were told, once each");
+            // The icon was there before either balloon was.
+            let calls = hook.messages();
+            let second_add = calls.iter().rposition(|m| *m == NIM_ADD.0).expect("the icon was added");
+            let first_balloon = hook.calls.lock().unwrap().iter().position(|c| c.flags & NIF_INFO.0 != 0).expect("a balloon");
+            assert!(first_balloon > second_add, "the balloon came after the add: {calls:?}");
+            wait_until("word that it shows", || updates(&inbox).contains(&"TrayShown(true)".to_owned()));
+
+            // Said now: used up.
+            assert!(!keys.notify(MISSING_DLL, false), "once per cause, once it was said");
+            assert!(!keys.notify(CRASHED, false));
+            drop(keys);
+            assert_eq!(balloons(&hook).len(), 2, "no balloon came twice");
+        }
+
+        /// A balloon the shell refuses while the icon shows is not used up either: it waits for the
+        /// icon to be added again, as it is when Explorer restarts.
+        #[test]
+        fn a_balloon_the_shell_refuses_is_said_again_when_the_icon_comes_back() {
+            use prestissimo_protocol::failure::MISSING_DLL;
+            let hook = Arc::new(Hook::default());
+            let (keys, inbox, hwnd) = window(&hook);
+            keys.add_tray();
+            wait_until("the add", || hook.count(NIM_ADD) == 1);
+            wait_until("word that it shows", || updates(&inbox) == ["TrayShown(true)"]);
+            hook.refuse.store(true, Ordering::Relaxed);
+            assert!(keys.notify(MISSING_DLL, false));
+            wait_until("the refused balloon", || balloons(&hook).len() == 1);
+            hook.refuse.store(false, Ordering::Relaxed);
+            // Explorer restarted: the icon comes back, and says it again.
+            // SAFETY: posts to our own window.
+            unsafe { PostMessageW(Some(hwnd), taskbar_created(), WPARAM(0), LPARAM(0)) }.expect("posted");
+            wait_until("the balloon again", || balloons(&hook).len() == 2);
+            assert_eq!(balloons(&hook)[1].info, MISSING_DLL);
+            assert!(!keys.notify(MISSING_DLL, false), "said now");
             drop(keys);
         }
 
