@@ -52,7 +52,7 @@ use prestissimo_library::{Album, LibrarySource, Playlist, Song};
 use prestissimo_protocol::control::{pipe_name, ControlRequest, ControlResponse, NowPlaying, SongInfo};
 use prestissimo_protocol::window::{read_output, Key, KeyCode as WindowKeyCode, KeyKind, WindowInput, WindowOutput};
 use prestissimo_tui::app::search::Section;
-use prestissimo_tui::app::{CatalogState, PlayState, WARM_RETRY};
+use prestissimo_tui::app::{CatalogState, PlayState, SearchRow, WARM_RETRY};
 use prestissimo_tui::control::player_args;
 use prestissimo_tui::state::{self, OpenOn};
 use prestissimo_tui::window::{self, Attached, Outcome, Started, Waited, PLAYER_READY_WAIT};
@@ -145,6 +145,23 @@ fn launch_search_play_next_quit_with_the_real_engine() {
     }
     assert!(!app.search_results().is_empty(), "no results for {query:?}");
     println!("search {query:?}: {} results", app.search_results().len());
+    // A fresh search puts the cursor on the library's first row in display order (Artists, Albums,
+    // Playlists, Songs), so Enter there opens an artist's page. Down to the first library song
+    // that can play, as a person looking for a song does.
+    let mut under_cursor = None;
+    for _ in 0..100 {
+        if app.search_cursor_section() == Some(Section::Songs) {
+            if let Some(SearchRow::Library(song)) = app.search_row_at_cursor() {
+                if song.catalog_id.is_some() {
+                    under_cursor = song.catalog_id.clone();
+                    break;
+                }
+            }
+        }
+        press(&mut app, KeyCode::Down);
+    }
+    assert_eq!(app.search_cursor_section(), Some(Section::Songs), "the cursor reaches the library's songs");
+    let under_cursor = under_cursor.expect("a library song that can play, under the cursor");
     let _ = pump(&mut app, Duration::from_millis(1500), |_| false); // reading the results
     let t = Instant::now();
     press(&mut app, KeyCode::Enter);
@@ -155,6 +172,7 @@ fn launch_search_play_next_quit_with_the_real_engine() {
     );
     let first_play = first_play.unwrap_or_else(|| panic!("the chosen song did not play; status: {:?}", app.status()));
     let playing = app.queue().current().and_then(|s| s.catalog_id.clone()).unwrap();
+    assert_eq!(playing, under_cursor, "the song under the cursor is the one that plays");
     println!(
         "Enter -> playing: {} ms (launch -> audio {} ms)",
         first_play.as_millis(),
@@ -250,6 +268,8 @@ fn catalogue_search_finds_and_plays_a_song_from_apple_music() {
         press(&mut app, KeyCode::Down);
     }
     assert_eq!(app.search_cursor_section(), Some(Section::CatalogSongs), "the cursor reaches Apple Music's songs");
+    // The engine is asked to prepare the song under the cursor only once it is up: say which it was.
+    println!("engine alive when the cursor came to rest: {}", app.engine_alive());
     let _ = pump(&mut app, Duration::from_millis(1500), |_| false);
     let t = Instant::now();
     press(&mut app, KeyCode::Enter);
