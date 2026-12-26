@@ -613,8 +613,8 @@ function Write-PrestissimoNextSteps {
 # tests/install.tests.ps1 reads that one, and each fails if a sentence or a code differs.
 $script:PrestissimoCrashed = 'Prestissimo crashed. Open it again. If it keeps happening, report it at github.com/latticelabs-au/prestissimo/issues.'
 $script:PrestissimoDamagedFile = 'A Prestissimo program file is damaged, or is for another kind of PC. Reinstall Prestissimo from the 64-bit Windows download.'
-$script:PrestissimoAccessDenied = 'Windows did not let Prestissimo run. A security program blocked it. Allow Prestissimo in Windows Security (Protection history) or in your security program, reinstall it if it was removed, then open it again.'
-$script:PrestissimoPolicyBlocked = 'Windows did not let Prestissimo run. Smart App Control or a policy on this PC blocks it. Smart App Control cannot allow one app: turn it off in Windows Security (App and browser control), or ask whoever manages this PC.'
+$script:PrestissimoAccessDenied = 'Windows did not let Prestissimo run. A security program likely blocked it. Allow Prestissimo in Windows Security (Protection history) or in your security program, reinstall it if it was removed, then open it again.'
+$script:PrestissimoPolicyBlocked = 'Windows did not let Prestissimo run. Smart App Control or a policy on this PC blocks it. Smart App Control cannot allow one app: turn it off in Windows Security (App & browser control), or ask whoever manages this PC.'
 $script:PrestissimoExitSentences = @{
     '0xC0000135' = 'A DLL that Prestissimo needs is missing. Reinstall Prestissimo. If it still will not start on a Windows N edition, install Microsoft''s Media Feature Pack.'
     '0xC0000139' = 'A DLL that Prestissimo needs is the wrong version. Reinstall Prestissimo. If it still will not start, update Windows.'
@@ -631,11 +631,11 @@ $script:PrestissimoOtherExit = 'Prestissimo stopped with code {code}. Open it ag
 # The words for a program that Windows would not start at all: the call that starts it fails, so
 # there is no exit code (a damaged file, a file for another kind of PC, a security program or a
 # policy refusing it). 5, 225 and 226 are a security program, which Windows Security can allow;
-# 577 and 1260 (group policy or AppLocker) and 4551, 4556 to 4559 and 4580 to 4582 (Smart App
-# Control or App Control) are a policy, which it cannot: Smart App Control allows no one app, so
-# the way round it is to turn it off, and a policy is its administrator's. The key is the error's
-# number, as Windows gives it (the same list as NAMED_SPAWN_ERRORS in failure.rs, checked the same
-# way).
+# 577 (a signature or hash that does not check), 1260 (group policy or AppLocker) and 4551, 4556
+# to 4559 and 4580 to 4582 (Smart App Control or App Control) are a policy, which it cannot: Smart
+# App Control allows no one app, so the way round it is to turn it off, and a policy is its
+# administrator's. The key is the error's number, as Windows gives it (the same list as
+# NAMED_SPAWN_ERRORS in failure.rs, checked the same way).
 $script:PrestissimoSpawnSentences = @{
     '193' = $script:PrestissimoDamagedFile
     '216' = $script:PrestissimoDamagedFile

@@ -259,22 +259,23 @@ before uninstalling, and remove the connector in claude.ai.
   is for another kind of PC" is `0xC000007B`: reinstall from the 64-bit Windows download. "Crashed"
   is `0xC0000005`: open it again, and report it if it keeps happening. "Windows could not start
   Prestissimo" is `0xC0000142`: restart the PC. "Windows did not let Prestissimo run. A security
-  program blocked it" is `0xC0000022`: allow Prestissimo in Windows Security (Protection history) or
-  in your security program, and open it again. Any other code is given in hex.
+  program likely blocked it" is `0xC0000022`: allow Prestissimo in Windows Security (Protection
+  history) or in your security program, reinstall it if it was removed, and open it again. Any other
+  code is given in hex.
 - **Windows would not start a program at all**: a program file that is damaged or built for another
   kind of PC (errors 193 and 216) says the same as `0xC000007B`. Two kinds of block say "Windows did
   not let Prestissimo run", and each says what is true of it:
   - **A security program** (5 access denied, 225 and 226 a virus or unwanted software found, and the
-    file removed): allow Prestissimo in Windows Security (Protection history) or in the security
+    file removed; a file's access rights give 5 too, so the sentence says "likely"): allow Prestissimo in Windows Security (Protection history) or in the security
     program, and reinstall it if it was removed. Reinstalling alone does not help.
-  - **Smart App Control or a policy on the PC**: 577 (the signature does not check), 1260 (group policy
+  - **Smart App Control or a policy on the PC**: 577 (a signature or hash that does not check), 1260 (group policy
     or AppLocker) and, from Smart App Control or an App Control policy, 4551 (the policy does not
     allow it) and the reputation checks 4556 (malicious), 4557 (unwanted software), 4558 (a dangerous
     kind of file), 4559 (the check could not be done offline), 4580 (an unfamiliar file), 4581 (no
     reputation could be had) and 4582 (denied by name). Allowing Prestissimo in Windows Security does
     nothing here. Smart App Control cannot allow one app (Microsoft's answer is at
     https://support.microsoft.com/kb/5008908): the only way round it is to turn it off in Windows
-    Security (App and browser control), and a policy is for whoever manages the PC to change. Smart
+    Security (App & browser control), and a policy is for whoever manages the PC to change. Smart
     App Control refuses the releases because their programs are not signed and have no reputation
     yet; signing them is tracked in issue #90.
 

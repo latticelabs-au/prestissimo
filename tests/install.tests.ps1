@@ -777,6 +777,7 @@ try {
     }
     Assert-True ($rustSentence['ACCESS_DENIED'].Contains('Allow Prestissimo in Windows Security')) 'a security program: allow Prestissimo, not reinstall alone'
     Assert-True ($rustSentence['ACCESS_DENIED'].Contains('Protection history')) 'and where in Windows Security'
+    Assert-True ($rustSentence['ACCESS_DENIED'].Contains('A security program likely blocked it.')) 'the cause is the likeliest one, not a fact'
     Assert-True (-not $rustSentence['ACCESS_DENIED'].Contains('Smart App Control')) 'a security program is not Smart App Control'
     # Smart App Control or a policy refuses it (a signature that does not check, group policy or
     # AppLocker, Smart App Control or App Control: the policy violation and each reputation check that
@@ -786,7 +787,7 @@ try {
         Assert-True ($rustError.Values -contains $number) "the Rust file names error $number"
     }
     Assert-True ($rustSentence['POLICY_BLOCKED'].Contains('Smart App Control cannot allow one app')) 'a policy: Smart App Control cannot allow one app'
-    Assert-True ($rustSentence['POLICY_BLOCKED'].Contains('turn it off in Windows Security (App and browser control)')) 'turn it off'
+    Assert-True ($rustSentence['POLICY_BLOCKED'].Contains('turn it off in Windows Security (App & browser control)')) 'turn it off'
     Assert-True ($rustSentence['POLICY_BLOCKED'].Contains('ask whoever manages this PC')) 'or ask whoever manages the PC'
     Assert-True (-not $rustSentence['POLICY_BLOCKED'].Contains('Allow Prestissimo')) 'a policy is not told to allow Prestissimo, which would do nothing'
     Assert-Equal $rustSentence['ACCESS_DENIED'] (Get-PrestissimoExitSentence -1073741790) 'the exit code for a refused start (0xC0000022) is a security program'

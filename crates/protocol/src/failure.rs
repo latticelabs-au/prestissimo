@@ -51,16 +51,17 @@ pub const DAMAGED_FILE: &str = "A Prestissimo program file is damaged, or is for
 pub const CRASHED: &str = "Prestissimo crashed. Open it again. If it keeps happening, report it at github.com/latticelabs-au/prestissimo/issues.";
 /// Windows could not start the program.
 pub const NOT_STARTED: &str = "Windows could not start Prestissimo. Restart your PC and try again. If it keeps happening, reinstall Prestissimo.";
-/// Windows would not let the program run because a security program blocked it (a virus alert, say),
-/// or would not give it access. Allowing it where that program says so is what helps, and a security
-/// program that removed the file makes a reinstall needed after that.
-pub const ACCESS_DENIED: &str = "Windows did not let Prestissimo run. A security program blocked it. Allow Prestissimo in Windows Security (Protection history) or in your security program, reinstall it if it was removed, then open it again.";
+/// Windows would not let the program run, most likely because a security program blocked it (a virus
+/// alert, say). Error 5 and the exit code `0xC0000022` can also come from a file's access rights, so
+/// the cause is hedged, and the steps are kept: allowing it where that program says so is what helps,
+/// and a security program that removed the file makes a reinstall needed after that.
+pub const ACCESS_DENIED: &str = "Windows did not let Prestissimo run. A security program likely blocked it. Allow Prestissimo in Windows Security (Protection history) or in your security program, reinstall it if it was removed, then open it again.";
 /// Windows would not let the program run because of Smart App Control or a policy on the PC
 /// (App Control, AppLocker, group policy). Allowing Prestissimo in Windows Security does nothing
 /// here: Smart App Control cannot allow one app (Microsoft's FAQ, https://support.microsoft.com/kb/5008908),
 /// so turning it off is the only way round it, and a policy is the PC's administrator's to change.
 /// Signing the releases, which would let Smart App Control run them, is issue #90.
-pub const POLICY_BLOCKED: &str = "Windows did not let Prestissimo run. Smart App Control or a policy on this PC blocks it. Smart App Control cannot allow one app: turn it off in Windows Security (App and browser control), or ask whoever manages this PC.";
+pub const POLICY_BLOCKED: &str = "Windows did not let Prestissimo run. Smart App Control or a policy on this PC blocks it. Smart App Control cannot allow one app: turn it off in Windows Security (App & browser control), or ask whoever manages this PC.";
 /// Any other exit code: the code, in hex, for whoever reports it.
 pub const OTHER_EXIT: &str = "Prestissimo stopped with code {code}. Open it again. If it keeps happening, report it at github.com/latticelabs-au/prestissimo/issues.";
 
@@ -259,6 +260,8 @@ mod tests {
         // It says who blocked it and what to do about it: reinstalling alone does nothing for a block.
         assert!(ACCESS_DENIED.contains("security program") && ACCESS_DENIED.contains("Allow Prestissimo in Windows Security") && ACCESS_DENIED.contains("Protection history"), "{ACCESS_DENIED}");
         assert!(ACCESS_DENIED.contains("reinstall it if it was removed"), "{ACCESS_DENIED}");
+        // The cause is only the likeliest one (a file's access rights give error 5 too), so it is hedged.
+        assert!(ACCESS_DENIED.contains("A security program likely blocked it."), "{ACCESS_DENIED}");
         assert!(!ACCESS_DENIED.contains("Smart App Control"), "a security program is not Smart App Control: {ACCESS_DENIED}");
     }
 
@@ -398,7 +401,7 @@ mod tests {
         assert!(POLICY_BLOCKED.starts_with("Windows did not let Prestissimo run."), "{POLICY_BLOCKED}");
         assert!(POLICY_BLOCKED.contains("Smart App Control or a policy on this PC blocks it"), "{POLICY_BLOCKED}");
         assert!(POLICY_BLOCKED.contains("Smart App Control cannot allow one app"), "{POLICY_BLOCKED}");
-        assert!(POLICY_BLOCKED.contains("turn it off in Windows Security (App and browser control)"), "{POLICY_BLOCKED}");
+        assert!(POLICY_BLOCKED.contains("turn it off in Windows Security (App & browser control)"), "{POLICY_BLOCKED}");
         assert!(POLICY_BLOCKED.contains("ask whoever manages this PC"), "{POLICY_BLOCKED}");
         assert!(!POLICY_BLOCKED.contains("Allow Prestissimo") && !POLICY_BLOCKED.contains("reinstall"), "{POLICY_BLOCKED}");
         assert_ne!(POLICY_BLOCKED, ACCESS_DENIED);

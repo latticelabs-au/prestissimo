@@ -317,9 +317,9 @@ Library crates:
   An error from the call that starts a program (rather than an exit code) is `spawn_sentence`, from
   its Win32 error number, with its own table the installer copies too (`NAMED_SPAWN_ERRORS`). Two
   sentences say "Windows did not let Prestissimo run", each for what is true of its cause:
-  `ACCESS_DENIED` for a security program (5, 225, 226, and the exit code `0xC0000022`) says to allow
-  Prestissimo in Windows Security (Protection history) or the program, and to reinstall it if it was
-  removed; `POLICY_BLOCKED` for Smart App Control or a policy (577, 1260 for group policy or
+  `ACCESS_DENIED` for a security program (5, 225, 226, and the exit code `0xC0000022`; it says
+  "likely", as a file's access rights give 5 and `0xC0000022` too) says to allow Prestissimo in
+  Windows Security (Protection history) or the program, and to reinstall it if it was removed; `POLICY_BLOCKED` for Smart App Control or a policy (577, 1260 for group policy or
   AppLocker, and 4551, 4556 to 4559 and 4580 to 4582 for Smart App Control and App Control) says
   that Smart App Control cannot allow one app (Microsoft's FAQ, https://support.microsoft.com/kb/5008908),
   so it is turned off in Windows Security or the PC's administrator is asked. That sentence never
