@@ -11,8 +11,9 @@
 use crossterm::event::{Event as TermEvent, KeyCode as TermKeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse};
 use prestissimo_protocol::failure::{
-    ACCESS_DENIED, CRASHED, DAMAGED_FILE, MISSING_DLL, NOT_STARTED, OTHER_EXIT, PLAYER_FAILED, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION,
-    STATUS_DLL_INIT_FAILED, STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND, STATUS_INVALID_IMAGE_FORMAT, WRONG_DLL,
+    spawn_sentence, ACCESS_DENIED, CRASHED, DAMAGED_FILE, ERROR_ACCESS_DENIED, ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH,
+    ERROR_VIRUS_INFECTED, MISSING_DLL, NOT_STARTED, OTHER_EXIT, PLAYER_FAILED, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_DLL_INIT_FAILED,
+    STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND, STATUS_INVALID_IMAGE_FORMAT, WRONG_DLL,
 };
 use prestissimo_protocol::window::{read_output, write_output, Bye, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
 use prestissimo_tui::control::{self, PlayerStart, BUSY_MESSAGE, EXIT_OLDER_WINDOW, EXIT_SAME_BUILD, NO_SCREEN, SHUTTING_DOWN};
@@ -458,13 +459,46 @@ fn a_player_on_its_way_out_is_replaced_and_a_start_that_fails_is_said() {
         let _serving = control::serve_player_on(&name, n, WindowLink::new()).unwrap();
         let started = Arc::new(AtomicUsize::new(0));
         let counted = started.clone();
+        // Windows refuses the new player: a security program blocks the file.
         let mut start = move || {
             counted.fetch_add(1, Ordering::SeqCst);
-            Err(io::Error::other("no program"))
+            Err(io::Error::from_raw_os_error(ERROR_VIRUS_INFECTED))
         };
         let outcome = connect(&name, "a", (80, 24), None, &mut start, PLAYER_READY_WAIT);
         assert_eq!(started.load(Ordering::SeqCst), 1, "a player on its way out is replaced");
-        assert!(matches!(&outcome, Outcome::Failed(why) if why.contains("could not start its player") && why.contains("no program")), "{outcome:?}");
+        assert!(matches!(&outcome, Outcome::Failed(why) if why == ACCESS_DENIED), "{outcome:?}");
+    });
+}
+
+/// A player Windows will not create at all (the call that starts it fails, so there is no exit code)
+/// is named for the error: a damaged file or one for another kind of PC says so and what to do, a
+/// security program or a policy that refuses it says so, and any other error is given by its number.
+#[test]
+fn a_player_windows_would_not_start_is_named_for_the_error() {
+    within(Duration::from_secs(60), || {
+        for (error, sentence) in [
+            (ERROR_BAD_EXE_FORMAT, DAMAGED_FILE.to_owned()),
+            (ERROR_EXE_MACHINE_TYPE_MISMATCH, DAMAGED_FILE.to_owned()),
+            (ERROR_ACCESS_DENIED, ACCESS_DENIED.to_owned()),
+            (ERROR_VIRUS_INFECTED, ACCESS_DENIED.to_owned()),
+            (ERROR_ACCESS_DISABLED_BY_POLICY, ACCESS_DENIED.to_owned()),
+            (2, spawn_sentence(Some(2))),
+        ] {
+            // Nobody serves the pipe, so the window starts a player, and Windows will not.
+            let name = unique_name();
+            let (console, counts) = Counting::new();
+            let said = Said::new(&counts);
+            let io = Io { out: Box::new(Screen::default()), keys: Box::new(Silent), said: Box::new(said.clone()) };
+            let exit = run_on(
+                RawScreen::new(console),
+                io,
+                || -> io::Result<Started> { Err(io::Error::from_raw_os_error(error)) },
+                |start| connect(&name, "a", (80, 24), None, start, PLAYER_READY_WAIT),
+            );
+            assert_eq!(exit, 1, "{error}");
+            assert_eq!(said.text(), format!("{sentence}\n"), "{error}");
+            assert_eq!((counts.enters.load(Ordering::SeqCst), counts.restores.load(Ordering::SeqCst)), (0, 0), "{error}: no terminal was taken");
+        }
     });
 }
 
@@ -572,6 +606,38 @@ fn a_player_that_hangs_up_before_it_answers_has_stopped_unexpectedly() {
         };
         let outcome = connect(&name, "a", (80, 24), None, &mut start, PLAYER_READY_WAIT);
         assert!(matches!(outcome, Outcome::Stopped), "{outcome:?}");
+    });
+}
+
+/// A player that sets its ready event and ends before the window reaches the pipe (it crashed just
+/// after it said it served) is named for its exit code, not for a start that took too long. One
+/// that is still running is the player that did not come up.
+#[test]
+fn a_player_that_is_ready_and_has_ended_by_the_time_the_window_reaches_the_pipe_is_named_for_its_exit_code() {
+    within(Duration::from_secs(60), || {
+        let name = unique_name();
+        let mut start = || {
+            let ready_name = unique_event();
+            let ready = event(Some(&ready_name));
+            control::signal_ready(&ready_name).expect("the window's event is there to set");
+            Ok(Started { ready, process: exited_with(STATUS_DLL_NOT_FOUND as i32) })
+        };
+        let t = Instant::now();
+        let outcome = connect(&name, "a", (80, 24), None, &mut start, PLAYER_READY_WAIT);
+        assert!(matches!(outcome, Outcome::PlayerExited(c) if c == STATUS_DLL_NOT_FOUND), "{outcome:?}");
+        assert!(t.elapsed() < Duration::from_secs(10), "an exit is not waited out: {:?}", t.elapsed());
+
+        // The same, with a process that runs: nothing says why, so it is the start that did not come to
+        // anything.
+        let name = unique_name();
+        let mut start = || {
+            let ready_name = unique_event();
+            let ready = event(Some(&ready_name));
+            control::signal_ready(&ready_name).expect("the window's event is there to set");
+            Ok(Started { ready, process: event(None) })
+        };
+        let outcome = connect(&name, "a", (80, 24), None, &mut start, Duration::from_secs(5));
+        assert!(matches!(outcome, Outcome::DidNotStart), "{outcome:?}");
     });
 }
 
@@ -689,7 +755,7 @@ fn sent(messages: &[WindowOutput]) -> Attached {
     for message in messages {
         write_output(&mut wire, message).unwrap();
     }
-    Attached { reader: Box::new(Cursor::new(wire)), writer: Box::new(io::sink()) }
+    Attached::new(Box::new(Cursor::new(wire)), Box::new(io::sink()))
 }
 
 /// What a window came to: its exit code, the terminal's counts, and what it said.

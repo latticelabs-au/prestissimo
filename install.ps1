@@ -612,18 +612,33 @@ function Write-PrestissimoNextSteps {
 # the code in hex, as Windows gives it. A test in that crate reads this file and
 # tests/install.tests.ps1 reads that one, and each fails if a sentence or a code differs.
 $script:PrestissimoCrashed = 'Prestissimo crashed. Open it again. If it keeps happening, report it at github.com/latticelabs-au/prestissimo/issues.'
+$script:PrestissimoDamagedFile = 'A Prestissimo program file is damaged, or is for another kind of PC. Reinstall Prestissimo from the 64-bit Windows download.'
+$script:PrestissimoAccessDenied = 'Windows did not let Prestissimo run. Check that a security program has not blocked it, then open it again.'
 $script:PrestissimoExitSentences = @{
-    '0xC0000135' = 'A DLL that Prestissimo needs is missing. Reinstall Prestissimo. If it still will not start, install Microsoft''s Visual C++ Redistributable.'
+    '0xC0000135' = 'A DLL that Prestissimo needs is missing. Reinstall Prestissimo. If it still will not start on a Windows N edition, install Microsoft''s Media Feature Pack.'
     '0xC0000139' = 'A DLL that Prestissimo needs is the wrong version. Reinstall Prestissimo. If it still will not start, update Windows.'
-    '0xC000007B' = 'A Prestissimo program file is damaged, or is for another kind of PC. Reinstall Prestissimo from the 64-bit Windows download.'
+    '0xC000007B' = $script:PrestissimoDamagedFile
     '0xC0000005' = $script:PrestissimoCrashed
     '0xC00000FD' = $script:PrestissimoCrashed
     '0xC0000409' = $script:PrestissimoCrashed
     '0xC0000374' = $script:PrestissimoCrashed
     '0xC0000142' = 'Windows could not start Prestissimo. Restart your PC and try again. If it keeps happening, reinstall Prestissimo.'
-    '0xC0000022' = 'Windows did not let Prestissimo run. Check that a security program has not blocked it, then open it again.'
+    '0xC0000022' = $script:PrestissimoAccessDenied
 }
 $script:PrestissimoOtherExit = 'Prestissimo stopped with code {code}. Open it again. If it keeps happening, report it at github.com/latticelabs-au/prestissimo/issues.'
+
+# The words for a program that Windows would not start at all: the call that starts it fails, so
+# there is no exit code (a damaged file, a file for another kind of PC, a security program or a
+# policy refusing it). The key is the error's number, as Windows gives it (the same list as
+# NAMED_SPAWN_ERRORS in failure.rs, checked the same way).
+$script:PrestissimoSpawnSentences = @{
+    '193' = $script:PrestissimoDamagedFile
+    '216' = $script:PrestissimoDamagedFile
+    '5' = $script:PrestissimoAccessDenied
+    '225' = $script:PrestissimoAccessDenied
+    '1260' = $script:PrestissimoAccessDenied
+}
+$script:PrestissimoSpawnRefused = 'Windows would not start Prestissimo (error {code}). Reinstall Prestissimo. If it still will not start, check that a security program has not blocked it.'
 
 # An exit code as Windows gives it, in hex, eight digits: 0xC0000135. PowerShell holds a program's
 # exit code as a signed number, so a failure code such as 0xC0000135 is negative.
@@ -642,29 +657,98 @@ function Get-PrestissimoExitSentence {
     return $script:PrestissimoOtherExit.Replace('{code}', $hex)
 }
 
-# Runs a program with arguments and gives its exit code. Its output is dropped: the check below
-# only asks whether it starts.
-function Invoke-PrestissimoQuickCommand {
-    param([string]$Program, [string[]]$Arguments)
-    & $Program @Arguments | Out-Null
-    return $LASTEXITCODE
+# The Win32 error number inside an exception (starting a program that Windows refuses throws a
+# Win32Exception, perhaps inside another exception), or $null when there is none.
+function Get-PrestissimoNativeError {
+    param($Exception)
+    for ($inner = $Exception; $null -ne $inner; $inner = $inner.InnerException) {
+        if ($inner -is [System.ComponentModel.Win32Exception]) { return $inner.NativeErrorCode }
+    }
+    return $null
 }
 
-# Starts the installed prestissimo.exe once, with a quick command that starts no player
-# (`prestissimo plugin list`, which never reaches the network), and says why it would not: '' when it
-# ran, else the sentence for the code it ended with. A program that cannot load fails before any of
-# its own code runs, so it cannot say why; this does, before the install says it is installed.
-function Get-PrestissimoStartProblem {
-    param([string]$TargetDir)
-    $program = Join-Path $TargetDir 'prestissimo.exe'
+# What to tell someone about a program that Windows would not start at all, from the Win32 error
+# number of the failed start ($null when there is none): what went wrong and what to do. An error
+# with no sentence of its own is given by its number.
+function Get-PrestissimoSpawnSentence {
+    param($Number)
+    if ($null -ne $Number -and $script:PrestissimoSpawnSentences.ContainsKey([string]$Number)) { return $script:PrestissimoSpawnSentences[[string]$Number] }
+    $shown = 'unknown'
+    if ($null -ne $Number) { $shown = [string]$Number }
+    return $script:PrestissimoSpawnRefused.Replace('{code}', $shown)
+}
+
+# How long a quick command may run before it counts as started: a program that still runs has
+# loaded, which is all the check below asks.
+$script:PrestissimoQuickCommandWaitMs = 10000
+
+# Runs a program with arguments (plain words) and gives its exit code. Its standard input is closed
+# at once, so a program that reads it (prestissimo-mcp) ends, and its output is read and dropped:
+# the check below only asks whether it starts. A program that Windows will not start throws.
+function Invoke-PrestissimoQuickCommand {
+    param([string]$Program, [string[]]$Arguments)
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $Program
+    $info.Arguments = $Arguments -join ' '
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($info)
     try {
-        $code = Invoke-PrestissimoQuickCommand -Program $program -Arguments @('plugin', 'list')
+        $null = $process.StandardOutput.ReadToEndAsync()
+        $null = $process.StandardError.ReadToEndAsync()
+        try { $process.StandardInput.Close() } catch { $null = $_ }
+        if (-not $process.WaitForExit($script:PrestissimoQuickCommandWaitMs)) {
+            try { $process.Kill() } catch { $null = $_ }
+            return 0
+        }
+        return $process.ExitCode
+    }
+    finally { $process.Dispose() }
+}
+
+# Starts one installed program with a quick command and says why it would not start: '' when it
+# ran, else the sentence for the error or the exit code. A program that cannot load fails before
+# any of its own code runs, so it cannot say why; this does. With AnyExit, any exit code but 0 is
+# a failure (a command that ends with 0 when all is well); without it, only a code that has a
+# sentence of its own is (a program whose ordinary end here is not 0, such as prestissimo-mcp,
+# which finds no client on its input).
+function Get-PrestissimoProgramProblem {
+    param([string]$Program, [string[]]$Arguments, [bool]$AnyExit)
+    try {
+        $code = Invoke-PrestissimoQuickCommand -Program $Program -Arguments $Arguments
     }
     catch {
-        return "Windows would not start $program ($($_.Exception.Message)). Check that a security program has not blocked it, then run this again."
+        return (Get-PrestissimoSpawnSentence (Get-PrestissimoNativeError $_.Exception))
     }
     if ($null -eq $code -or $code -eq 0) { return '' }
-    return (Get-PrestissimoExitSentence $code)
+    if ($AnyExit -or $script:PrestissimoExitSentences.ContainsKey((ConvertTo-PrestissimoExitHex $code))) { return (Get-PrestissimoExitSentence $code) }
+    return ''
+}
+
+# The installed programs, each started once with a command that runs no player and reaches no
+# network: `prestissimo plugin list`, `prestissimo-engine` with no command (it says its usage), the
+# MCP server with its input closed and `prestissimo-relay --help`. Every program loads its DLLs
+# before it reads its command, so each of these tells whether the program can start.
+$script:PrestissimoStartChecks = @(
+    [pscustomobject]@{ Name = 'prestissimo.exe'; Arguments = @('plugin', 'list'); AnyExit = $true }
+    [pscustomobject]@{ Name = 'prestissimo-engine.exe'; Arguments = @(); AnyExit = $false }
+    [pscustomobject]@{ Name = 'prestissimo-mcp.exe'; Arguments = @(); AnyExit = $false }
+    [pscustomobject]@{ Name = 'prestissimo-relay.exe'; Arguments = @('--help'); AnyExit = $false }
+)
+
+# Starts the installed programs once each and says which would not start and why: '' when all ran,
+# else the first one that did not, by name, with its sentence. This is before the install says it
+# is installed.
+function Get-PrestissimoStartProblem {
+    param([string]$TargetDir)
+    foreach ($check in $script:PrestissimoStartChecks) {
+        $problem = Get-PrestissimoProgramProblem -Program (Join-Path $TargetDir $check.Name) -Arguments $check.Arguments -AnyExit $check.AnyExit
+        if ($problem) { return "$($check.Name) would not start. $problem" }
+    }
+    return ''
 }
 
 function Invoke-PrestissimoInstall {
@@ -689,7 +773,7 @@ function Invoke-PrestissimoInstall {
     Update-PrestissimoInstallFolder -SourceDir $source -TargetDir $TargetDir -RelaySource (Get-PrestissimoRelaySource $root)
     $problem = Get-PrestissimoStartProblem -TargetDir $TargetDir
     if ($problem) {
-        throw "The programs were copied to $TargetDir, but prestissimo.exe would not start. $problem"
+        throw "The programs were copied to $TargetDir, but $problem"
     }
     try {
         Install-PrestissimoShortcut -TargetDir $TargetDir

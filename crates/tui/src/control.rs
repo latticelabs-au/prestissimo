@@ -78,7 +78,8 @@ use windows::Win32::System::Pipes::{
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenEventW, OpenProcess, OpenProcessToken, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, PROCESS_SYNCHRONIZE,
+    CreateEventW, GetCurrentProcess, OpenEventW, OpenProcess, OpenProcessToken, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 
 /// How long a request waits for the UI loop to answer it.
@@ -378,24 +379,43 @@ fn hand_over_watching(name: &str, build: &str) -> (Result<Option<HandedOver>>, O
 }
 
 /// The process of the player that serves a pipe: what a starting player sleeps on until the player
-/// that handed over has exited and let the pipe go.
-struct PlayerProcess(OwnedHandle);
+/// that handed over has exited and let the pipe go, and what a window reads the exit code of when the
+/// player it was attached to ends with no goodbye.
+pub(crate) struct PlayerProcess(OwnedHandle);
 
 impl PlayerProcess {
     /// The process on the far end of `pipe`, opened to wait for its end. None when it is this
     /// process (a stand-in player in a test shares it, and would never end), or when it cannot be
     /// opened: the starting player then asks for the pipe again until it is free.
     fn serving(pipe: &File) -> Option<PlayerProcess> {
+        PlayerProcess::at(HANDLE(pipe.as_raw_handle()))
+    }
+
+    /// The process on the far end of the pipe `pipe` is the client end of, opened to wait for its
+    /// end and to read its exit code (see [`PlayerProcess::serving`]).
+    fn at(pipe: HANDLE) -> Option<PlayerProcess> {
         let mut id = 0u32;
         // SAFETY: a valid pipe handle, which this call only reads from, and an out pointer to a local.
-        unsafe { GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut id) }.ok()?;
+        unsafe { GetNamedPipeServerProcessId(pipe, &mut id) }.ok()?;
         if id == std::process::id() {
             return None;
         }
         // SAFETY: plain call; the handle it returns is ours from here on.
-        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, id) }.ok()?;
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, id) }.ok()?;
         // SAFETY: a valid handle we own.
         Some(PlayerProcess(unsafe { OwnedHandle::from_raw_handle(process.0) }))
+    }
+
+    /// An open process to read the exit code of (a test's stand-in for a player that ended).
+    #[cfg(test)]
+    pub(crate) fn of(process: OwnedHandle) -> PlayerProcess {
+        PlayerProcess(process)
+    }
+
+    /// How the process ended, if it has within `wait`: the exit code Windows gave it (see
+    /// [`prestissimo_protocol::spawn::exit_code`]). Asleep until it ends or the time is up.
+    pub(crate) fn exit_code(&mut self, wait: Duration) -> Option<u32> {
+        prestissimo_protocol::spawn::exit_code(&mut self.0, wait)
     }
 
     /// Sleeps until the process has exited, at most until `deadline`. True when it has. Never short
@@ -780,6 +800,12 @@ impl Pipe {
 
     fn raw(&self) -> HANDLE {
         HANDLE(self.handle.as_raw_handle())
+    }
+
+    /// The process that serves the other end, kept to read its exit code if it ends with no word
+    /// (see [`PlayerProcess`]). None when it is this process or cannot be opened.
+    pub(crate) fn player(&self) -> Option<PlayerProcess> {
+        PlayerProcess::at(self.raw())
     }
 
     /// Starts a call with `start`, which is given the call's `OVERLAPPED`, and waits for it to

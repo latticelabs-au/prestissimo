@@ -27,7 +27,7 @@
 
 use crate::build;
 use crate::control::{self, BUSY_MESSAGE, EXIT_OLDER_WINDOW, EXIT_SAME_BUILD, HANDING_OVER, HAND_OVER_WAIT, PEEK_WAIT, PREPARE_WAIT, SHUTTING_DOWN};
-use crate::control::Pipe;
+use crate::control::{Pipe, PlayerProcess};
 use crate::screen::OTHER_BUILD;
 use crossterm::event::{Event as TermEvent, KeyCode as TermKeyCode, KeyEvent, KeyEventKind};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse};
@@ -43,10 +43,10 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{CreateEventW, GetExitCodeProcess, WaitForMultipleObjects};
 
-/// How long the window waits, when the connection to a player it started closed with no answer, for
-/// that player to be seen to end and say why in its exit code. The process ends within a moment of
-/// its pipe closing (the system closes the pipe as it ends the process); a process that has not
-/// ended by then was not what closed the connection.
+/// How long the window waits, when the connection to a player closed with no word, or the player it
+/// started was not at its pipe, for that player to be seen to end and say why in its exit code. The
+/// process ends within a moment of its pipe closing (the system closes the pipe as it ends the
+/// process); a process that has not ended by then was not what closed the connection.
 const EXIT_READ_WAIT: Duration = Duration::from_secs(1);
 
 /// How long the window waits for a player it started to serve the pipe: as long as the slowest
@@ -87,6 +87,18 @@ pub struct Started {
 pub struct Attached {
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn Write + Send>,
+    /// The player's process, opened as the window attached, so that a player that ends with no
+    /// goodbye (it crashed) is told by its exit code: a crash writes nothing to `headless.log`, and
+    /// the id of a process that has ended may be given to another. None when it cannot be opened,
+    /// or when the player is this process (a test's).
+    pub(crate) player: Option<PlayerProcess>,
+}
+
+impl Attached {
+    /// A connection with no process to read the exit code of: what a test's stand-in gives.
+    pub fn new(reader: Box<dyn Read + Send>, writer: Box<dyn Write + Send>) -> Attached {
+        Attached { reader, writer, player: None }
+    }
 }
 
 impl std::fmt::Debug for Attached {
@@ -168,8 +180,10 @@ fn attach(name: &str, build: &str, (width, height): (u16, u16), open: Option<&st
     let answer = std::str::from_utf8(&answer).map_err(io::Error::other).and_then(|text| prestissimo_protocol::decode::<ControlResponse>(text).map_err(io::Error::other));
     match answer.map_err(|e| Attach::Refused(format!("Prestissimo could not read its player's answer: {e}."))).map(classify) {
         Ok(Ok(())) => {
+            // Opened now, while the player serves the pipe: it cannot be found once it has gone.
+            let player = pipe.player();
             let pipe = Arc::new(pipe);
-            Attach::Attached(Attached { reader: Box::new(Reader { pipe: Arc::clone(&pipe), early: Cursor::new(early) }), writer: Box::new(Writer(pipe)) })
+            Attach::Attached(Attached { reader: Box::new(Reader { pipe: Arc::clone(&pipe), early: Cursor::new(early) }), writer: Box::new(Writer(pipe)), player })
         }
         Ok(Err(not)) | Err(not) => not,
     }
@@ -282,9 +296,10 @@ pub fn wait_for(started: &Started, deadline: Instant) -> Waited {
 ///   why);
 /// - the time ran out ([`Outcome::DidNotStart`]).
 ///
-/// A player that serves the pipe and then closes the connection with no answer is looked at too:
-/// its exit code, if it has ended, is the reason ([`Outcome::PlayerExited`]), and if it has not,
-/// [`Outcome::Stopped`].
+/// A player that serves the pipe and then ends before the window reaches it, or closes the
+/// connection with no answer, is looked at too: its exit code, if it has ended, is the reason
+/// ([`Outcome::PlayerExited`]), and if it has not, [`Outcome::DidNotStart`] and [`Outcome::Stopped`]
+/// are all there is to say.
 ///
 /// A player that runs but whose loop did not come to the `Attach` in time says it is busy, and an
 /// `Attach` answered so never attaches: it is asked again, until `wait` is up ([`PLAYER_BUSY`]).
@@ -303,7 +318,9 @@ pub fn connect(name: &str, build: &str, size: (u16, u16), open: Option<&str>, st
     }
     let mut started = match start() {
         Ok(started) => started,
-        Err(e) => return Outcome::Failed(format!("Prestissimo could not start its player: {e}.")),
+        // Windows refused to create the process (a damaged file, a security program): the error's
+        // number says why, in the words the other parts use.
+        Err(e) => return Outcome::Failed(failure::spawn_error_sentence(&e)),
     };
     let deadline = Instant::now() + wait;
     // Whether the player that serves the pipe is the one just started: not when it found another
@@ -321,21 +338,34 @@ pub fn connect(name: &str, build: &str, size: (u16, u16), open: Option<&str>, st
         match attach(name, build, size, open) {
             Attach::Attached(attached) => return Outcome::Attached(attached),
             Attach::Busy if Instant::now() < deadline => {}
-            Attach::Busy | Attach::Start => return Outcome::DidNotStart,
-            Attach::Stopped if ours => return stopped(&mut started),
+            Attach::Busy => return Outcome::DidNotStart,
+            Attach::Start if ours => return ended_or(&mut started, Outcome::DidNotStart),
+            Attach::Start => return Outcome::DidNotStart,
+            Attach::Stopped if ours => return ended_or(&mut started, Outcome::Stopped),
             Attach::Stopped => return Outcome::Stopped,
             Attach::Refused(why) => return Outcome::Failed(why),
         }
     }
 }
 
-/// The player the window started closed its end of the connection before it answered: if it has
-/// ended, its exit code is why (it crashed once it served the pipe, say), and the window says so;
-/// else it only stopped answering.
-fn stopped(started: &mut Started) -> Outcome {
+/// The player the window started served the pipe and then was not there (the pipe was gone as the
+/// window reached it) or closed its end of the connection before it answered: if it has ended, its
+/// exit code is why (it crashed once it served the pipe, say), and the window says so; else it is
+/// `otherwise`.
+fn ended_or(started: &mut Started, otherwise: Outcome) -> Outcome {
     match spawn::exit_code(&mut started.process, EXIT_READ_WAIT) {
         Some(code) => Outcome::PlayerExited(code),
-        None => Outcome::Stopped,
+        None => otherwise,
+    }
+}
+
+/// What the window says when the connection to the player closed with no goodbye: if the player has
+/// ended by now, how (it crashed, say: its exit code says what happened, and a crash writes nothing
+/// to `headless.log`), else only that it stopped.
+fn lost_words(player: Option<&mut PlayerProcess>) -> String {
+    match player.and_then(|player| player.exit_code(EXIT_READ_WAIT)) {
+        Some(code) => failure::lost_player_sentence(code),
+        None => STOPPED_UNEXPECTEDLY.to_owned(),
     }
 }
 
@@ -569,7 +599,7 @@ fn send_keys(mut writer: Box<dyn Write + Send>, mut keys: Box<dyn Keys>) -> Endi
 
 /// An attached window: shows the player on the terminal until it ends.
 fn relay(attached: Attached, mut out: Box<dyn Write + Send>, keys: Box<dyn Keys>) -> Ending {
-    let Attached { reader, writer } = attached;
+    let Attached { reader, writer, .. } = attached;
     let (to, ends) = mpsc::channel();
     let output = Report { to: to.clone(), ending: Ending::Panicked };
     let input = Report { to, ending: Ending::Panicked };
@@ -623,7 +653,7 @@ pub fn run_on<C: Console>(
         };
         connect(&mut starting)
     };
-    let attached = match outcome {
+    let mut attached = match outcome {
         Outcome::Attached(attached) => match screen.enter() {
             Ok(()) => attached,
             Err(e) => {
@@ -638,6 +668,8 @@ pub fn run_on<C: Console>(
         Outcome::Stopped => return stop(screen, &mut *said, STOPPED_UNEXPECTEDLY),
         Outcome::Failed(why) => return stop(screen, &mut *said, &why),
     };
+    // Kept past the relay, for a player that ends with no goodbye.
+    let mut player = attached.player.take();
     let ending = relay(attached, out, keys);
     // The terminal is back before a word is said, so the words are seen.
     drop(screen);
@@ -654,7 +686,7 @@ pub fn run_on<C: Console>(
             1
         }
         Ending::Lost => {
-            say(&mut *said, STOPPED_UNEXPECTEDLY);
+            say(&mut *said, &lost_words(player.as_mut()));
             1
         }
         // The terminal or the console is gone, or a panic said its piece: nobody to tell.
@@ -753,6 +785,34 @@ fn key(k: KeyEvent, pasted: bool) -> Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A process that ends with `code` (or is about to), as a player that crashed does.
+    fn exited_with(code: i32) -> PlayerProcess {
+        let child = std::process::Command::new("cmd").args(["/C", &format!("exit {code}")]).spawn().expect("starting cmd");
+        PlayerProcess::of(OwnedHandle::from(child))
+    }
+
+    /// A player that was attached and then ended with no goodbye is told by how it ended: a crash by
+    /// its own words (not by a log it never wrote), an ordinary end or one that has not happened by
+    /// the log, and one nobody could open the process of as before.
+    #[test]
+    fn a_player_that_ended_with_no_goodbye_is_told_by_its_exit_code() {
+        let code = |code: u32| lost_words(Some(&mut exited_with(code as i32)));
+        assert_eq!(code(failure::STATUS_ACCESS_VIOLATION), failure::CRASHED);
+        assert_eq!(code(failure::STATUS_DLL_NOT_FOUND), failure::MISSING_DLL);
+        assert_eq!(code(0), STOPPED_UNEXPECTEDLY);
+        assert_eq!(code(1), STOPPED_UNEXPECTEDLY);
+        assert!(code(101).starts_with("Prestissimo stopped with code 0x00000065. "));
+        assert_eq!(lost_words(None), STOPPED_UNEXPECTEDLY, "no process to ask");
+        // A process that runs (an event nothing sets stands in) is only one that stopped answering,
+        // and is not waited on for long.
+        let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.expect("an event");
+        // SAFETY: a valid handle we own from here on.
+        let mut running = PlayerProcess::of(unsafe { OwnedHandle::from_raw_handle(event.0) });
+        let t = Instant::now();
+        assert_eq!(lost_words(Some(&mut running)), STOPPED_UNEXPECTEDLY);
+        assert!(t.elapsed() < EXIT_READ_WAIT + Duration::from_secs(2), "{:?}", t.elapsed());
+    }
 
     /// What the player's answer to an `Attach` means for a window: a player of another build, one
     /// that cannot read the request, and one on its way out are each replaced by a new player;

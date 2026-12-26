@@ -156,9 +156,13 @@ Running and diagnostics:
   It does so only for a `--headless` player running from the install folder, and never as an
   administrator (it would run as one too): then it only says to open Prestissimo, which starts a
   player of the new build that takes over the same way. Before it says Prestissimo is installed it
-  starts the installed `prestissimo.exe` once with a quick command that runs no player
-  (`prestissimo plugin list`), and a program that cannot start stops the install with the sentence
-  for its exit code (`Get-PrestissimoStartProblem`; the words are `failure.rs`' own, copied).
+  starts each installed program once with a quick command that runs no player (`prestissimo plugin
+  list`, `prestissimo-engine` with no command, `prestissimo-mcp` with its input closed,
+  `prestissimo-relay --help`), and a program that cannot start stops the install, named, with the
+  sentence for its exit code or for the error Windows gave when it would not create the process
+  (`Get-PrestissimoStartProblem`; the words are `failure.rs`' own, copied). Only a code that has a
+  sentence of its own counts for the engine, MCP server and relay, since their ordinary exits are
+  not 0.
 - `powershell -ExecutionPolicy Bypass -File plugins\audiobooks\install-dev.ps1` builds the
   Audiobooks plugin and copies `manifest.toml` and `audiobooks.dll` into
   `%LOCALAPPDATA%\prestissimo\plugins\audiobooks\`. It refuses while any Prestissimo runs
@@ -191,9 +195,16 @@ Four executables, all built into `target\release` and expected to sit in one fol
     terminal while that starts, and waits on the event and the process: nothing polls. It gives the
     terminal back on every way out and says why it ended. A program that cannot load (a DLL it needs
     is missing) fails before any code of its own runs, so the window reads the exit code of the
-    player it started, as the player ends during its start or as the connection to it closes, and says
-    what it means and what to do (`failure.rs` in `prestissimo-protocol` holds the words and the
-    player's own exit codes, which `control.rs` re-exports; `window.rs` the window's other sentences).
+    player it started, as the player ends during its start, as the pipe is not there when the
+    player said it served it, or as the connection to it closes, and says what it means and what to
+    do. It also holds the process of the player it attached to (`PlayerProcess`, opened as it
+    attached), so a player that crashes while attached is told by its exit code, not by a log a crash
+    never wrote. A process Windows would not create at all (a damaged file, a security program) is told
+    by the error's number (`failure::spawn_sentence`). `failure.rs` in `prestissimo-protocol` holds the
+    words and the player's own exit codes, which `control.rs` re-exports; `window.rs` the window's
+    other sentences. Every program that starts others (`prestissimo`, `prestissimo-mcp`) first calls
+    `spawn::fail_critical_errors`, so a child that cannot load ends at once with its exit code instead
+    of waiting behind the system's "code execution cannot proceed" box.
   - **The player** is `prestissimo --headless` (`player.rs`, `screen.rs`, `tray.rs`): the one process
     that plays, with a window open or not. It owns the engine, the plugins, the control pipe, the
     library, the state file, the media keys and the icon by the clock. It runs until Quit (`q`,
@@ -232,7 +243,12 @@ Four executables, all built into `target\release` and expected to sit in one fol
       icon for a balloon (`Icon::balloon`: `Shell_NotifyIconW` with `NIF_INFO`, through
       `media_keys::Balloons`), once per cause while the player runs and only while no window is
       attached. The same words are on the status line, where a window that attaches later (or a click
-      on the balloon opens one) reads them.
+      on the balloon opens one) reads them: the engine's fatal error stays as the lasting problem
+      (`App::problem`), and any other failure told with no window attached (an engine that stopped
+      under a song, a plugin that stopped) is kept as `unseen_failure` and put on the status line of
+      the window that attaches next, once. The balloon's words have no key to press (the status
+      line's say to press space). A balloon the icon could not show (no icon yet, the shell refused)
+      stays queued and is shown as the icon shows; its cause is used up only by a balloon that was shown.
   - **Taking over** is only for a player that replaces one of another build. A build is the
     program's version plus its file's size and write time (`build.rs`; `prs.exe` is a hard link, so
     the same build), and `Attach` and `HandOver` carry it: a window and a player pair only when their
@@ -276,7 +292,9 @@ Four executables, all built into `target\release` and expected to sit in one fol
   read-only per call and asks Apple directly. It starts `prestissimo --headless` when needed,
   the same player a window shows (`PRESTISSIMO_PLAYER` overrides where it looks), and holds the
   process it started, so that a player that ends before it serves the pipe (a DLL missing, say)
-  gives the AI client the plain reason from its exit code, not a timeout. There is no lyrics tool,
+  gives the AI client the plain reason from its exit code, not a timeout, and a player Windows would
+  not create gives it by the error (`failure::spawn_error_sentence`); a player that runs but never
+  serves says the window's own `failure::DID_NOT_START`. There is no lyrics tool,
   on purpose.
 - **`prestissimo-relay`** (`crates/mcp/src/bin`, `crates/mcp/src/relay`): the PC end of claude.ai
   access. It holds an outbound WebSocket to the user's own Worker (`relay/`) and answers each message
@@ -296,6 +314,8 @@ Library crates:
   `prestissimo-mcp`, the engine link, the sign-in, the icon's balloon and the status line all read
   it. `install.ps1` is PowerShell and keeps a copy of the sentences: a test in `failure.rs` reads
   `install.ps1`, and `tests/install.tests.ps1` reads `failure.rs`, so either fails if they differ.
+  An error from the call that starts a program (rather than an exit code) is `spawn_sentence`, from
+  its Win32 error number, with its own table the installer copies too (`NAMED_SPAWN_ERRORS`).
 - `prestissimo-apple`: Apple Music over HTTP (music.apple.com's web endpoints and the web player's
   public developer token): catalogue, library, pages and shelves, radio, lyrics (TTML), the stream
   source and the license endpoint.

@@ -248,14 +248,22 @@ before uninstalling, and remove the connector in claude.ai.
 ## Troubleshooting
 
 - **Prestissimo will not start, and says why**: a program that cannot load fails before it can say
-  anything itself, so what started it (the window, an AI client through `prestissimo-mcp`, or
-  `install.ps1`) reads the exit code Windows gave it and says what it means, in the same words each
-  time. "A DLL that Prestissimo needs is missing" is `0xC0000135`: reinstall Prestissimo, and if it
-  still will not start install Microsoft's Visual C++ Redistributable. "The wrong version" is
-  `0xC0000139`: reinstall, and update Windows if that does not help. "A program file is damaged, or is
-  for another kind of PC" is `0xC000007B`: reinstall from the 64-bit Windows download. "Crashed" is
-  `0xC0000005`: open it again, and report it if it keeps happening. "Windows could not start
-  Prestissimo" is `0xC0000142`: restart the PC. Any other code is given in hex.
+  anything itself, so what started it (the window, an AI client through `prestissimo-mcp`, the
+  player when it starts the engine, or `install.ps1`) reads the exit code Windows gave it and says
+  what it means, in the same words each time. "A DLL that Prestissimo needs is missing" is
+  `0xC0000135`: reinstall Prestissimo, and if it still will not start on a Windows N edition, install
+  Microsoft's Media Feature Pack. "The wrong version" is `0xC0000139`: reinstall, and update Windows
+  if that does not help. "A program file is damaged, or is for another kind of PC" is `0xC000007B`:
+  reinstall from the 64-bit Windows download. "Crashed" is `0xC0000005`: open it again, and report it
+  if it keeps happening. "Windows could not start Prestissimo" is `0xC0000142`: restart the PC.
+  "Windows did not let Prestissimo run" is `0xC0000022`: check that a security program has not blocked
+  it. Any other code is given in hex.
+- **Windows would not start a program at all**: a program file that is damaged or built for another
+  kind of PC (errors 193 and 216) says the same as `0xC000007B`, and one that a security program or a
+  policy such as Smart App Control blocks (errors 5, 225 and 1260) says "Windows did not let
+  Prestissimo run". Any other error is given with its number: reinstall Prestissimo, and if it still
+  will not start, check that a security program has not blocked it. The installer starts each
+  program once, and stops with the words for the first that will not start.
 - **A notification from the icon by the clock**: when no window is open, a failure nobody would see
   (the engine failing, a sign-in Apple refuses, a plugin that stopped) shows once as a notification
   from the icon, and is written to `%LOCALAPPDATA%\prestissimo\headless.log`. Click it, or open a

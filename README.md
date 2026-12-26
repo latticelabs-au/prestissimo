@@ -200,8 +200,10 @@ a window. A right click shows a menu: Open, Play (Pause while it plays), Next, P
 Its tooltip names what you hear. The media keys and AI clients work with or without a window. When
 something fails with no window open (the playback engine stops, a sign-in fails, a plugin stops),
 the icon shows a notification once for it, and a click on that opens a window, where the status line
-says the same. A program that cannot start (a DLL it needs is missing, say) is named in plain words,
-with what to do, by the window, by an AI client's answer and by the installer.
+says the same. A program that cannot start (a DLL it needs is missing, say, or a security program
+blocks it) is named in plain words, with what to do, by the window, by an AI client's answer, by the
+icon's notification when the engine will not load, and by the installer, which starts each program
+once. A window that opens after a failure shows it on its status line.
 
 `q`, a second `Ctrl+C` within 2 seconds, or Quit on the icon quits Prestissimo: the music stops, the
 plugins finish, the icon goes and an open window closes. Until then the player stays, so the next

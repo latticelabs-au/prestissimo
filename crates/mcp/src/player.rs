@@ -10,7 +10,9 @@
 //! own code runs, so it cannot say why. The client holds the process it started and, as it waits for
 //! the pipe, notices that the process ended: the exit code says why, in the words the window and the
 //! installer use ([`prestissimo_protocol::failure`]), and the AI client is told that instead of a
-//! timeout.
+//! timeout. A player that does not end and does not come up is told in the words the window uses
+//! too ([`failure::DID_NOT_START`]); and one that Windows would not create at all is told by the
+//! error ([`failure::spawn_error_sentence`]).
 //!
 //! The pipe is opened at the identification level only: whoever serves it can tell who we are,
 //! but can never act as us.
@@ -22,7 +24,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -189,10 +191,11 @@ impl PipeClient {
                     launched.wait(pause)?;
                     pause = (pause * 2).min(Duration::from_millis(100));
                 }
-                Err(e) => {
+                Err(_) => {
                     // A player that ended as the time ran out is told as one that ended.
                     launched.wait(Duration::ZERO)?;
-                    bail!("the player did not come up within {} s ({e})", self.launch_wait.as_secs_f64())
+                    // The words the window uses for the same cause.
+                    bail!("{}", failure::DID_NOT_START)
                 }
             }
         }
@@ -257,14 +260,18 @@ pub fn open_sign_in() {
 /// It inherits none of our handles: holding the stdio pipes our MCP client gave us would hide
 /// our exit from that client for as long as the player runs.
 pub fn launch_player() -> Result<Launched> {
-    let program = player_path()?;
+    launch(&player_path()?)
+}
+
+/// [`launch_player`] for the player at `program`.
+fn launch(program: &Path) -> Result<Launched> {
     if !program.is_file() {
         bail!("the player {} is missing (set PRESTISSIMO_PLAYER to the path of prestissimo.exe)", program.display());
     }
     let dir = program.parent().filter(|d| !d.as_os_str().is_empty());
-    spawn_detached(&program, &["--headless"], dir)
-        .map(|spawned| Launched::of(spawned.process))
-        .with_context(|| format!("starting {} --headless", program.display()))
+    // Windows may refuse to create the process (a damaged file, a security program): the error's
+    // number says why, in the words the window and the installer use.
+    spawn_detached(program, &["--headless"], dir).map(|spawned| Launched::of(spawned.process)).map_err(|e| anyhow!("{}", failure::spawn_error_sentence(&e)))
 }
 
 #[cfg(test)]
@@ -446,7 +453,7 @@ mod tests {
         let client = PipeClient::with(unique_name(), Box::new(|| -> Result<Launched> { Ok(Launched::unwatched()) }), Duration::from_millis(300));
         let t = Instant::now();
         let err = format!("{:#}", client.request(ControlRequest::NowPlaying).unwrap_err());
-        assert!(err.contains("did not come up"), "{err}");
+        assert!(err.contains(failure::DID_NOT_START), "{err}");
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         let failing = PipeClient::with(unique_name(), Box::new(|| -> Result<Launched> { bail!("no prestissimo.exe") }), Duration::from_millis(300));
         let err = format!("{:#}", failing.request(ControlRequest::NowPlaying).unwrap_err());
@@ -485,6 +492,24 @@ mod tests {
         }
     }
 
+    /// A player file that Windows will not create a process from (damaged, or not a program at all) is
+    /// told in the words the window and the installer use for it, with what to do, not as the
+    /// system's raw error and the path.
+    #[test]
+    fn a_player_file_windows_would_not_start_is_told_in_the_words_the_window_uses() {
+        let dir = std::env::temp_dir().join(format!("prestissimo-mcp-test-launch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("prestissimo.exe");
+        std::fs::write(&program, b"this is not a program").unwrap();
+        let err = match launch(&program) {
+            Ok(_) => panic!("Windows started a file that is not a program"),
+            Err(e) => format!("{e:#}"),
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(err, failure::DAMAGED_FILE);
+        assert!(!err.contains(&dir.display().to_string()), "no path of the user's: {err}");
+    }
+
     /// A player that found another of its build serving the pipe leaves with its own code, which
     /// is no failure: the client opens the pipe of the player that serves.
     #[test]
@@ -517,7 +542,7 @@ mod tests {
         let client = PipeClient::with(unique_name(), launcher, Duration::from_millis(400));
         let t = Instant::now();
         let err = format!("{:#}", client.request(ControlRequest::NowPlaying).unwrap_err());
-        assert!(err.contains("did not come up"), "{err}");
+        assert!(err.contains(failure::DID_NOT_START), "{err}");
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 

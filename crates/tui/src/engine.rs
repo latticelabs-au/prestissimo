@@ -525,6 +525,18 @@ fn reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// What to tell the user of an engine that could not be started. When Windows refused to create the
+/// process (the file is damaged or for another kind of PC, a security program or a policy blocks it)
+/// that is the words every part that reports a failure shares for the error, with what to do (see
+/// [`prestissimo_protocol::failure::spawn_sentence`]), not the system's raw text and the install path,
+/// which a notification from the icon would show. Any other failure is told as the link has it.
+fn start_failure_words(error: &anyhow::Error) -> String {
+    match error.root_cause().downcast_ref::<std::io::Error>() {
+        Some(refused) => prestissimo_protocol::failure::spawn_error_sentence(refused),
+        None => format!("{error:#}"),
+    }
+}
+
 /// How long [`ended_with`] gives an engine whose output ended to be seen as ended: the system signals
 /// a process a moment after it closes its pipes, and this is only a ceiling (the wait is on the
 /// process, and ends as it ends).
@@ -594,7 +606,7 @@ impl Process {
     fn run(self, lines: Receiver<String>) {
         let (child, stdin, stdout) = match self.launch.start() {
             Ok(started) => started,
-            Err(e) => return self.failed(format!("{e:#}")),
+            Err(e) => return self.failed(start_failure_words(&e)),
         };
         let (exited_tx, exited) = mpsc::channel::<()>();
         // Kept before the reader starts: an engine that cannot load ends at once, and the reader,
@@ -1276,7 +1288,10 @@ mod tests {
         let got = until_exiting(&mut e, &wakes, Duration::from_secs(10));
         match &got[..] {
             [Event::Error { catalog_id: None, message, fatal: true }, Event::Exiting { .. }] => {
-                assert!(message.contains("starting the engine"), "{message}")
+                // Windows would not start it (the file is not there): the words every part shares for
+                // that, with the error's number, and not the path of the install.
+                assert!(message.starts_with("Windows would not start Prestissimo (error "), "{message}");
+                assert!(!message.contains("prestissimo-test-no-such-engine"), "{message}");
             }
             other => panic!("unexpected events {other:?}"),
         }
@@ -1359,6 +1374,19 @@ mod tests {
             e.send(play("1")).unwrap();
             assert_eq!(until_exiting(&mut e, &wakes, Duration::from_secs(10)), vec![Event::Exiting { reason: "engine process ended".into() }], "{code}");
         }
+    }
+
+    /// An engine Windows would not create is told in the shared words for the error; any other
+    /// failure to start keeps what the link said.
+    #[test]
+    fn an_engine_windows_would_not_start_is_told_in_the_shared_words() {
+        use prestissimo_protocol::failure;
+        let refused = |number: i32| anyhow::Error::new(std::io::Error::from_raw_os_error(number)).context("starting the engine C:\\x\\prestissimo-engine.exe");
+        assert_eq!(start_failure_words(&refused(193)), failure::DAMAGED_FILE);
+        assert_eq!(start_failure_words(&refused(1260)), failure::ACCESS_DENIED);
+        assert!(start_failure_words(&refused(2)).starts_with("Windows would not start Prestissimo (error 2). "));
+        let other = anyhow::anyhow!("starting the engine C:\\x\\prestissimo-engine.exe: no pipes to it");
+        assert_eq!(start_failure_words(&other), "starting the engine C:\\x\\prestissimo-engine.exe: no pipes to it");
     }
 
     /// What says why an engine that ended could never start is asked only of one that ended with no

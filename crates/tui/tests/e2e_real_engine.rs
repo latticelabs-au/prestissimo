@@ -928,8 +928,9 @@ fn attach_window(build: &str) -> Attached {
 /// Reads the window's first frame, so that the window has been drawn for, and gives the window
 /// back. The frame is read on a thread, so a player that never draws fails the case after
 /// [`OPEN_LIMIT`] and does not hang it.
-fn draws_its_first_frame(window: Attached) -> Attached {
-    let Attached { mut reader, writer } = window;
+fn draws_its_first_frame(mut window: Attached) -> Attached {
+    // The reader goes to a thread of its own and comes back; the rest of the window stays here.
+    let mut reader = std::mem::replace(&mut window.reader, Box::new(std::io::empty()));
     let (tx, rx) = mpsc::channel();
     let reading = std::thread::spawn(move || {
         let drawn = matches!(read_output(&mut reader), Ok(WindowOutput::Frame(_)));
@@ -937,7 +938,8 @@ fn draws_its_first_frame(window: Attached) -> Attached {
         reader
     });
     assert!(matches!(rx.recv_timeout(OPEN_LIMIT), Ok(true)), "the window was not drawn for within {OPEN_LIMIT:?} of attaching");
-    Attached { reader: reading.join().expect("the thread that read the first frame"), writer }
+    window.reader = reading.join().expect("the thread that read the first frame");
+    window
 }
 
 /// A key typed in an attached window, as the window sends it.

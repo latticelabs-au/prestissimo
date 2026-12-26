@@ -11,8 +11,14 @@
 //! a test here reads `install.ps1` and `tests/install.tests.ps1` reads this file, and each fails
 //! if a sentence differs.
 //!
+//! Some programs fail one step earlier: Windows refuses to create the process at all (the file is
+//! damaged or for another kind of PC, or a security program or a policy will not let it run). That
+//! is an error from the call that starts it, not an exit code, and [`spawn_sentence`] says what it
+//! means in the same words, for the window, `prestissimo-mcp`, the engine link and the installer.
+//!
 //! Each sentence is one plain line in a constant, in the user's words. A sentence that must name a
-//! code has `{code}` in it, which [`exit_sentence`] fills with the code in hex.
+//! code has `{code}` in it, which [`exit_sentence`] fills with the code in hex and [`spawn_sentence`]
+//! with the error's number.
 
 /// What Windows gives as the exit code of a program whose DLL it needs is not found.
 pub const STATUS_DLL_NOT_FOUND: u32 = 0xC000_0135;
@@ -32,7 +38,7 @@ pub const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
 pub const STATUS_HEAP_CORRUPTION: u32 = 0xC000_0374;
 
 /// A DLL the program needs is missing. Windows does not say which one, so neither do we.
-pub const MISSING_DLL: &str = "A DLL that Prestissimo needs is missing. Reinstall Prestissimo. If it still will not start, install Microsoft's Visual C++ Redistributable.";
+pub const MISSING_DLL: &str = "A DLL that Prestissimo needs is missing. Reinstall Prestissimo. If it still will not start on a Windows N edition, install Microsoft's Media Feature Pack.";
 /// A DLL the program needs is there, but it is not the version the program was made for.
 pub const WRONG_DLL: &str = "A DLL that Prestissimo needs is the wrong version. Reinstall Prestissimo. If it still will not start, update Windows.";
 /// A program file is damaged, or is not for this kind of PC.
@@ -80,6 +86,36 @@ pub const NAMED_EXITS: [(u32, &str); 9] = [
     (STATUS_ACCESS_DENIED, ACCESS_DENIED),
 ];
 
+/// The errors the call that starts a program gives when Windows refuses to create the process, as
+/// Win32 error numbers (what `std::io::Error::raw_os_error` holds, and what the installer's
+/// PowerShell reads from the exception, `NativeErrorCode`).
+///
+/// The file is not a program for this PC: damaged, or built for another kind of PC.
+pub const ERROR_BAD_EXE_FORMAT: i32 = 193;
+/// The same, for the file's kind of PC (`ERROR_EXE_MACHINE_TYPE_MISMATCH`).
+pub const ERROR_EXE_MACHINE_TYPE_MISMATCH: i32 = 216;
+/// Windows would not give access to the file.
+pub const ERROR_ACCESS_DENIED: i32 = 5;
+/// A security program found the file to be a virus and blocked it.
+pub const ERROR_VIRUS_INFECTED: i32 = 225;
+/// A policy (Smart App Control, say) does not let the file run.
+pub const ERROR_ACCESS_DISABLED_BY_POLICY: i32 = 1260;
+
+/// Windows would not start a program for a reason that has no sentence of its own: the error's
+/// number, for whoever reports it. Reinstalling comes first, as a missing or damaged file is the
+/// likeliest cause.
+pub const SPAWN_REFUSED: &str = "Windows would not start Prestissimo (error {code}). Reinstall Prestissimo. If it still will not start, check that a security program has not blocked it.";
+
+/// The sentences for the errors that have one, as (error number, sentence). The installer's copy has
+/// the same list.
+pub const NAMED_SPAWN_ERRORS: [(i32, &str); 5] = [
+    (ERROR_BAD_EXE_FORMAT, DAMAGED_FILE),
+    (ERROR_EXE_MACHINE_TYPE_MISMATCH, DAMAGED_FILE),
+    (ERROR_ACCESS_DENIED, ACCESS_DENIED),
+    (ERROR_VIRUS_INFECTED, ACCESS_DENIED),
+    (ERROR_ACCESS_DISABLED_BY_POLICY, ACCESS_DENIED),
+];
+
 /// The exit code as a Windows program reports it: Rust gives an `i32` where a `u32` is meant, and a
 /// failure code such as `0xC0000135` is negative then.
 pub fn code_from_i32(code: i32) -> u32 {
@@ -100,6 +136,21 @@ pub fn exit_sentence(code: u32) -> String {
     }
 }
 
+/// What to tell someone about a program that Windows would not start at all, from the Win32 error
+/// number of the call that started it (None when the error has none): what went wrong and what to
+/// do. An error with no sentence of its own gets [`SPAWN_REFUSED`] with the number in it.
+pub fn spawn_sentence(error: Option<i32>) -> String {
+    match error.and_then(|number| NAMED_SPAWN_ERRORS.iter().find(|(named, _)| *named == number)) {
+        Some((_, sentence)) => (*sentence).to_owned(),
+        None => SPAWN_REFUSED.replace("{code}", &error.map_or_else(|| "unknown".to_owned(), |number| number.to_string())),
+    }
+}
+
+/// [`spawn_sentence`] for the error a call that starts a program gave.
+pub fn spawn_error_sentence(error: &std::io::Error) -> String {
+    spawn_sentence(error.raw_os_error())
+}
+
 /// What to tell someone about the player they started, which ended with `code` before it served
 /// the control pipe (or as it did): [`exit_sentence`] for the codes Windows gives, and the words
 /// for the player's own codes. [`EXIT_SAME_BUILD`] is no failure, and is never asked about: the
@@ -113,6 +164,17 @@ pub fn player_exit_sentence(code: u32) -> String {
     }
 }
 
+/// What to tell someone about a player that a window was attached to, which ended with `code` and no
+/// goodbye (it crashed, say): [`player_exit_sentence`], except that a player that ended by its own
+/// choice (0) or with its own failure ([`EXIT_FAILED`]) is no start that failed, and is told
+/// as [`STOPPED_UNEXPECTEDLY`], which points to the log where the player says why.
+pub fn lost_player_sentence(code: u32) -> String {
+    match i32::try_from(code) {
+        Ok(0 | EXIT_FAILED) => STOPPED_UNEXPECTEDLY.to_owned(),
+        _ => player_exit_sentence(code),
+    }
+}
+
 /// Whether a program ended with `code` because it could not start at all, so that starting it
 /// again changes nothing until something is repaired: a DLL is missing or the wrong version, a
 /// file is damaged, Windows could not start it or would not let it run. A crash is not one.
@@ -121,7 +183,8 @@ pub fn cannot_start(code: u32) -> bool {
 }
 
 /// The longest text a balloon from the icon by the clock holds, in UTF-16 units (Windows keeps 256
-/// including the end mark). Every sentence here fits.
+/// including the end mark). Every sentence here fits, which a test here holds; the icon's code
+/// (`tray.rs`) reads the number from here, so it is written once.
 pub const BALLOON_UNITS: usize = 255;
 
 #[cfg(test)]
@@ -133,6 +196,9 @@ mod tests {
     fn each_named_exit_code_has_its_own_sentence() {
         assert_eq!(exit_sentence(0xC000_0135), MISSING_DLL);
         assert!(MISSING_DLL.contains("DLL") && MISSING_DLL.contains("missing") && MISSING_DLL.contains("Reinstall Prestissimo"), "{MISSING_DLL}");
+        // Prestissimo carries its own C runtime, so the likeliest DLL a PC lacks is Windows' own media
+        // features, which a Windows N edition leaves out.
+        assert!(MISSING_DLL.contains("Media Feature Pack") && !MISSING_DLL.contains("Redistributable"), "{MISSING_DLL}");
 
         assert_eq!(exit_sentence(0xC000_0139), WRONG_DLL);
         assert!(WRONG_DLL.contains("DLL") && WRONG_DLL.contains("wrong version") && WRONG_DLL.contains("Reinstall Prestissimo"), "{WRONG_DLL}");
@@ -198,17 +264,18 @@ mod tests {
     #[test]
     fn every_sentence_is_plain_and_fits_a_balloon() {
         let em_dash = '\u{2014}';
-        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, OTHER_EXIT, DID_NOT_START, STOPPED_UNEXPECTEDLY, OLDER_WINDOW, PLAYER_FAILED] {
+        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, OTHER_EXIT, SPAWN_REFUSED, DID_NOT_START, STOPPED_UNEXPECTEDLY, OLDER_WINDOW, PLAYER_FAILED] {
             assert!(!sentence.contains(em_dash), "{sentence}");
             assert!(sentence.ends_with('.'), "{sentence}");
             assert!(sentence.is_ascii(), "{sentence}");
             assert!(sentence.encode_utf16().count() <= BALLOON_UNITS, "{} units: {sentence}", sentence.encode_utf16().count());
         }
-        // The one that has a code in it fits with the longest code filled in.
+        // The ones that have a code in them fit with the longest code filled in.
         assert!(exit_sentence(0xFFFF_FFFF).encode_utf16().count() <= BALLOON_UNITS);
+        assert!(spawn_sentence(Some(i32::MIN)).encode_utf16().count() <= BALLOON_UNITS);
         // A sentence that names a place to look names one that is there for what it reports: a
         // program that could not load wrote no log, so none of its sentences points to one.
-        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, OTHER_EXIT] {
+        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, OTHER_EXIT, SPAWN_REFUSED] {
             assert!(!sentence.contains("headless.log"), "{sentence}");
         }
     }
@@ -231,6 +298,60 @@ mod tests {
         assert!(exit_sentence(1).starts_with("Prestissimo stopped with code 0x00000001. "));
     }
 
+    /// A program Windows will not create at all (a damaged or wrong-architecture file; a security
+    /// program or a policy refusing it) is an error from the call that starts it, not an exit code,
+    /// and has the sentences for the same causes: each error the issue's causes give says what to do.
+    #[test]
+    fn a_program_windows_would_not_start_is_named_for_the_error() {
+        for error in [ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH] {
+            assert_eq!(spawn_sentence(Some(error)), DAMAGED_FILE, "{error}");
+        }
+        for error in [ERROR_ACCESS_DENIED, ERROR_VIRUS_INFECTED, ERROR_ACCESS_DISABLED_BY_POLICY] {
+            assert_eq!(spawn_sentence(Some(error)), ACCESS_DENIED, "{error}");
+        }
+        assert_eq!((ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH, ERROR_ACCESS_DENIED, ERROR_VIRUS_INFECTED, ERROR_ACCESS_DISABLED_BY_POLICY), (193, 216, 5, 225, 1260), "the numbers Windows gives");
+        // Any other error says so, with its number, and what to do.
+        for (error, shown) in [(2, "2"), (3, "3"), (87, "87"), (-1, "-1")] {
+            let said = spawn_sentence(Some(error));
+            assert!(said.starts_with(&format!("Windows would not start Prestissimo (error {shown}). ")), "{said}");
+            assert!(said.contains("Reinstall Prestissimo.") && said.contains("security program"), "{said}");
+            assert!(!said.contains("{code}"), "{said}");
+        }
+        assert!(spawn_sentence(None).starts_with("Windows would not start Prestissimo (error unknown). "));
+    }
+
+    /// The error of a call that started a program (an `io::Error`) is read by its OS error number; one
+    /// with none is the unknown error.
+    #[test]
+    fn the_error_of_a_start_is_read_by_its_number() {
+        assert_eq!(spawn_error_sentence(&std::io::Error::from_raw_os_error(225)), ACCESS_DENIED);
+        assert_eq!(spawn_error_sentence(&std::io::Error::from_raw_os_error(193)), DAMAGED_FILE);
+        assert_eq!(spawn_error_sentence(&std::io::Error::from_raw_os_error(2)), spawn_sentence(Some(2)));
+        assert_eq!(spawn_error_sentence(&std::io::Error::other("no number")), spawn_sentence(None));
+    }
+
+    /// The list of named errors and the match agree, and no error is listed twice.
+    #[test]
+    fn the_list_of_named_errors_is_what_spawn_sentence_reads() {
+        let mut seen = std::collections::HashSet::new();
+        for (error, sentence) in NAMED_SPAWN_ERRORS {
+            assert!(seen.insert(error), "{error} is listed twice");
+            assert_eq!(spawn_sentence(Some(error)), sentence);
+        }
+    }
+
+    /// A player that was attached and ended with no goodbye is told by how it ended: a crash or a
+    /// Windows code by its own words, and an ordinary end (0, or its own failure) by the log to read.
+    #[test]
+    fn a_player_that_was_attached_and_ended_is_told_by_how_it_ended() {
+        assert_eq!(lost_player_sentence(0), STOPPED_UNEXPECTEDLY);
+        assert_eq!(lost_player_sentence(1), STOPPED_UNEXPECTEDLY);
+        assert_eq!(lost_player_sentence(STATUS_ACCESS_VIOLATION), CRASHED);
+        assert_eq!(lost_player_sentence(STATUS_STACK_BUFFER_OVERRUN), CRASHED);
+        assert_eq!(lost_player_sentence(STATUS_DLL_NOT_FOUND), MISSING_DLL);
+        assert!(lost_player_sentence(101).starts_with("Prestissimo stopped with code 0x00000065. "), "a panic");
+    }
+
     /// The list and the match agree: each code in the list gives its own sentence.
     #[test]
     fn the_list_of_named_codes_is_what_exit_sentence_reads() {
@@ -243,16 +364,20 @@ mod tests {
 
     /// `install.ps1` keeps its own copy of the sentences (PowerShell cannot read this crate), and
     /// the two must not drift: every sentence here is in it word for word, and every code in
-    /// [`NAMED_EXITS`] too. `tests/install.tests.ps1` checks the other way, that its function gives
-    /// each of these.
+    /// [`NAMED_EXITS`] and [`NAMED_SPAWN_ERRORS`] too. `tests/install.tests.ps1` checks the other
+    /// way, that its functions give each of these.
     #[test]
     fn the_installers_copy_of_the_words_is_the_same() {
         let script = include_str!("../../../install.ps1");
-        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, OTHER_EXIT] {
+        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, OTHER_EXIT, SPAWN_REFUSED] {
             assert!(script.contains(&format!("'{}'", sentence.replace('\'', "''"))), "install.ps1 has no copy of: {sentence}");
         }
         for (code, _) in NAMED_EXITS {
             assert!(script.contains(&format!("0x{code:08X}")), "install.ps1 does not name {}", hex(code));
+        }
+        // The errors that refuse a start are keys of its table, as `'193' = ...`.
+        for (error, _) in NAMED_SPAWN_ERRORS {
+            assert!(script.contains(&format!("'{error}' = ")), "install.ps1 does not name error {error}");
         }
     }
 }

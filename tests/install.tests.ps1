@@ -756,35 +756,103 @@ try {
     Assert-Equal '0xFFFFFFFF' (ConvertTo-PrestissimoExitHex -1) 'minus one is as Windows has it'
     Assert-Equal '0xC0000135' (ConvertTo-PrestissimoExitHex 3221225781) 'a code above the signed range'
 
-    # The installer's check starts the installed prestissimo.exe with a quick command that starts no
-    # player, and names a program that would not start. The command is stubbed here.
+    # A program Windows will not start at all fails the call that starts it, with an error number
+    # instead of an exit code: its sentences are the Rust ones too.
+    $rustError = @{}
+    foreach ($m in [regex]::Matches($failureText, '(?m)^pub const (ERROR_[A-Z_]+): i32 = ([0-9]+);')) { $rustError[$m.Groups[1].Value] = [int]$m.Groups[2].Value }
+    $namedSpawns = @([regex]::Matches($failureText, '(?m)^\s*\((ERROR_[A-Z_]+), ([A-Z_]+)\),\s*$'))
+    Assert-True ($namedSpawns.Count -ge 5) "the named start errors are read from the Rust file ($($namedSpawns.Count))"
+    foreach ($m in $namedSpawns) {
+        $number = $rustError[$m.Groups[1].Value]
+        $sentence = $rustSentence[$m.Groups[2].Value]
+        Assert-True ((-not [string]::IsNullOrEmpty($sentence)) -and ($null -ne $number)) "the Rust sentence for error $number is found"
+        Assert-Equal $sentence (Get-PrestissimoSpawnSentence $number) "the sentence for error $number is the Rust one"
+    }
+    Assert-Equal $rustSentence['DAMAGED_FILE'] (Get-PrestissimoSpawnSentence 193) 'a file that is not a program for this PC (193) is a damaged file'
+    Assert-Equal $rustSentence['ACCESS_DENIED'] (Get-PrestissimoSpawnSentence 1260) 'a policy that refuses it (1260) is access denied'
+    foreach ($number in @(2, 3, 87)) {
+        Assert-Equal ($rustSentence['SPAWN_REFUSED'].Replace('{code}', [string]$number)) (Get-PrestissimoSpawnSentence $number) "any other error ($number) is given by its number"
+    }
+    Assert-Equal ($rustSentence['SPAWN_REFUSED'].Replace('{code}', 'unknown')) (Get-PrestissimoSpawnSentence $null) 'an error with no number says unknown'
+    Assert-Equal 225 (Get-PrestissimoNativeError (New-Object System.ComponentModel.Win32Exception 225)) 'the number of a Windows error'
+    Assert-Equal 193 (Get-PrestissimoNativeError (New-Object System.InvalidOperationException 'wrapped', (New-Object System.ComponentModel.Win32Exception 193))) 'and inside another exception'
+    Assert-True ($null -eq (Get-PrestissimoNativeError (New-Object System.InvalidOperationException 'no number'))) 'an exception with none has none'
+
+    # The installer's check starts each installed program once with a quick command that runs no
+    # player, and names the first that would not start. The command is stubbed here, by program name.
     $checkDir = 'C:\Users\Jane Doe\AppData\Local\Programs\prestissimo'
     $script:QuickCalls = New-Object System.Collections.Generic.List[string]
-    $script:QuickExit = 0
+    $script:QuickResult = @{}
     function Invoke-PrestissimoQuickCommand {
         param([string]$Program, [string[]]$Arguments)
-        $script:QuickCalls.Add("$Program $($Arguments -join ' ')")
-        if ($script:QuickExit -is [string]) { throw $script:QuickExit }
-        return $script:QuickExit
+        $script:QuickCalls.Add("$Program $($Arguments -join ' ')".TrimEnd())
+        $result = 0
+        $name = Split-Path -Leaf $Program
+        if ($script:QuickResult.ContainsKey($name)) { $result = $script:QuickResult[$name] }
+        if ($result -is [System.Exception]) { throw $result }
+        return $result
     }
-    Assert-Equal '' (Get-PrestissimoStartProblem -TargetDir $checkDir) 'a program that runs is no problem'
-    Assert-Equal "$checkDir\prestissimo.exe plugin list" $script:QuickCalls[0] 'the check runs prestissimo plugin list of the installed program'
-    Assert-Equal 1 $script:QuickCalls.Count 'once'
-    $script:QuickExit = -1073741515
-    Assert-Equal $rustSentence['MISSING_DLL'] (Get-PrestissimoStartProblem -TargetDir $checkDir) 'a program that cannot find a DLL is told with the sentence for its code'
-    $script:QuickExit = -1073741701
-    Assert-Equal $rustSentence['DAMAGED_FILE'] (Get-PrestissimoStartProblem -TargetDir $checkDir) 'a damaged program file (0xC000007B)'
-    $script:QuickExit = 1
-    Assert-True ((Get-PrestissimoStartProblem -TargetDir $checkDir).StartsWith('Prestissimo stopped with code 0x00000001. ')) 'any other non-zero exit gives its code'
-    $script:QuickExit = 'Program ''prestissimo.exe'' failed to run: Access is denied'
+    Assert-Equal '' (Get-PrestissimoStartProblem -TargetDir $checkDir) 'programs that run are no problem'
+    Assert-Equal 4 $script:QuickCalls.Count 'every installed program is started once'
+    Assert-Equal "$checkDir\prestissimo.exe plugin list" $script:QuickCalls[0] 'prestissimo runs its plugin list'
+    Assert-Equal "$checkDir\prestissimo-engine.exe" $script:QuickCalls[1] 'the engine runs with no command, which only says its usage'
+    Assert-Equal "$checkDir\prestissimo-mcp.exe" $script:QuickCalls[2] 'the MCP server runs, and ends as its input is closed'
+    Assert-Equal "$checkDir\prestissimo-relay.exe --help" $script:QuickCalls[3] 'the relay runs its help, which starts nothing'
+    Assert-True ((@($script:PrestissimoStartChecks | ForEach-Object { $_.Name }) -join ',') -eq (@($script:PrestissimoPrograms) -join ','))  'the checks are the installed programs, in order'
+
+    $script:QuickResult = @{ 'prestissimo.exe' = -1073741515 }
+    $script:QuickCalls.Clear()
+    Assert-Equal "prestissimo.exe would not start. $($rustSentence['MISSING_DLL'])" (Get-PrestissimoStartProblem -TargetDir $checkDir) 'a program that cannot find a DLL is told by name, with the sentence for its code'
+    Assert-Equal 1 $script:QuickCalls.Count 'and the rest are not asked'
+    $script:QuickResult = @{ 'prestissimo.exe' = -1073741701 }
+    Assert-Equal "prestissimo.exe would not start. $($rustSentence['DAMAGED_FILE'])" (Get-PrestissimoStartProblem -TargetDir $checkDir) 'a damaged program file (0xC000007B)'
+    $script:QuickResult = @{ 'prestissimo.exe' = 1 }
+    Assert-True ((Get-PrestissimoStartProblem -TargetDir $checkDir).StartsWith('prestissimo.exe would not start. Prestissimo stopped with code 0x00000001. ')) 'any other non-zero exit of prestissimo gives its code'
+
+    # The other programs are named when they cannot load, and left alone when they end with a code
+    # of their own (the engine says its usage and exits 1; the MCP server finds no client).
+    $script:QuickResult = @{ 'prestissimo-engine.exe' = 1; 'prestissimo-mcp.exe' = 1; 'prestissimo-relay.exe' = 2 }
+    Assert-Equal '' (Get-PrestissimoStartProblem -TargetDir $checkDir) 'an ordinary exit of the other programs is no problem'
+    foreach ($name in @('prestissimo-engine.exe', 'prestissimo-mcp.exe', 'prestissimo-relay.exe')) {
+        $script:QuickResult = @{ $name = -1073741515 }
+        Assert-Equal "$name would not start. $($rustSentence['MISSING_DLL'])" (Get-PrestissimoStartProblem -TargetDir $checkDir) "$name that cannot find a DLL is named"
+        $script:QuickResult = @{ $name = -1073741819 }
+        Assert-Equal "$name would not start. $($rustSentence['CRASHED'])" (Get-PrestissimoStartProblem -TargetDir $checkDir) "$name that crashes as it starts is named"
+    }
+
+    # A program Windows would not start at all: the sentence for the error's number, from inside the
+    # exception however it is wrapped.
+    foreach ($m in $namedSpawns) {
+        $number = $rustError[$m.Groups[1].Value]
+        $script:QuickResult = @{ 'prestissimo-mcp.exe' = (New-Object System.ComponentModel.Win32Exception $number) }
+        Assert-Equal "prestissimo-mcp.exe would not start. $($rustSentence[$m.Groups[2].Value])" (Get-PrestissimoStartProblem -TargetDir $checkDir) "error $number is told with its sentence"
+    }
+    $script:QuickResult = @{ 'prestissimo.exe' = (New-Object System.InvalidOperationException 'Exception calling "Start"', (New-Object System.ComponentModel.Win32Exception 5)) }
+    Assert-Equal "prestissimo.exe would not start. $($rustSentence['ACCESS_DENIED'])" (Get-PrestissimoStartProblem -TargetDir $checkDir) 'access denied inside another exception'
+    $script:QuickResult = @{ 'prestissimo-engine.exe' = (New-Object System.ComponentModel.Win32Exception 2) }
     $problem = Get-PrestissimoStartProblem -TargetDir $checkDir
-    Assert-True ($problem.StartsWith('Windows would not start ') -and $problem.Contains('Access is denied') -and $problem.Contains('security program')) 'a program Windows would not start at all is told, with what Windows said'
+    Assert-Equal ('prestissimo-engine.exe would not start. ' + $rustSentence['SPAWN_REFUSED'].Replace('{code}', '2')) $problem 'an error with no sentence of its own is given by its number'
+    $script:QuickResult = @{ 'prestissimo.exe' = (New-Object System.InvalidOperationException 'Access is denied') }
+    $problem = Get-PrestissimoStartProblem -TargetDir $checkDir
+    Assert-True ($problem.Contains('(error unknown)') -and $problem.Contains('security program')) 'an exception with no number says so'
     Assert-True (-not $problem.Contains([string][char]0x2014)) 'no em dash'
     function Invoke-PrestissimoQuickCommand { throw 'a test tried to run a program' }
+
     # The real command reads the exit code of a real program, negative as Windows gives a failure.
     $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
     Assert-Equal -1073741515 (& $script:RealQuickCommand -Program $cmdExe -Arguments @('/c', 'exit', '-1073741515')) 'the real command gives the exit code of a program that could not load'
     Assert-Equal 0 (& $script:RealQuickCommand -Program $cmdExe -Arguments @('/c', 'exit', '0')) 'and 0 for one that ran'
+    # Its input is closed, so a program that reads it ends (findstr finds no line in none and says
+    # 1) and is not waited out.
+    $findstr = Join-Path $env:SystemRoot 'System32\findstr.exe'
+    $began = Get-Date
+    Assert-Equal 1 (& $script:RealQuickCommand -Program $findstr -Arguments @('x')) 'a program that reads its input ends as it is closed'
+    Assert-True (((Get-Date) - $began).TotalSeconds -lt 8) 'and is not waited out'
+    # A program that is not there is an error with its number.
+    $threw = $null
+    try { & $script:RealQuickCommand -Program (Join-Path $script:TempRoot 'no-such-program.exe') -Arguments @() }
+    catch { $threw = $_.Exception }
+    Assert-Equal 2 (Get-PrestissimoNativeError $threw) 'a program that is not there is Windows error 2'
 }
 finally {
     Remove-Item -LiteralPath $script:TempRoot -Recurse -Force -ErrorAction SilentlyContinue
