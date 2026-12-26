@@ -25,7 +25,10 @@
 //! nothing in it (the headless player prestissimo-mcp starts to answer a player request such as what
 //! is playing or the queue) never takes the keyboard's play/pause key from the app the user
 //! paused. The icon is added when the player asks ([`MediaKeys::add_tray`]); keys that nobody asks
-//! for one (a test's) put none up.
+//! for one (a test's) put none up. The icon also says a failure of the player by a balloon when
+//! asked ([`MediaKeys::notify`], through [`Balloons`] for whatever reports failures): once per
+//! cause while the player runs, and never while a window is attached, which shows it on its status
+//! line. It is one more message to the same window, and nothing runs while nothing fails.
 //!
 //! Two failures are possible. The window cannot be created, or SMTC does not come up on the
 //! thread afterwards (the first song never waits for SMTC): the thread hands the reason on, and
@@ -34,6 +37,7 @@
 
 use crate::inbox::Notifier;
 use prestissimo_protocol::control::{NowPlaying, SongInfo};
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -184,6 +188,11 @@ pub(crate) struct Shared {
     tray_wanted: AtomicBool,
     /// The icon shows. Changes of the tooltip are forwarded for it even while SMTC is off.
     tray_up: AtomicBool,
+    /// The failures the icon was asked to say ([`Shared::notify`]), each by its words: one is said
+    /// once while the player runs, so a failure that comes again is not.
+    told: Mutex<HashSet<String>>,
+    /// What the icon is to say by a balloon, for the window's thread to take.
+    notices: Mutex<VecDeque<String>>,
     /// Explorer's side of the icon; None is the real one. The tests give their own, so that none
     /// of them puts an icon in the real notification area.
     #[cfg(windows)]
@@ -208,6 +217,20 @@ impl Shared {
         // the two sees the other (the window is set under the lock `post` takes).
         self.tray_wanted.store(true, Ordering::Release);
         self.post(platform::WM_TRAY_ADD);
+    }
+
+    /// Asks the icon to say a failure of the player by a balloon: once per cause (the same words
+    /// are never said twice while the player runs), and only while no window is attached (a window
+    /// shows the failure on its status line). It never waits: the window thread shows it. Whether
+    /// the icon was asked.
+    pub(crate) fn notify(&self, text: &str, window_attached: bool) -> bool {
+        if window_attached || !lock(&self.told).insert(text.to_owned()) {
+            return false;
+        }
+        lock(&self.notices).push_back(text.to_owned());
+        // No window yet: the thread takes what waits as its window comes up.
+        self.post(platform::WM_TRAY_NOTICE);
+        true
     }
 
     /// Why SMTC must fail to come up (tests only); None: bring it up.
@@ -311,6 +334,11 @@ impl MediaKeys {
         self.shared.add_tray();
     }
 
+    /// Asks the icon to say a failure by a balloon (see [`Shared::notify`]). It never waits.
+    pub fn notify(&self, text: &str, window_attached: bool) -> bool {
+        self.shared.notify(text, window_attached)
+    }
+
     /// Tells the overlay, and the icon's tooltip, what is playing (None: nothing). Cheap enough
     /// for every pass of the UI loop: it forwards only real changes (see [`Dedup`]), and a burst
     /// of them costs one wake-up of the window thread.
@@ -358,6 +386,20 @@ impl Drop for MediaKeys {
                 let _ = thread.join();
             }
         }
+    }
+}
+
+/// What says a failure of the player by the icon by the clock, held apart from the keys (which the
+/// loop owns): a clone of it goes to whatever reports failures. With no window thread to show it (the
+/// keys did not start) it says nothing.
+#[derive(Clone, Debug)]
+pub struct Balloons(Option<Arc<Shared>>);
+
+impl Balloons {
+    /// Asks the icon for a balloon with `text` (see [`MediaKeys::notify`]): once per cause, and
+    /// never while a window is attached. Whether it was asked.
+    pub fn notify(&self, text: &str, window_attached: bool) -> bool {
+        self.0.as_ref().is_some_and(|shared| shared.notify(text, window_attached))
     }
 }
 
@@ -452,6 +494,16 @@ impl LazyMediaKeys {
             Ok(_) => LazyMediaKeys { state: Lazy::Starting { keys, ready } },
             Err(_) => LazyMediaKeys { state: Lazy::Off },
         }
+    }
+
+    /// What says a failure by the icon by the clock, for whatever reports failures (see
+    /// [`Balloons`]). Keys that did not start, and keys that start with the first song
+    /// ([`new`](LazyMediaKeys::new)), have no icon to say it by.
+    pub fn balloons(&self) -> Balloons {
+        Balloons(match &self.state {
+            Lazy::Running(keys) | Lazy::Starting { keys, .. } => Some(keys.shared.clone()),
+            Lazy::Waiting(_) | Lazy::Off => None,
+        })
     }
 
     /// Asks for the icon by the clock (see [`MediaKeys::add_tray`]); it never waits. Media keys
@@ -554,6 +606,8 @@ mod platform {
     /// "Show the icon's menu now": a right click that came while the icon was in use, posted back
     /// to the window with the click's `wParam` (see [`State::show_menu`]).
     const WM_TRAY_MENU: u32 = WM_APP + 4;
+    /// "The icon has a failure to say" (see [`Shared::notify`]).
+    pub(super) const WM_TRAY_NOTICE: u32 = WM_APP + 5;
 
     pub(super) fn post(window: isize, msg: u32) -> bool {
         unsafe { PostMessageW(Some(HWND(window as *mut core::ffi::c_void)), msg, WPARAM(0), LPARAM(0)) }.is_ok()
@@ -610,6 +664,8 @@ mod platform {
                 if shared.tray_wanted.load(Ordering::Acquire) {
                     state.add_tray();
                 }
+                // What the icon was asked to say before the window existed.
+                state.show_notices();
                 pump();
                 // No message may reach the handle from now on.
                 *lock(&shared.window) = None;
@@ -752,6 +808,7 @@ mod platform {
             match msg {
                 WM_SHOW => self.show(),
                 WM_TRAY_ADD => self.add_tray(),
+                WM_TRAY_NOTICE => self.show_notices(),
                 WM_TRAY => self.on_tray(wparam, lparam),
                 WM_TRAY_MENU => self.show_menu(wparam, true),
                 // Windows changed a setting: only the colours matter, and only for the icon.
@@ -849,6 +906,17 @@ mod platform {
         fn add_tray(&self) {
             let added = self.icon.borrow_mut().add();
             self.tell(added);
+            self.catch_up();
+        }
+
+        /// Says what the icon was asked to say, one balloon each, under the player's name. A
+        /// balloon is the shell's to show or not (a quiet hour, an icon that is hidden): there is
+        /// nothing to do when it does not, and the failure is on the status line and in the log.
+        fn show_notices(&self) {
+            let waiting: Vec<String> = lock(&self.shared.notices).drain(..).collect();
+            for text in waiting {
+                let _ = self.icon.borrow_mut().balloon(tray::BALLOON_TITLE, &text);
+            }
             self.catch_up();
         }
 
@@ -1082,6 +1150,7 @@ mod platform {
     pub(super) const WM_QUIT: u32 = 0x0012;
     pub(super) const WM_SHOW: u32 = 0x8001;
     pub(super) const WM_TRAY_ADD: u32 = 0x8002;
+    pub(super) const WM_TRAY_NOTICE: u32 = 0x8003;
 
     pub(super) fn post(_window: isize, _msg: u32) -> bool {
         false

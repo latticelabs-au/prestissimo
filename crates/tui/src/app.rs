@@ -62,6 +62,11 @@ pub mod source;
 #[path = "hand_over.rs"]
 mod hand_over;
 
+/// Telling the user of a failure that nobody may be looking at: the player's icon by the clock and
+/// `headless.log`, besides the status line a window reads it on.
+#[path = "failures.rs"]
+mod failures;
+
 /// Most search results shown for one query.
 pub const SEARCH_LIMIT: usize = 500;
 /// Most library albums the search view's "Albums" section shows for one query.
@@ -459,6 +464,8 @@ pub struct App<C, E> {
     /// player ([`App::set_headless`]) has none until one attaches ([`App::window_attached`]).
     /// With none, no question can be answered, so a plugin's is answered no at once.
     window: bool,
+    /// Says a failure out loud for a player nobody may be looking at ([`App::set_failure_notice`]).
+    failure_notice: Option<Box<dyn FnMut(&str, bool)>>,
     /// The plugin mode a window asked to start in, kept until that plugin has loaded (the plugins
     /// load after the first frame).
     open_wanted: Option<String>,
@@ -596,6 +603,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             quit: false,
             quit_armed: None,
             window: true,
+            failure_notice: None,
             open_wanted: None,
             plugins_loaded: false,
             hand_over_waiting: false,
@@ -1047,6 +1055,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             Finished::Quiet => {}
             Finished::Failed(why) => {
+                self.tell_failure(&why);
                 self.player.fatal = Some(why);
             }
         }
@@ -2810,6 +2819,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 // Not signed in (no token, or Apple refused it): Apple's sign-in window opens by
                 // itself, once, unless the user just closed one (then their next play opens it).
                 let sign_in = prestissimo_protocol::needs_sign_in(&message) && self.sign_in.is_some();
+                // Said out loud (see `tell_failure`) unless it is only a sign-in the user is
+                // already being asked for, or declined.
+                if !sign_in {
+                    self.tell_failure(&message);
+                }
                 self.player.fatal = Some(if !sign_in {
                     message
                 } else if self.sign_in_open {
@@ -2888,7 +2902,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     p.position = p.shown;
                     p.at = None;
                     p.report_due = None;
-                    self.status = Some(format!("The engine stopped ({reason}): press space to resume"));
+                    let stopped = format!("The engine stopped ({reason}): press space to resume");
+                    self.tell_failure(&stopped);
+                    self.status = Some(stopped);
                 }
             }
         }

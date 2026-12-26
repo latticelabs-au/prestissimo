@@ -2,7 +2,11 @@
 //! one place to open or quit a player that an AI client started.
 //!
 //! A click opens a window, and a right click shows a menu: Open, Play or Pause, Next, Previous and
-//! Quit. The tooltip names what is heard. The image follows the taskbar's theme: the mark for a
+//! Quit. The tooltip names what is heard. A failure of the player that nobody may be looking at
+//! (the engine, a sign-in Apple refuses, a plugin that stopped) is said by a balloon from the icon
+//! ([`Icon::balloon`]: `Shell_NotifyIconW` with `NIF_INFO`), once per cause while the player runs and
+//! only while no window is attached (see [`crate::media_keys::Balloons`]); a click on it opens a
+//! window, which shows the failure on its status line. The image follows the taskbar's theme: the mark for a
 //! dark taskbar or for a light one, read once at start and again only when Windows says the
 //! colours changed. Nothing here polls or runs a timer.
 //!
@@ -54,6 +58,19 @@ pub fn tray_action(menu_id: u16) -> Option<TrayAction> {
 
 /// The longest tooltip, in UTF-16 units: Windows keeps 128 including the end mark.
 pub const TOOLTIP_UNITS: usize = 127;
+
+/// The longest balloon text, in UTF-16 units: Windows keeps 256 including the end mark.
+pub const BALLOON_UNITS: usize = 255;
+/// The longest balloon title: 64 including the end mark.
+pub const BALLOON_TITLE_UNITS: usize = 63;
+/// What a balloon from the icon is titled.
+pub const BALLOON_TITLE: &str = NAME;
+
+/// `text` as a balloon holds it: cut to [`BALLOON_UNITS`], never through a surrogate pair. Every
+/// sentence of [`prestissimo_protocol::failure`] fits whole.
+pub fn balloon_text(text: &str) -> &str {
+    cut(text, BALLOON_UNITS)
+}
 
 /// The tooltip when nothing is heard.
 const NAME: &str = "Prestissimo";
@@ -159,12 +176,15 @@ const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 const NIN_SELECT: u32 = 0x0400;
 const NIN_KEYSELECT: u32 = 0x0401;
+/// A click on a balloon: it opens a window, where the failure it said is on the status line.
+const NIN_BALLOONUSERCLICK: u32 = 0x0405;
 
 /// What a message from the icon asks for: a left click or Enter opens, a right click or the menu
-/// key shows the menu, and everything else (the pointer moving over it, a balloon) is nothing.
+/// key shows the menu, a click on a balloon opens too, and everything else (the pointer moving over
+/// it, a balloon coming or going) is nothing.
 pub(crate) fn click(event: u32) -> Option<Click> {
     match event {
-        WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => Some(Click::Open),
+        WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT | NIN_BALLOONUSERCLICK => Some(Click::Open),
         WM_RBUTTONUP | WM_CONTEXTMENU => Some(Click::Menu),
         _ => None,
     }
@@ -218,7 +238,10 @@ pub(crate) use shell::{double_click_time, explorer, Icon, Shell};
 /// The Windows part: the icon in Explorer's notification area and its menu.
 #[cfg(windows)]
 mod shell {
-    use super::{image_id, light_taskbar, tooltip, TrayAction, ID_NEXT, ID_OPEN, ID_PLAY_PAUSE, ID_PREVIOUS, ID_QUIT, TOOLTIP_UNITS};
+    use super::{
+        balloon_text, cut, image_id, light_taskbar, tooltip, TrayAction, BALLOON_TITLE_UNITS, BALLOON_UNITS, ID_NEXT, ID_OPEN, ID_PLAY_PAUSE, ID_PREVIOUS, ID_QUIT,
+        TOOLTIP_UNITS,
+    };
     use std::sync::Arc;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HINSTANCE, HWND, POINT};
@@ -226,8 +249,8 @@ mod shell {
     use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
     use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-        NOTIFYICONDATAW, NOTIFYICON_VERSION_4, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_ERROR, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NIM_SETVERSION, NOTIFYICONDATAW, NOTIFYICON_VERSION_4, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, LoadIconW, LoadImageW, PostMessageW, SetForegroundWindow,
@@ -396,6 +419,21 @@ mod shell {
             }
         }
 
+        /// Says `text` by a balloon (a toast, on Windows 10 and later) from the icon, under `title`,
+        /// marked as an error: `Shell_NotifyIconW` with `NIF_INFO`. False when the icon does not
+        /// show or the shell refused. Whether the user sees it is the shell's (a quiet hour, a
+        /// hidden icon): the failure is on the status line and in the log besides.
+        pub(crate) fn balloon(&mut self, title: &str, text: &str) -> bool {
+            if !self.added {
+                return false;
+            }
+            let mut data = self.data(NIF_INFO);
+            data.szInfo = fixed_units::<{ BALLOON_UNITS + 1 }>(balloon_text(text));
+            data.szInfoTitle = fixed_units::<{ BALLOON_TITLE_UNITS + 1 }>(cut(title, BALLOON_TITLE_UNITS));
+            data.dwInfoFlags = NIIF_ERROR;
+            self.shell.notify(NIM_MODIFY, &data)
+        }
+
         /// Windows said the colours changed: the other mark, if the taskbar's theme did.
         pub(crate) fn theme_changed(&mut self) {
             let light = self.shell.light_taskbar();
@@ -452,6 +490,16 @@ mod shell {
     fn tip_units(text: &str) -> [u16; 128] {
         let mut units = [0u16; 128];
         for (slot, unit) in units.iter_mut().zip(text.encode_utf16().take(TOOLTIP_UNITS)) {
+            *slot = unit;
+        }
+        units
+    }
+
+    /// `text` in a field of `N` units, which it fills as far as it goes and ends with a mark (text
+    /// that is longer than `N - 1` units is cut by the caller, whole characters only).
+    fn fixed_units<const N: usize>(text: &str) -> [u16; N] {
+        let mut units = [0u16; N];
+        for (slot, unit) in units.iter_mut().zip(text.encode_utf16().take(N - 1)) {
             *slot = unit;
         }
         units
@@ -559,6 +607,25 @@ mod tests {
         assert!(tooltip(Some(&np(&exact, ""))).ends_with('y'));
     }
 
+    /// A balloon holds 255 units of text and 63 of a title, and is cut to that in whole characters:
+    /// every sentence the failures share fits whole, and a longer text (a plugin's own words) is cut.
+    #[test]
+    fn a_balloons_text_fits_windows_limit_and_every_shared_sentence_fits_whole() {
+        use prestissimo_protocol::failure;
+        for sentence in [failure::MISSING_DLL, failure::WRONG_DLL, failure::DAMAGED_FILE, failure::CRASHED, failure::NOT_STARTED, failure::ACCESS_DENIED, failure::DID_NOT_START] {
+            assert_eq!(balloon_text(sentence), sentence);
+        }
+        assert_eq!(balloon_text(&failure::exit_sentence(0xFFFF_FFFF)), failure::exit_sentence(0xFFFF_FFFF));
+        assert_eq!(balloon_text("short"), "short");
+        assert_eq!(balloon_text(&"x".repeat(400)).encode_utf16().count(), BALLOON_UNITS);
+        let long = format!("a{}", "\u{1F600}".repeat(200));
+        let cut = balloon_text(&long);
+        assert!(cut.encode_utf16().count() <= BALLOON_UNITS, "{} units", cut.encode_utf16().count());
+        assert!(cut.ends_with('\u{1F600}'), "ends on a whole character");
+        assert_eq!(BALLOON_TITLE, "Prestissimo");
+        assert!(BALLOON_TITLE.encode_utf16().count() <= BALLOON_TITLE_UNITS);
+    }
+
     #[test]
     fn the_taskbar_theme_picks_the_mark() {
         assert!(is_light(Some(1)));
@@ -575,9 +642,10 @@ mod tests {
         assert_eq!(click(WM_LBUTTONUP), Some(Click::Open));
         assert_eq!(click(NIN_SELECT), Some(Click::Open));
         assert_eq!(click(NIN_KEYSELECT), Some(Click::Open));
+        assert_eq!(click(NIN_BALLOONUSERCLICK), Some(Click::Open), "a click on a balloon opens a window, which shows what it said");
         assert_eq!(click(WM_RBUTTONUP), Some(Click::Menu));
         assert_eq!(click(WM_CONTEXTMENU), Some(Click::Menu));
-        for other in [0x0200 /* WM_MOUSEMOVE */, 0x0201 /* WM_LBUTTONDOWN */, 0x0402 /* NIN_BALLOONSHOW */, 0] {
+        for other in [0x0200 /* WM_MOUSEMOVE */, 0x0201 /* WM_LBUTTONDOWN */, 0x0402 /* NIN_BALLOONSHOW */, 0x0404 /* NIN_BALLOONTIMEOUT */, 0] {
             assert_eq!(click(other), None, "{other:#x}");
         }
         let t0 = Instant::now();
@@ -728,7 +796,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
         use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-        use windows::Win32::UI::Shell::{NIF_ICON, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE};
+        use windows::Win32::UI::Shell::{NIF_ICON, NIF_INFO, NIF_TIP, NIIF_ERROR, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE};
         use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW, SendMessageW, WM_SETTINGCHANGE};
 
         /// What the shell was asked: the message, the fields given, the tooltip and the version.
@@ -740,6 +808,10 @@ mod tests {
             version: u32,
             /// The message the shell was told to send the window for what happens to the icon.
             callback: u32,
+            /// A balloon's text and title, and its flags (`NIIF_ERROR`, say).
+            info: String,
+            info_title: String,
+            info_flags: u32,
         }
 
         /// A shell that takes everything and counts it, in place of Explorer: the notification
@@ -775,10 +847,22 @@ mod tests {
 
         impl Shell for Hook {
             fn notify(&self, message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
-                let end = data.szTip.iter().position(|&u| u == 0).unwrap_or(data.szTip.len());
+                let text = |units: &[u16]| {
+                    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                    String::from_utf16_lossy(&units[..end])
+                };
                 // SAFETY: both fields of the union are a u32.
                 let version = unsafe { data.Anonymous.uVersion };
-                let call = Call { message: message.0, flags: data.uFlags.0, tip: String::from_utf16_lossy(&data.szTip[..end]), version, callback: data.uCallbackMessage };
+                let call = Call {
+                    message: message.0,
+                    flags: data.uFlags.0,
+                    tip: text(&data.szTip),
+                    version,
+                    callback: data.uCallbackMessage,
+                    info: text(&data.szInfo),
+                    info_title: text(&data.szInfoTitle),
+                    info_flags: data.dwInfoFlags.0,
+                };
                 self.calls.lock().unwrap().push(call);
                 if message == NIM_MODIFY && self.click_in_next_change.swap(false, Ordering::Relaxed) {
                     // SAFETY: a synchronous send, from the window's own thread, to its window.
@@ -1004,6 +1088,79 @@ mod tests {
             assert_eq!(menus.len(), 1, "one menu, not lost and not twice");
             assert!(menus[0].0, "it offers Pause: the menu opened after the song was taken in, and it plays");
             drop(keys);
+        }
+
+        /// What each balloon the shell was asked for said.
+        fn balloons(hook: &Hook) -> Vec<Call> {
+            hook.calls.lock().unwrap().iter().filter(|c| c.flags & NIF_INFO.0 != 0).cloned().collect()
+        }
+
+        /// A failure nobody may see is said by a balloon from the icon, through the shell as
+        /// `Shell_NotifyIconW` with `NIF_INFO`: under the player's name, marked as an error, with the
+        /// words. Once per cause while the player runs, and never while a window is attached (which
+        /// shows it on its status line, and does not use the cause up).
+        #[test]
+        fn a_failure_is_said_by_a_balloon_once_per_cause_and_never_with_a_window_attached() {
+            use prestissimo_protocol::failure::{CRASHED, MISSING_DLL};
+            let hook = Arc::new(Hook::default());
+            let (keys, inbox, _) = window(&hook);
+            keys.add_tray();
+            wait_until("the add", || hook.count(NIM_ADD) == 1);
+            wait_until("word that it shows", || updates(&inbox) == ["TrayShown(true)"]);
+
+            assert!(keys.notify(MISSING_DLL, false), "no window: the icon is asked");
+            wait_until("the balloon", || balloons(&hook).len() == 1);
+            let first = balloons(&hook).remove(0);
+            assert_eq!(first.message, NIM_MODIFY.0, "a change of the icon");
+            assert_eq!(first.flags, NIF_INFO.0, "only a balloon: its image and tooltip are as they were");
+            assert_eq!(first.info, MISSING_DLL);
+            assert_eq!(first.info_title, "Prestissimo");
+            assert_eq!(first.info_flags, NIIF_ERROR.0, "marked as an error");
+
+            // The same cause again is not said again, nor asked of the icon.
+            assert!(!keys.notify(MISSING_DLL, false), "once per cause");
+            // With a window attached nothing is said, and the cause is not used up.
+            assert!(!keys.notify(CRASHED, true), "a window shows it on its status line");
+            // Another cause is said, and so is the one a window had, once none is attached.
+            assert!(keys.notify("The engine stopped (engine process ended): press space to resume", false));
+            wait_until("the second balloon", || balloons(&hook).len() == 2);
+            assert!(keys.notify(CRASHED, false), "the cause a window had is still new");
+            wait_until("the third balloon", || balloons(&hook).len() == 3);
+            let said: Vec<String> = balloons(&hook).into_iter().map(|c| c.info).collect();
+            assert_eq!(said, [MISSING_DLL, "The engine stopped (engine process ended): press space to resume", CRASHED]);
+            // None of them touched the tooltip or the image.
+            assert_eq!(hook.calls.lock().unwrap().iter().filter(|c| c.message == NIM_MODIFY.0 && c.flags & (NIF_TIP.0 | NIF_ICON.0) != 0).count(), 0);
+            drop(keys);
+            assert_eq!(hook.count(NIM_DELETE), 1);
+        }
+
+        /// A failure that comes before the icon's window exists is said as the window comes up, and
+        /// words longer than a balloon holds are cut to it.
+        #[test]
+        fn a_failure_told_before_the_window_exists_is_said_as_it_comes_up() {
+            let hook = Arc::new(Hook::default());
+            let (n, inbox) = inbox();
+            let shared = Arc::new(Shared::for_test(hook.clone()));
+            shared.add_tray();
+            let long = "w".repeat(400);
+            assert!(shared.notify(&long, false), "no window yet: it waits");
+            assert!(balloons(&hook).is_empty());
+            let keys = crate::media_keys::start_in_shared(n.clone(), status_report(n), shared).expect("the message window starts");
+            wait_until("the balloon", || balloons(&hook).len() == 1);
+            wait_until("word that it shows", || updates(&inbox) == ["TrayShown(true)"]);
+            let said = balloons(&hook).remove(0).info;
+            assert_eq!(said.encode_utf16().count(), crate::tray::BALLOON_UNITS, "cut to what a balloon holds");
+            assert!(said.chars().all(|c| c == 'w'));
+            drop(keys);
+        }
+
+        /// An icon that does not show says nothing: there is no balloon without it.
+        #[test]
+        fn an_icon_that_does_not_show_says_nothing() {
+            let hook = Arc::new(Hook::default());
+            let mut icon = crate::tray::Icon::new(HWND::default(), hook.clone(), 0x8003);
+            assert!(!icon.balloon("Prestissimo", "A DLL that Prestissimo needs is missing."));
+            assert!(hook.calls.lock().unwrap().is_empty(), "the shell was not asked");
         }
 
         #[test]

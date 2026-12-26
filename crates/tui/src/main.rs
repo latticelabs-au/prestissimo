@@ -44,7 +44,7 @@
 
 use prestissimo_protocol::Event;
 use prestissimo_tui::control::{self, HandedOver, PlayerStart};
-use prestissimo_tui::media_keys::LazyMediaKeys;
+use prestissimo_tui::media_keys::{Balloons, LazyMediaKeys};
 use prestissimo_tui::player::{self, Parts};
 use prestissimo_tui::plugins_dll::{start_window_plugins, PluginPlaces};
 use prestissimo_tui::screen::{WindowBackend, WindowLink};
@@ -123,9 +123,17 @@ fn plugin_places(state_path: &Path) -> PluginPlaces {
 /// `prepared` is what the engine said as this player prepared the song it takes over (see
 /// [`control::start_player_prepared`]): the app hears it now, as it would have heard it from its
 /// loop, so it knows its engine is up and has nothing to warm again.
-fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: Option<&HandedOver>, notifier: &Notifier, prepared: Vec<Event>) {
+///
+/// A failure that nobody may be looking at (the engine failing, a sign-in Apple refuses, a plugin
+/// that stops) is written to `headless.log` and said by a balloon from the icon by the clock, once
+/// per cause and only while no window is attached; a window shows it on its status line.
+fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: Option<&HandedOver>, notifier: &Notifier, prepared: Vec<Event>, balloons: Balloons) {
     app.set_headless();
     app.set_build(prestissimo_tui::build::id());
+    app.set_failure_notice(move |text, window| {
+        log_headless(&format!("failed: {text}"));
+        balloons.notify(text, window);
+    });
     let n = notifier.clone();
     app.set_window_opener(move || {
         let n = n.clone();
@@ -216,6 +224,8 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     // The loop learns that the icon shows from the inbox (`Update::TrayShown`).
     let media_keys = LazyMediaKeys::logging(notifier.clone(), log_headless);
     media_keys.add_tray();
+    // What says a failure by the icon, for the app (the keys themselves go to the loop).
+    let balloons = media_keys.balloons();
     if demo {
         // The demo has no Apple Music, so no Home: it starts on its songs.
         let saved = prestissimo_tui::Saved { view: prestissimo_tui::View::Songs, ..start_state(&state_path) };
@@ -223,7 +233,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         app.set_inbox(inbox);
         // The demo's songs are not Apple Music's: no warm-up and no prefetch for them.
         app.set_demo();
-        begin(&mut app, handed.as_ref(), &notifier, prepared);
+        begin(&mut app, handed.as_ref(), &notifier, prepared, balloons);
         if window_started_it {
             app.expect_window();
         }
@@ -251,7 +261,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     app.set_inbox(inbox);
     // The player loads its plugins after its first frame, and takes in what a player of another
     // build handed over then.
-    begin(&mut app, handed.as_ref(), &notifier, prepared);
+    begin(&mut app, handed.as_ref(), &notifier, prepared, balloons);
     if window_started_it {
         app.expect_window();
     }

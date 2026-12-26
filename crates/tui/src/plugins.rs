@@ -444,14 +444,17 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             Update::PluginStopped { plugin, why } => {
                 self.settings_plugin_stopped(plugin, &why);
+                // Most reasons start with the plugin's name; one that does not gets it.
+                let named = match self.plugins.get(plugin).map(|p| p.title()) {
+                    Some(title) if !why.starts_with(title) => format!("{title}: {why}"),
+                    _ => why.clone(),
+                };
                 if self.plugin != Some(plugin) {
-                    // Most reasons start with the plugin's name; one that does not gets it.
-                    let note = match self.plugins.get(plugin).map(|p| p.title()) {
-                        Some(title) if !why.starts_with(title) => format!("{title}: {why}"),
-                        _ => why.clone(),
-                    };
-                    self.note_from_plugin(note);
+                    self.note_from_plugin(named.clone());
                 }
+                // A plugin that stops is a failure nobody may see: it is said out loud when no
+                // window is there to show it (see `tell_failure`).
+                self.tell_failure(&named);
                 self.plugin_message(plugin, Box::new(Payload::Stopped(why)));
             }
             Update::PluginAudio { plugin } => self.plugin_audio(plugin),
