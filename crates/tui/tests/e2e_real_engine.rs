@@ -689,11 +689,19 @@ const PLACE_SLACK: f64 = 1.0;
 /// The engine exits this many seconds after it last had work, so a case does not wait for the
 /// default ten minutes.
 const ENGINE_IDLE_SECS: &str = "10";
-/// How long the player may take to start its engine as it starts, and how long the engine may take
-/// to exit afterwards (its warm-up, then the idle limit above).
+/// [`ENGINE_IDLE_SECS`] as a time (`the_player_cases_read_...` holds the two equal).
+const ENGINE_IDLE: Duration = Duration::from_secs(10);
+/// What the engine's own start and exit may add to the times above.
+const ENGINE_SLACK: Duration = Duration::from_secs(10);
+/// How long the player may take to start its engine as it starts.
 const ENGINE_COMES: Duration = Duration::from_secs(20);
-const ENGINE_GOES: Duration = Duration::from_secs(60);
-/// How long the engine may take to say it is warm.
+/// How long the engine may take to exit afterwards. The engine counts a warm-up in progress as
+/// work, and gives a warm-up up to its own `WARM_LIMIT` (60 s, `crates/engine/src/serve.rs`)
+/// before it gives up. Its idle limit then starts, so the longest it can take is that, the idle
+/// limit and its start-up slack (80 s), and a budget shorter than that fails on a warm-up the
+/// engine itself allows.
+const ENGINE_GOES: Duration = Duration::from_secs(WARM_LIMIT.as_secs() + ENGINE_IDLE.as_secs() + ENGINE_SLACK.as_secs());
+/// How long the engine may take to say it is warm (the engine's own limit for a warm-up).
 const WARM_LIMIT: Duration = Duration::from_secs(60);
 /// A window opening warms the engine only this long after the last warm-up (`app::WARM_RETRY`),
 /// and the case waits this much longer than that.
@@ -703,6 +711,8 @@ const WARM_MARGIN: Duration = Duration::from_secs(2);
 const IDLE_READ_AT: Duration = Duration::from_secs(11 * 60);
 /// The owner's figure for the idle player, in megabytes.
 const IDLE_LIMIT_MB: f64 = 45.0;
+/// How many of the engine's last log lines a case that gave up on it prints.
+const ENGINE_LOG_LINES: usize = 30;
 
 /// What the cases that run the real player take of the user's own setup, read only: the Apple Music
 /// sign-in, and a song to play from the library the user has synced. The token goes to the
@@ -971,18 +981,37 @@ fn engines_of(parent: u32) -> Vec<u32> {
     children_named(parent, "prestissimo-engine.exe")
 }
 
-/// Waits until the player `pid` has no engine running.
-fn wait_until_the_engine_is_gone(pid: u32) {
+/// The last `lines` lines of the engine's log at `log`, for a failure's message: what the engine
+/// was doing when the case gave up waiting for it.
+fn engine_log_tail(log: &Path, lines: usize) -> String {
+    let text = match std::fs::read(log) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => return format!("(the engine's log could not be read: {e})"),
+    };
+    let all: Vec<&str> = text.lines().collect();
+    if all.is_empty() {
+        return "(the engine's log is empty)".to_owned();
+    }
+    all[all.len().saturating_sub(lines)..].join("\n")
+}
+
+/// Waits until the player `pid` has no engine running. The engine's log (`log`) is in the failure's
+/// message, so a limit missed shows what the engine was still doing.
+fn wait_until_the_engine_is_gone(pid: u32, log: &Path) {
     let deadline = Instant::now() + ENGINE_GOES;
     while !engines_of(pid).is_empty() {
-        assert!(Instant::now() < deadline, "the player's engine was still running {ENGINE_GOES:?} on, though it exits after {ENGINE_IDLE_SECS} s with nothing to do");
+        assert!(
+            Instant::now() < deadline,
+            "the player's engine was still running {ENGINE_GOES:?} on, though it exits after {ENGINE_IDLE_SECS} s with nothing to do (after a warm-up of up to {WARM_LIMIT:?}). The engine's log, its last {ENGINE_LOG_LINES} lines:\n{}",
+            engine_log_tail(log, ENGINE_LOG_LINES)
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
 /// Waits until the player `pid` has started its engine, as it does as it starts (the warm-up), and
 /// that engine has exited on its own.
-fn wait_until_the_engine_has_come_and_gone(pid: u32) {
+fn wait_until_the_engine_has_come_and_gone(pid: u32, log: &Path) {
     let deadline = Instant::now() + ENGINE_COMES;
     while engines_of(pid).is_empty() {
         assert!(
@@ -991,7 +1020,7 @@ fn wait_until_the_engine_has_come_and_gone(pid: u32) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    wait_until_the_engine_is_gone(pid);
+    wait_until_the_engine_is_gone(pid, log);
 }
 
 /// What the engine writes to its log from the moment this is made (the log's length then) on. The
@@ -1197,15 +1226,15 @@ fn a_window_opening_warms_the_engine() {
     // before now: counting the retry wait from here is never too early.
     let mut last_warm = Instant::now();
     let build = the_players_build();
-    wait_until_the_engine_has_come_and_gone(player.id());
+    let log = home.local().join("engine.log");
+    wait_until_the_engine_has_come_and_gone(player.id(), &log);
     let seed = home.local().join("warm-seed").join("segment.bin");
     assert!(seed.exists(), "the engine kept no warm-up seed ({}): a warm-up with none is another, longer one, so no run would be like the user's", seed.display());
 
-    let log = home.local().join("engine.log");
     let (mut times, mut engine_times) = (Vec::new(), Vec::new());
     for run in 0..RUNS {
         // A window warms an engine that has exited, and only WARM_RETRY after the last warm-up.
-        wait_until_the_engine_is_gone(player.id());
+        wait_until_the_engine_is_gone(player.id(), &log);
         sleep_until(last_warm + WARM_RETRY + WARM_MARGIN);
         assert!(engines_of(player.id()).is_empty(), "run {run}: an engine runs before the window opens");
         let mut warm_log = EngineLog::at(&log);
@@ -1315,7 +1344,7 @@ fn the_player_idles_within_45_mb() {
     let mut player = Headless::start(&exe, &vars);
     player.wait_until_it_answers();
     let build = the_players_build();
-    wait_until_the_engine_has_come_and_gone(player.id());
+    wait_until_the_engine_has_come_and_gone(player.id(), &home.local().join("engine.log"));
     let engine_gone = started.elapsed();
     sleep_until(started + IDLE_READ_AT);
     assert!(engines_of(player.id()).is_empty(), "an engine runs: the player is not idle");
@@ -1363,7 +1392,15 @@ fn the_player_cases_read_the_engine_log_the_process_list_and_memory() {
     assert_eq!(said, "seed warm-up done in 3100 ms\n", "only what was appended since the log was opened, both pieces");
     assert_eq!(warm_up_ms(&said), Some(3100), "the earlier run's line is not the figure");
     drop((file, tail));
+    // A failure shows the log's last lines, whole lines, and says so when there is no log or it is empty.
+    std::fs::write(&log, "one\ntwo\nthree\n").expect("a log of the test's own");
+    assert_eq!(engine_log_tail(&log, 2), "two\nthree");
+    assert_eq!(engine_log_tail(&log, 10), "one\ntwo\nthree", "a log shorter than asked is shown whole");
+    std::fs::write(&log, "").expect("an empty log");
+    assert_eq!(engine_log_tail(&log, 2), "(the engine's log is empty)");
     let _ = std::fs::remove_file(&log);
+    assert!(engine_log_tail(&log, 2).starts_with("(the engine's log could not be read"), "no log, no lines");
+    assert_eq!(ENGINE_IDLE_SECS.parse::<u64>().ok(), Some(ENGINE_IDLE.as_secs()), "the idle limit is one figure, told to the engine as text");
     let mut absent = EngineLog::at(&log);
     assert_eq!(absent.new_text(), "", "a log that does not exist yet has nothing in it");
 
