@@ -2352,6 +2352,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Tells the engine which songs come next, when that set changed.
     fn update_prefetch(&mut self) {
+        self.send_prefetch(true);
+    }
+
+    /// [`App::update_prefetch`], and `empty_too` says whether an empty set is sent as well (an
+    /// engine that just came up has none to drop, so the Ready that finds the set empty sends
+    /// nothing).
+    fn send_prefetch(&mut self, empty_too: bool) {
         if !self.player.engine_alive || self.player.halted {
             // A stopped engine would drop it; sent after the next Play instead. A halted one
             // cannot prepare anything (and would ask Apple in vain).
@@ -2380,7 +2387,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
             }
         }
-        if self.last_prefetch.as_ref() == Some(&ids) {
+        if (!empty_too && ids.is_empty()) || self.last_prefetch.as_ref() == Some(&ids) {
             return;
         }
         if self.send(Command::Prefetch { catalog_ids: ids.clone(), from: None }) {
@@ -2698,6 +2705,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         match ev {
             Event::Ready { .. } => {
                 self.player.engine_alive = true;
+                // What came before the engine was ready (the song under the cursor, the queue's
+                // next songs) was held back: it goes now, so Enter finds the song prepared. A fresh
+                // engine with nothing to prepare is sent nothing.
+                self.send_prefetch(false);
                 return;
             }
             Event::Prefetched { .. } => return,
@@ -3937,6 +3948,39 @@ mod tests {
         key(&mut a, KeyCode::Down); // cursor on song 004
         let last = sent(&mut a).into_iter().filter(|c| matches!(c, Command::Prefetch { .. })).last();
         assert_eq!(last, Some(Command::Prefetch { catalog_ids: vec!["c2".into(), "c3".into(), "c4".into()], from: None }));
+    }
+
+    /// The cursor comes to rest on a song while the engine is still coming up (a launch warms it
+    /// and the first keys follow at once): the engine drops the set then, so it is sent when the
+    /// engine says it is ready, and Enter finds the song prepared.
+    #[test]
+    fn the_song_under_the_cursor_is_prefetched_when_the_engine_becomes_ready() {
+        let mut a = app(6);
+        a.enable_auto_warm();
+        a.enable_highlight_prefetch();
+        key(&mut a, KeyCode::Esc); // leave the search box (focused at start)
+        key(&mut a, KeyCode::Char('5')); // songs view, cursor on song 000
+        key(&mut a, KeyCode::Down); // song 001, before any Ready
+        assert_eq!(a.view(), View::Songs);
+        assert!(!a.engine_alive());
+        let before = sent(&mut a);
+        assert!(before.iter().all(|c| !matches!(c, Command::Prefetch { .. })), "a stopped engine is sent no prefetch: {before:?}");
+        a.on_engine_event(Event::Ready { startup_ms: 1500 });
+        assert!(a.engine_alive());
+        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: vec!["c1".into()], from: None }]);
+        // Told once: the same set is not sent again by the keys that follow, nor by a second Ready.
+        a.on_engine_event(Event::Ready { startup_ms: 1500 });
+        assert!(sent(&mut a).is_empty());
+    }
+
+    /// A fresh engine with nothing to prepare is sent nothing as it becomes ready.
+    #[test]
+    fn a_ready_engine_with_nothing_to_prepare_is_sent_no_prefetch() {
+        let mut a = app(6);
+        a.enable_auto_warm();
+        sent(&mut a);
+        a.on_engine_event(Event::Ready { startup_ms: 1500 });
+        assert!(sent(&mut a).is_empty());
     }
 
     #[test]
