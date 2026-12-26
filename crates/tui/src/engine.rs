@@ -1388,7 +1388,7 @@ mod tests {
             assert_eq!(start_failure_words(&refused(number)), failure::ACCESS_DENIED, "{number}");
         }
         // Smart App Control or a policy is not: Smart App Control and App Control give the 45xx
-        // numbers, group policy or AppLocker 1260, and a signature that does not check 577.
+        // numbers, group policy or AppLocker 1260, and a signature or hash that does not check 577.
         for number in [577, 1260, 4551, 4556, 4557, 4558, 4559, 4580, 4581, 4582] {
             assert_eq!(start_failure_words(&refused(number)), failure::POLICY_BLOCKED, "{number}");
         }

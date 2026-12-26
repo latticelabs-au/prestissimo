@@ -779,9 +779,10 @@ try {
     Assert-True ($rustSentence['ACCESS_DENIED'].Contains('Protection history')) 'and where in Windows Security'
     Assert-True ($rustSentence['ACCESS_DENIED'].Contains('A security program likely blocked it.')) 'the cause is the likeliest one, not a fact'
     Assert-True (-not $rustSentence['ACCESS_DENIED'].Contains('Smart App Control')) 'a security program is not Smart App Control'
-    # Smart App Control or a policy refuses it (a signature that does not check, group policy or
-    # AppLocker, Smart App Control or App Control: the policy violation and each reputation check that
-    # said no): Smart App Control cannot allow one app, so the words say what is true and doable.
+    # Smart App Control or a policy refuses it (a signature or hash that does not check, group
+    # policy or AppLocker, Smart App Control or App Control: the policy violation and each
+    # reputation check that said no): Smart App Control cannot allow one app, so the words say what
+    # is true and doable.
     foreach ($number in @(577, 1260, 4551, 4556, 4557, 4558, 4559, 4580, 4581, 4582)) {
         Assert-Equal $rustSentence['POLICY_BLOCKED'] (Get-PrestissimoSpawnSentence $number) "error $number is a policy's block"
         Assert-True ($rustError.Values -contains $number) "the Rust file names error $number"

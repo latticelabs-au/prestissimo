@@ -362,9 +362,10 @@ mod tests {
             assert_eq!(spawn_sentence(Some(error)), ACCESS_DENIED, "{error}");
         }
         assert_eq!(security, [5, 225, 226], "the numbers Windows gives");
-        // Smart App Control or a policy that refuses it (a signature that does not check, group policy
-        // or AppLocker, Smart App Control or App Control: the policy violation and each reputation
-        // check that said no) is not something Windows Security can allow one app through.
+        // Smart App Control or a policy that refuses it (a signature or hash that does not check,
+        // group policy or AppLocker, Smart App Control or App Control: the policy violation and each
+        // reputation check that said no) is not something Windows Security can allow one app
+        // through.
         let policy = [
             ERROR_INVALID_IMAGE_HASH,
             ERROR_ACCESS_DISABLED_BY_POLICY,
