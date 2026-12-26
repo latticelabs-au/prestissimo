@@ -247,6 +247,19 @@ before uninstalling, and remove the connector in claude.ai.
 
 ## Troubleshooting
 
+- **Prestissimo will not start, and says why**: a program that cannot load fails before it can say
+  anything itself, so what started it (the window, an AI client through `prestissimo-mcp`, or
+  `install.ps1`) reads the exit code Windows gave it and says what it means, in the same words each
+  time. "A DLL that Prestissimo needs is missing" is `0xC0000135`: reinstall Prestissimo, and if it
+  still will not start install Microsoft's Visual C++ Redistributable. "The wrong version" is
+  `0xC0000139`: reinstall, and update Windows if that does not help. "A program file is damaged, or is
+  for another kind of PC" is `0xC000007B`: reinstall from the 64-bit Windows download. "Crashed" is
+  `0xC0000005`: open it again, and report it if it keeps happening. "Windows could not start
+  Prestissimo" is `0xC0000142`: restart the PC. Any other code is given in hex.
+- **A notification from the icon by the clock**: when no window is open, a failure nobody would see
+  (the engine failing, a sign-in Apple refuses, a plugin that stopped) shows once as a notification
+  from the icon, and is written to `%LOCALAPPDATA%\prestissimo\headless.log`. Click it, or open a
+  window, to read the same words on the status line.
 - **"Apple Music refused this token"**: the token is wrong or has expired. Run `prestissimo setup` and
   sign in again (with `--paste`: sign out of music.apple.com, sign in again, and copy the new
   `media-user-token`).

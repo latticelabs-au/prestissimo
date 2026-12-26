@@ -155,7 +155,10 @@ Running and diagnostics:
   new player, detached and with the installer's environment, and it takes over from the old one.
   It does so only for a `--headless` player running from the install folder, and never as an
   administrator (it would run as one too): then it only says to open Prestissimo, which starts a
-  player of the new build that takes over the same way.
+  player of the new build that takes over the same way. Before it says Prestissimo is installed it
+  starts the installed `prestissimo.exe` once with a quick command that runs no player
+  (`prestissimo plugin list`), and a program that cannot start stops the install with the sentence
+  for its exit code (`Get-PrestissimoStartProblem`; the words are `failure.rs`' own, copied).
 - `powershell -ExecutionPolicy Bypass -File plugins\audiobooks\install-dev.ps1` builds the
   Audiobooks plugin and copies `manifest.toml` and `audiobooks.dll` into
   `%LOCALAPPDATA%\prestissimo\plugins\audiobooks\`. It refuses while any Prestissimo runs
@@ -186,8 +189,11 @@ Four executables, all built into `target\release` and expected to sit in one fol
     through `prestissimo_protocol::spawn`, the one way the window, the icon and prestissimo-mcp
     start a program: detached, or in a console of its own for a window the icon opens), sets up the
     terminal while that starts, and waits on the event and the process: nothing polls. It gives the
-    terminal back on every way out and says why it ended (`window.rs` holds the words and the exit
-    codes).
+    terminal back on every way out and says why it ended. A program that cannot load (a DLL it needs
+    is missing) fails before any code of its own runs, so the window reads the exit code of the
+    player it started, as the player ends during its start or as the connection to it closes, and says
+    what it means and what to do (`failure.rs` in `prestissimo-protocol` holds the words and the
+    player's own exit codes, which `control.rs` re-exports; `window.rs` the window's other sentences).
   - **The player** is `prestissimo --headless` (`player.rs`, `screen.rs`, `tray.rs`): the one process
     that plays, with a window open or not. It owns the engine, the plugins, the control pipe, the
     library, the state file, the media keys and the icon by the clock. It runs until Quit (`q`,
@@ -220,6 +226,13 @@ Four executables, all built into `target\release` and expected to sit in one fol
       the one message window thread that also holds the media keys and the overlay
       (`media_keys.rs`); its clicks reach the loop through the inbox (`Update::Tray`, and
       `Update::TrayShown` for whether the icon shows). Its tests go through a stand-in `Shell`.
+    - A failure nobody may see (the engine failing or not loading, a sign-in Apple refuses or that
+      could not open, a plugin that stops) is told by the app (`failures.rs`: `App::set_failure_notice`
+      and `tell_failure`). The player's notice (`main.rs`) writes it to `headless.log` and asks the
+      icon for a balloon (`Icon::balloon`: `Shell_NotifyIconW` with `NIF_INFO`, through
+      `media_keys::Balloons`), once per cause while the player runs and only while no window is
+      attached. The same words are on the status line, where a window that attaches later (or a click
+      on the balloon opens one) reads them.
   - **Taking over** is only for a player that replaces one of another build. A build is the
     program's version plus its file's size and write time (`build.rs`; `prs.exe` is a hard link, so
     the same build), and `Attach` and `HandOver` carry it: a window and a player pair only when their
@@ -261,8 +274,10 @@ Four executables, all built into `target\release` and expected to sit in one fol
   operations go to the running player over the named pipe `\\.\pipe\prestissimo-control-<user>`
   (`prestissimo_protocol::control`). Searches never go through the player: it opens `library.db`
   read-only per call and asks Apple directly. It starts `prestissimo --headless` when needed,
-  the same player a window shows (`PRESTISSIMO_PLAYER` overrides where it looks). There is no
-  lyrics tool, on purpose.
+  the same player a window shows (`PRESTISSIMO_PLAYER` overrides where it looks), and holds the
+  process it started, so that a player that ends before it serves the pipe (a DLL missing, say)
+  gives the AI client the plain reason from its exit code, not a timeout. There is no lyrics tool,
+  on purpose.
 - **`prestissimo-relay`** (`crates/mcp/src/bin`, `crates/mcp/src/relay`): the PC end of claude.ai
   access. It holds an outbound WebSocket to the user's own Worker (`relay/`) and answers each message
   with the same handler the stdio server uses (`crates/mcp/src/dispatch.rs`). `tests/parity.rs`
@@ -272,9 +287,15 @@ Four executables, all built into `target\release` and expected to sit in one fol
 Library crates:
 
 - `prestissimo-protocol`: the engine protocol (`lib.rs`), the control-pipe protocol (`control.rs`),
-  what an attached window and the player say to each other (`window.rs`) and starting a program
-  detached (`spawn.rs`). This is the contract between tui, engine and mcp; change both ends in the
-  same commit.
+  what an attached window and the player say to each other (`window.rs`), starting a program
+  detached and reading how it ended (`spawn.rs`) and the words for why Prestissimo could not start or
+  stopped (`failure.rs`). This is the contract between tui, engine and mcp; change both ends in the
+  same commit. `failure.rs` is the one place those words are written: an exit code such as
+  `0xC0000135` (a DLL it needs is missing), `0xC0000139`, `0xC000007B`, `0xC0000005` or
+  `0xC0000142` is turned into a sentence that says what went wrong and what to do, and the window,
+  `prestissimo-mcp`, the engine link, the sign-in, the icon's balloon and the status line all read
+  it. `install.ps1` is PowerShell and keeps a copy of the sentences: a test in `failure.rs` reads
+  `install.ps1`, and `tests/install.tests.ps1` reads `failure.rs`, so either fails if they differ.
 - `prestissimo-apple`: Apple Music over HTTP (music.apple.com's web endpoints and the web player's
   public developer token): catalogue, library, pages and shelves, radio, lyrics (TTML), the stream
   source and the license endpoint.
