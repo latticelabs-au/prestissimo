@@ -37,7 +37,11 @@ pub const STATUS_STACK_OVERFLOW: u32 = 0xC000_00FD;
 pub const STATUS_STACK_BUFFER_OVERRUN: u32 = 0xC000_0409;
 pub const STATUS_HEAP_CORRUPTION: u32 = 0xC000_0374;
 
-/// A DLL the program needs is missing. Windows does not say which one, so neither do we.
+/// A DLL the program needs is missing. Windows does not say which one, so neither do we. The C
+/// runtime is linked in (`llvm-readobj --coff-imports` on the programs shows no C runtime DLL), so no
+/// Visual C++ Redistributable is to blame: a file beside Prestissimo is missing, or `prestissimo`
+/// cannot load `mfplat.dll` and `mfreadwrite.dll`, or `prestissimo-engine` cannot load `mfplat.dll`
+/// (Windows' media features, which a Windows N edition leaves out).
 pub const MISSING_DLL: &str = "A DLL that Prestissimo needs is missing. Reinstall Prestissimo. If it still will not start on a Windows N edition, install Microsoft's Media Feature Pack.";
 /// A DLL the program needs is there, but it is not the version the program was made for.
 pub const WRONG_DLL: &str = "A DLL that Prestissimo needs is the wrong version. Reinstall Prestissimo. If it still will not start, update Windows.";
@@ -47,8 +51,16 @@ pub const DAMAGED_FILE: &str = "A Prestissimo program file is damaged, or is for
 pub const CRASHED: &str = "Prestissimo crashed. Open it again. If it keeps happening, report it at github.com/latticelabs-au/prestissimo/issues.";
 /// Windows could not start the program.
 pub const NOT_STARTED: &str = "Windows could not start Prestissimo. Restart your PC and try again. If it keeps happening, reinstall Prestissimo.";
-/// Windows would not let the program run.
-pub const ACCESS_DENIED: &str = "Windows did not let Prestissimo run. Check that a security program has not blocked it, then open it again.";
+/// Windows would not let the program run because a security program blocked it (a virus alert, say),
+/// or would not give it access. Allowing it where that program says so is what helps, and a security
+/// program that removed the file makes a reinstall needed after that.
+pub const ACCESS_DENIED: &str = "Windows did not let Prestissimo run. A security program blocked it. Allow Prestissimo in Windows Security (Protection history) or in your security program, reinstall it if it was removed, then open it again.";
+/// Windows would not let the program run because of Smart App Control or a policy on the PC
+/// (App Control, AppLocker, group policy). Allowing Prestissimo in Windows Security does nothing
+/// here: Smart App Control cannot allow one app (Microsoft's FAQ, https://support.microsoft.com/kb/5008908),
+/// so turning it off is the only way round it, and a policy is the PC's administrator's to change.
+/// Signing the releases, which would let Smart App Control run them, is issue #90.
+pub const POLICY_BLOCKED: &str = "Windows did not let Prestissimo run. Smart App Control or a policy on this PC blocks it. Smart App Control cannot allow one app: turn it off in Windows Security (App and browser control), or ask whoever manages this PC.";
 /// Any other exit code: the code, in hex, for whoever reports it.
 pub const OTHER_EXIT: &str = "Prestissimo stopped with code {code}. Open it again. If it keeps happening, report it at github.com/latticelabs-au/prestissimo/issues.";
 
@@ -98,8 +110,29 @@ pub const ERROR_EXE_MACHINE_TYPE_MISMATCH: i32 = 216;
 pub const ERROR_ACCESS_DENIED: i32 = 5;
 /// A security program found the file to be a virus and blocked it.
 pub const ERROR_VIRUS_INFECTED: i32 = 225;
-/// A policy (Smart App Control, say) does not let the file run.
+/// A security program found the file to be a virus or unwanted software, and removed it.
+pub const ERROR_VIRUS_DELETED: i32 = 226;
+/// Windows cannot verify the file's signature or hash, and code integrity (a policy) will not load it.
+pub const ERROR_INVALID_IMAGE_HASH: i32 = 577;
+/// A Software Restriction Policies or AppLocker rule (set by group policy) blocks the file. Not Smart
+/// App Control, which gives the 45xx errors below.
 pub const ERROR_ACCESS_DISABLED_BY_POLICY: i32 = 1260;
+/// Smart App Control or an App Control (WDAC) policy does not let the file run.
+pub const ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION: i32 = 4551;
+/// Smart App Control or App Control found by its reputation check that the file is malicious.
+pub const ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS: i32 = 4556;
+/// The same, for a file that is potentially unwanted software.
+pub const ERROR_SYSTEM_INTEGRITY_REPUTATION_PUA: i32 = 4557;
+/// The same, for a file of a kind that is dangerous to run.
+pub const ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT: i32 = 4558;
+/// The same, because the reputation check could not be done (the PC is offline).
+pub const ERROR_SYSTEM_INTEGRITY_REPUTATION_OFFLINE: i32 = 4559;
+/// The same, for a file with no good reputation yet (an unfamiliar one).
+pub const ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE: i32 = 4580;
+/// The same, because the reputation could not be had for the file.
+pub const ERROR_SYSTEM_INTEGRITY_REPUTATION_UNATTAINABLE: i32 = 4581;
+/// The same, for a file that a policy denies by name or hash.
+pub const ERROR_SYSTEM_INTEGRITY_REPUTATION_EXPLICIT_DENY_FILE: i32 = 4582;
 
 /// Windows would not start a program for a reason that has no sentence of its own: the error's
 /// number, for whoever reports it. Reinstalling comes first, as a missing or damaged file is the
@@ -108,12 +141,22 @@ pub const SPAWN_REFUSED: &str = "Windows would not start Prestissimo (error {cod
 
 /// The sentences for the errors that have one, as (error number, sentence). The installer's copy has
 /// the same list.
-pub const NAMED_SPAWN_ERRORS: [(i32, &str); 5] = [
+pub const NAMED_SPAWN_ERRORS: [(i32, &str); 15] = [
     (ERROR_BAD_EXE_FORMAT, DAMAGED_FILE),
     (ERROR_EXE_MACHINE_TYPE_MISMATCH, DAMAGED_FILE),
     (ERROR_ACCESS_DENIED, ACCESS_DENIED),
     (ERROR_VIRUS_INFECTED, ACCESS_DENIED),
-    (ERROR_ACCESS_DISABLED_BY_POLICY, ACCESS_DENIED),
+    (ERROR_VIRUS_DELETED, ACCESS_DENIED),
+    (ERROR_INVALID_IMAGE_HASH, POLICY_BLOCKED),
+    (ERROR_ACCESS_DISABLED_BY_POLICY, POLICY_BLOCKED),
+    (ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION, POLICY_BLOCKED),
+    (ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS, POLICY_BLOCKED),
+    (ERROR_SYSTEM_INTEGRITY_REPUTATION_PUA, POLICY_BLOCKED),
+    (ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT, POLICY_BLOCKED),
+    (ERROR_SYSTEM_INTEGRITY_REPUTATION_OFFLINE, POLICY_BLOCKED),
+    (ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE, POLICY_BLOCKED),
+    (ERROR_SYSTEM_INTEGRITY_REPUTATION_UNATTAINABLE, POLICY_BLOCKED),
+    (ERROR_SYSTEM_INTEGRITY_REPUTATION_EXPLICIT_DENY_FILE, POLICY_BLOCKED),
 ];
 
 /// The exit code as a Windows program reports it: Rust gives an `i32` where a `u32` is meant, and a
@@ -213,7 +256,10 @@ mod tests {
         assert!(NOT_STARTED.contains("Windows could not start Prestissimo") && NOT_STARTED.contains("Restart your PC"), "{NOT_STARTED}");
 
         assert_eq!(exit_sentence(0xC000_0022), ACCESS_DENIED);
-        assert!(ACCESS_DENIED.contains("security program"), "{ACCESS_DENIED}");
+        // It says who blocked it and what to do about it: reinstalling alone does nothing for a block.
+        assert!(ACCESS_DENIED.contains("security program") && ACCESS_DENIED.contains("Allow Prestissimo in Windows Security") && ACCESS_DENIED.contains("Protection history"), "{ACCESS_DENIED}");
+        assert!(ACCESS_DENIED.contains("reinstall it if it was removed"), "{ACCESS_DENIED}");
+        assert!(!ACCESS_DENIED.contains("Smart App Control"), "a security program is not Smart App Control: {ACCESS_DENIED}");
     }
 
     /// The other ways a program crashes read as a crash.
@@ -264,7 +310,7 @@ mod tests {
     #[test]
     fn every_sentence_is_plain_and_fits_a_balloon() {
         let em_dash = '\u{2014}';
-        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, OTHER_EXIT, SPAWN_REFUSED, DID_NOT_START, STOPPED_UNEXPECTEDLY, OLDER_WINDOW, PLAYER_FAILED] {
+        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, POLICY_BLOCKED, OTHER_EXIT, SPAWN_REFUSED, DID_NOT_START, STOPPED_UNEXPECTEDLY, OLDER_WINDOW, PLAYER_FAILED] {
             assert!(!sentence.contains(em_dash), "{sentence}");
             assert!(sentence.ends_with('.'), "{sentence}");
             assert!(sentence.is_ascii(), "{sentence}");
@@ -275,7 +321,7 @@ mod tests {
         assert!(spawn_sentence(Some(i32::MIN)).encode_utf16().count() <= BALLOON_UNITS);
         // A sentence that names a place to look names one that is there for what it reports: a
         // program that could not load wrote no log, so none of its sentences points to one.
-        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, OTHER_EXIT, SPAWN_REFUSED] {
+        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, POLICY_BLOCKED, OTHER_EXIT, SPAWN_REFUSED] {
             assert!(!sentence.contains("headless.log"), "{sentence}");
         }
     }
@@ -306,10 +352,33 @@ mod tests {
         for error in [ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH] {
             assert_eq!(spawn_sentence(Some(error)), DAMAGED_FILE, "{error}");
         }
-        for error in [ERROR_ACCESS_DENIED, ERROR_VIRUS_INFECTED, ERROR_ACCESS_DISABLED_BY_POLICY] {
+        // A security program that refuses a file (access denied, a virus found or removed) is told to be
+        // allowed in Windows Security or the program.
+        let security = [ERROR_ACCESS_DENIED, ERROR_VIRUS_INFECTED, ERROR_VIRUS_DELETED];
+        for error in security {
             assert_eq!(spawn_sentence(Some(error)), ACCESS_DENIED, "{error}");
         }
-        assert_eq!((ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH, ERROR_ACCESS_DENIED, ERROR_VIRUS_INFECTED, ERROR_ACCESS_DISABLED_BY_POLICY), (193, 216, 5, 225, 1260), "the numbers Windows gives");
+        assert_eq!(security, [5, 225, 226], "the numbers Windows gives");
+        // Smart App Control or a policy that refuses it (a signature that does not check, group policy
+        // or AppLocker, Smart App Control or App Control: the policy violation and each reputation
+        // check that said no) is not something Windows Security can allow one app through.
+        let policy = [
+            ERROR_INVALID_IMAGE_HASH,
+            ERROR_ACCESS_DISABLED_BY_POLICY,
+            ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION,
+            ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS,
+            ERROR_SYSTEM_INTEGRITY_REPUTATION_PUA,
+            ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT,
+            ERROR_SYSTEM_INTEGRITY_REPUTATION_OFFLINE,
+            ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE,
+            ERROR_SYSTEM_INTEGRITY_REPUTATION_UNATTAINABLE,
+            ERROR_SYSTEM_INTEGRITY_REPUTATION_EXPLICIT_DENY_FILE,
+        ];
+        for error in policy {
+            assert_eq!(spawn_sentence(Some(error)), POLICY_BLOCKED, "{error}");
+        }
+        assert_eq!(policy, [577, 1260, 4551, 4556, 4557, 4558, 4559, 4580, 4581, 4582], "the numbers Windows gives");
+        assert_eq!((ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH), (193, 216), "the numbers Windows gives");
         // Any other error says so, with its number, and what to do.
         for (error, shown) in [(2, "2"), (3, "3"), (87, "87"), (-1, "-1")] {
             let said = spawn_sentence(Some(error));
@@ -320,11 +389,29 @@ mod tests {
         assert!(spawn_sentence(None).starts_with("Windows would not start Prestissimo (error unknown). "));
     }
 
+    /// A block by Smart App Control or a policy is told truthfully: Smart App Control cannot allow one
+    /// app (turning it off is the only way), and a policy is for whoever manages the PC. So it does
+    /// not say to allow Prestissimo in Windows Security, which would do nothing, and it is not the
+    /// sentence for a security program.
+    #[test]
+    fn a_block_by_smart_app_control_or_a_policy_says_what_is_true_and_doable() {
+        assert!(POLICY_BLOCKED.starts_with("Windows did not let Prestissimo run."), "{POLICY_BLOCKED}");
+        assert!(POLICY_BLOCKED.contains("Smart App Control or a policy on this PC blocks it"), "{POLICY_BLOCKED}");
+        assert!(POLICY_BLOCKED.contains("Smart App Control cannot allow one app"), "{POLICY_BLOCKED}");
+        assert!(POLICY_BLOCKED.contains("turn it off in Windows Security (App and browser control)"), "{POLICY_BLOCKED}");
+        assert!(POLICY_BLOCKED.contains("ask whoever manages this PC"), "{POLICY_BLOCKED}");
+        assert!(!POLICY_BLOCKED.contains("Allow Prestissimo") && !POLICY_BLOCKED.contains("reinstall"), "{POLICY_BLOCKED}");
+        assert_ne!(POLICY_BLOCKED, ACCESS_DENIED);
+        // The exit code Windows gives for a refused start is told as a security program's block.
+        assert_eq!(exit_sentence(STATUS_ACCESS_DENIED), ACCESS_DENIED);
+    }
+
     /// The error of a call that started a program (an `io::Error`) is read by its OS error number; one
     /// with none is the unknown error.
     #[test]
     fn the_error_of_a_start_is_read_by_its_number() {
         assert_eq!(spawn_error_sentence(&std::io::Error::from_raw_os_error(225)), ACCESS_DENIED);
+        assert_eq!(spawn_error_sentence(&std::io::Error::from_raw_os_error(4551)), POLICY_BLOCKED);
         assert_eq!(spawn_error_sentence(&std::io::Error::from_raw_os_error(193)), DAMAGED_FILE);
         assert_eq!(spawn_error_sentence(&std::io::Error::from_raw_os_error(2)), spawn_sentence(Some(2)));
         assert_eq!(spawn_error_sentence(&std::io::Error::other("no number")), spawn_sentence(None));
@@ -369,7 +456,7 @@ mod tests {
     #[test]
     fn the_installers_copy_of_the_words_is_the_same() {
         let script = include_str!("../../../install.ps1");
-        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, OTHER_EXIT, SPAWN_REFUSED] {
+        for sentence in [MISSING_DLL, WRONG_DLL, DAMAGED_FILE, CRASHED, NOT_STARTED, ACCESS_DENIED, POLICY_BLOCKED, OTHER_EXIT, SPAWN_REFUSED] {
             assert!(script.contains(&format!("'{}'", sentence.replace('\'', "''"))), "install.ps1 has no copy of: {sentence}");
         }
         for (code, _) in NAMED_EXITS {

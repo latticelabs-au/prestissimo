@@ -613,7 +613,7 @@ mod tests {
     #[test]
     fn a_balloons_text_fits_windows_limit_and_every_shared_sentence_fits_whole() {
         use prestissimo_protocol::failure;
-        for sentence in [failure::MISSING_DLL, failure::WRONG_DLL, failure::DAMAGED_FILE, failure::CRASHED, failure::NOT_STARTED, failure::ACCESS_DENIED, failure::DID_NOT_START] {
+        for sentence in [failure::MISSING_DLL, failure::WRONG_DLL, failure::DAMAGED_FILE, failure::CRASHED, failure::NOT_STARTED, failure::ACCESS_DENIED, failure::POLICY_BLOCKED, failure::DID_NOT_START] {
             assert_eq!(balloon_text(sentence), sentence);
         }
         assert_eq!(balloon_text(&failure::exit_sentence(0xFFFF_FFFF)), failure::exit_sentence(0xFFFF_FFFF));

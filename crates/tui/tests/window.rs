@@ -12,8 +12,10 @@ use crossterm::event::{Event as TermEvent, KeyCode as TermKeyCode, KeyEvent, Key
 use prestissimo_protocol::control::{ControlRequest, ControlResponse};
 use prestissimo_protocol::failure::{
     spawn_sentence, ACCESS_DENIED, CRASHED, DAMAGED_FILE, ERROR_ACCESS_DENIED, ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_BAD_EXE_FORMAT, ERROR_EXE_MACHINE_TYPE_MISMATCH,
-    ERROR_VIRUS_INFECTED, MISSING_DLL, NOT_STARTED, OTHER_EXIT, PLAYER_FAILED, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_DLL_INIT_FAILED,
-    STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND, STATUS_INVALID_IMAGE_FORMAT, WRONG_DLL,
+    ERROR_INVALID_IMAGE_HASH, ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION, ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT, ERROR_SYSTEM_INTEGRITY_REPUTATION_EXPLICIT_DENY_FILE,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS, ERROR_SYSTEM_INTEGRITY_REPUTATION_OFFLINE, ERROR_SYSTEM_INTEGRITY_REPUTATION_PUA, ERROR_SYSTEM_INTEGRITY_REPUTATION_UNATTAINABLE,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE, ERROR_VIRUS_DELETED, ERROR_VIRUS_INFECTED, MISSING_DLL, NOT_STARTED, OTHER_EXIT, PLAYER_FAILED, POLICY_BLOCKED, STATUS_ACCESS_DENIED,
+    STATUS_ACCESS_VIOLATION, STATUS_DLL_INIT_FAILED, STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND, STATUS_INVALID_IMAGE_FORMAT, WRONG_DLL,
 };
 use prestissimo_protocol::window::{read_output, write_output, Bye, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
 use prestissimo_tui::control::{self, PlayerStart, BUSY_MESSAGE, EXIT_OLDER_WINDOW, EXIT_SAME_BUILD, NO_SCREEN, SHUTTING_DOWN};
@@ -472,7 +474,9 @@ fn a_player_on_its_way_out_is_replaced_and_a_start_that_fails_is_said() {
 
 /// A player Windows will not create at all (the call that starts it fails, so there is no exit code)
 /// is named for the error: a damaged file or one for another kind of PC says so and what to do, a
-/// security program or a policy that refuses it says so, and any other error is given by its number.
+/// security program that refuses it says to allow it, Smart App Control or a policy that refuses it
+/// says what is true of it (Smart App Control cannot allow one app), and any other error is given by
+/// its number.
 #[test]
 fn a_player_windows_would_not_start_is_named_for_the_error() {
     within(Duration::from_secs(60), || {
@@ -481,7 +485,17 @@ fn a_player_windows_would_not_start_is_named_for_the_error() {
             (ERROR_EXE_MACHINE_TYPE_MISMATCH, DAMAGED_FILE.to_owned()),
             (ERROR_ACCESS_DENIED, ACCESS_DENIED.to_owned()),
             (ERROR_VIRUS_INFECTED, ACCESS_DENIED.to_owned()),
-            (ERROR_ACCESS_DISABLED_BY_POLICY, ACCESS_DENIED.to_owned()),
+            (ERROR_VIRUS_DELETED, ACCESS_DENIED.to_owned()),
+            (ERROR_INVALID_IMAGE_HASH, POLICY_BLOCKED.to_owned()),
+            (ERROR_ACCESS_DISABLED_BY_POLICY, POLICY_BLOCKED.to_owned()),
+            (ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION, POLICY_BLOCKED.to_owned()),
+            (ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS, POLICY_BLOCKED.to_owned()),
+            (ERROR_SYSTEM_INTEGRITY_REPUTATION_PUA, POLICY_BLOCKED.to_owned()),
+            (ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT, POLICY_BLOCKED.to_owned()),
+            (ERROR_SYSTEM_INTEGRITY_REPUTATION_OFFLINE, POLICY_BLOCKED.to_owned()),
+            (ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE, POLICY_BLOCKED.to_owned()),
+            (ERROR_SYSTEM_INTEGRITY_REPUTATION_UNATTAINABLE, POLICY_BLOCKED.to_owned()),
+            (ERROR_SYSTEM_INTEGRITY_REPUTATION_EXPLICIT_DENY_FILE, POLICY_BLOCKED.to_owned()),
             (2, spawn_sentence(Some(2))),
         ] {
             // Nobody serves the pipe, so the window starts a player, and Windows will not.

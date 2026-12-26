@@ -1383,7 +1383,15 @@ mod tests {
         use prestissimo_protocol::failure;
         let refused = |number: i32| anyhow::Error::new(std::io::Error::from_raw_os_error(number)).context("starting the engine C:\\x\\prestissimo-engine.exe");
         assert_eq!(start_failure_words(&refused(193)), failure::DAMAGED_FILE);
-        assert_eq!(start_failure_words(&refused(1260)), failure::ACCESS_DENIED);
+        // A security program that refuses a file is told to be allowed in Windows Security or itself.
+        for number in [5, 225, 226] {
+            assert_eq!(start_failure_words(&refused(number)), failure::ACCESS_DENIED, "{number}");
+        }
+        // Smart App Control or a policy is not: Smart App Control and App Control give the 45xx
+        // numbers, group policy or AppLocker 1260, and a signature that does not check 577.
+        for number in [577, 1260, 4551, 4556, 4557, 4558, 4559, 4580, 4581, 4582] {
+            assert_eq!(start_failure_words(&refused(number)), failure::POLICY_BLOCKED, "{number}");
+        }
         assert!(start_failure_words(&refused(2)).starts_with("Windows would not start Prestissimo (error 2). "));
         let other = anyhow::anyhow!("starting the engine C:\\x\\prestissimo-engine.exe: no pipes to it");
         assert_eq!(start_failure_words(&other), "starting the engine C:\\x\\prestissimo-engine.exe: no pipes to it");

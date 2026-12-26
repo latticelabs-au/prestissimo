@@ -761,7 +761,7 @@ try {
     $rustError = @{}
     foreach ($m in [regex]::Matches($failureText, '(?m)^pub const (ERROR_[A-Z_]+): i32 = ([0-9]+);')) { $rustError[$m.Groups[1].Value] = [int]$m.Groups[2].Value }
     $namedSpawns = @([regex]::Matches($failureText, '(?m)^\s*\((ERROR_[A-Z_]+), ([A-Z_]+)\),\s*$'))
-    Assert-True ($namedSpawns.Count -ge 5) "the named start errors are read from the Rust file ($($namedSpawns.Count))"
+    Assert-True ($namedSpawns.Count -ge 15) "the named start errors are read from the Rust file ($($namedSpawns.Count))"
     foreach ($m in $namedSpawns) {
         $number = $rustError[$m.Groups[1].Value]
         $sentence = $rustSentence[$m.Groups[2].Value]
@@ -769,7 +769,27 @@ try {
         Assert-Equal $sentence (Get-PrestissimoSpawnSentence $number) "the sentence for error $number is the Rust one"
     }
     Assert-Equal $rustSentence['DAMAGED_FILE'] (Get-PrestissimoSpawnSentence 193) 'a file that is not a program for this PC (193) is a damaged file'
-    Assert-Equal $rustSentence['ACCESS_DENIED'] (Get-PrestissimoSpawnSentence 1260) 'a policy that refuses it (1260) is access denied'
+    # A security program that refuses a file (access denied, a virus found or removed) is told to be
+    # allowed in Windows Security or the program.
+    foreach ($number in @(5, 225, 226)) {
+        Assert-Equal $rustSentence['ACCESS_DENIED'] (Get-PrestissimoSpawnSentence $number) "error $number is a security program's block"
+        Assert-True ($rustError.Values -contains $number) "the Rust file names error $number"
+    }
+    Assert-True ($rustSentence['ACCESS_DENIED'].Contains('Allow Prestissimo in Windows Security')) 'a security program: allow Prestissimo, not reinstall alone'
+    Assert-True ($rustSentence['ACCESS_DENIED'].Contains('Protection history')) 'and where in Windows Security'
+    Assert-True (-not $rustSentence['ACCESS_DENIED'].Contains('Smart App Control')) 'a security program is not Smart App Control'
+    # Smart App Control or a policy refuses it (a signature that does not check, group policy or
+    # AppLocker, Smart App Control or App Control: the policy violation and each reputation check that
+    # said no): Smart App Control cannot allow one app, so the words say what is true and doable.
+    foreach ($number in @(577, 1260, 4551, 4556, 4557, 4558, 4559, 4580, 4581, 4582)) {
+        Assert-Equal $rustSentence['POLICY_BLOCKED'] (Get-PrestissimoSpawnSentence $number) "error $number is a policy's block"
+        Assert-True ($rustError.Values -contains $number) "the Rust file names error $number"
+    }
+    Assert-True ($rustSentence['POLICY_BLOCKED'].Contains('Smart App Control cannot allow one app')) 'a policy: Smart App Control cannot allow one app'
+    Assert-True ($rustSentence['POLICY_BLOCKED'].Contains('turn it off in Windows Security (App and browser control)')) 'turn it off'
+    Assert-True ($rustSentence['POLICY_BLOCKED'].Contains('ask whoever manages this PC')) 'or ask whoever manages the PC'
+    Assert-True (-not $rustSentence['POLICY_BLOCKED'].Contains('Allow Prestissimo')) 'a policy is not told to allow Prestissimo, which would do nothing'
+    Assert-Equal $rustSentence['ACCESS_DENIED'] (Get-PrestissimoExitSentence -1073741790) 'the exit code for a refused start (0xC0000022) is a security program'
     foreach ($number in @(2, 3, 87)) {
         Assert-Equal ($rustSentence['SPAWN_REFUSED'].Replace('{code}', [string]$number)) (Get-PrestissimoSpawnSentence $number) "any other error ($number) is given by its number"
     }
