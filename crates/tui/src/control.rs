@@ -147,11 +147,11 @@ pub const HAS_A_WINDOW: &str = "This Prestissimo has a window of its own, so it 
 /// What a headless player answers a hand-over from a player of its own build: that build is
 /// already running, so the asker has nothing to take over.
 pub const SAME_BUILD: &str = "This build of Prestissimo is already running.";
-/// The exit code of a player that started and found its own build serving the pipe.
-pub const EXIT_SAME_BUILD: i32 = 2;
-/// The exit code of a player that started and found a window of its own holding the pipe (an older
-/// one: it refuses to hand over).
-pub const EXIT_OLDER_WINDOW: i32 = 3;
+/// The exit codes of a player that started and found its own build serving the pipe, or a window
+/// of its own (an older one: it refuses to hand over) holding it. They are with the words for the
+/// other ways a player ends ([`prestissimo_protocol::failure`]), which whoever starts a player
+/// reads them with.
+pub use prestissimo_protocol::failure::{EXIT_OLDER_WINDOW, EXIT_SAME_BUILD};
 /// What a headless player that handed over answers a request that comes after.
 pub const HANDING_OVER: &str = "Another build of Prestissimo is taking over from this player: ask again in a moment.";
 /// What a starting player is told when the other player's loop did not come to its hand-over

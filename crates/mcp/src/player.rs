@@ -6,11 +6,18 @@
 //! window and without any of our handles, and the connection is retried for up to
 //! [`LAUNCH_WAIT`].
 //!
+//! A player that cannot start (a DLL it needs is missing, a file is damaged) fails before any of its
+//! own code runs, so it cannot say why. The client holds the process it started and, as it waits for
+//! the pipe, notices that the process ended: the exit code says why, in the words the window and the
+//! installer use ([`prestissimo_protocol::failure`]), and the AI client is told that instead of a
+//! timeout.
+//!
 //! The pipe is opened at the identification level only: whoever serves it can tell who we are,
 //! but can never act as us.
 
 use prestissimo_protocol::control::{ControlRequest, ControlResponse};
-use prestissimo_protocol::spawn::spawn_detached;
+use prestissimo_protocol::failure::{self, EXIT_SAME_BUILD};
+use prestissimo_protocol::spawn::{self, spawn_detached, Process};
 use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::OsString;
 use std::fs::File;
@@ -38,8 +45,46 @@ impl<T: Player + ?Sized> Player for Box<T> {
     }
 }
 
+/// A player that was started, as the client waits for its pipe: the process, to see it end.
+pub struct Launched {
+    process: Option<Process>,
+}
+
+impl Launched {
+    /// A player the client can only wait for: no process to watch.
+    pub fn unwatched() -> Launched {
+        Launched { process: None }
+    }
+
+    /// A player started as this process: if it ends before it serves the pipe, the client says why.
+    pub fn of(process: Process) -> Launched {
+        Launched { process: Some(process) }
+    }
+
+    /// Waits up to `pause` for the player to end, and gives why if it did, in words for the person
+    /// using the AI client: an error. A player that exits with [`EXIT_SAME_BUILD`] found another of
+    /// its build serving the pipe, which is what the client opens, so it is no failure and is not
+    /// watched after. Asleep until the player ends or the time is up.
+    fn wait(&mut self, pause: Duration) -> Result<()> {
+        let Some(process) = self.process.as_mut() else {
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
+            }
+            return Ok(());
+        };
+        match spawn::exit_code(process, pause) {
+            None => Ok(()),
+            Some(code) if code == EXIT_SAME_BUILD as u32 => {
+                self.process = None;
+                Ok(())
+            }
+            Some(code) => bail!("{}", failure::player_exit_sentence(code)),
+        }
+    }
+}
+
 /// Starts a player; the client then waits for its pipe.
-pub type Launcher = Box<dyn Fn() -> Result<()> + Send + Sync>;
+pub type Launcher = Box<dyn Fn() -> Result<Launched> + Send + Sync>;
 
 pub struct PipeClient {
     name: String,
@@ -132,18 +177,23 @@ impl PipeClient {
         if let Some(f) = self.try_open()? {
             return Conn::new(f);
         }
-        (self.launch)().context("starting the player")?;
+        let mut launched = (self.launch)().context("starting the player")?;
         let deadline = Instant::now() + self.launch_wait;
         let mut pause = Duration::from_millis(10);
         loop {
             match open(&self.name) {
                 Ok(f) => return Conn::new(f),
                 Err(e) if matches!(e.raw_os_error(), Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)) && Instant::now() < deadline => {
-                    // Bounded: only while a player we just started comes up.
-                    std::thread::sleep(pause);
+                    // Bounded: only while a player we just started comes up. The sleep is a wait
+                    // on that player, which says why if it ends instead of coming up.
+                    launched.wait(pause)?;
                     pause = (pause * 2).min(Duration::from_millis(100));
                 }
-                Err(e) => bail!("the player did not come up within {} s ({e})", self.launch_wait.as_secs_f64()),
+                Err(e) => {
+                    // A player that ended as the time ran out is told as one that ended.
+                    launched.wait(Duration::ZERO)?;
+                    bail!("the player did not come up within {} s ({e})", self.launch_wait.as_secs_f64())
+                }
             }
         }
     }
@@ -206,14 +256,14 @@ pub fn open_sign_in() {
 /// (when the job we run in allows it) outside our job, so the music outlives this MCP session.
 /// It inherits none of our handles: holding the stdio pipes our MCP client gave us would hide
 /// our exit from that client for as long as the player runs.
-pub fn launch_player() -> Result<()> {
+pub fn launch_player() -> Result<Launched> {
     let program = player_path()?;
     if !program.is_file() {
         bail!("the player {} is missing (set PRESTISSIMO_PLAYER to the path of prestissimo.exe)", program.display());
     }
     let dir = program.parent().filter(|d| !d.as_os_str().is_empty());
     spawn_detached(&program, &["--headless"], dir)
-        .map(drop)
+        .map(|spawned| Launched::of(spawned.process))
         .with_context(|| format!("starting {} --headless", program.display()))
 }
 
@@ -332,7 +382,7 @@ mod tests {
     }
 
     fn never_launch() -> Launcher {
-        Box::new(|| -> Result<()> { panic!("a player is running: nothing should be started") })
+        Box::new(|| -> Result<Launched> { panic!("a player is running: nothing should be started") })
     }
 
     #[test]
@@ -371,7 +421,7 @@ mod tests {
         let launches = Arc::new(AtomicUsize::new(0));
         let launcher: Launcher = {
             let (name, launches) = (name.clone(), launches.clone());
-            Box::new(move || -> Result<()> {
+            Box::new(move || -> Result<Launched> {
                 launches.fetch_add(1, Ordering::SeqCst);
                 let name = name.clone();
                 // The player takes a moment to open its pipe.
@@ -379,7 +429,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(150));
                     start(&name, usize::MAX, ok);
                 });
-                Ok(())
+                Ok(Launched::unwatched())
             })
         };
         let client = PipeClient::with(name, launcher, Duration::from_secs(5));
@@ -393,14 +443,82 @@ mod tests {
 
     #[test]
     fn a_player_that_never_comes_up_is_an_error_within_the_wait() {
-        let client = PipeClient::with(unique_name(), Box::new(|| -> Result<()> { Ok(()) }), Duration::from_millis(300));
+        let client = PipeClient::with(unique_name(), Box::new(|| -> Result<Launched> { Ok(Launched::unwatched()) }), Duration::from_millis(300));
         let t = Instant::now();
         let err = format!("{:#}", client.request(ControlRequest::NowPlaying).unwrap_err());
         assert!(err.contains("did not come up"), "{err}");
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
-        let failing = PipeClient::with(unique_name(), Box::new(|| -> Result<()> { bail!("no prestissimo.exe") }), Duration::from_millis(300));
+        let failing = PipeClient::with(unique_name(), Box::new(|| -> Result<Launched> { bail!("no prestissimo.exe") }), Duration::from_millis(300));
         let err = format!("{:#}", failing.request(ControlRequest::NowPlaying).unwrap_err());
         assert!(err.contains("starting the player") && err.contains("no prestissimo.exe"), "{err}");
+    }
+
+    /// A process that has ended, or is about to, with `code`: what a player that could not load
+    /// gives the client that started it.
+    fn exited_with(code: u32) -> Process {
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let cmd = system.join("System32").join("cmd.exe");
+        spawn_detached(&cmd, &["/C", &format!("exit {}", code as i32)], None).expect("starting cmd").process
+    }
+
+    /// A player that ends as it starts, with the exit code of a program that could not load, is
+    /// the AI client's answer at once, in the words the window and the installer use: not a
+    /// timeout, and not the wait. Each code the issue names says what to do.
+    #[test]
+    fn a_player_that_cannot_load_is_told_in_the_words_the_window_uses() {
+        for (code, words) in [
+            (failure::STATUS_DLL_NOT_FOUND, failure::MISSING_DLL),
+            (failure::STATUS_ENTRYPOINT_NOT_FOUND, failure::WRONG_DLL),
+            (failure::STATUS_INVALID_IMAGE_FORMAT, failure::DAMAGED_FILE),
+            (failure::STATUS_ACCESS_VIOLATION, failure::CRASHED),
+            (failure::STATUS_DLL_INIT_FAILED, failure::NOT_STARTED),
+            (1, failure::PLAYER_FAILED),
+            (3, failure::OLDER_WINDOW),
+        ] {
+            let launcher: Launcher = Box::new(move || Ok(Launched::of(exited_with(code))));
+            // A wait that would show: it is never waited out.
+            let client = PipeClient::with(unique_name(), launcher, Duration::from_secs(30));
+            let t = Instant::now();
+            let err = format!("{:#}", client.request(ControlRequest::NowPlaying).unwrap_err());
+            assert_eq!(err, words, "{}", failure::hex(code));
+            assert!(t.elapsed() < Duration::from_secs(10), "{}: the exit is not waited out ({:?})", failure::hex(code), t.elapsed());
+        }
+    }
+
+    /// A player that found another of its build serving the pipe leaves with its own code, which
+    /// is no failure: the client opens the pipe of the player that serves.
+    #[test]
+    fn a_player_that_found_another_serving_is_no_failure() {
+        let name = unique_name();
+        let launcher: Launcher = {
+            let name = name.clone();
+            Box::new(move || {
+                let name = name.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    start(&name, usize::MAX, ok);
+                });
+                Ok(Launched::of(exited_with(EXIT_SAME_BUILD as u32)))
+            })
+        };
+        let client = PipeClient::with(name, launcher, Duration::from_secs(10));
+        assert_eq!(client.request(ControlRequest::Resume).unwrap(), ControlResponse::Ok);
+    }
+
+    /// A player that does not end and does not serve is the timeout it always was.
+    #[test]
+    fn a_player_that_runs_but_never_serves_is_the_timeout() {
+        let launcher: Launcher = Box::new(|| {
+            // A process that runs for the whole test, and ends by itself soon after: three pings.
+            let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let ping = system.join("System32").join("PING.EXE");
+            Ok(Launched::of(spawn_detached(&ping, &["-n", "3", "127.0.0.1"], None)?.process))
+        });
+        let client = PipeClient::with(unique_name(), launcher, Duration::from_millis(400));
+        let t = Instant::now();
+        let err = format!("{:#}", client.request(ControlRequest::NowPlaying).unwrap_err());
+        assert!(err.contains("did not come up"), "{err}");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 
     #[test]

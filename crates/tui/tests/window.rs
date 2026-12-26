@@ -10,6 +10,10 @@
 
 use crossterm::event::{Event as TermEvent, KeyCode as TermKeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse};
+use prestissimo_protocol::failure::{
+    ACCESS_DENIED, CRASHED, DAMAGED_FILE, MISSING_DLL, NOT_STARTED, OTHER_EXIT, PLAYER_FAILED, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION,
+    STATUS_DLL_INIT_FAILED, STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND, STATUS_INVALID_IMAGE_FORMAT, WRONG_DLL,
+};
 use prestissimo_protocol::window::{read_output, write_output, Bye, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
 use prestissimo_tui::control::{self, PlayerStart, BUSY_MESSAGE, EXIT_OLDER_WINDOW, EXIT_SAME_BUILD, NO_SCREEN, SHUTTING_DOWN};
 use prestissimo_tui::player::{self, Parts};
@@ -309,8 +313,8 @@ fn a_tab_with_more_waiting_is_marked_pasted() {
 }
 
 /// A player that exits as it starts saying a window of its own holds the pipe (a release from
-/// before the window became a view) is named for what it is; any other exit is a start that did not
-/// come to anything.
+/// before the window became a view) is named for what it is; any other exit is named for its exit
+/// code.
 #[test]
 fn an_older_window_holding_the_pipe_is_named() {
     within(Duration::from_secs(60), || {
@@ -322,8 +326,94 @@ fn an_older_window_holding_the_pipe_is_named() {
         let t = Instant::now();
         let mut start = || Ok(Started { ready: event(None), process: exited_with(1) });
         let outcome = connect(&name, "a", (80, 24), None, &mut start, PLAYER_READY_WAIT);
-        assert!(matches!(outcome, Outcome::DidNotStart), "{outcome:?}");
+        assert!(matches!(outcome, Outcome::PlayerExited(1)), "{outcome:?}");
         assert!(t.elapsed() < Duration::from_secs(10), "an exit is not waited out: {:?}", t.elapsed());
+    });
+}
+
+/// A player that exits as it starts, with the code Windows gives a program that could not load,
+/// is named for it: the window says what went wrong and what to do, not that the player "did not
+/// start in time", and it does not wait out the time. Each code the issue names has its sentence.
+#[test]
+fn a_player_that_exits_as_it_starts_is_named_for_its_exit_code() {
+    for (code, sentence) in [
+        (STATUS_DLL_NOT_FOUND, MISSING_DLL),
+        (STATUS_ENTRYPOINT_NOT_FOUND, WRONG_DLL),
+        (STATUS_INVALID_IMAGE_FORMAT, DAMAGED_FILE),
+        (STATUS_ACCESS_VIOLATION, CRASHED),
+        (STATUS_DLL_INIT_FAILED, NOT_STARTED),
+        (STATUS_ACCESS_DENIED, ACCESS_DENIED),
+    ] {
+        let name = unique_name();
+        let (console, counts) = Counting::new();
+        let said = Said::new(&counts);
+        let io = Io { out: Box::new(Screen::default()), keys: Box::new(Silent), said: Box::new(said.clone()) };
+        // The stand-in start: a process that has exited with the code, as one that could not load.
+        let start = move || Ok(Started { ready: event(None), process: exited_with(code as i32) });
+        let t = Instant::now();
+        let exit = within(Duration::from_secs(60), move || {
+            run_on(RawScreen::new(console), io, start, |start| {
+                let outcome = connect(&name, "a", (80, 24), None, start, PLAYER_READY_WAIT);
+                assert!(matches!(outcome, Outcome::PlayerExited(c) if c == code), "{outcome:?}");
+                outcome
+            })
+        });
+        assert_eq!(exit, 1, "{code:#X}");
+        assert_eq!(said.text(), format!("{sentence}\n"), "{code:#X}");
+        assert!(t.elapsed() < Duration::from_secs(10), "an exit is not waited out: {:?}", t.elapsed());
+        // The terminal was taken while the player started and is back before the word is said.
+        assert_eq!((counts.enters.load(Ordering::SeqCst), counts.restores.load(Ordering::SeqCst)), (1, 1), "{code:#X}");
+        assert_eq!(*said.restores_at_first_word.lock().unwrap(), Some(1), "{code:#X}");
+    }
+}
+
+/// What a window says of the player's own exit codes: 1 is a start that failed in the player's
+/// own code, which said why in `headless.log`; any other code is given in hex.
+#[test]
+fn a_player_whose_start_failed_in_its_own_code_points_to_its_log_and_any_other_code_is_given() {
+    let said_for = |code: u32| {
+        let (console, counts) = Counting::new();
+        let went = go_on(console, counts, None, move |start| {
+            start().unwrap();
+            Outcome::PlayerExited(code)
+        });
+        assert_eq!(went.code, 1);
+        went.said.text()
+    };
+    assert_eq!(said_for(1), format!("{PLAYER_FAILED}\n"));
+    assert_eq!(said_for(3), format!("{OLDER_WINDOW}\n"));
+    let other = said_for(0x1234);
+    assert!(other.starts_with("Prestissimo stopped with code 0x00001234. "), "{other}");
+    assert_eq!(other, format!("{}\n", OTHER_EXIT.replace("{code}", "0x00001234")));
+}
+
+/// A player that served the pipe and then crashed is named for its exit code too: the connection
+/// closed with no answer, and the window reads how the process it started ended. One that has not
+/// ended is only a player that stopped answering, and so is one that found another of its build
+/// serving (its own exit is no failure).
+#[test]
+fn a_player_that_crashes_once_it_serves_the_pipe_is_named_for_its_exit_code() {
+    within(Duration::from_secs(60), || {
+        let name = unique_name();
+        let mut start = || {
+            let ready_name = unique_event();
+            let ready = event(Some(&ready_name));
+            let _server = hangs_up(&name);
+            control::signal_ready(&ready_name).expect("the window's event is there to set");
+            Ok(Started { ready, process: exited_with(STATUS_ACCESS_VIOLATION as i32) })
+        };
+        let outcome = connect(&name, "a", (80, 24), None, &mut start, PLAYER_READY_WAIT);
+        assert!(matches!(outcome, Outcome::PlayerExited(c) if c == STATUS_ACCESS_VIOLATION), "{outcome:?}");
+
+        // The player the window started found another serving and left with EXIT_SAME_BUILD: it
+        // is the other one that hung up, and nothing is wrong with the one that left.
+        let name = unique_name();
+        let mut start = || {
+            let _server = hangs_up(&name);
+            Ok(Started { ready: event(None), process: exited_with(EXIT_SAME_BUILD) })
+        };
+        let outcome = connect(&name, "a", (80, 24), None, &mut start, PLAYER_READY_WAIT);
+        assert!(matches!(outcome, Outcome::Stopped), "{outcome:?}");
     });
 }
 

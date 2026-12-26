@@ -9,6 +9,12 @@
 //! no cursor) while it starts, then waits on the event and on the process, so that a player that
 //! ends tells the window why. Nothing polls.
 //!
+//! A program that cannot load (a DLL it needs is missing, a file is damaged) fails before any of
+//! its own code runs, so it cannot write a log or say anything: its exit code is all the window
+//! has. The window reads it, as the player ends during its start or as the connection to it
+//! closes, and says what it means and what to do ([`prestissimo_protocol::failure`], whose words
+//! `prestissimo-mcp`, the icon by the clock and the installer use too).
+//!
 //! Attached, the connection carries the screen. Two threads, each asleep until there is work:
 //! [`to_input`] turns the console's events into lines of JSON for the player, and the player's
 //! frames are written to the terminal as they come. The window ends on the player's goodbye
@@ -25,7 +31,7 @@ use crate::control::Pipe;
 use crate::screen::OTHER_BUILD;
 use crossterm::event::{Event as TermEvent, KeyCode as TermKeyCode, KeyEvent, KeyEventKind};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse};
-use prestissimo_protocol::spawn;
+use prestissimo_protocol::{failure, spawn};
 use prestissimo_protocol::window::{read_output, Bye, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
 use std::io::{self, BufReader, Cursor, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -37,6 +43,12 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{CreateEventW, GetExitCodeProcess, WaitForMultipleObjects};
 
+/// How long the window waits, when the connection to a player it started closed with no answer, for
+/// that player to be seen to end and say why in its exit code. The process ends within a moment of
+/// its pipe closing (the system closes the pipe as it ends the process); a process that has not
+/// ended by then was not what closed the connection.
+const EXIT_READ_WAIT: Duration = Duration::from_secs(1);
+
 /// How long the window waits for a player it started to serve the pipe: as long as the slowest
 /// player, one that takes over from a player that plays. It looks at what that player plays
 /// ([`PEEK_WAIT`]), prepares the song ([`PREPARE_WAIT`]) and waits for the other player to exit and
@@ -45,15 +57,14 @@ use windows::Win32::System::Threading::{CreateEventW, GetExitCodeProcess, WaitFo
 pub const PLAYER_READY_WAIT: Duration = PEEK_WAIT.saturating_add(PREPARE_WAIT).saturating_add(HAND_OVER_WAIT).saturating_add(Duration::from_secs(2));
 /// What the window says when another window took the screen.
 pub const OPENED_ELSEWHERE: &str = "Prestissimo opened in another window.";
-/// What the window says when the player's end of the connection went with no goodbye.
-pub const STOPPED_UNEXPECTEDLY: &str = r"Prestissimo stopped unexpectedly. See %LOCALAPPDATA%\prestissimo\headless.log.";
+/// What the window says when a window from before the window became a view of the player holds the
+/// pipe, when the player's end of the connection went with no goodbye, and when the player it
+/// started was not ready in time. These are the words every part that reports a failure shares
+/// ([`prestissimo_protocol::failure`]).
+pub use prestissimo_protocol::failure::{DID_NOT_START, OLDER_WINDOW, STOPPED_UNEXPECTEDLY};
 /// What the window says when a player of another build took over from its player (an update): the
 /// music plays on in the new one, which this window cannot show.
 pub const REPLACED_BY_A_NEWER_BUILD: &str = "Prestissimo was replaced by a newer build. Open it again.";
-/// What the window says when a window from before this one holds the pipe.
-pub const OLDER_WINDOW: &str = "An older Prestissimo window is open. Close it and open Prestissimo again.";
-/// What the window says when the player it started was not ready in time.
-pub const DID_NOT_START: &str = r"Prestissimo did not start in time. See %LOCALAPPDATA%\prestissimo\headless.log.";
 
 /// What the window says when the player is running but its loop never came to the window's
 /// request.
@@ -92,8 +103,12 @@ pub enum Outcome {
     /// A window from before the window became a view of the player holds the pipe, and refuses to
     /// hand over.
     OlderWindow,
-    /// The player the window started did not serve the pipe in time, or ended without saying why.
+    /// The player the window started did not serve the pipe in time.
     DidNotStart,
+    /// The player the window started ended, with this exit code: before it served the pipe, or as
+    /// the connection to it closed. The code says why a program that could not load ended
+    /// ([`prestissimo_protocol::failure::player_exit_sentence`] has the words for it).
+    PlayerExited(u32),
     /// The player's end of the connection closed before it answered the `Attach`: it died after it
     /// served the pipe (its library or engine would not open, say), and its words are in
     /// `headless.log`.
@@ -261,8 +276,15 @@ pub fn wait_for(started: &Started, deadline: Instant) -> Waited {
 /// starts a player and gives what to wait on, and waits at most `wait` for it:
 /// - the player is ready, or exited with [`EXIT_SAME_BUILD`] (another player of this build serves
 ///   the pipe): it attaches again;
-/// - it exited with [`EXIT_OLDER_WINDOW`] ([`Outcome::OlderWindow`]), or any other code, or the
-///   time ran out ([`Outcome::DidNotStart`]).
+/// - it exited with [`EXIT_OLDER_WINDOW`] ([`Outcome::OlderWindow`]);
+/// - it exited with any other code ([`Outcome::PlayerExited`]: a program that cannot load, a DLL
+///   missing say, fails before any of its own code runs, so its exit code is all there is to say
+///   why);
+/// - the time ran out ([`Outcome::DidNotStart`]).
+///
+/// A player that serves the pipe and then closes the connection with no answer is looked at too:
+/// its exit code, if it has ended, is the reason ([`Outcome::PlayerExited`]), and if it has not,
+/// [`Outcome::Stopped`].
 ///
 /// A player that runs but whose loop did not come to the `Attach` in time says it is busy, and an
 /// `Attach` answered so never attaches: it is asked again, until `wait` is up ([`PLAYER_BUSY`]).
@@ -279,17 +301,20 @@ pub fn connect(name: &str, build: &str, size: (u16, u16), open: Option<&str>, st
             Attach::Refused(why) => return Outcome::Failed(why),
         }
     }
-    let started = match start() {
+    let mut started = match start() {
         Ok(started) => started,
         Err(e) => return Outcome::Failed(format!("Prestissimo could not start its player: {e}.")),
     };
     let deadline = Instant::now() + wait;
-    match wait_for(&started, deadline) {
-        Waited::Ready => {}
-        Waited::Exited(code) if code == EXIT_SAME_BUILD as u32 => {}
+    // Whether the player that serves the pipe is the one just started: not when it found another
+    // of its build serving, which is the one to attach to.
+    let ours = match wait_for(&started, deadline) {
+        Waited::Ready => true,
+        Waited::Exited(code) if code == EXIT_SAME_BUILD as u32 => false,
         Waited::Exited(code) if code == EXIT_OLDER_WINDOW as u32 => return Outcome::OlderWindow,
-        Waited::Exited(_) | Waited::TimedOut | Waited::Failed => return Outcome::DidNotStart,
-    }
+        Waited::Exited(code) => return Outcome::PlayerExited(code),
+        Waited::TimedOut | Waited::Failed => return Outcome::DidNotStart,
+    };
     // The player serves the pipe, but its loop may not be at it yet: an answer that says it is
     // busy is asked again until the time is up.
     loop {
@@ -297,9 +322,20 @@ pub fn connect(name: &str, build: &str, size: (u16, u16), open: Option<&str>, st
             Attach::Attached(attached) => return Outcome::Attached(attached),
             Attach::Busy if Instant::now() < deadline => {}
             Attach::Busy | Attach::Start => return Outcome::DidNotStart,
+            Attach::Stopped if ours => return stopped(&mut started),
             Attach::Stopped => return Outcome::Stopped,
             Attach::Refused(why) => return Outcome::Failed(why),
         }
+    }
+}
+
+/// The player the window started closed its end of the connection before it answered: if it has
+/// ended, its exit code is why (it crashed once it served the pipe, say), and the window says so;
+/// else it only stopped answering.
+fn stopped(started: &mut Started) -> Outcome {
+    match spawn::exit_code(&mut started.process, EXIT_READ_WAIT) {
+        Some(code) => Outcome::PlayerExited(code),
+        None => Outcome::Stopped,
     }
 }
 
@@ -598,6 +634,7 @@ pub fn run_on<C: Console>(
         },
         Outcome::OlderWindow => return stop(screen, &mut *said, OLDER_WINDOW),
         Outcome::DidNotStart => return stop(screen, &mut *said, DID_NOT_START),
+        Outcome::PlayerExited(code) => return stop(screen, &mut *said, &failure::player_exit_sentence(code)),
         Outcome::Stopped => return stop(screen, &mut *said, STOPPED_UNEXPECTEDLY),
         Outcome::Failed(why) => return stop(screen, &mut *said, &why),
     };
