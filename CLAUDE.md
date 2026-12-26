@@ -30,6 +30,9 @@ the test binary: `.\build.ps1 test --release -p prestissimo-mcp --test wrangler_
 `build.ps1` also splits an argument with spaces into several, quoted or not: build first, then run
 the binary in `target\release` (or `target\release\examples`) directly for such arguments.
 
+The C runtime is linked into every program and DLL (`.cargo/config.toml`, `+crt-static`), so
+nothing needs the Visual C++ Redistributable; the plugin template carries the same setting.
+
 Remote build (optional). Set `PRESTISSIMO_BUILD_HOST` to an ssh destination (`user@build-box`) and
 `.\build.ps1 build ...` and `.\build.ps1 test ...` run on that Linux machine instead. Without the
 variable nothing changes. It takes seconds when little changed: an unchanged one-crate test run is

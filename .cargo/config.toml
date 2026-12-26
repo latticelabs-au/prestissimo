@@ -1,0 +1,5 @@
+# The C runtime is linked into every program and DLL, so Prestissimo starts on a Windows that has
+# no Visual C++ Redistributable installed (#86). The linker's note that the static runtime has no
+# debug symbols (LNK4099) is harmless and silenced, so builds stay free of warnings.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/ignore:4099"]
