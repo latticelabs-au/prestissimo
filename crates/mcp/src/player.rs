@@ -179,7 +179,9 @@ impl PipeClient {
         if let Some(f) = self.try_open()? {
             return Conn::new(f);
         }
-        let mut launched = (self.launch)().context("starting the player")?;
+        // The launcher's error is the answer as it stands: it is a sentence for the cause (the
+        // words the window and the installer use), which a wrapper would only get in front of.
+        let mut launched = (self.launch)()?;
         let deadline = Instant::now() + self.launch_wait;
         let mut pause = Duration::from_millis(10);
         loop {
@@ -457,7 +459,19 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         let failing = PipeClient::with(unique_name(), Box::new(|| -> Result<Launched> { bail!("no prestissimo.exe") }), Duration::from_millis(300));
         let err = format!("{:#}", failing.request(ControlRequest::NowPlaying).unwrap_err());
-        assert!(err.contains("starting the player") && err.contains("no prestissimo.exe"), "{err}");
+        assert_eq!(err, "no prestissimo.exe");
+    }
+
+    /// A player Windows would not start reaches the AI client as the shared sentence alone, not
+    /// behind a "starting the player" of ours.
+    #[test]
+    fn a_player_windows_would_not_start_is_the_sentence_alone() {
+        let refused = PipeClient::with(unique_name(), Box::new(|| -> Result<Launched> { bail!("{}", failure::ACCESS_DENIED) }), Duration::from_millis(300));
+        let err = format!("{:#}", refused.request(ControlRequest::NowPlaying).unwrap_err());
+        assert_eq!(err, failure::ACCESS_DENIED);
+        let real = PipeClient::with(unique_name(), Box::new(|| launch(Path::new(r"C:\nowhere\prestissimo.exe"))), Duration::from_millis(300));
+        let err = format!("{:#}", real.request(ControlRequest::NowPlaying).unwrap_err());
+        assert!(err.starts_with("the player ") && err.contains("is missing") && !err.contains("starting the player"), "{err}");
     }
 
     /// A process that has ended, or is about to, with `code`: what a player that could not load
