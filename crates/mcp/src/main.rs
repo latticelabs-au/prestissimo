@@ -11,6 +11,10 @@ use rmcp::ServiceExt;
 use std::time::Duration;
 
 fn main() -> anyhow::Result<()> {
+    // The player this starts, when it cannot load a DLL, then ends at once with its exit code (which
+    // says why, in the answer to the AI client) instead of waiting behind a box of the system's for
+    // someone to press OK, and the client's wait running out.
+    prestissimo_protocol::spawn::fail_critical_errors();
     // Two workers serve the protocol; every tool runs on a blocking thread of its own.
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
     let result = runtime.block_on(serve());

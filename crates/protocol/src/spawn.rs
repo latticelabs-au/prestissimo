@@ -31,6 +31,22 @@ pub struct Spawned {
     pub process: Process,
 }
 
+/// Stops Windows from showing a box of its own when a program this one starts cannot load a DLL
+/// ("The code execution cannot proceed because ... was not found"). That box waits for someone to
+/// press OK, and the program stays unended behind it: the starter would wait out its time (or the
+/// engine's watchdog would report it hung) instead of reading the exit code `0xC0000135`, which
+/// says what is wrong ([`crate::failure`]). A program that cannot load then ends at once. The mode
+/// is inherited by every program started afterwards, so a program that starts others calls this
+/// once, early (it also stops the "no disk in the drive" box). Nothing else changes.
+#[cfg(windows)]
+pub fn fail_critical_errors() {
+    detached::fail_critical_errors();
+}
+
+/// Off Windows (so the protocol crate builds and tests anywhere): nothing to do.
+#[cfg(not(windows))]
+pub fn fail_critical_errors() {}
+
 /// Starts `program` with `args` detached: no window, no console of ours, its own process group, and
 /// (when the job we run in allows it) outside our job, so it outlives us. It inherits none of our
 /// handles: holding the stdio pipes a parent gave us would hide our exit from that parent for as
@@ -200,6 +216,25 @@ mod detached {
         fn CloseHandle(handle: Handle) -> i32;
         pub(super) fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
         pub(super) fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
+        fn GetErrorMode() -> u32;
+        fn SetErrorMode(mode: u32) -> u32;
+    }
+
+    /// The error mode flag that stops the system's critical-error boxes, a DLL that is not found
+    /// when a program loads among them.
+    pub(super) const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+
+    /// The process's error mode now.
+    #[cfg(test)]
+    pub(super) fn error_mode() -> u32 {
+        // SAFETY: a plain call with no arguments.
+        unsafe { GetErrorMode() }
+    }
+
+    /// Adds [`SEM_FAILCRITICALERRORS`] to the process's error mode, keeping the rest of it.
+    pub(super) fn fail_critical_errors() {
+        // SAFETY: plain calls; the mode is only ever widened.
+        unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS) };
     }
 
     /// `WaitForSingleObject` returns this when the object is signalled: a process that ended.
@@ -388,6 +423,28 @@ mod tests {
         assert_eq!(started.process.id(), started.pid);
         let missing = spawn_in_new_console(Path::new("/no/such/prestissimo-program"), &[]);
         assert!(missing.is_err(), "a missing program is an error, not a process id");
+    }
+
+    /// Asked for once, the process's error mode stops the system's critical-error boxes (so a program
+    /// it starts that cannot load a DLL ends with its exit code instead of waiting for someone to
+    /// press OK), and whatever else the mode had is kept.
+    #[cfg(windows)]
+    #[test]
+    fn a_process_can_stop_the_systems_error_boxes_for_the_programs_it_starts() {
+        use super::detached::{error_mode, SEM_FAILCRITICALERRORS};
+        let before = error_mode();
+        fail_critical_errors();
+        let after = error_mode();
+        assert_ne!(after & SEM_FAILCRITICALERRORS, 0, "{after:#x}");
+        assert_eq!(after & !SEM_FAILCRITICALERRORS, before & !SEM_FAILCRITICALERRORS, "nothing else changed");
+        fail_critical_errors();
+        assert_eq!(error_mode(), after, "asking again changes nothing");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn stopping_the_error_boxes_is_nothing_off_windows() {
+        fail_critical_errors();
     }
 
     #[cfg(windows)]

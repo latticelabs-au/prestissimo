@@ -61,6 +61,10 @@ const DEMO_SONGS: usize = 50_000;
 const RESYNC_AFTER: Duration = Duration::from_secs(60 * 60);
 
 fn main() -> anyhow::Result<()> {
+    // First of all: a program this one starts (the player, the engine, the sign-in window) that
+    // cannot load a DLL then ends at once with its exit code, which says why, instead of waiting
+    // behind a box of the system's for someone to press OK.
+    prestissimo_protocol::spawn::fail_critical_errors();
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     if matches!(args.first().map(String::as_str), Some("setup" | "connect")) {
         return prestissimo_tui::setup::run(&args);
