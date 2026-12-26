@@ -119,7 +119,10 @@ pub fn finished_from_exit(code: Option<i32>) -> Finished {
         Some(EXIT_DECLINED) => Finished::Declined,
         Some(EXIT_QUIET) => Finished::Quiet,
         Some(EXIT_FAILED) => Finished::Failed("Apple's sign-in window could not open; run `prestissimo setup --paste`".into()),
-        other => Finished::Failed(format!("the sign-in window ended unexpectedly ({other:?})")),
+        // The sign-in is this program started again: one that could not load (a DLL missing, say)
+        // says so by its exit code, in the words every part that reports a failure shares.
+        Some(code) => Finished::Failed(prestissimo_protocol::failure::exit_sentence(prestissimo_protocol::failure::code_from_i32(code))),
+        None => Finished::Failed("the sign-in window ended unexpectedly".into()),
     }
 }
 
@@ -321,6 +324,9 @@ mod tests {
         assert_eq!(finished_from_exit(Some(EXIT_QUIET)), Finished::Quiet);
         assert!(matches!(finished_from_exit(Some(EXIT_FAILED)), Finished::Failed(m) if m.contains("--paste")));
         assert!(matches!(finished_from_exit(None), Finished::Failed(_)));
+        // A sign-in window that could not load is told as every other program is.
+        assert_eq!(finished_from_exit(Some(-1_073_741_515)), Finished::Failed(prestissimo_protocol::failure::MISSING_DLL.into()));
+        assert!(matches!(finished_from_exit(Some(101)), Finished::Failed(m) if m.starts_with("Prestissimo stopped with code 0x00000065. ")));
     }
 
     #[test]

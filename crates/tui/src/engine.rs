@@ -5,7 +5,10 @@
 //! play: a `Play` on a stopped engine starts a fresh one; other commands to a stopped engine are
 //! dropped (the volume is remembered and replayed at the next start). The app learns that the
 //! engine went away from its `Exiting` event, which this link synthesises if the process ends
-//! without sending one, and that a fresh process took over from [`EngineLink::generation`].
+//! without sending one, and that a fresh process took over from [`EngineLink::generation`]. An
+//! engine that could not load (a DLL it needs is missing, a file is damaged) fails before any of its
+//! own code runs, so it says nothing: the link reads its exit code, and the app is told why, in the
+//! words of [`prestissimo_protocol::failure`], as a fatal error before the `Exiting`.
 //!
 //! [`prepare_song`] gets a link ready for one song, as a new build does before it takes over from a
 //! player that plays it.
@@ -522,6 +525,29 @@ fn reap(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// How long [`ended_with`] gives an engine whose output ended to be seen as ended: the system signals
+/// a process a moment after it closes its pipes, and this is only a ceiling (the wait is on the
+/// process, and ends as it ends).
+const ENDED_WAIT: Duration = Duration::from_millis(100);
+
+/// The exit code an engine left with by itself, as Windows has it, once its output has ended (a
+/// program that could not load leaves with a code such as `0xC0000135`: see
+/// [`prestissimo_protocol::failure`]). None when the link has let go of the process, or it is still
+/// running after [`ENDED_WAIT`]. Nothing is killed or reaped here.
+fn ended_with(child: &Mutex<Option<Child>>) -> Option<u32> {
+    let mut slot = lock(child);
+    let child = slot.as_mut()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        // SAFETY: the child's process handle, which lives as long as `child`; the call only waits.
+        let _ = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), ENDED_WAIT.as_millis() as u32) };
+    }
+    child.try_wait().ok().flatten().and_then(|status| status.code()).map(prestissimo_protocol::failure::code_from_i32)
+}
+
 /// One engine process, as the UI thread sees it.
 struct Running {
     /// Lines for the process thread. Dropping it closes the engine's stdin once they are written.
@@ -566,24 +592,36 @@ impl Process {
     }
 
     fn run(self, lines: Receiver<String>) {
-        let (mut child, stdin, stdout) = match self.launch.start() {
+        let (child, stdin, stdout) = match self.launch.start() {
             Ok(started) => started,
             Err(e) => return self.failed(format!("{e:#}")),
         };
         let (exited_tx, exited) = mpsc::channel::<()>();
+        // Kept before the reader starts: an engine that cannot load ends at once, and the reader,
+        // as its output ends, reads how.
+        *lock(&self.child) = Some(child);
         let reader = {
-            let (generation, tx, waker, alive, watch) =
-                (self.generation, self.tx.clone(), self.waker.clone(), self.alive.clone(), self.watch.clone());
+            let (generation, tx, waker, alive, watch, child) =
+                (self.generation, self.tx.clone(), self.waker.clone(), self.alive.clone(), self.watch.clone(), self.child.clone());
             std::thread::Builder::new().name("engine-events".into()).spawn(move || {
-                read_events(stdout, generation, &tx, &alive, &waker, &watch);
+                // An engine that could not load (a DLL it needs is missing, a file is damaged) fails
+                // before any of its own code runs, so it cannot say why: its exit code is all there
+                // is. Nothing can play until that is repaired, so it is a fatal error, in plain
+                // words, as for an engine that did not start, and before the `Exiting`.
+                let why_not_started = || {
+                    let code = ended_with(&child).filter(|code| prestissimo_protocol::failure::cannot_start(*code))?;
+                    Some(prestissimo_protocol::failure::exit_sentence(code))
+                };
+                read_events(stdout, generation, &tx, &alive, &waker, &watch, &why_not_started);
                 drop(exited_tx);
             })
         };
         if let Err(e) = reader {
-            reap(&mut child);
+            if let Some(mut child) = lock(&self.child).take() {
+                reap(&mut child);
+            }
             return self.failed(format!("starting the engine reader: {e}"));
         }
-        *lock(&self.child) = Some(child);
         // The watchdog kills the engine should it fall silent while it owes an answer; the
         // reader then sees its output end and reports it hung. (Should its thread not start,
         // the engine runs unwatched, as before there was one: nothing to tell the user.)
@@ -820,7 +858,9 @@ pub(crate) fn wake(waker: &Mutex<Option<Waker>>) {
 /// The reader thread: one event per stdout line until end of file, each also told to the
 /// process's watchdog. Lines that are not protocol events are skipped (they are no answer).
 /// Ends with an `Exiting` event, synthesised when the engine sent none: [`HUNG`] when the
-/// watchdog killed it.
+/// watchdog killed it. An engine that ended with no word and that was not killed is asked `why_not_started`
+/// first, which may say that it never could start (see [`ended_with`]): that is a fatal error
+/// before the `Exiting`, as one for an engine that did not start is.
 pub(crate) fn read_events<R: Read>(
     out: R,
     generation: u64,
@@ -828,6 +868,7 @@ pub(crate) fn read_events<R: Read>(
     alive: &AtomicBool,
     waker: &Mutex<Option<Waker>>,
     watch: &Watch,
+    why_not_started: &dyn Fn() -> Option<String>,
 ) {
     let mut reader = BufReader::with_capacity(16 << 10, out);
     let mut line = Vec::with_capacity(256);
@@ -854,7 +895,12 @@ pub(crate) fn read_events<R: Read>(
     alive.store(false, Ordering::Release);
     watch.finish();
     if !announced {
-        let reason = if watch.hung() { HUNG } else { "engine process ended" };
+        let hung = watch.hung();
+        if let Some(message) = (!hung).then(why_not_started).flatten() {
+            let _ = tx.send((generation, Event::Error { catalog_id: None, message, fatal: true }));
+            wake(waker);
+        }
+        let reason = if hung { HUNG } else { "engine process ended" };
         let _ = tx.send((generation, Event::Exiting { reason: reason.into() }));
         wake(waker);
     }
@@ -1149,7 +1195,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let alive = AtomicBool::new(true);
         let (waker, wakes) = counting_waker();
-        read_events(&input[..], 3, &tx, &alive, &waker, &Watch::new(Limits::default()));
+        read_events(&input[..], 3, &tx, &alive, &waker, &Watch::new(Limits::default()), &|| None);
         let got: Vec<_> = rx.try_iter().collect();
         assert_eq!(
             got,
@@ -1169,7 +1215,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let alive = AtomicBool::new(true);
         let (waker, _) = counting_waker();
-        read_events(&input[..], 1, &tx, &alive, &waker, &Watch::new(Limits::default()));
+        read_events(&input[..], 1, &tx, &alive, &waker, &Watch::new(Limits::default()), &|| None);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![(1, Event::Exiting { reason: "idle".into() })]);
     }
 
@@ -1198,7 +1244,7 @@ mod tests {
             std::thread::spawn(move || watch.run(|| killed.store(true, Ordering::Release)))
         };
         let t = Instant::now();
-        read_events(input.as_bytes(), 1, &tx, &alive, &waker, &watch);
+        read_events(input.as_bytes(), 1, &tx, &alive, &waker, &watch, &|| None);
         let took = t.elapsed();
         watchdog.join().unwrap();
         assert_eq!(rx.try_iter().count(), n + 1);
@@ -1285,6 +1331,58 @@ mod tests {
         assert_eq!(e.generation(), 2, "the second Play started a second process");
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An engine that could not load (`cmd` standing in for one that leaves with the code Windows
+    /// gives a program whose DLL is missing) is a fatal error in plain words, before the `Exiting`
+    /// the link makes up, as an engine that did not start is. One that leaves with an ordinary code
+    /// or a crash says nothing more than that it ended.
+    #[cfg(windows)]
+    #[test]
+    fn an_engine_that_could_not_load_is_a_fatal_error_in_plain_words() {
+        use prestissimo_protocol::failure;
+        let mut e = ProcessEngine::with_command("cmd", vec!["/C".into(), "exit -1073741515".into()], None);
+        let wakes = channel_waker(&mut e);
+        e.send(play("1")).unwrap();
+        assert_eq!(
+            until_exiting(&mut e, &wakes, Duration::from_secs(10)),
+            vec![
+                Event::Error { catalog_id: None, message: failure::MISSING_DLL.into(), fatal: true },
+                Event::Exiting { reason: "engine process ended".into() },
+            ]
+        );
+        drop(e);
+
+        for code in [3, -1073741819] {
+            let mut e = ProcessEngine::with_command("cmd", vec!["/C".into(), format!("exit {code}").into()], None);
+            let wakes = channel_waker(&mut e);
+            e.send(play("1")).unwrap();
+            assert_eq!(until_exiting(&mut e, &wakes, Duration::from_secs(10)), vec![Event::Exiting { reason: "engine process ended".into() }], "{code}");
+        }
+    }
+
+    /// What says why an engine that ended could never start is asked only of one that ended with no
+    /// word, and its words come before the `Exiting`.
+    #[test]
+    fn why_an_engine_could_not_start_is_asked_only_of_one_that_ended_with_no_word() {
+        let (tx, rx) = mpsc::channel();
+        let alive = AtomicBool::new(true);
+        let (waker, _) = counting_waker();
+        let why = || Some("A DLL that Prestissimo needs is missing.".to_owned());
+        // No word at all: the reason, then the Exiting.
+        read_events(&b""[..], 4, &tx, &alive, &waker, &Watch::new(Limits::default()), &why);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            vec![
+                (4, Event::Error { catalog_id: None, message: "A DLL that Prestissimo needs is missing.".into(), fatal: true }),
+                (4, Event::Exiting { reason: "engine process ended".into() }),
+            ]
+        );
+        assert!(!alive.load(Ordering::Acquire));
+        // An engine that said it was exiting is not asked.
+        let said = format!("{}\n", prestissimo_protocol::encode(&Event::Exiting { reason: "idle".into() }));
+        read_events(said.as_bytes(), 5, &tx, &alive, &waker, &Watch::new(Limits::default()), &|| panic!("an engine that said it was exiting is not asked"));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![(5, Event::Exiting { reason: "idle".into() })]);
     }
 
     /// An engine that never reads its input and never exits (`ping` standing in for a hung
