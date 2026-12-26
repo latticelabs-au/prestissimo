@@ -453,8 +453,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     self.note_from_plugin(named.clone());
                 }
                 // A plugin that stops is a failure nobody may see: it is said out loud when no
-                // window is there to show it (see `tell_failure`).
-                self.tell_failure(&named);
+                // window is there to show it, and kept for the window that attaches next (see
+                // `tell_failure_kept`), as other notes may overwrite the status line before then.
+                self.tell_failure_kept(&named, &named);
                 self.plugin_message(plugin, Box::new(Payload::Stopped(why)));
             }
             Update::PluginAudio { plugin } => self.plugin_audio(plugin),

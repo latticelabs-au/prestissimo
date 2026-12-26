@@ -2,8 +2,10 @@
 //!
 //! The player runs in the background, so an error can come with no window open: the engine
 //! failing, a sign-in Apple refuses, a plugin that stops. Each reaches the status line, where a
-//! window that attaches later reads it (the engine's lasting words stay there until the user acts,
-//! see [`App::problem`]). Each also goes to the failure notice the player set
+//! window that attaches later reads it: the engine's lasting words stay there until the user acts
+//! (see [`App::problem`]), and any other failure told while no window is attached is kept for the
+//! window that attaches next, which shows it on its status line, once, even when other notes came
+//! in between ([`App::tell_failure_kept`]). Each also goes to the failure notice the player set
 //! ([`App::set_failure_notice`]), with whether a window is attached: the player's notice writes
 //! `headless.log` and asks the icon by the clock for a balloon, which the icon shows once per cause
 //! and only while no window is attached (see [`crate::media_keys::Balloons`]).
@@ -30,14 +32,35 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.failure_notice = Some(Box::new(notice));
     }
 
-    /// A failure that stops the engine, a sign-in or a plugin from working, said out loud: `text`
-    /// goes to the failure notice with whether a window is attached. The status line has it
-    /// already, or has it as the caller sets it.
+    /// A failure that stops the engine or a sign-in from working, said out loud: `text` goes to the
+    /// failure notice with whether a window is attached. The words are kept as the player's lasting
+    /// problem ([`App::problem`]), where a window that attaches later reads them.
     pub(super) fn tell_failure(&mut self, text: &str) {
         let window = self.window;
         if let Some(notice) = self.failure_notice.as_mut() {
             notice(text, window);
         }
+    }
+
+    /// A failure that has no lasting place, said out loud as [`App::tell_failure`] does, with `said`
+    /// for the notice, and with no window attached also kept as `shown`: the status line of the
+    /// window that attaches next, whatever other notes (a library sync's, a plugin's) came in
+    /// before it. The words may differ: a balloon has no key to press, the status line has.
+    pub(super) fn tell_failure_kept(&mut self, said: &str, shown: &str) {
+        if !self.window {
+            self.unseen_failure = Some(shown.to_owned());
+        }
+        self.tell_failure(said);
+    }
+
+    /// The engine stopped under a song and did not come back: said out loud and kept for the next
+    /// window, and the words for the status line, which say to press space (a balloon says to open
+    /// Prestissimo, as it has no key to press).
+    pub(super) fn tell_engine_stopped(&mut self, reason: &str) -> String {
+        let shown = format!("The engine stopped ({reason}): press space to resume");
+        let said = format!("The engine stopped ({reason}). Open Prestissimo to play again.");
+        self.tell_failure_kept(&said, &shown);
+        shown
     }
 }
 
@@ -131,11 +154,55 @@ mod tests {
         app.on_engine_event(Event::Exiting { reason: "engine process ended".into() });
         assert!(told.borrow().is_empty(), "restarted: nothing to say yet");
         app.on_engine_event(Event::Exiting { reason: "engine process ended".into() });
-        let said = "The engine stopped (engine process ended): press space to resume";
-        assert_eq!(*told.borrow(), [(said.to_owned(), false)]);
-        assert_eq!(app.status(), Some(said), "and a window that attaches later reads it");
+        let said = "The engine stopped (engine process ended). Open Prestissimo to play again.";
+        let shown = "The engine stopped (engine process ended): press space to resume";
+        assert_eq!(*told.borrow(), [(said.to_owned(), false)], "a balloon has no space key to press: it says to open Prestissimo");
+        assert!(!said.contains("press space"));
+        assert_eq!(app.status(), Some(shown), "and a window that attaches later reads it");
         app.window_attached(None);
-        assert_eq!(app.status(), Some(said));
+        assert_eq!(app.status(), Some(shown));
+    }
+
+    /// The last failure told while no window was attached is on the status line of the window that
+    /// attaches next, though other notes (a library sync's, say) came in after it; it is shown once.
+    #[test]
+    fn a_failure_told_with_no_window_is_what_the_next_window_shows_whatever_came_between() {
+        let (mut app, n, told) = headless();
+        play_c0(&mut app);
+        app.on_engine_event(Event::Exiting { reason: "engine process ended".into() });
+        app.on_engine_event(Event::Exiting { reason: "engine process ended".into() });
+        assert_eq!(told.borrow().len(), 1);
+        // Notes that come in after it overwrite the status line, as passing notes do.
+        app.set_status("Library synced: 3 songs");
+        n.send(Update::PluginStopped { plugin: 0, why: "Audiobooks stopped: it panicked".into() });
+        app.poll_inbox();
+        assert_eq!(app.status(), Some("Audiobooks stopped: it panicked"));
+        app.set_status("Another note");
+        assert_eq!(app.status(), Some("Another note"));
+
+        // The window that comes finds the last failure told, not the last note.
+        app.window_attached(None);
+        assert_eq!(app.status(), Some("Audiobooks stopped: it panicked"));
+        // Shown once: the next window finds the status line as it is.
+        app.window_gone();
+        app.set_status("A note while the window was gone");
+        app.window_attached(None);
+        assert_eq!(app.status(), Some("A note while the window was gone"));
+    }
+
+    /// A failure told with a window attached is on its status line already, and nothing is kept for
+    /// the next window.
+    #[test]
+    fn a_failure_told_with_a_window_attached_is_not_kept_for_the_next() {
+        let (mut app, n, told) = headless();
+        app.window_attached(None);
+        n.send(Update::PluginStopped { plugin: 0, why: "Audiobooks stopped: it panicked".into() });
+        app.poll_inbox();
+        assert_eq!(*told.borrow(), [("Audiobooks stopped: it panicked".to_owned(), true)]);
+        app.window_gone();
+        app.set_status("A note while the window was gone");
+        app.window_attached(None);
+        assert_eq!(app.status(), Some("A note while the window was gone"), "nothing kept: the first window had it");
     }
 
     /// A plugin that stops is told with its name, and the status line has it too.

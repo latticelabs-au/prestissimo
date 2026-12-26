@@ -466,6 +466,11 @@ pub struct App<C, E> {
     window: bool,
     /// Says a failure out loud for a player nobody may be looking at ([`App::set_failure_notice`]).
     failure_notice: Option<Box<dyn FnMut(&str, bool)>>,
+    /// The last failure told while no window was attached that the status line does not keep (the
+    /// engine's fatal error has its own place, [`App::problem`]): the window that attaches next
+    /// shows it on its status line, once, whatever other notes came in between
+    /// ([`App::tell_failure_kept`]).
+    unseen_failure: Option<String>,
     /// The plugin mode a window asked to start in, kept until that plugin has loaded (the plugins
     /// load after the first frame).
     open_wanted: Option<String>,
@@ -604,6 +609,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             quit_armed: None,
             window: true,
             failure_notice: None,
+            unseen_failure: None,
             open_wanted: None,
             plugins_loaded: false,
             hand_over_waiting: false,
@@ -769,6 +775,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.attach_pending = false;
         self.window = true;
         self.dirty = true;
+        // What failed while nobody looked is the first thing this window says, once.
+        if let Some(failure) = self.unseen_failure.take() {
+            self.status = Some(failure);
+        }
         let opened = open.as_deref().is_some_and(|id| self.open_plugin_by_id(id));
         let waiting = open.is_some() && !opened && !self.plugins_loaded;
         // Opened by [`App::open_wanted_plugin`] once the plugins have loaded.
@@ -2902,8 +2912,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     p.position = p.shown;
                     p.at = None;
                     p.report_due = None;
-                    let stopped = format!("The engine stopped ({reason}): press space to resume");
-                    self.tell_failure(&stopped);
+                    let stopped = self.tell_engine_stopped(&reason);
                     self.status = Some(stopped);
                 }
             }
