@@ -6,5 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The window's clipboard request is OSC 52, which carries the text as base64 (the build has this crate already).
+base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

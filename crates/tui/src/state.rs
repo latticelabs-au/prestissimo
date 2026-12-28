@@ -225,6 +225,18 @@ pub fn local_dir() -> PathBuf {
     dir_from("LOCALAPPDATA")
 }
 
+/// Appends a line about the headless player to `%LOCALAPPDATA%\prestissimo\headless.log`, with the
+/// time and the process, best effort. For a failure nobody may be looking at (the player has no
+/// window and no console).
+pub fn log_headless(what: &str) {
+    let log = local_dir().join("headless.log");
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    crate::engine::log_line(&log, &format!("{now} prestissimo --headless (pid {}): {what}", std::process::id()));
+}
+
 pub fn state_path() -> PathBuf {
     config_dir().join("state.json")
 }

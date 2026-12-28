@@ -528,6 +528,9 @@ pub struct App<C, E> {
     sign_in: Option<Box<dyn FnMut()>>,
     /// Opens a window for the icon by the clock ([`App::set_window_opener`]).
     window_opener: Option<Box<dyn FnMut()>>,
+    /// Asks the window attached to put a text on the clipboard through its terminal, and says
+    /// whether it took the request ([`App::set_window_copier`]).
+    window_copier: Option<Box<dyn FnMut(String) -> bool>>,
     /// A sign-in window this app asked for is open.
     sign_in_open: bool,
     /// The user closed the sign-in window unsigned: not opened again until their next play.
@@ -637,6 +640,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             album_fetcher: None,
             sign_in: None,
             window_opener: None,
+            window_copier: None,
             sign_in_open: false,
             sign_in_declined: false,
             lyrics_requested: None,
@@ -864,6 +868,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.window_opener = Some(Box::new(open));
     }
 
+    /// What asks the window attached to put a text on the clipboard through its terminal (OSC 52),
+    /// for a copy the player could not make itself ([`crate::clipboard::finish`]). It hands the text
+    /// over and never waits, and says whether the window took it: the player has it send
+    /// [`prestissimo_protocol::window::WindowOutput::Copy`] through the window link.
+    pub fn set_window_copier(&mut self, copy: impl FnMut(String) -> bool + 'static) {
+        self.window_copier = Some(Box::new(copy));
+    }
+
     /// Whether a sign-in window this app asked for is open.
     pub fn sign_in_open(&self) -> bool {
         self.sign_in_open
@@ -1042,6 +1054,17 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.finish_action(message, library_changed);
     }
 
+    /// A copy to the clipboard finished on a worker: the status line says how it went. One that did
+    /// not land is asked of the window attached, through its terminal, once
+    /// ([`crate::clipboard::finish`]); with no window the status line says it failed. Nothing here
+    /// waits: the write was made on the worker, and the window is handed the text.
+    pub(crate) fn copy_finished(&mut self, done: crate::clipboard::Finished) {
+        let window = self.window;
+        let mut copier = self.window_copier.as_mut();
+        let status = crate::clipboard::finish(done, window, |text| copier.as_mut().is_some_and(|copy| copy(text)));
+        self.background_status(status);
+    }
+
     /// A song's rating arrived: cached (hearts on screen, the open menu's Favourite entry).
     fn set_song_rating(&mut self, song_id: String, rating: prestissimo_apple::browse::Rating) {
         self.rating_arrived(song_id, rating);
@@ -1126,6 +1149,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 crate::inbox::Update::StationTracks { station_id, songs } => self.set_station_tracks(station_id, songs),
                 crate::inbox::Update::ActionDone { message, library_changed } => self.action_done(message, library_changed),
                 crate::inbox::Update::SongRating { song_id, rating } => self.set_song_rating(song_id, rating),
+                crate::inbox::Update::Copied(done) => self.copy_finished(done),
                 crate::inbox::Update::MediaKey(key) => self.handle_media_key(key),
                 crate::inbox::Update::Tray(action) => self.handle_tray(action),
                 crate::inbox::Update::TrayShown(shown) => self.set_icon_shown(shown),

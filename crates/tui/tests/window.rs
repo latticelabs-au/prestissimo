@@ -17,7 +17,7 @@ use prestissimo_protocol::failure::{
     ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE, ERROR_VIRUS_DELETED, ERROR_VIRUS_INFECTED, MISSING_DLL, NOT_STARTED, OTHER_EXIT, PLAYER_FAILED, POLICY_BLOCKED, STATUS_ACCESS_DENIED,
     STATUS_ACCESS_VIOLATION, STATUS_DLL_INIT_FAILED, STATUS_DLL_NOT_FOUND, STATUS_ENTRYPOINT_NOT_FOUND, STATUS_INVALID_IMAGE_FORMAT, WRONG_DLL,
 };
-use prestissimo_protocol::window::{read_output, write_output, Bye, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
+use prestissimo_protocol::window::{osc52, read_output, write_output, Bye, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
 use prestissimo_tui::control::{self, PlayerStart, BUSY_MESSAGE, EXIT_OLDER_WINDOW, EXIT_SAME_BUILD, NO_SCREEN, SHUTTING_DOWN};
 use prestissimo_tui::player::{self, Parts};
 use prestissimo_tui::screen::{WindowBackend, WindowLink};
@@ -269,7 +269,7 @@ fn two_windows_at_once_share_one_player() {
             let heard = heard.clone();
             std::thread::spawn(move || loop {
                 match read_output(&mut window.reader) {
-                    Ok(WindowOutput::Frame(_)) => {}
+                    Ok(WindowOutput::Frame(_) | WindowOutput::Copy(_)) => {}
                     Ok(WindowOutput::Bye(why)) => {
                         let _ = heard.send((i, Some(why)));
                         // Keeps the connection until the test ends: its closing is not the news here.
@@ -878,6 +878,22 @@ fn every_way_out_restores_the_terminal() {
     let went = go(Some(Box::new(Panicking)), |_| Outcome::Attached(sent(&[frame(), WindowOutput::Bye(Bye::Quit)])));
     assert_eq!(went.code, 1);
     taken_once_and_given_back_once(&went);
+}
+
+/// A copy the player asks for reaches the terminal as OSC 52, written by the window outside the
+/// frames: the frame before it is whole, the one after it follows, and the window goes on to the
+/// player's goodbye as ever.
+#[test]
+fn a_copy_the_player_asks_for_is_written_to_the_terminal_as_osc_52() {
+    let link = "https://music.apple.com/us/song/made-up/1";
+    let went = go(None, move |_| {
+        Outcome::Attached(sent(&[frame(), WindowOutput::Copy(link.into()), WindowOutput::Frame(b"\x1b[Hmore".to_vec()), WindowOutput::Bye(Bye::Quit)]))
+    });
+    assert_eq!(went.code, 0);
+    assert_eq!(went.said.text(), "");
+    let want = [&b"\x1b[2Jhello"[..], &osc52(link), b"\x1b[Hmore"].concat();
+    assert_eq!(*went.screen.0.lock().unwrap(), want);
+    assert_eq!(osc52(link), b"\x1b]52;c;aHR0cHM6Ly9tdXNpYy5hcHBsZS5jb20vdXMvc29uZy9tYWRlLXVwLzE=\x1b\\", "the exact bytes");
 }
 
 /// A window that failed before it took the terminal never gives it back; one that cannot take it

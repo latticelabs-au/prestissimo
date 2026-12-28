@@ -1680,6 +1680,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
                 self.settings.update = Check::Done(check);
             }
+            Outcome::Copied(done) => self.copy_finished(done),
             Outcome::Done(Ok(message)) => {
                 if !message.is_empty() {
                     self.background_status(message);
@@ -1854,8 +1855,11 @@ pub enum Outcome {
     Changed { assistant: Assistant, said: Result<String, String>, statuses: Vec<(Assistant, Status)> },
     SignedOut(Result<String, String>),
     Update(UpdateCheck),
-    /// A copy or an open finished: a word for the status line.
+    /// An open finished: a word for the status line.
     Done(Result<String, String>),
+    /// A copy to the clipboard finished: how it went, for the app to say and, when the clipboard
+    /// could not be set here, to ask the window's terminal to (see [`crate::clipboard`]).
+    Copied(crate::clipboard::Finished),
     /// The plugin list, or why there is none.
     PluginIndex(Result<Fetched, String>),
     /// A plugin installed, updated or removed (or not): what happened, in a sentence, and the
@@ -1877,7 +1881,9 @@ pub trait Jobs {
     fn sign_out(&mut self) -> Result<String, String>;
     /// GitHub's answer to [`RELEASES_URL`]: its HTTP status and body.
     fn latest_release(&mut self) -> Result<(u16, String), String>;
-    fn copy(&mut self, text: &str) -> Result<(), String>;
+    /// Puts `text` on the clipboard and checks it landed. Waits for another program that has the
+    /// clipboard open: only ever on the worker.
+    fn copy(&mut self, text: &str) -> crate::clipboard::Outcome;
     fn open(&mut self, target: &str) -> Result<(), String>;
     /// The plugin list: fetched when the one kept is a day old (`fetch`), or only the one kept.
     fn plugin_index(&mut self, fetch: bool) -> Result<Fetched, String>;
@@ -1926,7 +1932,10 @@ pub fn answer<J: Jobs + ?Sized>(jobs: &mut J, request: Request) -> Outcome {
             Ok((status, body)) => update_verdict(status, &body, VERSION),
             Err(why) => UpdateCheck::Failed(why),
         }),
-        Request::Copy { text, said } => Outcome::Done(jobs.copy(&text).map(|()| said).map_err(|why| format!("Copying failed: {why}"))),
+        Request::Copy { text, said } => {
+            let outcome = jobs.copy(&text);
+            Outcome::Copied(crate::clipboard::Finished::new(text, outcome, said, "Copying failed"))
+        }
         Request::Open { target, said } => Outcome::Done(jobs.open(&target).map(|()| said).map_err(|why| format!("{target} could not be opened: {why}"))),
         Request::PluginIndex { fetch } => Outcome::PluginIndex(jobs.plugin_index(fetch)),
         Request::InstallPlugin(id) => {
@@ -2043,8 +2052,8 @@ impl Jobs for SystemJobs {
         Ok((status, body))
     }
 
-    fn copy(&mut self, text: &str) -> Result<(), String> {
-        crate::actions::copy_to_clipboard(text)
+    fn copy(&mut self, text: &str) -> crate::clipboard::Outcome {
+        crate::clipboard::copy(text)
     }
 
     fn open(&mut self, target: &str) -> Result<(), String> {
@@ -3368,8 +3377,8 @@ mod tests {
             fn latest_release(&mut self) -> Result<(u16, String), String> {
                 Err(String::new())
             }
-            fn copy(&mut self, _: &str) -> Result<(), String> {
-                Ok(())
+            fn copy(&mut self, _: &str) -> crate::clipboard::Outcome {
+                crate::clipboard::Outcome::Copied
             }
             fn open(&mut self, _: &str) -> Result<(), String> {
                 Ok(())
@@ -3678,6 +3687,45 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("Albums › Rough Record  Band")), "{lines:#?}");
     }
 
+    /// Every copy Settings makes (the update command, the claude.ai setup command) ends the same
+    /// way: said on the status line when it landed, and when it did not, asked of the window
+    /// attached through its terminal, once, with the status line saying so; with no window it
+    /// says it failed.
+    #[test]
+    fn a_copy_that_did_not_land_goes_to_the_window_once_and_with_no_window_says_it_failed() {
+        use crate::clipboard::{Failure, Finished, Outcome as Clip, Reason};
+        let busy = || Clip::Failed(Failure::new(Reason::Busy { holder: Some("Ditto.exe".into()) }, 5));
+        let said = "The update command is on the clipboard: paste it into PowerShell";
+        let mut first = app();
+        let sent: Rc<RefCell<Vec<String>>> = Rc::default();
+        let kept = sent.clone();
+        first.set_window_copier(move |text| {
+            kept.borrow_mut().push(text);
+            true
+        });
+
+        first.settings_outcome(Outcome::Copied(Finished::new(UPDATE_COMMAND.into(), Clip::Copied, said, "Copying failed")));
+        assert_eq!(first.status(), Some(said));
+        assert!(sent.borrow().is_empty(), "it landed: the window is not asked");
+
+        first.settings_outcome(Outcome::Copied(Finished::new(UPDATE_COMMAND.into(), busy(), said, "Copying failed")));
+        assert_eq!(*sent.borrow(), [UPDATE_COMMAND], "asked of the window, once, with the text");
+        let status = first.status().unwrap_or_default().to_owned();
+        assert!(status.starts_with("Copying failed here (the clipboard is busy: Ditto.exe has it open)") && status.contains("sent to the terminal"), "{status}");
+
+        // No window attached: nothing to send to, and the status line says it failed and why.
+        first.window_gone();
+        first.settings_outcome(Outcome::Copied(Finished::new(UPDATE_COMMAND.into(), busy(), said, "Copying failed")));
+        assert_eq!(sent.borrow().len(), 1, "nothing more was sent");
+        assert_eq!(first.status(), Some("Copying failed: the clipboard is busy: Ditto.exe has it open"));
+
+        // A window that would not take it: the same words as with none.
+        let mut app = app();
+        app.set_window_copier(|_| false);
+        app.settings_outcome(Outcome::Copied(Finished::new(UPDATE_COMMAND.into(), busy(), said, "Copying failed")));
+        assert_eq!(app.status(), Some("Copying failed: the clipboard is busy: Ditto.exe has it open"));
+    }
+
     struct FakeJobs {
         log: Arc<Mutex<Vec<String>>>,
     }
@@ -3702,9 +3750,9 @@ mod tests {
         fn latest_release(&mut self) -> Result<(u16, String), String> {
             Ok((200, r#"{"tag_name": "v99.0.0"}"#.into()))
         }
-        fn copy(&mut self, text: &str) -> Result<(), String> {
+        fn copy(&mut self, text: &str) -> crate::clipboard::Outcome {
             self.log.lock().unwrap().push(format!("copy {text}"));
-            Ok(())
+            crate::clipboard::Outcome::Copied
         }
         fn open(&mut self, _target: &str) -> Result<(), String> {
             Err("no shell here".into())
@@ -3757,7 +3805,7 @@ mod tests {
         assert!(matches!(&got[1], Outcome::Changed { said: Ok(m), statuses, .. } if m == "Codex: connected" && statuses.len() == 1));
         assert!(matches!(&got[2], Outcome::Changed { said: Err(_), .. }), "a panicking job still answers");
         assert_eq!(got[3], Outcome::Update(UpdateCheck::Newer("99.0.0".into())));
-        assert_eq!(got[4], Outcome::Done(Ok("copied".into())));
+        assert_eq!(got[4], Outcome::Copied(crate::clipboard::Finished::new("x".into(), crate::clipboard::Outcome::Copied, "copied", "Copying failed")));
         assert!(matches!(&got[5], Outcome::Done(Err(m)) if m.contains("no shell here")));
         assert_eq!(got[6], Outcome::SignedOut(Ok("Signed out".into())));
         assert_eq!(*log.lock().unwrap(), ["connect Codex", "copy x"]);

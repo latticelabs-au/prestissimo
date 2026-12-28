@@ -29,6 +29,7 @@
 
 use super::{playable, App, Cursor, View};
 use crate::catalog::Catalog;
+use crate::clipboard::{self, Finished};
 use crate::engine::EngineLink;
 use crate::inbox::{Notifier, Update};
 use crossterm::event::KeyCode;
@@ -1110,6 +1111,9 @@ pub enum Reply {
     /// [`Update::SongRating`].
     Rating { song_id: String, rating: Rating },
     Outcome(Outcome),
+    /// [`Update::Copied`]: a copy to the clipboard, which the app finishes (it asks the window's
+    /// terminal when the clipboard could not be set here).
+    Copied(Finished),
 }
 
 /// Apple Music as the worker uses it; failures are short messages for the status line. The real
@@ -1130,7 +1134,9 @@ pub trait Doer: Send + 'static {
     fn station_for(&mut self, item: &Item) -> Result<Option<Station>, String>;
     /// The account's storefront ("us").
     fn storefront(&mut self) -> Result<String, String>;
-    fn copy_to_clipboard(&mut self, text: &str) -> Result<(), String>;
+    /// Puts `text` on the clipboard and checks it landed: waits for another program that has the
+    /// clipboard open, so only ever on the worker.
+    fn copy_to_clipboard(&mut self, text: &str) -> clipboard::Outcome;
     /// Pins (`pin`) or unpins a library item. Only the real Apple Music does; fakes refuse.
     fn pin(&mut self, item: &Item, pin: bool) -> Result<(), String> {
         let _ = (item, pin);
@@ -1334,10 +1340,11 @@ pub fn answer<D: Doer + ?Sized>(doer: &mut D, request: Request) -> Vec<Reply> {
             };
             match clipboard_text(&item, &storefront) {
                 None => vec![done(format!("{} has no link to copy", quoted(&item)), false)],
-                Some(url) => match doer.copy_to_clipboard(&url) {
-                    Ok(()) => vec![done(format!("Link copied: {url}"), false)],
-                    Err(why) => vec![done(format!("Could not copy the link: {why}"), false)],
-                },
+                Some(url) => {
+                    let outcome = doer.copy_to_clipboard(&url);
+                    let said = format!("Link copied: {url}");
+                    vec![Reply::Copied(Finished::new(url, outcome, said, "Could not copy the link"))]
+                }
             }
         }
         Request::Pin(item) => pin_replies(doer, &item, true),
@@ -1366,6 +1373,7 @@ fn deliver(replies: Vec<Reply>, notifier: &Notifier, outcomes: &Sender<Outcome>)
                 untold = false;
             }
             Reply::Rating { song_id, rating } => notifier.send(Update::SongRating { song_id, rating }),
+            Reply::Copied(finished) => notifier.send(Update::Copied(finished)),
             Reply::Outcome(o) => {
                 if outcomes.send(o).is_ok() {
                     untold = true;
@@ -1555,54 +1563,11 @@ impl Doer for AppleDoer {
     fn storefront(&mut self) -> Result<String, String> {
         self.with(|c| Ok(c.storefront.clone()))
     }
-    fn copy_to_clipboard(&mut self, text: &str) -> Result<(), String> {
-        copy_to_clipboard(text)
+    fn copy_to_clipboard(&mut self, text: &str) -> clipboard::Outcome {
+        clipboard::copy(text)
     }
     fn pin(&mut self, item: &Item, pin: bool) -> Result<(), String> {
         self.with(|c| if pin { c.pin(item) } else { c.unpin(item) })
-    }
-}
-
-/// What clip.exe reads for `text`: plain ASCII as is (any code page reads it the same), anything
-/// else as UTF-16 with a byte order mark, which clip.exe takes as Unicode.
-pub fn clip_bytes(text: &str) -> Vec<u8> {
-    if text.is_ascii() {
-        return text.as_bytes().to_vec();
-    }
-    let mut bytes = vec![0xFF, 0xFE];
-    for unit in text.encode_utf16() {
-        bytes.extend(unit.to_le_bytes());
-    }
-    bytes
-}
-
-/// Puts `text` on the Windows clipboard with clip.exe (no window), on the worker thread.
-pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        use std::io::Write;
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut child = Command::new("clip.exe")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("clip.exe did not start ({e})"))?;
-        let written = child.stdin.take().map(|mut stdin| stdin.write_all(&clip_bytes(text)));
-        let status = child.wait().map_err(|e| format!("clip.exe did not finish ({e})"))?;
-        match written {
-            Some(Ok(())) if status.success() => Ok(()),
-            Some(Err(e)) => Err(format!("clip.exe did not take the text ({e})")),
-            _ => Err(format!("clip.exe failed ({status})")),
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = text;
-        Err("there is no clipboard here".into())
     }
 }
 
@@ -2273,6 +2238,8 @@ mod tests {
         station: Option<Station>,
         credits: Vec<Credit>,
         copied: Vec<String>,
+        /// How a copy to the clipboard goes (None: it is copied).
+        clipboard: Option<clipboard::Outcome>,
     }
 
     impl FakeDoer {
@@ -2326,10 +2293,10 @@ mod tests {
             self.calls.push("storefront".into());
             self.result().map(|()| "us".to_string())
         }
-        fn copy_to_clipboard(&mut self, text: &str) -> Result<(), String> {
+        fn copy_to_clipboard(&mut self, text: &str) -> clipboard::Outcome {
             self.calls.push("copy".into());
             self.copied.push(text.to_string());
-            self.result()
+            self.clipboard.clone().unwrap_or(clipboard::Outcome::Copied)
         }
     }
 
@@ -2483,7 +2450,7 @@ mod tests {
             assert!(url.starts_with("https://music.apple.com/us/"), "{url}");
             assert!(url.contains(catalog.unwrap()), "{url} names {catalog:?}");
             assert_eq!(d.copied, [url.clone()], "{item:?}");
-            assert_eq!(replies, [msg(&format!("Link copied: {url}"), false)]);
+            assert_eq!(replies, [link_copy(&url, clipboard::Outcome::Copied)]);
         }
         // Without a catalogue id there is no link, and nothing is copied.
         let upload = Item::Song(Song { catalog_id: None, ..song(2, true) });
@@ -2491,9 +2458,79 @@ mod tests {
         let mut d = FakeDoer::default();
         assert_eq!(answer(&mut d, Request::CopyLink(upload)), [msg("\"Song 002\" has no link to copy", false)]);
         assert!(d.copied.is_empty());
-        // What clip.exe reads: ASCII as is, anything else as UTF-16 with a byte order mark.
-        assert_eq!(clip_bytes("https://music.apple.com/us/song/x/1"), b"https://music.apple.com/us/song/x/1");
-        assert_eq!(clip_bytes("é"), [0xFF, 0xFE, 0xE9, 0x00]);
+    }
+
+    /// What the worker answers Copy Link with: the copy and how it went, for the app to finish.
+    fn link_copy(url: &str, outcome: clipboard::Outcome) -> Reply {
+        Reply::Copied(Finished::new(url.to_owned(), outcome, format!("Link copied: {url}"), "Could not copy the link"))
+    }
+
+    /// A copy that did not land reaches the app with its text and how it went, in the same message
+    /// as one that did: the worker never decides about the window, the app does.
+    #[test]
+    fn copy_link_hands_the_app_how_the_copy_went_whatever_it_was() {
+        let item = Item::Song(song(1, true));
+        let url = clipboard_text(&item, "us").unwrap();
+        for outcome in [
+            clipboard::Outcome::Copied,
+            clipboard::Outcome::Replaced,
+            clipboard::Outcome::Unverified,
+            clipboard::Outcome::Failed(clipboard::Failure::new(clipboard::Reason::Busy { holder: Some("Ditto.exe".into()) }, 5)),
+            clipboard::Outcome::Failed(clipboard::Failure::new(clipboard::Reason::NoAccess, 0)),
+        ] {
+            let mut d = FakeDoer { clipboard: Some(outcome.clone()), ..FakeDoer::default() };
+            assert_eq!(answer(&mut d, Request::CopyLink(item.clone())), [link_copy(&url, outcome)]);
+            assert_eq!(d.copied, [url.clone()], "one copy, once");
+        }
+        // A storefront that cannot be read is told as a failure of the link, and nothing is copied.
+        let mut d = FakeDoer { fail: Some("offline".into()), ..FakeDoer::default() };
+        assert_eq!(answer(&mut d, Request::CopyLink(item)), [msg("Could not copy the link: offline", false)]);
+        assert!(d.copied.is_empty());
+    }
+
+    /// The worker sends it through the inbox as `Update::Copied`, and the app finishes it: a copy that
+    /// landed says so; one that did not goes to the window attached through its terminal, once, and
+    /// the status line says so; with no window it says it failed. Never both ways.
+    #[test]
+    fn a_copy_link_that_did_not_land_goes_to_the_window_once_and_with_none_says_it_failed() {
+        let busy = clipboard::Outcome::Failed(clipboard::Failure::new(clipboard::Reason::Busy { holder: None }, 5));
+        let doer = FakeDoer { clipboard: Some(busy.clone()), ..FakeDoer::default() };
+        let (n, inbox) = crate::inbox::inbox();
+        let (requests, _outcomes) = start_with(doer, n);
+        requests.send(Request::CopyLink(Item::Song(song(1, true)))).unwrap();
+        let Update::Copied(done) = next_update(&inbox) else { panic!("a copy") };
+        assert_eq!(done.outcome(), &busy);
+
+        let (mut app, _sent, _tx) = app_with(catalog());
+        let sent: Rc<RefCell<Vec<String>>> = Rc::default();
+        let kept = sent.clone();
+        app.set_window_copier(move |text| {
+            kept.borrow_mut().push(text);
+            true
+        });
+        app.copy_finished(done.clone());
+        assert_eq!(sent.borrow().len(), 1, "once");
+        assert!(sent.borrow()[0].starts_with("https://music.apple.com/us/song/"), "{:?}", sent.borrow());
+        let status = app.status().unwrap_or_default().to_owned();
+        assert!(status.starts_with("Could not copy the link here (the clipboard is busy: another program has it open)"), "{status}");
+        assert!(status.contains("sent to the terminal, which sets the clipboard if it allows OSC 52"), "{status}");
+
+        app.window_gone();
+        app.copy_finished(done);
+        assert_eq!(sent.borrow().len(), 1, "no window: nothing more was sent");
+        assert_eq!(app.status(), Some("Could not copy the link: the clipboard is busy: another program has it open"));
+
+        // A copy that landed is said as before, and is never sent to a window.
+        let url = "https://music.apple.com/us/song/made-up/1";
+        let (mut app, _sent, _tx) = app_with(catalog());
+        let kept = sent.clone();
+        app.set_window_copier(move |text| {
+            kept.borrow_mut().push(text);
+            true
+        });
+        app.copy_finished(Finished::new(url.into(), clipboard::Outcome::Copied, format!("Link copied: {url}"), "Could not copy the link"));
+        assert_eq!(app.status(), Some(format!("Link copied: {url}").as_str()));
+        assert_eq!(sent.borrow().len(), 1, "nothing sent for a copy that landed");
     }
 
     /// The next update in the inbox, waiting (a few seconds at most) for the worker thread.

@@ -386,8 +386,14 @@ struct Launch {
 }
 
 /// Runs the built app as the player: its one loop draws for whichever window attaches to its link.
-fn launch<C: Catalog + 'static, E: EngineLink + 'static>(app: App<C, E>, start: Launch) -> anyhow::Result<()> {
+fn launch<C: Catalog + 'static, E: EngineLink + 'static>(mut app: App<C, E>, start: Launch) -> anyhow::Result<()> {
     let Launch { state_path, media_keys, link, notifier, handed, start_on } = start;
+    // A copy the player could not make on the clipboard goes to the window's terminal (OSC 52): the
+    // link queues it for the window's writer, and never waits.
+    {
+        let link = link.clone();
+        app.set_window_copier(move |text| link.send_copy(text));
+    }
     // The first frame comes first. Then the plugins load, and what a player of another build
     // handed over plays on, with the plugins that hear it. The warm-up, held back for a song
     // handed over, follows it. What could not load goes to headless.log, which Settings shows
@@ -414,11 +420,7 @@ fn launch<C: Catalog + 'static, E: EngineLink + 'static>(app: App<C, E>, start: 
 
 /// Appends a line about this headless player to `%LOCALAPPDATA%\prestissimo\headless.log`.
 fn log_headless(what: &str) {
-    let log = prestissimo_tui::state::local_dir().join("headless.log");
-    if let Some(dir) = log.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    prestissimo_tui::engine::log_line(&log, &format!("{} prestissimo --headless (pid {}): {what}", now_unix(), std::process::id()));
+    prestissimo_tui::state::log_headless(what);
 }
 
 /// Connects to Apple Music off the UI thread; syncs the library when asked (at once when `sync`,

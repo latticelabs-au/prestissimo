@@ -90,6 +90,9 @@ Ignored tests, run by hand only:
   a check of the pseudo console driver itself, on `cmd.exe`, which is not ignored and runs with the
   normal suite. `docs/speed.md` records how each published figure is measured, and the figures
   before and after soft close.
+- `crates/tui/src/clipboard.rs`: `the_real_clipboard_round_trips_text` writes the real Windows clipboard
+  (it replaces what you have copied) and reads it back, so run it by hand in a desktop session:
+  `.\build.ps1 test --release -p prestissimo-tui --lib clipboard '--' --ignored --nocapture`.
 - `crates/mcp/tests/wrangler_dev.rs`: the real Worker under `wrangler dev` (Node and `npm ci` in `relay/`).
 - `plugins/audiobooks/tests/live.rs`: a real Audiobookshelf server, through the plugin. Needs
   `PRESTISSIMO_ABS_SERVER`, `_USER`, `_PASSWORD` and `_BOOK` (a book nobody is listening to: it
@@ -187,8 +190,8 @@ Four executables, all built into `target\release` and expected to sit in one fol
     stops nothing (with `keep_playing` on, the default). It asks the player on the control pipe to
     show its screen (`ControlRequest::Attach`: the window's build, size and mode). That connection
     then carries the terminal's keys and size up (`WindowInput`, one JSON line each) and the
-    player's drawing down (`WindowOutput`: ANSI bytes in frames, and a last word, `Bye`), both in
-    `prestissimo_protocol::window`. Two threads, each asleep until there is work. With no player
+    player's drawing down (`WindowOutput`: ANSI bytes in frames, a copy for the terminal to put on
+    the clipboard (`Copy`), and a last word, `Bye`), both in `prestissimo_protocol::window`. Two threads, each asleep until there is work. With no player
     running it starts one first thing (`prestissimo --headless --ready <event> [--open <id>]`
     through `prestissimo_protocol::spawn`, the one way the window, the icon and prestissimo-mcp
     start a program: detached, or in a console of its own for a window the icon opens), sets up the
@@ -221,7 +224,9 @@ Four executables, all built into `target\release` and expected to sit in one fol
       frame passes to the link's writer thread through a one-slot handoff, and a window that falls
       behind is sent a whole redraw (the loop clears the screen and draws all of it) once it catches
       up (a frame that finds one waiting that the writer has not taken yet is added to its end, which
-      is exact). One window has the screen at a time: a new `Attach` takes it, and the first is told
+      is exact). A copy (`WindowLink::send_copy`) waits in a queue of its own beside that slot, so no
+      dropped or joined frame takes it along, and the writer sends it between messages. One window
+      has the screen at a time: a new `Attach` takes it, and the first is told
       `Bye::OpenedElsewhere`. A window attaching also warms a stopped engine (when Settings' warm-up is on).
       The first frame is drawn before the plugins load: a window answered in the first pass is waited
       for (`App::attach_pending`, at most `ATTACH_WAIT`) so the plugins come after its frame.
@@ -229,6 +234,22 @@ Four executables, all built into `target\release` and expected to sit in one fol
       search results, the Apple Music clients, the prepared next song, each plugin's state), and the
       player plays on. The setting `keep_playing` ("Keep playing when the window closes", on by
       default) off quits it instead.
+    - `clipboard.rs` is every copy (Copy Link, Settings' update command and claude.ai setup command), on the
+      worker that asks for it and never the UI thread: CF_UNICODETEXT written in process through Win32
+      (a message-only window as owner, `OpenClipboard` retried with a backoff for about a second,
+      `EmptyClipboard`, `SetClipboardData`, `CloseClipboard` always), then checked, through the
+      `Clipboard` trait so tests use a fake: the sequence number moved and the text reads back. The
+      outcome is `Copied`, `Replaced` (another program changed it at once), `Unverified` (set, could not be
+      read back) or `Failed` with its reason (busy, naming the program that has it open; no access; other
+      Win32 errors in words). Only `Copied` and `Replaced` mean the write worked; for any other,
+      `clipboard::finish` (called by `App::copy_finished`, as `Update::Copied`) hands the text to the
+      window attached, which writes OSC 52 (`prestissimo_protocol::window::osc52`) to its terminal
+      outside the frames, and the status line says which way it went. With no window it says it failed.
+      A write that worked is never also sent to the window, since two writes close together make Remote
+      Desktop's clipboard drop one. A failure is one line to `headless.log` (the Win32 error, the
+      window station, the session, whether the job forbids clipboard writes), never the text, and nothing
+      in `Debug` shows the text either. There is no `clip.exe`: it gave no reason for a failure,
+      decoded piped text by the console code page and kept a byte order mark as a stray character.
     - `tray.rs` is the icon by the clock. A left click opens a window (`launch::open_window_in_background`,
       as the Start menu entry does: Windows Terminal, or a console of its own). A right click shows
       Open, Play or Pause, Next, Previous and Quit, and the tooltip names what is heard. The mark

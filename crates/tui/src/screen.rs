@@ -30,6 +30,11 @@
 //! comes. A frame too big for one message ([`MAX_FRAME`]) goes as several, so a screen is never
 //! lost for its size.
 //!
+//! A copy ([`WindowLink::send_copy`]) is the one message that is not a frame: text for the window's
+//! terminal to put on the clipboard (OSC 52). It waits in a queue of its own beside the frame's
+//! slot, so a frame that is dropped, or added to another, never takes a copy with it, and the writer
+//! sends it between messages, never inside one.
+//!
 //! What the window sends back is a key or its new size ([`WindowInput`]). The player turns a key
 //! back into the event crossterm reported for it ([`key_event`]), so a key means what it means in
 //! a terminal of its own.
@@ -40,11 +45,12 @@ use crossterm::style::{Attribute, Color as Term, Colors, SetAttribute, SetColors
 use crossterm::terminal::{Clear, ClearType as TermClear};
 use crossterm::Command;
 use crossterm::event::{KeyCode as TermKeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use prestissimo_protocol::window::{write_output, Bye, Key, KeyCode, KeyKind, WindowOutput, MAX_FRAME};
+use prestissimo_protocol::window::{write_output, Bye, Key, KeyCode, KeyKind, WindowOutput, MAX_COPY, MAX_FRAME};
 use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Size};
 use ratatui::style::{Color, Modifier};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -130,9 +136,16 @@ struct Slot {
     waker: Arc<Mutex<Option<Waker>>>,
 }
 
+/// How many copies may wait for a window that has stopped reading. A copy is the user's own act,
+/// so more than this means the window is stuck, and the copy is told as failed.
+const MAX_WAITING_COPIES: usize = 8;
+
 #[derive(Default)]
 struct SlotState {
     next: Option<WindowOutput>,
+    /// Texts for the window's terminal to copy ([`WindowLink::send_copy`]), in order. Never
+    /// dropped with a frame: only the window going away drops them.
+    copies: VecDeque<String>,
     /// The writer holds a message and is writing it.
     writing: bool,
     /// No more messages are taken: the writer ends after the one waiting, if it is a goodbye.
@@ -184,7 +197,8 @@ impl Slot {
         Offer::Sent
     }
 
-    /// A goodbye in place of whatever waits, and then nothing more: the writer ends after it.
+    /// A goodbye in place of whatever frame waits, and then nothing more: the writer ends after it.
+    /// A copy that waits still goes first.
     fn say(&self, why: Bye) {
         let mut slot = lock(&self.state);
         if slot.closed {
@@ -197,16 +211,35 @@ impl Slot {
         self.to_write.notify_one();
     }
 
+    /// A copy for the window's terminal, behind the ones that wait. False when it cannot go: the
+    /// window is gone or was told goodbye, the text is over [`MAX_COPY`], or [`MAX_WAITING_COPIES`]
+    /// wait already.
+    fn copy(&self, text: String) -> bool {
+        if text.len() > MAX_COPY {
+            return false;
+        }
+        let mut slot = lock(&self.state);
+        if slot.closed || slot.copies.len() >= MAX_WAITING_COPIES {
+            return false;
+        }
+        slot.copies.push_back(text);
+        drop(slot);
+        self.to_write.notify_one();
+        true
+    }
+
     /// The window is gone: what waits is dropped and the writer ends. A goodbye that waits still goes.
     fn close(&self) {
         let mut slot = lock(&self.state);
         slot.closed = true;
+        let copies = std::mem::take(&mut slot.copies);
         let waiting = match slot.next {
             Some(WindowOutput::Bye(_)) => None,
             _ => slot.next.take(),
         };
         drop(slot);
         drop(waiting);
+        drop(copies);
         self.to_write.notify_one();
         self.idle.notify_all();
     }
@@ -214,7 +247,7 @@ impl Slot {
     fn wait_idle(&self, deadline: Instant) -> bool {
         let mut slot = lock(&self.state);
         loop {
-            if slot.next.is_none() && !slot.writing {
+            if slot.next.is_none() && slot.copies.is_empty() && !slot.writing {
                 return true;
             }
             let now = Instant::now();
@@ -284,13 +317,17 @@ fn write_message(out: &mut impl Write, message: &WindowOutput) -> io::Result<()>
 }
 
 /// The writer thread of one attach: the only one that writes to the window's connection. It takes
-/// each message from the slot and writes it, and ends after a goodbye, a failed write, or the slot's
-/// closing.
+/// each message from the slot (a copy that waits before a frame) and writes it, and ends after a
+/// goodbye, a failed write, or the slot's closing.
 fn write_to_window(slot: Arc<Slot>, mut out: Box<dyn Write + Send>) {
     loop {
         let message = {
             let mut state = lock(&slot.state);
             loop {
+                if let Some(text) = state.copies.pop_front() {
+                    state.writing = true;
+                    break WindowOutput::Copy(text);
+                }
                 if let Some(message) = state.next.take() {
                     state.writing = true;
                     break message;
@@ -315,6 +352,7 @@ fn write_to_window(slot: Arc<Slot>, mut out: Box<dyn Write + Send>) {
                 // notices and detaches.
                 state.closed = true;
                 state.next = None;
+                state.copies.clear();
             }
             let caught_up = written && !state.closed && state.next.is_none() && state.dropped;
             if caught_up {
@@ -479,6 +517,23 @@ impl WindowLink {
     /// left until the next key. It posts to the loop's inbox and never waits.
     pub fn set_waker(&self, waker: Waker) {
         *lock(&self.0.waker) = Some(waker);
+    }
+
+    /// Hands `text` to the window attached, for its terminal to put on the clipboard ([`osc52`]
+    /// written by the window, outside the frames). It waits in a queue of its own, so a frame that
+    /// is dropped never takes it along, and never waits for the window: one push, never a write.
+    /// False when no window will be sent it: none is attached, it is gone or told goodbye, the text
+    /// is over [`MAX_COPY`], or the window has stopped reading with copies waiting. (A window made
+    /// by [`WindowLink::attached_for_tests`] takes it and discards it, as it does frames.)
+    ///
+    /// [`osc52`]: prestissimo_protocol::window::osc52
+    pub fn send_copy(&self, text: String) -> bool {
+        let state = lock(&self.0.state);
+        match state.window.as_ref() {
+            None => false,
+            Some(Window { slot: None, .. }) => text.len() <= MAX_COPY,
+            Some(Window { slot: Some(slot), .. }) => slot.copy(text),
+        }
     }
 
     /// Hands a frame to the writer: one swap of the slot (or a frame added to the one that waits),
@@ -1498,5 +1553,129 @@ mod tests {
         assert!(format!("{link:?}").contains("10"), "{link:?}");
         assert!(!WindowLink::default().attached());
         assert_eq!(OTHER_BUILD, "This Prestissimo is another build.");
+    }
+
+    /// Every message in `bytes`, as the window would read them.
+    fn messages(bytes: &[u8]) -> Vec<WindowOutput> {
+        let mut all = io::Cursor::new(bytes);
+        let mut found = Vec::new();
+        while let Ok(message) = read_output(&mut all) {
+            found.push(message);
+        }
+        found
+    }
+
+    fn copies(messages: &[WindowOutput]) -> Vec<&str> {
+        messages.iter().filter_map(|m| if let WindowOutput::Copy(text) = m { Some(text.as_str()) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_copy_reaches_the_window_as_its_own_message_between_frames() {
+        let (mut reader, writer) = pipe();
+        let link = WindowLink::new();
+        link.attach(Box::new(writer), 40, 5);
+        let mut ours = terminal(&link);
+        ours.draw(|f| f.render_widget(Paragraph::new("hello"), f.area())).unwrap();
+        assert!(frame_text(&mut reader).contains("hello"));
+        assert!(link.send_copy("https://music.apple.com/us/song/x/1".into()), "taken");
+        assert_eq!(read_one(&mut reader).unwrap(), WindowOutput::Copy("https://music.apple.com/us/song/x/1".into()));
+        // Frames go on after it, whole.
+        ours.draw(|f| f.render_widget(Paragraph::new("hellp"), f.area())).unwrap();
+        assert!(frame_text(&mut reader).contains('p'));
+        assert!(link.wait_written(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_copy_is_never_dropped_with_a_frame() {
+        let gate = Gate::closed();
+        let link = WindowLink::new();
+        link.attach(Box::new(gate.clone()), 200, 60);
+        let mut terminal = terminal(&link);
+        draw_full(&mut terminal, 0);
+        wait_until_taken(&link); // the writer is in the middle of it, at the gate
+        draw_full(&mut terminal, 1); // waits in the slot
+        assert!(link.send_copy("one".into()));
+        draw_full(&mut terminal, 2); // finds the slot full: both frames are dropped
+        assert!(!link.queued(), "neither frame waits");
+        assert!(link.send_copy("two".into()));
+        gate.open();
+        assert!(link.wait_written(Duration::from_secs(10)));
+        let sent = messages(&gate.through());
+        assert_eq!(copies(&sent), ["one", "two"], "both copies went, in order, though the frames were dropped");
+        assert!(matches!(sent[0], WindowOutput::Frame(_)), "the frame it was in the middle of went first");
+        assert_eq!(sent.iter().filter(|m| matches!(m, WindowOutput::Frame(_))).count(), 1, "the two dropped frames never went");
+        assert!(link.take_redraw(), "the dropped frames still ask for a whole draw");
+    }
+
+    #[test]
+    fn a_copy_that_waits_goes_before_the_goodbye() {
+        let gate = Gate::closed();
+        let link = WindowLink::new();
+        link.attach(Box::new(gate.clone()), 40, 5);
+        let mut terminal = terminal(&link);
+        draw_full(&mut terminal, 0);
+        wait_until_taken(&link);
+        assert!(link.send_copy("last".into()));
+        link.bye(Bye::Quit);
+        gate.open();
+        assert!(link.wait_written(Duration::from_secs(10)));
+        let sent = messages(&gate.through());
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!(sent[1], WindowOutput::Copy("last".into()));
+        assert_eq!(sent[2], WindowOutput::Bye(Bye::Quit));
+    }
+
+    #[test]
+    fn a_copy_that_cannot_go_is_refused() {
+        let link = WindowLink::new();
+        assert!(!link.send_copy("a".into()), "no window is attached");
+
+        let gate = Gate::closed();
+        let id = link.attach(Box::new(gate.clone()), 40, 5);
+        assert!(!link.send_copy("x".repeat(MAX_COPY + 1)), "too long for the wire");
+        assert!(link.send_copy("x".repeat(MAX_COPY)), "as long as the wire allows");
+
+        // A window that has stopped reading takes a few, then says no: the copy is told as failed.
+        let mut taken = 1;
+        while link.send_copy("more".into()) {
+            taken += 1;
+            assert!(taken < 50, "a window that never reads is not given every copy");
+        }
+        assert!(taken > MAX_WAITING_COPIES / 2 && taken <= MAX_WAITING_COPIES + 2, "{taken} copies were taken");
+        gate.open();
+        assert!(link.wait_written(Duration::from_secs(10)));
+        assert_eq!(copies(&messages(&gate.through())).len(), taken, "every copy that was taken went");
+
+        // A window that is gone takes none, and one that was told goodbye takes none.
+        assert!(link.detach(id));
+        assert!(!link.send_copy("a".into()));
+        let (_reader, writer) = pipe();
+        link.attach(Box::new(writer), 40, 5);
+        link.bye(Bye::Quit);
+        assert!(!link.send_copy("a".into()));
+    }
+
+    #[test]
+    fn a_window_made_for_tests_takes_a_copy_and_discards_it() {
+        let link = WindowLink::attached_for_tests(40, 5);
+        assert!(link.send_copy("a".into()));
+        assert!(!link.send_copy("x".repeat(MAX_COPY + 1)));
+        assert!(link.wait_written(Duration::from_millis(10)));
+        link.detach(1);
+        assert!(!link.send_copy("a".into()));
+    }
+
+    #[test]
+    fn a_copy_is_dropped_with_a_window_that_is_gone() {
+        let gate = Gate::closed();
+        let link = WindowLink::new();
+        let id = link.attach(Box::new(gate.clone()), 40, 5);
+        draw_full(&mut terminal(&link), 0);
+        wait_until_taken(&link);
+        assert!(link.send_copy("never".into()));
+        assert!(link.detach(id));
+        gate.open();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(copies(&messages(&gate.through())).is_empty(), "the window was gone before the copy was written");
     }
 }

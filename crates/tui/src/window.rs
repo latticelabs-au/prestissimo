@@ -22,6 +22,10 @@
 //! [`RawScreen`] does it as it drops, and a panic hook does it before the panic's message is
 //! printed.
 //!
+//! The player asks for a copy ([`WindowOutput::Copy`]) when it could not set the clipboard itself.
+//! The window writes it to its terminal as OSC 52 ([`osc52`]), on its own between two frames and
+//! never inside one, and the terminal sets the clipboard if it allows that.
+//!
 //! The connection is opened for overlapped I/O ([`crate::control`]'s `Pipe`): a handle opened for
 //! synchronous I/O would hold every key back while the window waits for the next frame.
 
@@ -32,7 +36,7 @@ use crate::screen::OTHER_BUILD;
 use crossterm::event::{Event as TermEvent, KeyCode as TermKeyCode, KeyEvent, KeyEventKind};
 use prestissimo_protocol::control::{ControlRequest, ControlResponse};
 use prestissimo_protocol::{failure, spawn};
-use prestissimo_protocol::window::{read_output, Bye, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
+use prestissimo_protocol::window::{osc52, read_output, Bye, Key, KeyCode, KeyKind, WindowInput, WindowOutput};
 use std::io::{self, BufReader, Cursor, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
@@ -562,7 +566,8 @@ impl Drop for Report {
 }
 
 /// Writes the player's frames to the terminal as they come, until its goodbye or the end of the
-/// connection.
+/// connection. A copy the player asks for is written as OSC 52, whole and on its own, after the
+/// frame before it and before the one after.
 fn show(reader: Box<dyn Read + Send>, out: &mut dyn Write) -> Ending {
     // One read takes a whole frame, header and all.
     let mut reader = BufReader::with_capacity(64 << 10, reader);
@@ -570,6 +575,11 @@ fn show(reader: Box<dyn Read + Send>, out: &mut dyn Write) -> Ending {
         match read_output(&mut reader) {
             Ok(WindowOutput::Frame(bytes)) => {
                 if out.write_all(&bytes).and_then(|()| out.flush()).is_err() {
+                    return Ending::ScreenGone;
+                }
+            }
+            Ok(WindowOutput::Copy(text)) => {
+                if out.write_all(&osc52(&text)).and_then(|()| out.flush()).is_err() {
                     return Ending::ScreenGone;
                 }
             }
@@ -812,6 +822,40 @@ mod tests {
         let t = Instant::now();
         assert_eq!(lost_words(Some(&mut running)), STOPPED_UNEXPECTEDLY);
         assert!(t.elapsed() < EXIT_READ_WAIT + Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    /// A copy the player asks for is written to the terminal as OSC 52, on its own: after the frame
+    /// before it and before the one after, never inside either.
+    #[test]
+    fn a_copy_is_written_to_the_terminal_as_osc_52_between_frames() {
+        let mut wire = Vec::new();
+        for message in [
+            WindowOutput::Frame(b"\x1b[2Jone".to_vec()),
+            WindowOutput::Copy("https://music.apple.com/us/song/x/1".into()),
+            WindowOutput::Frame(b"\x1b[Htwo".to_vec()),
+        ] {
+            prestissimo_protocol::window::write_output(&mut wire, &message).unwrap();
+        }
+        let mut terminal = Vec::new();
+        assert_eq!(show(Box::new(Cursor::new(wire)), &mut terminal), Ending::Lost, "the stream ends after the last message");
+        assert_eq!(terminal, b"\x1b[2Jone\x1b]52;c;aHR0cHM6Ly9tdXNpYy5hcHBsZS5jb20vdXMvc29uZy94LzE=\x1b\\\x1b[Htwo");
+    }
+
+    /// A terminal that cannot be written to ends the window, for a copy as for a frame.
+    #[test]
+    fn a_copy_that_cannot_be_written_ends_the_window() {
+        struct Gone;
+        impl Write for Gone {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut wire = Vec::new();
+        prestissimo_protocol::window::write_output(&mut wire, &WindowOutput::Copy("a".into())).unwrap();
+        assert_eq!(show(Box::new(Cursor::new(wire)), &mut Gone), Ending::ScreenGone);
     }
 
     /// What the player's answer to an `Attach` means for a window: a player of another build, one

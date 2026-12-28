@@ -162,6 +162,15 @@ or last; a live station has its link. A heart marks your Favourite songs. A smal
 title marks an explicit song or album in every list (search, shelves, albums, the queue, your
 library), as Apple Music does. `m` mutes and unmutes.
 
+Copy Link, and the two commands Settings copies (the update command, and the one that sets up
+claude.ai), write the Windows clipboard themselves and then read it back to check. The status line
+says it is copied only when it is. If another program has the clipboard open it says which one, and
+if Windows gives Prestissimo no access to the clipboard it says that. When the clipboard cannot be
+set and a window is open, the window's terminal is asked to set it instead (OSC 52), and the status
+line says so: Windows Terminal does it while its window has focus, and other terminals may not. A
+copy that worked is never sent to the terminal as well. Why a copy failed is written to
+`headless.log`, never the text.
+
 Autoplay (on unless you turn it off with `o`): when the queue is about to run out, songs like its
 last one (that artist's top songs and similar artists') follow it, listed under "Autoplay" in the
 queue.

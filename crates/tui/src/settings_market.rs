@@ -562,8 +562,8 @@ mod tests {
         fn latest_release(&mut self) -> Result<(u16, String), String> {
             Err("not here".into())
         }
-        fn copy(&mut self, _text: &str) -> Result<(), String> {
-            Err("not here".into())
+        fn copy(&mut self, _text: &str) -> crate::clipboard::Outcome {
+            crate::clipboard::Outcome::Failed(crate::clipboard::Failure::new(crate::clipboard::Reason::Unavailable, 0))
         }
         fn open(&mut self, _target: &str) -> Result<(), String> {
             Err("not here".into())

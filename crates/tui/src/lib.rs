@@ -19,6 +19,8 @@ pub mod browse_worker;
 /// Which build this is: the version, and the program file's size and write time.
 pub mod build;
 pub mod catalog;
+/// Putting text on the clipboard (Win32, in process), and saying honestly how it went.
+pub mod clipboard;
 pub mod control;
 pub mod engine;
 pub mod inbox;

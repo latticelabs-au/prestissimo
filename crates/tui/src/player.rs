@@ -1469,7 +1469,7 @@ mod tests {
                 writer.write_all(line.as_bytes()).unwrap();
                 loop {
                     match read_output(&mut reader).unwrap() {
-                        WindowOutput::Frame(_) => {}
+                        WindowOutput::Frame(_) | WindowOutput::Copy(_) => {}
                         WindowOutput::Bye(why) => return why,
                     }
                 }
@@ -1603,7 +1603,7 @@ mod tests {
         let mut reader = reader;
         let last = loop {
             match read_within(&mut reader).expect("the window is told") {
-                WindowOutput::Frame(_) => {}
+                WindowOutput::Frame(_) | WindowOutput::Copy(_) => {}
                 WindowOutput::Bye(why) => break why,
             }
         };
@@ -1886,7 +1886,7 @@ mod tests {
             // The player says goodbye, and the window ends on it.
             loop {
                 match read_output(&mut reader).unwrap() {
-                    WindowOutput::Frame(_) => {}
+                    WindowOutput::Frame(_) | WindowOutput::Copy(_) => {}
                     WindowOutput::Bye(why) => {
                         assert_eq!(why, prestissimo_protocol::window::Bye::Quit);
                         break;
@@ -1904,5 +1904,80 @@ mod tests {
         for (i, t) in took.iter().enumerate() {
             assert!(*t < Duration::from_millis(16), "key {i} took {t:?} to its frame");
         }
+    }
+
+    /// A copy to the clipboard that did not land, finished while a window is attached, reaches that
+    /// window's connection as its own `Copy` message through the whole player: the worker's update,
+    /// the app, the link and the writer thread. The text goes once, and the status line says the
+    /// terminal was asked. With no window attached the status line says it failed, and nothing is
+    /// written anywhere.
+    #[test]
+    fn a_copy_the_clipboard_could_not_make_reaches_the_window_as_a_copy_message() {
+        use crate::clipboard::{Failure, Finished, Outcome as Clip, Reason};
+        let url = "https://music.apple.com/us/song/made-up/1";
+        let busy = || Clip::Failed(Failure::new(Reason::Busy { holder: Some("Ditto.exe".into()) }, 5));
+        let copy = |outcome| Update::Copied(Finished::new(url.into(), outcome, format!("Link copied: {url}"), "Could not copy the link"));
+        let leave_search = |app: &mut TestApp| app.handle_key(KeyEvent::new(TermKey::Esc, KeyModifiers::NONE));
+
+        // With a window attached: the copy goes down its connection, and nothing else does.
+        let (mut app, n) = app_with_inbox(10);
+        leave_search(&mut app);
+        let link = WindowLink::new();
+        {
+            let link = link.clone();
+            app.set_window_copier(move |text| link.send_copy(text));
+        }
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        attach(&link, &n, writer, (200, 60), None);
+        n.send(copy(busy()));
+        let mut term = terminal(200, 60);
+        let client = {
+            let n = n.clone();
+            std::thread::spawn(move || {
+                let got = read_within(&mut reader);
+                press(&n, KeyCode::Char('q'));
+                got
+            })
+        };
+        drive(&mut app, &mut term, parts(&link), NEVER);
+        assert_eq!(client.join().unwrap().unwrap(), WindowOutput::Copy(url.into()));
+        let status = app.status().unwrap_or_default().to_owned();
+        assert!(status.starts_with("Could not copy the link here (the clipboard is busy: Ditto.exe has it open)"), "{status}");
+        assert!(status.contains("sent to the terminal"), "{status}");
+
+        // A copy that landed is never sent: nothing comes down the connection but the goodbye.
+        let (mut app, n) = app_with_inbox(10);
+        leave_search(&mut app);
+        let link = WindowLink::new();
+        {
+            let link = link.clone();
+            app.set_window_copier(move |text| link.send_copy(text));
+        }
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        attach(&link, &n, writer, (200, 60), None);
+        n.send(copy(Clip::Copied));
+        press(&n, KeyCode::Char('q'));
+        drive(&mut app, &mut term, parts(&link), NEVER);
+        assert_eq!(app.status(), Some(format!("Link copied: {url}").as_str()));
+        assert_eq!(read_within(&mut reader).unwrap(), WindowOutput::Bye(prestissimo_protocol::window::Bye::Quit), "no copy before the goodbye");
+
+        // With no window attached: it says it failed, and nothing is sent.
+        let (mut app, n) = app_with_inbox(10);
+        leave_search(&mut app);
+        app.set_headless();
+        let link = WindowLink::new();
+        let asked = Rc::new(RefCell::new(0));
+        {
+            let asked = asked.clone();
+            app.set_window_copier(move |_| {
+                *asked.borrow_mut() += 1;
+                true
+            });
+        }
+        n.send(copy(busy()));
+        press(&n, KeyCode::Char('q'));
+        drive(&mut app, &mut term, parts(&link), NEVER);
+        assert_eq!(*asked.borrow(), 0, "no window to ask");
+        assert_eq!(app.status(), Some("Could not copy the link: the clipboard is busy: Ditto.exe has it open"));
     }
 }

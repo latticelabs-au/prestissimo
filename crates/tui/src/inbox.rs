@@ -58,6 +58,10 @@ pub enum Update {
     ActionDone { message: String, library_changed: bool },
     /// A song's rating, read for the actions menu or after rating it (PARITY ACTIONS track).
     SongRating { song_id: String, rating: prestissimo_apple::browse::Rating },
+    /// A copy to the clipboard finished on a worker (Copy Link, or one of Settings' commands): the
+    /// app says how it went, and asks the window attached to copy by its terminal when the
+    /// clipboard could not be set here (see [`crate::clipboard`]).
+    Copied(crate::clipboard::Finished),
     /// Apple's sign-in window closed (see [`crate::signin`]).
     SignInFinished(crate::signin::Finished),
     /// A media key or the Windows media overlay (System Media Transport Controls).
