@@ -158,7 +158,9 @@ Next, Play Last, Favourite, Suggest Less, Add to Library or Delete from Library 
 deletes), Add to Playlist (or a new one), Go to Artist, Go to Album, Create Station, View Credits,
 Copy Link, and Pin or Unpin for what is in your library. A library artist found by name goes to
 what your library holds of them; a browse category or a radio show opens; an episode plays next
-or last; a live station has its link. A heart marks your Favourite songs. `m` mutes and unmutes.
+or last; a live station has its link. A heart marks your Favourite songs. A small `E` after a
+title marks an explicit song or album in every list (search, shelves, albums, the queue, your
+library), as Apple Music does. `m` mutes and unmutes.
 
 Autoplay (on unless you turn it off with `o`): when the queue is about to run out, songs like its
 last one (that artist's top songs and similar artists') follow it, listed under "Autoplay" in the
@@ -168,7 +170,10 @@ Settings (`,`, or the sidebar's Settings row) is one page of sections: `Up` / `D
 `Enter` or `Space` runs or toggles it, `Left` / `Right` change an option, `Esc` goes back.
 Account: signed in or not, your storefront, Sign in again, Sign out (asked first: `y` signs
 out). Playback: Autoplay, the warm-up at start, "Keep playing when the window closes", lyrics open
-at start, Hide explicit songs (left out of search, pages, Autoplay and stations), the audio output
+at start, Hide songs (one choice of three: Off, Explicit songs, or Clean versions; the one you pick
+is left out of search, pages and their shelves, Autoplay and stations, and so are albums marked the
+same way. Apple sells some songs and albums in an explicit and a clean edition, and Clean versions
+leaves out the clean edition so the original shows; a song with no rating stays), the audio output
 (the outputs Windows has, "System default" first: the one you pick plays Apple Music and every
 plugin's audio at once, is remembered, and when it goes away the system default plays, the status
 line says so, and the choice plays again when the output is back), and Windows' sound settings.

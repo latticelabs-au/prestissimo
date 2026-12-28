@@ -113,6 +113,8 @@ are served: docs/radio.md.
 | Other versions, more by the artist, featured on, you might also like | have (shelves under an album page's tracks) |
 | Preview | n/a (Prestissimo plays the whole song) |
 | Delete from library | have (`.` on a library album or playlist; asked first) |
+| Explicit mark | have (a small E after the name of an explicit song or album in every list: search, shelves, albums, the queue, the library views; a clean edition and a song with no rating carry none) |
+| Explicit and clean editions | have (Apple rates a song or album explicit, clean or not at all, and the library keeps all three after the next sync; Settings' Hide songs leaves out the explicit ones, or the clean versions so the original shows, in the library's search results, Apple Music's songs, albums and Top Results, an album opened from search, pages and their shelves, Autoplay and stations) |
 
 An album or playlist from your library opened from a shelf opens as a page (its songs from the
 library, `Esc` back to the shelf); the sidebar opens your playlists in the Playlists view.
@@ -140,7 +142,7 @@ the sidebar's playlists) or, with nothing selected, for the playing song.
 |---|---|
 | Sign in | have (Apple's own sign-in page; also Settings' Sign in again) |
 | Sign out | have (Settings' Sign out, asked first, also stops playback; or `prestissimo setup --sign-out`; both delete the saved token and the sign-in window's data. After Settings' Sign out, or a new sign-in, every background worker (search, pages, actions, Autoplay, lyrics, library sync) makes its Apple Music client afresh, so nothing goes on with the old account) |
-| Settings | have (`,` or the sidebar: Account, Playback with Hide explicit songs and the choice of audio output, Library with Sync now and Auto sync, AI assistants connected and disconnected in place, Interface with the start screen, About with the update check; choices saved) |
+| Settings | have (`,` or the sidebar: Account, Playback with Hide songs (Off, Explicit songs or Clean versions) and the choice of audio output, Library with Sync now and Auto sync, AI assistants connected and disconnected in place, Interface with the start screen, About with the update check; choices saved) |
 | Help | have (Settings' Help opens the README in the browser; `?` lists every key from anywhere) |
 | Transfer Music, Open in Music | n/a (hand-offs to Apple's own apps) |
 
