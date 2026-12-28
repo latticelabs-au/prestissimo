@@ -5,7 +5,7 @@
 //! expected, a null, a float duration) so one odd record never costs a whole page. If a page
 //! still fails the typed parse, it is re-read item by item and only the bad items are dropped.
 
-use crate::models::{Album, Artist, Playlist, Song};
+use crate::models::{Album, Artist, Playlist, Rating, Song};
 use anyhow::{Context, Result};
 use serde::de::{DeserializeOwned, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
@@ -137,8 +137,8 @@ pub(crate) struct SongAttrs {
     #[serde(rename = "genreNames", deserialize_with = "first_str")]
     genre: Option<String>,
     artwork: Option<Artwork>,
-    #[serde(rename = "contentRating", deserialize_with = "is_explicit")]
-    explicit: bool,
+    #[serde(rename = "contentRating", deserialize_with = "rating")]
+    rating: Rating,
     #[serde(deserialize_with = "lenient_str")]
     date_added: Option<String>,
     play_params: Option<PlayParams>,
@@ -156,6 +156,8 @@ pub(crate) struct AlbumAttrs {
     #[serde(deserialize_with = "lenient_u32")]
     track_count: Option<u32>,
     artwork: Option<Artwork>,
+    #[serde(rename = "contentRating", deserialize_with = "rating")]
+    rating: Rating,
     #[serde(deserialize_with = "lenient_str")]
     date_added: Option<String>,
     play_params: Option<PlayParams>,
@@ -234,7 +236,7 @@ pub(crate) fn song(r: Res<SongAttrs>) -> Option<Song> {
         year: a.year,
         genre: a.genre,
         artwork: art(a.artwork),
-        explicit: a.explicit,
+        rating: a.rating,
         date_added: nonempty(a.date_added),
     })
 }
@@ -263,6 +265,7 @@ pub(crate) fn album(r: Res<AlbumAttrs>) -> Option<Album> {
         year: a.year,
         track_count: a.track_count,
         artwork: art(a.artwork),
+        rating: a.rating,
         date_added: nonempty(a.date_added),
     })
 }
@@ -569,30 +572,31 @@ pub(crate) fn year_prefix(v: &str) -> Option<u16> {
     (y > 0).then_some(y)
 }
 
-/// `contentRating == "explicit"`.
-fn is_explicit<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+/// `contentRating`: `"explicit"` and `"clean"` (in any case) are those ratings; absent, null, any
+/// other word or any other kind of value is no rating.
+fn rating<'de, D: Deserializer<'de>>(d: D) -> Result<Rating, D::Error> {
     struct V;
     impl<'de> Visitor<'de> for V {
-        type Value = bool;
+        type Value = Rating;
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("a content rating")
         }
-        fn visit_str<E>(self, v: &str) -> Result<bool, E> {
-            Ok(v.eq_ignore_ascii_case("explicit"))
+        fn visit_str<E>(self, v: &str) -> Result<Rating, E> {
+            Ok(Rating::from_apple(v))
         }
-        fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
-            Ok(false)
+        fn visit_u64<E>(self, _: u64) -> Result<Rating, E> {
+            Ok(Rating::None)
         }
-        fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
-            Ok(false)
+        fn visit_i64<E>(self, _: i64) -> Result<Rating, E> {
+            Ok(Rating::None)
         }
-        fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
-            Ok(false)
+        fn visit_f64<E>(self, _: f64) -> Result<Rating, E> {
+            Ok(Rating::None)
         }
-        fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
-            Ok(false)
+        fn visit_bool<E>(self, _: bool) -> Result<Rating, E> {
+            Ok(Rating::None)
         }
-        lenient_rest!(false);
+        lenient_rest!(Rating::None);
     }
     d.deserialize_any(V)
 }

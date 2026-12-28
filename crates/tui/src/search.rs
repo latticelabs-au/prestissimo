@@ -857,8 +857,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.status = Some(msg);
             }
         }
-        // Hide explicit songs (SETTINGS track, see crate::settings).
-        self.drop_explicit_results();
+        // Hide songs (SETTINGS track, see crate::settings).
+        self.drop_hidden_results();
         self.refresh_catalog_section();
         let s = &mut self.search;
         if keep_cursor {
@@ -963,7 +963,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Opens an album from the search results in their place. A library album lists its songs at
     /// once; an Apple Music album asks the album worker for its tracks (a channel send, never a
     /// wait) and shows "Loading..." until they come.
-    fn open_search_album(&mut self, album: Album, from_catalog: bool) {
+    pub(crate) fn open_search_album(&mut self, album: Album, from_catalog: bool) {
         let (songs, loading) = if from_catalog {
             match (album.catalog_id.clone(), self.album_fetcher.as_mut()) {
                 (Some(id), Some(fetch)) => {
@@ -974,8 +974,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 _ => (Vec::new(), None),
             }
         } else {
-            // A search result: Hide explicit songs keeps its explicit songs out.
-            match self.catalog.album_songs(&album).map(|songs| self.without_explicit(songs)) {
+            // A search result: Hide songs keeps the songs it hides out.
+            match self.catalog.album_songs(&album).map(|songs| self.without_hidden(songs)) {
                 Ok(songs) => (songs, None),
                 Err(e) => {
                     self.status = Some(format!("Loading the album failed: {e:#}"));
@@ -1008,15 +1008,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let open_first = |what: &str| format!("Open the {what} (Enter) to add its songs");
         match self.search.row(i)? {
             // A library album or playlist: all of it, as on the Albums and Playlists views (but
-            // a search result: without its explicit songs while they are hidden).
+            // a search result: without the songs Hide songs hides).
             SearchRow::Album(a) => {
                 let a = a.clone();
-                let songs = self.catalog.album_songs(&a).map(|v| self.without_explicit(v));
+                let songs = self.catalog.album_songs(&a).map(|v| self.without_hidden(v));
                 songs.map(all).map_err(|e| self.status = Some(format!("{e:#}"))).ok()
             }
             SearchRow::Playlist(p) => {
                 let p = p.clone();
-                let songs = self.catalog.playlist_songs(&p).map(|v| self.without_explicit(v));
+                let songs = self.catalog.playlist_songs(&p).map(|v| self.without_hidden(v));
                 songs.map(all).map_err(|e| self.status = Some(format!("{e:#}"))).ok()
             }
             SearchRow::CatalogAlbum(_) | SearchRow::Top(Item::Album(_)) => {

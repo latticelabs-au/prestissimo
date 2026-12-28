@@ -484,7 +484,7 @@ fn write(
     {
         let mut insert_song = tx.prepare(
             "INSERT INTO songs(id, catalog_id, library_id, name, artist, album, album_artist, \
-             duration_ms, track_number, disc_number, year, genre, artwork, explicit, date_added, \
+             duration_ms, track_number, disc_number, year, genre, artwork, rating, date_added, \
              album_id, album_key) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )?;
@@ -513,7 +513,7 @@ fn write(
                 s.year,
                 s.genre,
                 s.artwork,
-                s.explicit,
+                s.rating.code(),
                 s.date_added,
                 album_id,
                 album_key,
@@ -536,7 +536,7 @@ fn write(
 
         let mut insert_album = tx.prepare(
             "INSERT INTO albums(id, catalog_id, library_id, name, artist, year, track_count, \
-             artwork, date_added, key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             artwork, date_added, rating, key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?;
         let mut key = String::new();
         for (k, &i) in plan.album_order.iter().enumerate() {
@@ -552,6 +552,7 @@ fn write(
                 a.track_count,
                 a.artwork,
                 a.date_added,
+                a.rating.code(),
                 key,
             ])?;
             done += 1;

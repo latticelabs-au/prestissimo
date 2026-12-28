@@ -34,7 +34,9 @@
 use super::{playable, App, Cursor, ListRef, Nav, PlayState, View, SEARCH_LIMIT};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
+use crate::settings::item_hidden;
 use crate::sidebar::Entry;
+use crate::state::Hide;
 use crossterm::event::KeyCode;
 use prestissimo_apple::browse::{Item, Page, Shelf, Show, Station};
 use prestissimo_apple::{Album, Artist, Playlist, Song};
@@ -395,13 +397,14 @@ impl PageView {
         self.load == Load::Loading || self.refreshing
     }
 
-    /// Hide explicit songs turned on: the explicit songs leave the track list and the shelves at
-    /// once, and a block left empty goes (the cursor stays on its block when that is still there).
-    pub(crate) fn drop_explicit(&mut self) {
+    /// Hide songs on (`hide`): the songs and albums it hides leave the track list and the shelves
+    /// at once, and a block left empty goes (the cursor stays on its block when that is still
+    /// there).
+    pub(crate) fn drop_hidden(&mut self, hide: Hide) {
         let was = self.blocks.get(self.sel).copied();
-        self.tracks.retain(|s| !s.explicit);
+        self.tracks.retain(|s| !hide.hides(s.rating));
         for shelf in &mut self.page.shelves {
-            shelf.items.retain(|i| !matches!(i, Item::Song(s) if s.explicit));
+            shelf.items.retain(|i| !item_hidden(hide, i));
         }
         let (tracks, shelves) = (&self.tracks, &self.page.shelves);
         self.blocks.retain(|b| match b {
@@ -1206,22 +1209,22 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.dirty = true;
     }
 
-    /// Hide explicit songs changed (`hide`: now on). The pages Apple Music sent lose their
-    /// explicit songs at once when it is on (the section pages and those opened on top, so an
-    /// artist page's `P` and `S` never play one). Either way they are asked for again: the pages
-    /// opened on top now (with it off that brings the explicit songs back), the section pages
-    /// when next shown. The browse worker remembers them, so that is quick.
-    pub(crate) fn explicit_changed(&mut self, hide: bool) {
+    /// Hide songs changed (`hide`: the choice now). The pages Apple Music sent lose the songs and
+    /// albums it hides at once when it hides any (the section pages and those opened on top, so
+    /// an artist page's `P` and `S` never play one). Either way they are asked for again: the
+    /// pages opened on top now (which brings back what the choice before it had hidden), the
+    /// section pages when next shown. The browse worker remembers them, so that is quick.
+    pub(crate) fn hide_changed(&mut self, hide: Hide) {
         let browse = &mut self.browse;
         for p in self.pages.roots.iter_mut().filter(|p| !p.local) {
-            if hide {
-                p.drop_explicit();
+            if hide.is_on() {
+                p.drop_hidden(hide);
             }
             p.loaded_at = None;
         }
         for p in self.pages.stack.iter_mut().filter(|p| !p.local) {
-            if hide {
-                p.drop_explicit();
+            if hide.is_on() {
+                p.drop_hidden(hide);
             }
             p.loaded_at = None;
             if p.load == Load::Ready && !p.refreshing {
@@ -1646,17 +1649,17 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// [`STATION_DRY_LIMIT`] empty answers. Why a request failed (the worker's
     /// [`STATION_FAILED`] word, just before) stays on the status line under the station's name.
     pub(crate) fn station_songs(&mut self, station_id: String, songs: Vec<Song>) {
-        // Hide explicit songs: a batch that held only explicit songs is not the station running
-        // dry; it is asked again at once (counted, so a station of nothing else still ends).
+        // Hide songs: a batch that held only songs it hides is not the station running dry; it is
+        // asked again at once (counted, so a station of nothing else still ends).
         let sent = songs.len();
-        let songs = self.without_explicit(songs);
-        let all_explicit = sent > 0 && songs.is_empty();
+        let songs = self.without_hidden(songs);
+        let all_hidden = sent > 0 && songs.is_empty();
         let Some(st) = self.pages.station.as_mut() else { return };
         if !st.pending || st.station.id != station_id {
             return;
         }
         st.pending = false;
-        if all_explicit {
+        if all_hidden {
             st.dry += 1;
             self.dirty = true;
             if st.dry < STATION_DRY_LIMIT {
@@ -1668,7 +1671,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             let name = st.station.name.clone();
             self.pages.station = None;
-            self.background_status(format!("{name}: every song it sent is explicit, and Hide explicit songs is on"));
+            let hide = self.settings.hide;
+            let what = if hide == Hide::Clean { "a clean version" } else { "explicit" };
+            self.background_status(format!("{name}: every song it sent is {what}, and Hide songs is set to {}", hide.label().to_lowercase()));
             return;
         }
         let resume = std::mem::take(&mut st.resume);
@@ -1771,6 +1776,7 @@ mod tests {
     use crate::inbox::{inbox, Notifier, Update};
     use crate::state::Saved;
     use crossterm::event::{KeyEvent, KeyModifiers};
+    use prestissimo_apple::Rating;
     use prestissimo_protocol::{Command, Event};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -3076,7 +3082,7 @@ mod tests {
     fn hide_explicit_songs_cleans_the_pages_on_screen_and_asks_a_station_again() {
         let mut t = T::new(View::Home, 120);
         t.take_asked();
-        let explicit = |id: &str| Song { explicit: true, ..song(id) };
+        let explicit = |id: &str| Song { rating: Rating::Explicit, ..song(id) };
         let artist_page = Page {
             title: "Made Up Artist".into(),
             shelves: vec![shelf("Top Songs", vec![Item::Song(explicit("e1")), Item::Song(song("c1")), Item::Song(explicit("e2"))])],
@@ -3087,8 +3093,8 @@ mod tests {
         t.take_asked();
         // Turned on with the artist's page open (under Settings, say): its explicit songs go at
         // once, so `P` plays only the clean one; the page is asked for again too.
-        t.a.settings.hide_explicit = true;
-        t.a.explicit_changed(true);
+        t.a.settings.hide = Hide::Explicit;
+        t.a.hide_changed(Hide::Explicit);
         let items: Vec<String> = t.page().page.shelves[0].items.iter().map(|i| crate::actions::item_name(i).to_string()).collect();
         assert_eq!(items, ["Song c1"]);
         assert_eq!(t.take_asked(), [page("artist:ar1")]);
@@ -3109,7 +3115,78 @@ mod tests {
             t.stations("ra.only", vec![explicit("e6")]);
         }
         assert!(t.a.pages.station.is_none());
-        assert!(t.a.status().is_some_and(|s| s.contains("explicit")), "{:?}", t.a.status());
+        assert!(t.a.status().is_some_and(|s| s.contains("every song it sent is explicit")), "{:?}", t.a.status());
+    }
+
+    /// The same paths with Hide songs on "Clean versions": only what Apple marks clean goes, a
+    /// song with no rating stays, and the explicit original is what is left to play.
+    #[test]
+    fn hide_clean_versions_cleans_the_pages_on_screen_and_asks_a_station_again() {
+        let mut t = T::new(View::Home, 120);
+        t.take_asked();
+        let rated = |id: &str, rating: Rating| Song { rating, ..song(id) };
+        let rated_album = |id: &str, rating: Rating| Item::Album(Album { rating, ..album(id) });
+        let artist_page = || Page {
+            title: "Made Up Artist".into(),
+            shelves: vec![
+                shelf("Top Songs", vec![
+                    Item::Song(rated("edit1", Rating::Clean)),
+                    Item::Song(rated("orig1", Rating::Explicit)),
+                    Item::Song(rated("plain1", Rating::None)),
+                    Item::Song(rated("edit2", Rating::Clean)),
+                ]),
+                shelf("Albums", vec![rated_album("alb-clean", Rating::Clean), rated_album("alb-explicit", Rating::Explicit), rated_album("alb-plain", Rating::None)]),
+                shelf("Edited", vec![rated_album("alb-clean2", Rating::Clean)]),
+            ],
+            ..Page::default()
+        };
+        t.a.open_page("artist:ar1");
+        t.answer("artist:ar1", Ok(artist_page()));
+        t.take_asked();
+        let names = |t: &T, shelf: usize| -> Vec<String> { t.page().page.shelves[shelf].items.iter().map(|i| crate::actions::item_name(i).to_string()).collect() };
+        assert_eq!(names(&t, 0).len(), 4, "nothing is hidden yet");
+        // Chosen with the artist's page open: the edits go at once (a song, and an album
+        // edition), the original and what has no rating stay, a shelf left empty goes, and
+        // the page is asked for again.
+        t.a.settings.hide = Hide::Clean;
+        t.a.hide_changed(Hide::Clean);
+        assert_eq!(names(&t, 0), ["Song orig1", "Song plain1"]);
+        assert_eq!(names(&t, 1), ["Album alb-explicit", "Album alb-plain"]);
+        assert!(t.page().page.shelves[2].items.is_empty());
+        assert!(!t.page().blocks.iter().any(|b| matches!(b, Block::Shelf(2) | Block::List(2))), "an emptied shelf is not a block any more");
+        assert_eq!(t.take_asked(), [page("artist:ar1")]);
+        t.ch('P');
+        assert_eq!(t.queue_ids(), ["orig1", "plain1"]);
+        // A station whose batch is all edits is asked again (not ended), up to the dry limit.
+        t.a.play_station(station("ra.rap", false));
+        assert_eq!(t.take_asked(), [BrowseRequest::StationTracks("ra.rap".into())]);
+        t.stations("ra.rap", vec![rated("e3", Rating::Clean), rated("e4", Rating::Clean)]);
+        assert_eq!(t.take_asked(), [BrowseRequest::StationTracks("ra.rap".into())], "asked again at once");
+        assert!(t.a.pages.station.is_some());
+        // A batch with an explicit song and one with no rating plays both: only edits go.
+        t.stations("ra.rap", vec![rated("e5", Rating::Clean), rated("c5", Rating::None), rated("o5", Rating::Explicit)]);
+        assert_eq!(t.queue_ids(), ["c5", "o5"]);
+        // Nothing but edits, again and again: it gives up and says why.
+        t.a.play_station(station("ra.only", false));
+        t.take_asked();
+        for _ in 0..STATION_DRY_LIMIT {
+            t.stations("ra.only", vec![rated("e6", Rating::Clean)]);
+        }
+        assert!(t.a.pages.station.is_none());
+        assert!(t.a.status().is_some_and(|s| s.contains("every song it sent is a clean version") && s.contains("set to clean versions")), "{:?}", t.a.status());
+        // The fresh answer asked for above is filtered as it arrives, the same way.
+        t.answer("artist:ar1", Ok(artist_page()));
+        assert_eq!(names(&t, 0), ["Song orig1", "Song plain1"]);
+        t.take_asked();
+        // Explicit instead: what the choice before it had hidden comes back with the fresh
+        // answer, and the explicit songs and the explicit album edition are the ones that go.
+        t.a.settings.hide = Hide::Explicit;
+        t.a.hide_changed(Hide::Explicit);
+        assert_eq!(t.take_asked(), [page("artist:ar1")]);
+        t.answer("artist:ar1", Ok(artist_page()));
+        assert_eq!(names(&t, 0), ["Song edit1", "Song plain1", "Song edit2"]);
+        assert_eq!(names(&t, 1), ["Album alb-clean", "Album alb-plain"]);
+        assert_eq!(names(&t, 2), ["Album alb-clean2"]);
     }
 
     #[test]

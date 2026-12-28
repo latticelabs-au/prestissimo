@@ -31,7 +31,7 @@ pub mod pages;
 pub mod search;
 pub use search::{CatalogSection, CatalogState, SearchAlbum, SearchRow, SearchState};
 
-/// Settings, the keys overlay and Hide explicit songs (SETTINGS track): a child module, so it
+/// Settings, the keys overlay and Hide songs (SETTINGS track): a child module, so it
 /// works on the app's own state; re-exported as `crate::settings`.
 #[path = "settings.rs"]
 pub mod settings;
@@ -1093,8 +1093,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         while left > 0 {
             let Some(u) = self.inbox.as_ref().and_then(|i| i.try_recv()) else { break };
             left -= 1;
-            // Hide explicit songs: they never reach search, pages, Autoplay or stations.
-            let u = self.hide_explicit_in(u);
+            // Hide songs: the ones it hides never reach search, pages, Autoplay or stations.
+            let u = self.hide_in(u);
             match u {
                 crate::inbox::Update::LibraryChanged(msg) => {
                     self.invalidate_library();

@@ -38,7 +38,7 @@ fn song_presence(label: &str, songs: &[Song]) {
     let count = |f: &dyn Fn(&Song) -> bool| pct(songs.iter().filter(|s| f(s)).count(), n);
     println!(
         "{label}: {n} songs; catalog_id {}, library_id {}, name {}, artist {}, album {}, album_artist {}, \
-         duration>0 {}, track_number {}, disc_number {}, year {}, genre {}, artwork {}, artwork template {}, explicit {}, date_added {}",
+         duration>0 {}, track_number {}, disc_number {}, year {}, genre {}, artwork {}, artwork template {}, explicit {}, clean {}, date_added {}",
         count(&|s| s.catalog_id.is_some()),
         count(&|s| s.library_id.is_some()),
         count(&|s| !s.name.is_empty()),
@@ -52,7 +52,8 @@ fn song_presence(label: &str, songs: &[Song]) {
         count(&|s| s.genre.is_some()),
         count(&|s| s.artwork.is_some()),
         count(&|s| s.artwork.as_deref().is_some_and(|a| a.contains("{w}"))),
-        count(&|s| s.explicit),
+        count(&|s| s.rating.is_explicit()),
+        count(&|s| s.rating.is_clean()),
         count(&|s| s.date_added.is_some()),
     );
 }

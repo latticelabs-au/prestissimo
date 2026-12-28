@@ -63,7 +63,7 @@ pub use app::actions;
 pub use app::pages;
 /// Sources, the play bar's feed and the one transport key map (a child module of `app`).
 pub use app::source;
-/// Settings, the keys overlay and Hide explicit songs (a child module of `app`).
+/// Settings, the keys overlay and Hide songs (a child module of `app`).
 pub use app::settings;
 pub use catalog::{Catalog, FakeCatalog};
 pub use engine::{EngineLink, ProcessEngine, RecordingEngine};

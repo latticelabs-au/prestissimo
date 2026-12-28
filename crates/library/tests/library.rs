@@ -6,7 +6,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use prestissimo_library::{Library, SongSort, SyncProgress};
+use prestissimo_library::{Library, Rating, SongSort, SyncProgress};
 use common::*;
 
 fn sync(lib: &mut Library, source: &FakeSource) -> prestissimo_library::SyncStats {
@@ -229,7 +229,7 @@ fn full_song() -> prestissimo_library::Song {
         year: Some(2005),
         genre: Some("Post-Rock".into()),
         artwork: Some("https://example.com/{w}x{h}bb.jpg".into()),
-        explicit: true,
+        rating: Rating::Explicit,
         date_added: Some("2024-01-02T03:04:05Z".into()),
     }
 }
@@ -277,6 +277,77 @@ fn every_song_field_round_trips() {
     assert_eq!(lib.playlist_songs("p.1").unwrap(), vec![bare, full]);
     assert_eq!(lib.playlists().unwrap(), vec![pl]);
     assert_eq!(lib.albums(0, 10).unwrap(), vec![al]);
+}
+
+/// Apple's content rating is kept as three values: a clean edit is not a song with no rating.
+#[test]
+fn the_content_rating_of_songs_albums_and_playlist_tracks_survives_a_sync() {
+    let _g = serial();
+    let rated = |id: &str, name: &str, rating: Rating| prestissimo_library::Song { rating, ..song(id, name, "Band", "Record") };
+    let songs = vec![
+        rated("1", "Plain Tune", Rating::None),
+        rated("2", "Rough Tune", Rating::Explicit),
+        rated("3", "Edited Tune", Rating::Clean),
+    ];
+    let rated_album = |id: &str, name: &str, rating: Rating| prestissimo_library::Album { rating, ..album(id, name, "Band", Some(2020)) };
+    let albums = vec![
+        rated_album("1", "Plain Record", Rating::None),
+        rated_album("2", "Rough Record", Rating::Explicit),
+        rated_album("3", "Edited Record", Rating::Clean),
+    ];
+    let mut pl = playlist("1", "Mixed");
+    pl.track_count = Some(3);
+    let source = FakeSource { songs: songs.clone(), albums: albums.clone(), playlists: vec![pl], tracks: vec![songs.clone()], fail_on_playlist: None };
+    let mut lib = Library::open_in_memory().unwrap();
+    sync(&mut lib, &source);
+
+    let rating_of = |found: &[prestissimo_library::Song], name: &str| found.iter().find(|s| s.name == name).map(|s| s.rating);
+    let all = lib.songs(SongSort::Name, 0, 10).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(rating_of(&all, "Plain Tune"), Some(Rating::None));
+    assert_eq!(rating_of(&all, "Rough Tune"), Some(Rating::Explicit));
+    assert_eq!(rating_of(&all, "Edited Tune"), Some(Rating::Clean));
+    // Search reads it too, and so does a playlist's blob.
+    assert_eq!(rating_of(&lib.search("edited", 10).unwrap(), "Edited Tune"), Some(Rating::Clean));
+    assert_eq!(lib.playlist_songs("p.1").unwrap(), songs);
+    // Albums: the page, and album search (which reads them through its own index).
+    let page = lib.albums(0, 10).unwrap();
+    let album_rating = |found: &[prestissimo_library::Album], name: &str| found.iter().find(|a| a.name == name).map(|a| a.rating);
+    assert_eq!(album_rating(&page, "Plain Record"), Some(Rating::None));
+    assert_eq!(album_rating(&page, "Rough Record"), Some(Rating::Explicit));
+    assert_eq!(album_rating(&page, "Edited Record"), Some(Rating::Clean));
+    let found = lib.search_albums("record", 10).unwrap();
+    assert_eq!(found.len(), 3);
+    assert_eq!(album_rating(&found, "Edited Record"), Some(Rating::Clean));
+    assert_eq!(album_rating(&found, "Rough Record"), Some(Rating::Explicit));
+}
+
+/// A library file written before ratings (schema version 3, an `explicit` flag in `songs`) is
+/// dropped and rebuilt like any other schema change, and the next sync fills the new columns.
+#[test]
+fn a_library_from_before_ratings_is_rebuilt_and_fills_the_rating_on_the_next_sync() {
+    let _g = serial();
+    let db = TempDb::new("before-ratings");
+    std::fs::create_dir_all(db.path().parent().unwrap()).unwrap();
+    {
+        let conn = rusqlite::Connection::open(db.path()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE songs(id INTEGER PRIMARY KEY, name TEXT NOT NULL, explicit INTEGER NOT NULL);
+             INSERT INTO songs VALUES (1, 'Old Tune', 1);
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+    }
+    let mut lib = Library::open(db.path()).unwrap();
+    assert_eq!(lib.song_count().unwrap(), 0, "the old rows are gone");
+    let source = FakeSource {
+        songs: vec![prestissimo_library::Song { rating: Rating::Clean, ..song("1", "Old Tune", "A", "B") }],
+        ..FakeSource::default()
+    };
+    sync(&mut lib, &source);
+    let found = lib.search("old tune", 10).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rating, Rating::Clean);
 }
 
 #[test]

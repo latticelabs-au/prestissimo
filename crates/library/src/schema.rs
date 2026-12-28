@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, TransactionBehavior};
 
 /// Bump on any change below, or to what the index holds (`fold.rs`).
-pub const VERSION: i64 = 3;
+pub const VERSION: i64 = 4;
 
 /// Sort codes stored in `song_order.sort`.
 pub const SORT_NAME: i64 = 0;
@@ -24,6 +24,9 @@ pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10)
 const FTS_HASH_BYTES: i64 = 64 * 1024 * 1024;
 
 /// Notes on the layout:
+/// - `songs.rating` and `albums.rating` are Apple's content rating, as `Rating::code` writes it
+///   (0 none, 1 explicit, 2 clean). Version 4 renamed `songs.explicit`, which held only 0 and 1,
+///   so a library written before it is dropped and the next sync reads the ratings again.
 /// - `songs.id` is the search tie-break order (shorter names first), so FTS5, which returns
 ///   rowids in ascending order, yields every ranking tier already sorted and can stop at LIMIT.
 /// - `song_order` holds the four browse orders as (sort, position) -> song, so a page at any
@@ -54,7 +57,7 @@ CREATE TABLE songs(
     year INTEGER,
     genre TEXT,
     artwork TEXT,
-    explicit INTEGER NOT NULL,
+    rating INTEGER NOT NULL,
     date_added TEXT,
     album_id INTEGER,
     album_key TEXT
@@ -79,6 +82,7 @@ CREATE TABLE albums(
     track_count INTEGER,
     artwork TEXT,
     date_added TEXT,
+    rating INTEGER NOT NULL,
     key TEXT NOT NULL
 );
 CREATE INDEX albums_by_library_id ON albums(library_id);

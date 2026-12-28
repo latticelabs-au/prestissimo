@@ -53,7 +53,7 @@ struct Entry {
 impl AlbumIndex {
     fn build(conn: &Connection, data_version: i64) -> Result<AlbumIndex> {
         let mut stmt = conn.prepare_cached(
-            "SELECT catalog_id, library_id, name, artist, year, track_count, artwork, date_added \
+            "SELECT catalog_id, library_id, name, artist, year, track_count, artwork, date_added, rating \
              FROM albums ORDER BY id",
         )?;
         let albums = stmt.query_map([], row_to_album)?.collect::<rusqlite::Result<Vec<Album>>>()?;

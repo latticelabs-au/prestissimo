@@ -2,6 +2,60 @@
 
 use serde::{Deserialize, Serialize};
 
+/// What Apple's `contentRating` says of a song or an album: `"explicit"`, `"clean"` (an edited
+/// version of something that has an explicit one), or no rating at all (anything else, or none).
+/// Three values, not a flag: a clean edit is told apart from a song that never had explicit
+/// content, so the player can leave either out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Rating {
+    /// No rating, or one the player does not read.
+    #[default]
+    None,
+    Explicit,
+    Clean,
+}
+
+impl Rating {
+    /// The rating a `contentRating` text names: `"explicit"` and `"clean"` in any case, anything
+    /// else none.
+    pub fn from_apple(text: &str) -> Rating {
+        if text.eq_ignore_ascii_case("explicit") {
+            Rating::Explicit
+        } else if text.eq_ignore_ascii_case("clean") {
+            Rating::Clean
+        } else {
+            Rating::None
+        }
+    }
+
+    /// The number the library keeps it as (0 none, 1 explicit, 2 clean).
+    pub fn code(self) -> u8 {
+        match self {
+            Rating::None => 0,
+            Rating::Explicit => 1,
+            Rating::Clean => 2,
+        }
+    }
+
+    /// The rating a number kept by [`Rating::code`] stands for; none for any other number.
+    pub fn from_code(code: i64) -> Rating {
+        match code {
+            1 => Rating::Explicit,
+            2 => Rating::Clean,
+            _ => Rating::None,
+        }
+    }
+
+    pub fn is_explicit(self) -> bool {
+        self == Rating::Explicit
+    }
+
+    pub fn is_clean(self) -> bool {
+        self == Rating::Clean
+    }
+}
+
 /// A song, from the catalogue or the user's library.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Song {
@@ -21,7 +75,8 @@ pub struct Song {
     pub genre: Option<String>,
     /// Artwork URL template with `{w}` and `{h}` placeholders.
     pub artwork: Option<String>,
-    pub explicit: bool,
+    /// Apple's content rating: explicit, clean (an edited version) or none.
+    pub rating: Rating,
     /// ISO 8601, when added to the library.
     pub date_added: Option<String>,
 }
@@ -35,6 +90,8 @@ pub struct Album {
     pub year: Option<u16>,
     pub track_count: Option<u32>,
     pub artwork: Option<String>,
+    /// Apple's content rating of the album's edition: explicit, clean or none.
+    pub rating: Rating,
     pub date_added: Option<String>,
 }
 

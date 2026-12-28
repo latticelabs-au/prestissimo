@@ -5,9 +5,9 @@
 //!
 //! Its sections, top to bottom: Account (signed in or not, the storefront, Sign in again, Sign out
 //! after a question), Playback (Autoplay, the warm-up at start, lyrics open at start, Hide
-//! explicit songs, the audio output: the outputs Windows has, "System default" first, and the
-//! choice, which applies to Apple Music and to every plugin's playback at once; and Windows' sound
-//! settings),
+//! songs (nothing, explicit songs or clean versions, one choice of the three), the audio output:
+//! the outputs Windows has, "System default" first, and the choice, which applies to Apple Music
+//! and to every plugin's playback at once; and Windows' sound settings),
 //! Library (when it last synced, how many songs, Sync now, Auto sync every), AI assistants (each
 //! client `prestissimo connect` knows, connected or not, and Enter connects or disconnects it),
 //! Interface (the sidebar, the screen Prestissimo opens on), Plugins (each plugin found in the
@@ -32,7 +32,7 @@ use crate::engine::EngineLink;
 use crate::inbox::{Notifier, Update};
 use crate::setup::ai_clients::{Assistant, Status, WEB_COMMAND};
 use crate::output::{Listed, OutputDevice};
-use crate::state::{AutoSync, OpenOn, Saved};
+use crate::state::{AutoSync, Hide, OpenOn, Saved};
 use crossterm::event::KeyCode;
 use prestissimo_apple::browse::{Item as PageItem, Page};
 use prestissimo_apple::Song;
@@ -116,7 +116,8 @@ pub enum Item {
     WarmUp,
     KeepPlaying,
     Lyrics,
-    HideExplicit,
+    /// Which songs to leave out: none, the explicit ones or the clean versions.
+    HideSongs,
     SoundOutput,
     /// A choice of audio output: 0 is the system default, then each output found.
     Output(usize),
@@ -151,7 +152,7 @@ impl Item {
             Item::WarmUp => "Warm up playback at start",
             Item::KeepPlaying => "Keep playing when the window closes",
             Item::Lyrics => "Lyrics open at start",
-            Item::HideExplicit => "Hide explicit songs",
+            Item::HideSongs => "Hide songs",
             Item::SoundOutput => "Sound output",
             // Its name is the output's (see App::settings_label).
             Item::Output(_) => "Output",
@@ -192,7 +193,9 @@ impl Item {
             Item::WarmUp => "Prepares Windows' protected playback as Prestissimo starts, so the first song starts at once",
             Item::KeepPlaying => "Closing the window leaves Prestissimo playing; its icon by the clock opens it again",
             Item::Lyrics => "Opens the lyrics pane when Prestissimo starts (l shows or hides it any time)",
-            Item::HideExplicit => "Leaves explicit songs out of search results, pages, Autoplay and stations",
+            Item::HideSongs => {
+                "Leaves explicit songs, or the clean versions of them, out of search results, pages, Autoplay and stations (and the albums marked so)"
+            }
             Item::SoundOutput => "Where everything plays: Apple Music and every plugin, on the output chosen below",
             Item::Output(_) => "Enter plays Apple Music and every plugin on this output at once; it is remembered, and when it goes away the system default plays",
             Item::SoundSettings => "Opens Windows' sound settings",
@@ -237,7 +240,7 @@ pub const ROWS: &[Row] = &[
     Row::Item(Item::WarmUp),
     Row::Item(Item::KeepPlaying),
     Row::Item(Item::Lyrics),
-    Row::Item(Item::HideExplicit),
+    Row::Item(Item::HideSongs),
     Row::Item(Item::SoundOutput),
     // The outputs found follow it (see [`App::rebuild_settings_rows`]).
     Row::Item(Item::Output(0)),
@@ -461,7 +464,8 @@ pub struct Settings {
     pub keys_max: std::cell::Cell<usize>,
     pub confirm: Option<Confirm>,
     pub lyrics: bool,
-    pub hide_explicit: bool,
+    /// Which songs are left out (Settings' Hide songs).
+    pub hide: Hide,
     pub warm_up: bool,
     pub keep_playing: bool,
     pub auto_sync: AutoSync,
@@ -499,7 +503,7 @@ impl Settings {
             rows: ROWS.to_vec(),
             cursor: Cursor { selected: first, top: 0 },
             lyrics: saved.lyrics,
-            hide_explicit: saved.hide_explicit,
+            hide: saved.hide,
             warm_up: saved.warm_up,
             keep_playing: saved.keep_playing,
             auto_sync: saved.auto_sync,
@@ -802,7 +806,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Item::WarmUp => flag(s.warm_up),
             Item::KeepPlaying => flag(s.keep_playing),
             Item::Lyrics => flag(s.lyrics),
-            Item::HideExplicit => flag(s.hide_explicit),
+            Item::HideSongs => text(s.hide.label(), Tone::Choice),
             Item::SoundOutput if self.player.no_output => text("No output is active: connect speakers or headphones", Tone::Warn),
             Item::SoundOutput if self.output.is_absent() => {
                 text(&format!("{} is not available: playing on the system default", self.output.name()), Tone::Warn)
@@ -918,7 +922,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.settings.plugins.market = None;
         self.dirty = true;
         // The sidebar's cursor goes back to the view, unless the user is choosing in it, and the
-        // view's page is brought up to date (Hide explicit songs may have changed).
+        // view's page is brought up to date (Hide songs may have changed).
         // In a plugin's mode there is no view under Settings to bring up to date: Apple Music's
         // pages are asked for when its mode is back.
         if !self.sidebar.focused && self.plugin.is_none() {
@@ -1315,7 +1319,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     "Lyrics stay closed when Prestissimo starts (l shows them)".into()
                 });
             }
-            Item::HideExplicit => self.toggle_hide_explicit(),
             Item::Plugin(i) => self.toggle_plugin(i),
             Item::Sidebar => {
                 self.flip_sidebar();
@@ -1328,6 +1331,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     AutoSync::Off => "Auto sync off: the library syncs when Prestissimo starts, or with Sync now".into(),
                     every => format!("Your library syncs every {} while Prestissimo runs", every.label().trim_start_matches("1 ")),
                 });
+            }
+            Item::HideSongs => {
+                let hide = cycle(&Hide::ALL, self.settings.hide, step);
+                self.set_hide(hide);
             }
             Item::OpenOn => {
                 self.settings.open_on = cycle(&OpenOn::ALL, self.settings.open_on, step);
@@ -1365,29 +1372,41 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
     }
 
-    fn toggle_hide_explicit(&mut self) {
-        let hide = !self.settings.hide_explicit;
-        self.settings.hide_explicit = hide;
+    /// Hide songs changed to `hide`: what is on screen follows at once.
+    fn set_hide(&mut self, hide: Hide) {
+        self.settings.hide = hide;
         // Search afresh: the library's results now, Apple Music's again (its worker remembers
         // them, so that is quick).
         self.search.catalog = Default::default();
         self.search.dirty = !self.search.query.trim().is_empty();
-        // Pages: with it on, their explicit songs leave at once (the ones opened on top too, so
-        // `P` and `S` on an artist's page never play one); either way they are asked for again
-        // (the browse worker remembers them, so that is quick).
-        self.explicit_changed(hide);
-        // An album opened from search.
-        if hide {
+        // Pages: what the choice hides leaves them at once (the ones opened on top too, so `P`
+        // and `S` on an artist's page never play one); either way they are asked for again (the
+        // browse worker remembers them, so that is quick), which brings back what the choice
+        // before it had hidden.
+        self.hide_changed(hide);
+        // An album opened from search lists its songs again under the new choice (which brings
+        // back what the choice before it had hidden). One that cannot be asked for again (no
+        // album worker, no catalogue id) only loses the songs the new choice hides.
+        let open = self.search.album.as_ref().map(|a| (a.open.item.clone(), a.from_catalog, a.open.cursor.selected));
+        if let Some((album, from_catalog, selected)) = open {
             let rows = self.open_rows();
-            if let Some(a) = self.search.album.as_mut() {
-                a.open.songs.retain(|s| !s.explicit);
-                a.open.cursor.fit(a.open.songs.len(), rows);
+            if !from_catalog || (album.catalog_id.is_some() && self.album_fetcher.is_some()) {
+                self.open_search_album(album, from_catalog);
+                if let Some(a) = self.search.album.as_mut() {
+                    a.open.cursor.selected = selected;
+                    a.open.cursor.fit(a.open.songs.len(), rows);
+                }
+            } else if hide.is_on() {
+                if let Some(a) = self.search.album.as_mut() {
+                    a.open.songs.retain(|s| !hide.hides(s.rating));
+                    a.open.cursor.fit(a.open.songs.len(), rows);
+                }
             }
         }
-        self.status = Some(if hide {
-            "Explicit songs are hidden from search, pages, Autoplay and stations".into()
-        } else {
-            "Explicit songs show again".into()
+        self.status = Some(match hide {
+            Hide::Off => "Every song shows again".into(),
+            Hide::Explicit => "Explicit songs are hidden from search, pages, Autoplay and stations".into(),
+            Hide::Clean => "Clean versions are hidden from search, pages, Autoplay and stations: the originals show".into(),
         });
     }
 
@@ -1686,52 +1705,58 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.autoplay_resume = false;
     }
 
-    // ---- Hide explicit songs ----
+    // ---- Hide songs ----
 
-    /// A background answer without its explicit songs, when Hide explicit songs is on: Apple
-    /// Music's search answers (and an album's tracks opened from them), pages and Autoplay's songs.
-    /// A station's songs are filtered where they arrive (see [`crate::pages`]: a batch the filter
-    /// emptied asks for more). Everything else passes as it came.
-    pub(crate) fn hide_explicit_in(&self, update: Update) -> Update {
-        if !self.settings.hide_explicit {
+    /// A background answer without the songs and albums Hide songs leaves out: Apple Music's
+    /// search answers (and an album's tracks opened from them), pages and Autoplay's songs. A
+    /// station's songs are filtered where they arrive (see [`crate::pages`]: a batch the filter
+    /// emptied asks for more). Everything else passes as it came. With nothing hidden the answer
+    /// is returned as it is, so the common case costs one comparison.
+    pub(crate) fn hide_in(&self, update: Update) -> Update {
+        let hide = self.settings.hide;
+        if !hide.is_on() {
             return update;
         }
-        let clean = |item: &PageItem| !matches!(item, PageItem::Song(s) if s.explicit);
         match update {
             Update::CatalogResults { query, mut found } => {
-                found.songs.retain(|s| !s.explicit);
-                found.top.retain(clean);
+                found.songs.retain(|s| !hide.hides(s.rating));
+                found.albums.retain(|a| !hide.hides(a.rating));
+                found.top.retain(|item| !item_hidden(hide, item));
                 Update::CatalogResults { query, found }
             }
-            Update::CatalogAlbumTracks { album_id, songs } => Update::CatalogAlbumTracks { album_id, songs: self.without_explicit(songs) },
-            Update::AutoplaySongs { seed, songs } => Update::AutoplaySongs { seed, songs: self.without_explicit(songs) },
-            Update::Page { key, page } => Update::Page { key, page: page.map(|p| self.page_without_explicit(p)) },
+            Update::CatalogAlbumTracks { album_id, songs } => Update::CatalogAlbumTracks { album_id, songs: self.without_hidden(songs) },
+            Update::AutoplaySongs { seed, songs } => Update::AutoplaySongs { seed, songs: self.without_hidden(songs) },
+            Update::Page { key, page } => Update::Page { key, page: page.map(|p| self.page_without_hidden(p)) },
             other => other,
         }
     }
 
-    /// `songs` without the explicit ones, when Hide explicit songs is on.
-    pub(crate) fn without_explicit(&self, mut songs: Vec<Song>) -> Vec<Song> {
-        if self.settings.hide_explicit {
-            songs.retain(|s| !s.explicit);
+    /// `songs` without the ones Hide songs leaves out.
+    pub(crate) fn without_hidden(&self, mut songs: Vec<Song>) -> Vec<Song> {
+        let hide = self.settings.hide;
+        if hide.is_on() {
+            songs.retain(|s| !hide.hides(s.rating));
         }
         songs
     }
 
-    /// A page without its explicit songs, when Hide explicit songs is on.
-    pub(crate) fn page_without_explicit(&self, mut page: Page) -> Page {
-        if self.settings.hide_explicit {
+    /// A page without the songs and albums Hide songs leaves out.
+    pub(crate) fn page_without_hidden(&self, mut page: Page) -> Page {
+        let hide = self.settings.hide;
+        if hide.is_on() {
             for shelf in &mut page.shelves {
-                shelf.items.retain(|item| !matches!(item, PageItem::Song(s) if s.explicit));
+                shelf.items.retain(|item| !item_hidden(hide, item));
             }
         }
         page
     }
 
-    /// The search view's library results without the explicit ones, when Hide explicit songs is on.
-    pub(crate) fn drop_explicit_results(&mut self) {
-        if self.settings.hide_explicit {
-            self.search.results.retain(|s| !s.explicit);
+    /// The search view's library results (songs and albums) without the ones Hide songs leaves out.
+    pub(crate) fn drop_hidden_results(&mut self) {
+        let hide = self.settings.hide;
+        if hide.is_on() {
+            self.search.results.retain(|s| !hide.hides(s.rating));
+            self.search.albums.retain(|a| !hide.hides(a.rating));
         }
     }
 
@@ -1742,13 +1767,22 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let s = &self.settings;
         Saved {
             lyrics: s.lyrics,
-            hide_explicit: s.hide_explicit,
+            hide: s.hide,
             warm_up: s.warm_up,
             keep_playing: s.keep_playing,
             auto_sync: s.auto_sync,
             open_on: s.open_on,
             ..base
         }
+    }
+}
+
+/// Whether Hide songs' `hide` leaves a page item out: a song or an album with the rating it names.
+pub(crate) fn item_hidden(hide: Hide, item: &PageItem) -> bool {
+    match item {
+        PageItem::Song(s) => hide.hides(s.rating),
+        PageItem::Album(a) => hide.hides(a.rating),
+        _ => false,
     }
 }
 
@@ -2091,6 +2125,7 @@ mod tests {
     use crate::app::View;
     use crossterm::event::{KeyEvent, KeyModifiers};
     use prestissimo_apple::browse::{Shelf, Station};
+    use prestissimo_apple::{Album, Rating};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use std::cell::RefCell;
@@ -2101,6 +2136,10 @@ mod tests {
     type Asked = Rc<RefCell<Vec<Request>>>;
 
     fn song(i: usize, explicit: bool) -> Song {
+        rated(i, if explicit { Rating::Explicit } else { Rating::None })
+    }
+
+    fn rated(i: usize, rating: Rating) -> Song {
         Song {
             catalog_id: Some(format!("c{i}")),
             library_id: Some(format!("i.{i}")),
@@ -2108,7 +2147,7 @@ mod tests {
             artist: format!("Artist {}", i % 3),
             album: format!("Album {}", i / 4),
             duration_ms: 200_000,
-            explicit,
+            rating,
             ..Default::default()
         }
     }
@@ -2381,11 +2420,14 @@ mod tests {
         let path = temp_state("round-trip");
         let mut app = app_with(Saved { view: View::Albums, ..Saved::default() });
         let before = app.saved();
-        assert_eq!((before.lyrics, before.hide_explicit, before.warm_up, before.keep_playing), (false, false, true, true));
-        for item in [Item::Autoplay, Item::WarmUp, Item::KeepPlaying, Item::Lyrics, Item::HideExplicit, Item::Sidebar] {
+        assert_eq!((before.lyrics, before.hide, before.warm_up, before.keep_playing), (false, Hide::Off, true, true));
+        for item in [Item::Autoplay, Item::WarmUp, Item::KeepPlaying, Item::Lyrics, Item::Sidebar] {
             select(&mut app, item);
             key(&mut app, KeyCode::Enter);
         }
+        select(&mut app, Item::HideSongs);
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Right);
         select(&mut app, Item::AutoSync);
         key(&mut app, KeyCode::Right);
         key(&mut app, KeyCode::Right);
@@ -2397,7 +2439,7 @@ mod tests {
             warm_up: false,
             keep_playing: false,
             lyrics: true,
-            hide_explicit: true,
+            hide: Hide::Clean,
             sidebar: false,
             auto_sync: AutoSync::SixHours,
             open_on: OpenOn::Last,
@@ -2414,12 +2456,15 @@ mod tests {
         assert_eq!(again.saved(), want);
         assert_eq!(again.settings_value(Item::AutoSync), ("6 hours".to_string(), Tone::Choice));
         assert_eq!(again.settings_value(Item::OpenOn), ("Last screen".to_string(), Tone::Choice));
-        assert_eq!(again.settings_value(Item::HideExplicit).1, Tone::On);
+        assert_eq!(again.settings_value(Item::HideSongs), ("Clean versions".to_string(), Tone::Choice));
         // Each again: back to how it was.
-        for item in [Item::Autoplay, Item::WarmUp, Item::KeepPlaying, Item::Lyrics, Item::HideExplicit, Item::Sidebar] {
+        for item in [Item::Autoplay, Item::WarmUp, Item::KeepPlaying, Item::Lyrics, Item::Sidebar] {
             select(&mut app, item);
             key(&mut app, KeyCode::Char(' '));
         }
+        select(&mut app, Item::HideSongs);
+        key(&mut app, KeyCode::Left);
+        key(&mut app, KeyCode::Left);
         select(&mut app, Item::AutoSync);
         key(&mut app, KeyCode::Left);
         key(&mut app, KeyCode::Left);
@@ -2482,7 +2527,7 @@ mod tests {
         let app = App::new(FakeCatalog::demo(10), RecordingEngine::default(), Saved { view: loaded.start_view(), ..loaded });
         assert_eq!(app.view(), View::Home, "Open on: Home, as before");
         assert!(!app.lyrics_shown());
-        assert_eq!(app.settings_value(Item::HideExplicit), ("Off".to_string(), Tone::Off));
+        assert_eq!(app.settings_value(Item::HideSongs), ("Off".to_string(), Tone::Choice));
         assert_eq!(app.settings_value(Item::WarmUp), ("On".to_string(), Tone::On));
         assert_eq!(app.settings_value(Item::KeepPlaying), ("On".to_string(), Tone::On));
         assert!(app.keep_playing());
@@ -2514,25 +2559,26 @@ mod tests {
         }
         assert_eq!(app.search_results().len(), 12);
         key(&mut app, KeyCode::Esc);
-        select(&mut app, Item::HideExplicit);
+        select(&mut app, Item::HideSongs);
         key(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings.hide, Hide::Explicit);
         key(&mut app, KeyCode::Esc);
         assert_eq!(app.search_results().len(), 6, "searched again without them");
-        assert!(app.search_results().iter().all(|s| !s.explicit));
+        assert!(app.search_results().iter().all(|s| !s.rating.is_explicit()));
         // Apple Music's answers to a search, and an album's tracks opened from it.
         let found = crate::online::Found {
             songs: vec![song(100, true), song(101, false)],
             top: vec![PageItem::Song(song(102, true)), PageItem::Song(song(103, false))],
             ..Default::default()
         };
-        match app.hide_explicit_in(Update::CatalogResults { query: "song".into(), found }) {
+        match app.hide_in(Update::CatalogResults { query: "song".into(), found }) {
             Update::CatalogResults { found, .. } => {
                 assert_eq!(found.songs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Song 101"]);
                 assert!(matches!(found.top.as_slice(), [PageItem::Song(s)] if s.name == "Song 103"));
             }
             other => panic!("{other:?}"),
         }
-        match app.hide_explicit_in(Update::CatalogAlbumTracks { album_id: "1".into(), songs: vec![song(104, true), song(105, false)] }) {
+        match app.hide_in(Update::CatalogAlbumTracks { album_id: "1".into(), songs: vec![song(104, true), song(105, false)] }) {
             Update::CatalogAlbumTracks { songs, .. } => assert_eq!(songs.len(), 1),
             other => panic!("{other:?}"),
         }
@@ -2558,11 +2604,128 @@ mod tests {
         deliver(&mut app, Update::StationTracks { station_id: "ra.1".into(), songs: vec![song(40, true), song(41, false), song(42, false)] });
         let queued: Vec<&str> = app.queue().entries().iter().map(|e| e.song.name.as_str()).collect();
         assert_eq!(queued, ["Song 041", "Song 042"]);
-        // Off again: they come back.
-        select(&mut app, Item::HideExplicit);
+        // Off again (Enter goes to Clean versions, which leaves explicit songs alone, and Enter
+        // once more goes round to Off): they come back.
+        select(&mut app, Item::HideSongs);
         key(&mut app, KeyCode::Enter);
-        assert_eq!(app.without_explicit(vec![song(1, true)]).len(), 1);
-        assert!(matches!(app.hide_explicit_in(Update::StationTracks { station_id: "x".into(), songs: vec![song(1, true)] }), Update::StationTracks { songs, .. } if songs.len() == 1));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.settings.hide, Hide::Off);
+        assert_eq!(app.without_hidden(vec![song(1, true)]).len(), 1);
+        assert!(matches!(app.hide_in(Update::StationTracks { station_id: "x".into(), songs: vec![song(1, true)] }), Update::StationTracks { songs, .. } if songs.len() == 1));
+    }
+
+    /// The same paths for Hide songs on "Clean versions": the songs Apple marks clean go, the
+    /// explicit ones and the ones with no rating stay.
+    #[test]
+    fn hidden_clean_versions_leave_search_pages_autoplay_and_stations() {
+        // The library: songs 0 to 11. Edits are 0, 3, 6 and 9; explicit are 1 and 5; the rest have
+        // no rating.
+        let songs: Vec<Song> = (0..12)
+            .map(|i| rated(i, if i % 3 == 0 { Rating::Clean } else if i % 4 == 1 { Rating::Explicit } else { Rating::None }))
+            .collect();
+        let mut app = App::new(FakeCatalog::new(songs), RecordingEngine::default(), Saved { view: View::Songs, ..Saved::default() });
+        app.resize(120, 50);
+        let (n, inbox) = inbox();
+        app.set_inbox(inbox);
+        let deliver = |app: &mut TestApp, u: Update| {
+            n.send(u);
+            app.poll_inbox();
+            app.prepare();
+        };
+        let pages: Rc<RefCell<Vec<crate::pages::BrowseRequest>>> = Rc::default();
+        let p = pages.clone();
+        app.set_browse_source(move |r| p.borrow_mut().push(r));
+        let autoplay: Rc<RefCell<Vec<crate::autoplay::Request>>> = Rc::default();
+        let a = autoplay.clone();
+        app.set_autoplay_source(move |r| a.borrow_mut().push(r));
+        ch(&mut app, '/');
+        for c in "song".chars() {
+            ch(&mut app, c);
+        }
+        assert_eq!(app.search_results().len(), 12);
+        key(&mut app, KeyCode::Esc);
+        // One Right from Off is Explicit, the next is Clean versions.
+        select(&mut app, Item::HideSongs);
+        key(&mut app, KeyCode::Right);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.search_results().len(), 10, "explicit songs 1 and 5 left");
+        select(&mut app, Item::HideSongs);
+        key(&mut app, KeyCode::Right);
+        assert_eq!(app.settings.hide, Hide::Clean);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.search_results().len(), 8, "searched again: songs 0, 3, 6 and 9 are edits");
+        assert!(app.search_results().iter().all(|s| !s.rating.is_clean()));
+        assert_eq!(app.search_results().iter().filter(|s| s.rating.is_explicit()).count(), 2, "the explicit originals stay");
+        // The library's albums in a search leave too, by their own rating.
+        app.search.albums = vec![
+            Album { name: "Edited".into(), rating: Rating::Clean, ..Album::default() },
+            Album { name: "Original".into(), rating: Rating::Explicit, ..Album::default() },
+            Album { name: "Plain".into(), ..Album::default() },
+        ];
+        app.drop_hidden_results();
+        assert_eq!(app.search.albums.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Original", "Plain"]);
+        // Apple Music's answers: songs, albums and Top Results; and an album's tracks opened from it.
+        let found = crate::online::Found {
+            songs: vec![rated(100, Rating::Clean), rated(101, Rating::Explicit), rated(102, Rating::None)],
+            albums: vec![
+                Album { name: "Edition A".into(), rating: Rating::Clean, ..Album::default() },
+                Album { name: "Edition B".into(), rating: Rating::Explicit, ..Album::default() },
+            ],
+            top: vec![
+                PageItem::Song(rated(103, Rating::Clean)),
+                PageItem::Song(rated(104, Rating::Explicit)),
+                PageItem::Album(Album { name: "Top Edition".into(), rating: Rating::Clean, ..Album::default() }),
+                PageItem::Album(Album { name: "Top Original".into(), rating: Rating::None, ..Album::default() }),
+            ],
+            ..Default::default()
+        };
+        match app.hide_in(Update::CatalogResults { query: "song".into(), found }) {
+            Update::CatalogResults { found, .. } => {
+                assert_eq!(found.songs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Song 101", "Song 102"]);
+                assert_eq!(found.albums.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Edition B"]);
+                assert!(matches!(found.top.as_slice(), [PageItem::Song(s), PageItem::Album(a)] if s.name == "Song 104" && a.name == "Top Original"));
+            }
+            other => panic!("{other:?}"),
+        }
+        match app.hide_in(Update::CatalogAlbumTracks { album_id: "1".into(), songs: vec![rated(105, Rating::Clean), rated(106, Rating::None)] }) {
+            Update::CatalogAlbumTracks { songs, .. } => assert_eq!(songs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Song 106"]),
+            other => panic!("{other:?}"),
+        }
+        // Pages: a shelf of songs and albums loses the edits, the rest stays.
+        ch(&mut app, '1');
+        let shelf = Shelf {
+            title: "Hits".into(),
+            items: vec![
+                PageItem::Song(rated(20, Rating::Clean)),
+                PageItem::Song(rated(21, Rating::Explicit)),
+                PageItem::Album(Album { name: "Edited".into(), rating: Rating::Clean, ..Album::default() }),
+                PageItem::Album(Album { name: "Original".into(), rating: Rating::Explicit, ..Album::default() }),
+            ],
+        };
+        deliver(&mut app, Update::Page { key: "home".into(), page: Ok(Page { title: "Home".into(), shelves: vec![shelf], ..Page::default() }) });
+        let page = app.shown_page().unwrap();
+        assert!(matches!(page.page.shelves[0].items.as_slice(), [PageItem::Song(s), PageItem::Album(a)] if s.name == "Song 021" && a.name == "Original"));
+        // Autoplay: the edits it found never join the queue.
+        ch(&mut app, '5');
+        key(&mut app, KeyCode::End);
+        key(&mut app, KeyCode::Enter);
+        let seed = app.queue().current().unwrap().catalog_id.clone().unwrap();
+        assert_eq!(autoplay.borrow().len(), 1, "the last song asks for Autoplay");
+        let before = app.queue().len();
+        deliver(&mut app, Update::AutoplaySongs { seed, songs: vec![rated(30, Rating::Clean), rated(31, Rating::Explicit), rated(32, Rating::Clean), rated(33, Rating::None)] });
+        assert_eq!(app.queue().len(), before + 2);
+        let tail: Vec<&str> = app.queue().entries().iter().rev().take(2).map(|e| e.song.name.as_str()).collect();
+        assert_eq!(tail, ["Song 033", "Song 031"]);
+        // Stations: only the songs that are not edits play.
+        app.play_station(Station { id: "ra.1".into(), name: "Radio".into(), ..Station::default() });
+        deliver(&mut app, Update::StationTracks { station_id: "ra.1".into(), songs: vec![rated(40, Rating::Clean), rated(41, Rating::Explicit), rated(42, Rating::None)] });
+        let queued: Vec<&str> = app.queue().entries().iter().map(|e| e.song.name.as_str()).collect();
+        assert_eq!(queued, ["Song 041", "Song 042"]);
+        // Back to Explicit: edits pass and explicit songs do not.
+        select(&mut app, Item::HideSongs);
+        key(&mut app, KeyCode::Left);
+        assert_eq!(app.settings.hide, Hide::Explicit);
+        assert_eq!(app.without_hidden(vec![rated(1, Rating::Clean), rated(2, Rating::Explicit), rated(3, Rating::None)]).len(), 2);
     }
 
     #[test]
@@ -3283,7 +3446,7 @@ mod tests {
             app.settings.library.last_synced = Some("2026-12-12T00:00:00Z".into());
             let lines = screen(&app, w, 50);
             let text = lines.join("\n");
-            for want in ["Settings", "Account", "Signed in", "AU · Australia", "Playback", "Hide explicit songs", "System default", "Library", "2026-12-12 00:00 UTC", "AI assistants", "Claude Code", "claude.ai", "Interface", "Open on", "About and help", VERSION] {
+            for want in ["Settings", "Account", "Signed in", "AU · Australia", "Playback", "Hide songs", "System default", "Library", "2026-12-12 00:00 UTC", "AI assistants", "Claude Code", "claude.ai", "Interface", "Open on", "About and help", VERSION] {
                 assert!(text.contains(want), "{want} at {w} columns:\n{text}");
             }
             // The sidebar shows only at 100 columns, with Settings at its bottom.
@@ -3303,9 +3466,67 @@ mod tests {
         // A short window still draws, scrolled to the selection.
         let mut app = app();
         app.resize(80, 12);
-        select(&mut app, Item::HideExplicit);
+        select(&mut app, Item::HideSongs);
         let text = screen(&app, 80, 12).join("\n");
-        assert!(text.contains("Hide explicit songs"), "{text}");
+        assert!(text.contains("Hide songs"), "{text}");
+        assert!(text.contains("‹ Off ›"), "the choice shows with its arrows while selected:\n{text}");
+    }
+
+    #[test]
+    fn hide_songs_cycles_through_the_three_choices_and_says_what_each_does() {
+        let mut app = app();
+        assert_eq!(app.settings_value(Item::HideSongs), ("Off".to_string(), Tone::Choice));
+        select(&mut app, Item::HideSongs);
+        // Enter and Right go forward, Left back, round: show all, explicit, clean versions.
+        key(&mut app, KeyCode::Enter);
+        assert_eq!((app.settings.hide, app.settings_value(Item::HideSongs).0.as_str()), (Hide::Explicit, "Explicit songs"));
+        assert!(app.status().is_some_and(|s| s.starts_with("Explicit songs are hidden")), "{:?}", app.status());
+        key(&mut app, KeyCode::Right);
+        assert_eq!((app.settings.hide, app.settings_value(Item::HideSongs).0.as_str()), (Hide::Clean, "Clean versions"));
+        assert!(app.status().is_some_and(|s| s.starts_with("Clean versions are hidden") && s.contains("originals")), "{:?}", app.status());
+        key(&mut app, KeyCode::Char(' '));
+        assert_eq!(app.settings.hide, Hide::Off, "round to the start");
+        assert!(app.status().is_some_and(|s| s.contains("shows again")), "{:?}", app.status());
+        key(&mut app, KeyCode::Left);
+        assert_eq!(app.settings.hide, Hide::Clean, "Left goes back round");
+        key(&mut app, KeyCode::Left);
+        assert_eq!(app.settings.hide, Hide::Explicit);
+        // Only one choice is on at a time, and the saved state keeps it.
+        assert_eq!(app.saved().hide, Hide::Explicit);
+        let text = screen(&app, 120, 50).join("\n");
+        assert!(text.contains("Leaves explicit songs, or the clean versions of them"), "{text}");
+        assert_eq!(cycle(&Hide::ALL, Hide::Clean, 1), Hide::Off);
+        assert_eq!(cycle(&Hide::ALL, Hide::Off, -1), Hide::Clean);
+    }
+
+    #[test]
+    fn an_album_opened_from_search_lists_its_songs_again_when_hide_songs_changes() {
+        // One library album of four songs: song 1 is explicit, song 2 an edit.
+        let songs: Vec<Song> = (0..4)
+            .map(|i| Song { album: "Record".into(), artist: "Band".into(), ..rated(i, match i { 1 => Rating::Explicit, 2 => Rating::Clean, _ => Rating::None }) })
+            .collect();
+        let mut app = App::new(FakeCatalog::new(songs), RecordingEngine::default(), Saved { view: View::Search, ..Saved::default() });
+        app.resize(120, 50);
+        ch(&mut app, '/');
+        for c in "record".chars() {
+            ch(&mut app, c);
+        }
+        key(&mut app, KeyCode::Esc);
+        app.open_search_album(Album { name: "Record".into(), artist: "Band".into(), ..Album::default() }, false);
+        let names = |app: &TestApp| app.search.album.as_ref().unwrap().open.songs.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&app).len(), 4);
+        select(&mut app, Item::HideSongs);
+        key(&mut app, KeyCode::Right);
+        assert_eq!(names(&app), ["Song 000", "Song 002", "Song 003"], "explicit songs leave the open album");
+        key(&mut app, KeyCode::Right);
+        assert_eq!(names(&app), ["Song 000", "Song 001", "Song 003"], "the explicit one is back, the edit is gone");
+        key(&mut app, KeyCode::Right);
+        assert_eq!(names(&app).len(), 4, "and with nothing hidden they all show");
+        // An Apple Music album that cannot be asked for again (no album worker, here) only loses
+        // what the new choice hides.
+        app.search.album.as_mut().unwrap().from_catalog = true;
+        key(&mut app, KeyCode::Right);
+        assert_eq!(names(&app), ["Song 000", "Song 002", "Song 003"]);
     }
 
     struct FakeJobs {

@@ -14,7 +14,7 @@
 macro_rules! song_columns {
     () => {
         "catalog_id, library_id, name, artist, album, album_artist, duration_ms, track_number, \
-         disc_number, year, genre, artwork, explicit, date_added"
+         disc_number, year, genre, artwork, rating, date_added"
     };
 }
 
@@ -22,7 +22,7 @@ macro_rules! song_columns {
 macro_rules! song_columns_s {
     () => {
         "s.catalog_id, s.library_id, s.name, s.artist, s.album, s.album_artist, s.duration_ms, \
-         s.track_number, s.disc_number, s.year, s.genre, s.artwork, s.explicit, s.date_added"
+         s.track_number, s.disc_number, s.year, s.genre, s.artwork, s.rating, s.date_added"
     };
 }
 
@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-pub use prestissimo_apple::{Album, Artist, Playlist, Song};
+pub use prestissimo_apple::{Album, Artist, Playlist, Rating, Song};
 pub use fold::fold;
 
 /// What a sync reads from. Implemented for `prestissimo_apple::Client` by the app; tests use fakes.
@@ -361,7 +361,7 @@ impl Library {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT catalog_id, library_id, name, artist, year, track_count, artwork, date_added \
+            "SELECT catalog_id, library_id, name, artist, year, track_count, artwork, date_added, rating \
              FROM albums WHERE id > ?1 ORDER BY id LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![to_i64(offset), to_i64(limit)], row_to_album)?;
@@ -580,13 +580,13 @@ pub(crate) fn row_to_song(r: &Row<'_>) -> rusqlite::Result<Song> {
         year: r.get(9)?,
         genre: r.get(10)?,
         artwork: r.get(11)?,
-        explicit: r.get(12)?,
+        rating: Rating::from_code(r.get(12)?),
         date_added: r.get(13)?,
     })
 }
 
 /// Reads one album from `catalog_id, library_id, name, artist, year, track_count, artwork,
-/// date_added`.
+/// date_added, rating`.
 pub(crate) fn row_to_album(r: &Row<'_>) -> rusqlite::Result<Album> {
     Ok(Album {
         catalog_id: r.get(0)?,
@@ -596,6 +596,7 @@ pub(crate) fn row_to_album(r: &Row<'_>) -> rusqlite::Result<Album> {
         year: r.get(4)?,
         track_count: r.get(5)?,
         artwork: r.get(6)?,
+        rating: Rating::from_code(r.get(8)?),
         date_added: r.get(7)?,
     })
 }

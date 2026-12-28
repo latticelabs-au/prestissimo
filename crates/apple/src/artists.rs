@@ -159,7 +159,7 @@ mod tests {
         assert_eq!(s[1].artist, "Main Artist");
         assert_eq!(s[1].duration_ms, 181_000);
         assert_eq!(s[1].year, Some(2019));
-        assert!(s[1].explicit);
+        assert_eq!(s[1].rating, crate::models::Rating::Explicit);
         assert_eq!(s[2].name, "Elsewhere Only");
         // The same view carried inside an artist (`?views=top-songs`).
         let inside = view_body(ARTIST_WITH_VIEW, "top-songs", wire::song).unwrap();

@@ -9,6 +9,7 @@
 
 use crate::app::View;
 use anyhow::{Context, Result};
+use prestissimo_apple::Rating;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,8 +24,9 @@ pub struct Saved {
     pub sidebar: bool,
     /// The lyrics pane is open when the player starts (Settings; off unless turned on).
     pub lyrics: bool,
-    /// Explicit songs are left out of search results, pages, Autoplay and stations (Settings).
-    pub hide_explicit: bool,
+    /// Which songs are left out of search results, pages, Autoplay and stations: none, the
+    /// explicit ones, or the clean versions (Settings' "Hide songs"; none by default).
+    pub hide: Hide,
     /// The engine warms Windows' protected playback path as the player starts (Settings; on
     /// unless turned off).
     pub warm_up: bool,
@@ -45,7 +47,7 @@ impl Default for Saved {
             autoplay: true,
             sidebar: true,
             lyrics: false,
-            hide_explicit: false,
+            hide: Hide::Off,
             warm_up: true,
             keep_playing: true,
             auto_sync: AutoSync::Off,
@@ -63,6 +65,59 @@ impl Saved {
             OpenOn::Songs => View::Songs,
             OpenOn::Last => self.view,
         }
+    }
+}
+
+/// Which songs Settings' "Hide songs" leaves out, wherever they are listed from Apple Music, and
+/// from the library's search results. One choice of three, so the two filters can never both be on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hide {
+    /// Everything shows.
+    #[default]
+    Off,
+    /// Songs Apple rates explicit stay out.
+    Explicit,
+    /// Songs Apple rates clean (an edited version of an explicit one) stay out, so the original
+    /// shows; songs with no rating, which never had an edit, stay.
+    Clean,
+}
+
+impl Hide {
+    /// In the order Left and Right cycle through them.
+    pub const ALL: [Hide; 3] = [Hide::Off, Hide::Explicit, Hide::Clean];
+
+    /// The persisted name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Hide::Off => "off",
+            Hide::Explicit => "explicit",
+            Hide::Clean => "clean",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Hide> {
+        Hide::ALL.into_iter().find(|h| h.name() == name)
+    }
+
+    /// What Settings shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Hide::Off => "Off",
+            Hide::Explicit => "Explicit songs",
+            Hide::Clean => "Clean versions",
+        }
+    }
+
+    /// Whether anything is left out.
+    pub fn is_on(self) -> bool {
+        self != Hide::Off
+    }
+
+    /// Whether a song or album rated `rating` is left out: only the rating this choice names,
+    /// which is one comparison.
+    #[inline]
+    pub fn hides(self, rating: Rating) -> bool {
+        matches!((self, rating), (Hide::Explicit, Rating::Explicit) | (Hide::Clean, Rating::Clean))
     }
 }
 
@@ -196,8 +251,13 @@ pub fn load(path: &Path) -> Saved {
     if let Some(on) = flag("lyrics") {
         saved.lyrics = on;
     }
+    // Before "Hide songs" had three choices the file held a flag, "hide_explicit": it reads as
+    // hide explicit. The choice, once saved, wins over a flag left behind.
     if let Some(on) = flag("hide_explicit") {
-        saved.hide_explicit = on;
+        saved.hide = if on { Hide::Explicit } else { Hide::Off };
+    }
+    if let Some(hide) = json.get("hide").and_then(|v| v.as_str()).and_then(Hide::from_name) {
+        saved.hide = hide;
     }
     if let Some(on) = flag("warm_up") {
         saved.warm_up = on;
@@ -223,7 +283,7 @@ pub fn save(path: &Path, saved: &Saved) -> Result<()> {
         "autoplay": saved.autoplay,
         "sidebar": saved.sidebar,
         "lyrics": saved.lyrics,
-        "hide_explicit": saved.hide_explicit,
+        "hide": saved.hide.name(),
         "warm_up": saved.warm_up,
         "keep_playing": saved.keep_playing,
         "auto_sync": saved.auto_sync.name(),
@@ -352,10 +412,11 @@ mod tests {
         let base = Saved { volume: 0.3, view: View::Queue, ..Saved::default() };
         let mut cases = vec![
             Saved { lyrics: true, ..base },
-            Saved { hide_explicit: true, ..base },
+            Saved { hide: Hide::Explicit, ..base },
+            Saved { hide: Hide::Clean, ..base },
             Saved { warm_up: false, ..base },
             Saved { keep_playing: false, ..base },
-            Saved { lyrics: true, hide_explicit: true, warm_up: false, keep_playing: false, autoplay: false, sidebar: false, ..base },
+            Saved { lyrics: true, hide: Hide::Clean, warm_up: false, keep_playing: false, autoplay: false, sidebar: false, ..base },
         ];
         cases.extend(AutoSync::ALL.map(|auto_sync| Saved { auto_sync, ..base }));
         cases.extend(OpenOn::ALL.map(|open_on| Saved { open_on, ..base }));
@@ -370,9 +431,54 @@ mod tests {
         for o in OpenOn::ALL {
             assert_eq!(OpenOn::from_name(o.name()), Some(o));
         }
+        for h in Hide::ALL {
+            assert_eq!(Hide::from_name(h.name()), Some(h));
+        }
+        assert_eq!(Hide::from_name("both"), None);
         assert_eq!(AutoSync::from_name("2h"), None);
         assert_eq!(OpenOn::from_name("queue"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hide_songs_saves_as_a_choice_and_an_old_hide_explicit_flag_reads_as_explicit() {
+        let dir = std::env::temp_dir().join(format!("prestissimo-state-hide-test-{}", std::process::id()));
+        let path = dir.join("state.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Written under its own name, as the choice's name.
+        for hide in Hide::ALL {
+            save(&path, &Saved { hide, ..Saved::default() }).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(json.get("hide").and_then(|v| v.as_str()), Some(hide.name()));
+            assert_eq!(load(&path).hide, hide);
+        }
+        // What v0.3.1 and before wrote: a flag. On is hide explicit, off is show all.
+        std::fs::write(&path, r#"{"volume": 0.5, "hide_explicit": true}"#).unwrap();
+        assert_eq!(load(&path).hide, Hide::Explicit);
+        std::fs::write(&path, r#"{"volume": 0.5, "hide_explicit": false}"#).unwrap();
+        assert_eq!(load(&path).hide, Hide::Off);
+        // Saving over such a file writes the choice, and the choice wins over the flag left in it.
+        std::fs::write(&path, r#"{"volume": 0.5, "hide_explicit": true}"#).unwrap();
+        save(&path, &Saved { hide: Hide::Clean, ..Saved::default() }).unwrap();
+        assert_eq!(load(&path).hide, Hide::Clean);
+        save(&path, &Saved { hide: Hide::Off, ..Saved::default() }).unwrap();
+        assert_eq!(load(&path).hide, Hide::Off, "turned off, the flag left behind does not turn it back on");
+        // A name nobody wrote, or a value of another kind: the flag, else the default.
+        std::fs::write(&path, r#"{"hide": "both", "hide_explicit": true}"#).unwrap();
+        assert_eq!(load(&path).hide, Hide::Explicit);
+        std::fs::write(&path, r#"{"hide": 2}"#).unwrap();
+        assert_eq!(load(&path).hide, Hide::Off);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_choice_hides_only_the_rating_it_names() {
+        for rating in [Rating::None, Rating::Explicit, Rating::Clean] {
+            assert!(!Hide::Off.hides(rating), "show all hides nothing");
+        }
+        assert_eq!([Rating::None, Rating::Explicit, Rating::Clean].map(|r| Hide::Explicit.hides(r)), [false, true, false]);
+        assert_eq!([Rating::None, Rating::Explicit, Rating::Clean].map(|r| Hide::Clean.hides(r)), [false, false, true]);
+        assert_eq!(Hide::ALL.map(Hide::is_on), [false, true, true]);
     }
 
     #[test]
@@ -384,7 +490,7 @@ mod tests {
         std::fs::write(&path, "{\n  \"autoplay\": false,\n  \"sidebar\": false,\n  \"view\": \"playlists\",\n  \"volume\": 0.65\n}").unwrap();
         let s = load(&path);
         assert_eq!(s, Saved { volume: 0.65, view: View::Playlists, autoplay: false, sidebar: false, ..Saved::default() });
-        assert!(!s.lyrics && !s.hide_explicit && s.warm_up);
+        assert!(!s.lyrics && s.hide == Hide::Off && s.warm_up);
         assert_eq!((s.auto_sync, s.open_on), (AutoSync::Off, OpenOn::Home));
         assert_eq!(s.start_view(), View::Home, "it starts on Home, as before");
         // Values of the wrong kind or unknown names keep the defaults too.
