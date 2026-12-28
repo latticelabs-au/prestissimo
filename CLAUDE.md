@@ -260,8 +260,26 @@ Four executables, all built into `target\release` and expected to sit in one fol
       one, and a listener such as Remote Desktop is what keeps the read-back from being made. The
       status line says "copied" only for `Copied`; for `Unverified` it says the text was set but not
       checked. The one exception is a window in another Windows session than the player (the window
-      sends its session in `Attach`): each session has a clipboard of its own, so the player's is not
-      that window's user's, and the window is asked whatever the outcome (`Window::Elsewhere`).
+      sends its session in `Attach`, and `clipboard::note_window_session` keeps it for the worker):
+      each session has a clipboard of its own, so the player's is not that window's user's
+      (`Window::Elsewhere`). The player does not write at all for such a window: `clipboard::copy_for`
+      answers `Failed(OtherSession)` without calling the write (a write would replace what the
+      player's own session holds, which Remote Desktop carries to the machine at the other end), and
+      `finish` hands that to the window like any `Failed`. A write that landed while the window was
+      attaching is asked of the window as well, whatever its outcome.
+    - A copy is made once or not at all, and what is said of it is true of what was done
+      (`clipboard/thread.rs`, behind the `Os` trait so tests run it on a fake thread). Each hand-off
+      between the worker and the clipboard thread goes through a `Claim` (waiting, started by the
+      thread, or cancelled by the worker, once): the thread makes a copy only if it began its claim,
+      and the worker gives up on a copy only if it cancelled the claim. A copy whose wait ran out
+      before the thread began it is cancelled and is `Failed(NoAnswer)`, which the window is asked
+      for, and the thread leaves it. One the thread had begun is waited for `Waits::grace` more, and
+      is its own outcome when it answers, or `Unverified(NoAnswer)` when it does not, which the
+      window is never asked for. A thread that stopped (it cannot be sent to or woken, or ended with
+      the copy unread) is started again once. The thread's start is claimed the same way: a worker
+      that gives up on a slow start cancels it, and the late thread finds the claim cancelled (or its
+      starter gone), destroys the window it made and ends, so none is left behind. The log line says
+      "owner window not known" when the thread did not answer, not "no owner window".
     - Every outcome but `Copied` is one line to `headless.log`, worded by outcome: the Win32 error and
       the program that had the clipboard open, the window station, the player's session, the attached
       window's session, whether the owner window was made, and whether the job forbids clipboard

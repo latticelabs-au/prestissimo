@@ -1077,11 +1077,12 @@ fn serve_client(pipe: Pipe, notifier: &Notifier, timeout: Duration, link: Option
 
 /// A window that runs in another Windows session than the player is told in `headless.log`, since
 /// each session has a clipboard of its own: what the player puts on its own is not what that window's
-/// user pastes, so a copy is asked of the window's terminal instead (see [`crate::clipboard`]).
+/// user pastes, so a copy is asked of the window's terminal and the player writes none of its own
+/// (see [`crate::clipboard`]).
 fn log_other_session(window: Option<u32>) {
     if let (Some(window), Some(player)) = (window, crate::clipboard::session()) {
         if window != player {
-            crate::state::log_headless(&format!("a window in Windows session {window} attached to the player in session {player}: each session has its own clipboard, so a copy is asked of the window's terminal"));
+            crate::state::log_headless(&format!("a window in Windows session {window} attached to the player in session {player}: each session has its own clipboard, so a copy is asked of the window's terminal and the player writes none of its own"));
         }
     }
 }

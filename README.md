@@ -171,9 +171,10 @@ open it says which one, and if Windows gives Prestissimo no access to the clipbo
 When the clipboard cannot be set and a window is open, the window's terminal is asked to set it
 instead (OSC 52), and the status line says so: Windows Terminal does it while its window has focus,
 and other terminals may not. The same goes for a window in another Windows session than the player
-(Remote Desktop beside a console session), which has a clipboard of its own. A copy Windows took is
-never sent to the terminal as well. What went wrong with a copy is written to `headless.log`, never
-the text.
+(Remote Desktop beside a console session), which has a clipboard of its own: Prestissimo then leaves
+its own clipboard alone and asks only that window's terminal. Except for that window, a copy Windows
+took is never sent to the terminal as well. What went wrong with a copy is written to
+`headless.log`, never the text.
 
 Autoplay (on unless you turn it off with `o`): when the queue is about to run out, songs like its
 last one (that artist's top songs and similar artists') follow it, listed under "Autoplay" in the

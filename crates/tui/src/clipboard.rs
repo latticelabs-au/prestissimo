@@ -28,15 +28,32 @@
 //! ([`finish`]), once. The status line says which way it went, and says "copied" only for a copy
 //! that read back the same.
 //!
-//! The logic (what an outcome is, what it says, when a copy goes to the window) sits behind the
-//! [`Clipboard`] trait, so tests run it on a fake clipboard. The Windows one is the code at the
-//! bottom of this file; elsewhere there is no clipboard, and every copy fails saying so.
+//! The one exception is a window in another Windows session than the player's ([`Window::Elsewhere`]):
+//! each session has a clipboard of its own, so what the player writes is not what that window's user
+//! pastes from, and a write would only replace what the player's own session holds (a Remote Desktop
+//! session's clipboard goes on to the machine at the other end). So the player does not write at all
+//! when it knows of such a window ([`copy_for`], which answers [`Reason::OtherSession`]), and
+//! [`finish`] asks that window whatever the outcome, which also covers a write that landed while
+//! the window was attaching.
+//!
+//! A copy is made once or not at all, and what is said of it is true of what was done ([`thread`]):
+//! one that the thread has not begun when the worker's wait runs out is cancelled, and the thread
+//! leaves it, so a copy told as failed (and asked of the window) is never also made. One that the
+//! thread has begun is waited for a little longer, and when it still has not answered it is
+//! [`Outcome::Unverified`], which the window is never asked for.
+//!
+//! The logic (what an outcome is, what it says, when a copy goes to the window, how the thread is
+//! started, asked, waited for and given up on) sits behind the [`Clipboard`] and [`thread::Os`]
+//! traits, so tests run it on a fake clipboard and a fake thread. The Windows ones are the code at
+//! the bottom of this file; elsewhere there is no clipboard, and every copy fails saying so.
 //!
 //! The text copied is the user's: it is never logged and never in a `Debug` form here.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
+
+pub mod thread;
 
 /// How long a copy waits for another program to let go of the clipboard, in all.
 pub const OPEN_BUDGET: Duration = Duration::from_millis(1000);
@@ -68,7 +85,9 @@ pub enum Outcome {
 impl Outcome {
     /// Whether Windows took the text ([`Outcome::Copied`], [`Outcome::Replaced`] by another program
     /// after it, or [`Outcome::Unverified`]): nothing is sent to a window then, since a second
-    /// write close behind the first is what Remote Desktop's clipboard drops.
+    /// write close behind the first is what Remote Desktop's clipboard drops. The exception is a
+    /// window in another Windows session ([`Window::Elsewhere`]), which [`finish`] asks anyway: the
+    /// write went to the clipboard of the player's own session, which is not that window's.
     pub fn landed(&self) -> bool {
         !matches!(self, Outcome::Failed(_))
     }
@@ -109,6 +128,9 @@ pub enum Reason {
     Unavailable,
     /// The clipboard's thread did not answer in time.
     NoAnswer,
+    /// The window attached runs in another Windows session than the player, which has a clipboard
+    /// of its own: nothing was written (see [`copy_for`]).
+    OtherSession,
     /// It read back as other text, and the sequence number shows nothing else changed it.
     ReadBackDiffers,
     /// It held no text when read back, and the sequence number shows nothing else changed it.
@@ -132,6 +154,7 @@ impl Failure {
             Reason::Unchanged => "Windows did not change the clipboard".into(),
             Reason::Unavailable => "there is no clipboard here".into(),
             Reason::NoAnswer => "the clipboard did not answer in time".into(),
+            Reason::OtherSession => "the window and the player run in different Windows sessions, each with a clipboard of its own".into(),
             Reason::ReadBackDiffers => "it read back as other text, though nothing else changed the clipboard".into(),
             Reason::ReadBackNoText => "it held no text when read back, though nothing else changed the clipboard".into(),
             Reason::Windows { call, words } => format!("Windows refused ({call}: {words})"),
@@ -282,15 +305,18 @@ pub enum Window {
     /// session, or one of them did not say which.
     Here,
     /// One is attached from another Windows session than the player's. Each session has its own
-    /// clipboard, so what the player puts on its own is not the one the window's user pastes from.
+    /// clipboard, so what the player puts on its own is not the one the window's user pastes from:
+    /// the player writes none for it ([`copy_for`]), and the window is asked.
     Elsewhere,
 }
 
 /// Finishes a copy and returns the status line for it.
 ///
-/// - A write Windows took ([`Outcome::landed`]) is never sent to the window as well, except when
-///   the window is [`Window::Elsewhere`]: the write went to another session's clipboard, so it
-///   did not reach the user.
+/// - A write Windows took ([`Outcome::landed`]) is never sent to the window as well. The one
+///   exception is a window in another Windows session ([`Window::Elsewhere`]): the player does not
+///   write at all for one it knows of ([`copy_for`]), so a write that landed meets such a window
+///   only when it attached while the write was made, and that write went to the clipboard of the
+///   player's own session, which is not the window's.
 /// - One that did not (it failed, or it reached another session's clipboard) is handed to
 ///   `to_window` when a window is attached, which asks that window's terminal to set the clipboard
 ///   (OSC 52): once. `to_window` says whether the window took it. The terminal only sets the
@@ -347,6 +373,28 @@ impl Job {
     }
 }
 
+/// Whether the window that owns the clipboard could be made: without it Windows refuses the write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerWindow {
+    /// It was made.
+    Made,
+    /// The thread that makes it said it could not.
+    NotMade,
+    /// Not known: the thread did not answer in time (it may have made the window since), or no
+    /// thread was asked.
+    NotKnown,
+}
+
+impl OwnerWindow {
+    fn words(self) -> &'static str {
+        match self {
+            OwnerWindow::Made => "owner window made",
+            OwnerWindow::NotMade => "no owner window",
+            OwnerWindow::NotKnown => "owner window not known",
+        }
+    }
+}
+
 /// What explains a copy that did not work, read from the process that tried: its window station
 /// (each has a clipboard of its own), its session, the session of the window attached, whether the
 /// owner window could be made, and its job.
@@ -356,9 +404,7 @@ pub struct Diagnosis {
     pub session: Option<u32>,
     /// The Windows session of the window attached, when one is and said ([`note_window_session`]).
     pub window_session: Option<u32>,
-    /// Whether the window that owns the clipboard could be made: without it Windows refuses the
-    /// write.
-    pub owner_window: bool,
+    pub owner_window: OwnerWindow,
     pub job: Job,
 }
 
@@ -375,7 +421,7 @@ pub fn log_line(outcome: &Outcome, diagnosis: &Diagnosis) -> String {
     let code = if code != 0 { format!("Win32 error {code}") } else { "no Win32 error".to_owned() };
     let station = diagnosis.window_station.as_deref().unwrap_or("not known");
     let number = |session: Option<u32>| session.map_or_else(|| "not known".to_owned(), |s| s.to_string());
-    let owner = if diagnosis.owner_window { "owner window made" } else { "no owner window" };
+    let owner = diagnosis.owner_window.words();
     format!(
         "{what}; {code}; window station {station}; session {}; attached window's session {}; {owner}; {}",
         number(diagnosis.session),
@@ -396,9 +442,23 @@ pub fn note_window_session(session: Option<u32>) {
     WINDOW_SESSION.store(session.unwrap_or(NO_SESSION), Ordering::Relaxed);
 }
 
+/// The Windows session of the window attached, when one is and said.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn window_session() -> Option<u32> {
     Some(WINDOW_SESSION.load(Ordering::Relaxed)).filter(|&session| session != NO_SESSION)
+}
+
+/// Makes a copy for the window the player has now. When that window runs in another Windows session
+/// than the player ([`Window::Elsewhere`]) nothing is written: each session has a clipboard of its
+/// own, so the player's is not the one that window's user pastes from, and the write would only
+/// replace what the player's own session holds (a Remote Desktop session's clipboard goes on to the
+/// machine at the other end). The copy comes to [`Reason::OtherSession`], which [`finish`] always
+/// hands to the window. Otherwise `write` makes it, and says what is known of the owner window.
+pub fn copy_for(window: Window, write: impl FnOnce() -> (Outcome, OwnerWindow)) -> (Outcome, OwnerWindow) {
+    if window == Window::Elsewhere {
+        return (Outcome::Failed(Failure::new(Reason::OtherSession, 0)), OwnerWindow::NotKnown);
+    }
+    write()
 }
 
 /// The window the app has for a copy: `attached` says whether one is, and `window_session` is
@@ -436,11 +496,11 @@ pub fn copy(text: &str) -> Outcome {
 
 #[cfg(windows)]
 mod win32 {
+    use super::thread::{serve, Clips, Os, Request, Starter};
     use super::*;
     use std::ffi::c_void;
     use std::mem::size_of;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::{mpsc, Arc, Mutex, OnceLock};
+    use std::sync::{mpsc, OnceLock};
     use std::time::Instant;
     use windows::core::{w, BOOL, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, WPARAM};
@@ -466,11 +526,6 @@ mod win32 {
     const ERROR_OUTOFMEMORY: u32 = 14;
     /// Posted to the owner window to say a copy is waiting in the thread's queue.
     const WM_COPY_WAITING: u32 = WM_APP + 2;
-    /// How long the thread has to make its window, when a copy starts it.
-    const START_WAIT: Duration = Duration::from_secs(3);
-    /// How long a copy waits for the thread's answer: it can wait [`OPEN_BUDGET`] and then
-    /// [`READ_BACK_BUDGET`] for another program, and a copy before it may be ahead in the queue.
-    const ANSWER_WAIT: Duration = Duration::from_secs(5);
 
     /// The Win32 error in an error `windows` returned (its HRESULT is the error with the Win32
     /// facility on it).
@@ -643,26 +698,6 @@ mod win32 {
         }
     }
 
-    /// One copy, asked of the clipboard thread.
-    struct Request {
-        /// What to copy. Never logged, never in a `Debug` (this type has none).
-        text: String,
-        /// Set by the worker that gave up waiting: the thread then does not make the copy.
-        cancelled: Arc<AtomicBool>,
-        reply: mpsc::Sender<Outcome>,
-    }
-
-    /// The clipboard thread's way in: its queue of copies and its window (as a number: a window
-    /// handle is not `Send`).
-    #[derive(Clone)]
-    struct Thread {
-        copies: mpsc::Sender<Request>,
-        window: isize,
-    }
-
-    /// The clipboard thread, once a copy has started it. It runs until the player does.
-    static THREAD: Mutex<Option<Thread>> = Mutex::new(None);
-
     /// Makes the window that owns the clipboard: a message-only window of the system's STATIC class,
     /// made on the calling thread.
     fn make_owner() -> Result<HWND, Failure> {
@@ -675,17 +710,22 @@ mod win32 {
 
     /// The clipboard thread: it makes the owner window, says so, and then pumps messages for as
     /// long as the player runs. A message posted to the window means copies are waiting in the
-    /// queue, which are made one by one; every other message is the window's to answer.
-    fn run(copies: mpsc::Receiver<Request>, ready: mpsc::Sender<Result<isize, Failure>>) {
+    /// queue, which are made one by one ([`serve`]); every other message is the window's to answer.
+    fn run(copies: mpsc::Receiver<Request>, starter: Starter) {
         let owner = match make_owner() {
             Ok(owner) => owner,
-            Err(failure) => {
-                let _ = ready.send(Err(failure));
-                return;
-            }
+            Err(failure) => return starter.failed(failure),
         };
+        if !starter.announce(owner.0 as isize) {
+            // Nobody waits for this thread any more (the copy that started it gave up on a slow
+            // start): the window goes with it, so none is left with nobody to serve.
+            // SAFETY: the window this thread made.
+            unsafe {
+                let _ = DestroyWindow(owner);
+            }
+            return;
+        }
         let mut clipboard = Win32 { owner };
-        let _ = ready.send(Ok(owner.0 as isize));
         let mut msg = MSG::default();
         loop {
             // SAFETY: an out pointer to a local; the message is dispatched as Windows expects.
@@ -695,11 +735,7 @@ mod win32 {
                 _ => {}
             }
             if msg.message == WM_COPY_WAITING {
-                while let Ok(request) = copies.try_recv() {
-                    if !request.cancelled.load(Ordering::Relaxed) {
-                        let _ = request.reply.send(copy_with(&mut clipboard, &request.text));
-                    }
-                }
+                serve(&copies, &mut clipboard);
             } else {
                 // SAFETY: the message came from this thread's queue.
                 unsafe {
@@ -714,69 +750,22 @@ mod win32 {
         }
     }
 
-    /// The clipboard thread, started if no copy has yet (or the last one stopped).
-    fn thread() -> Result<Thread, Failure> {
-        let mut slot = THREAD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(thread) = slot.as_ref() {
-            return Ok(thread.clone());
-        }
-        let (copies, queue) = mpsc::channel();
-        let (ready, hear) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("clipboard".into())
-            .spawn(move || run(queue, ready))
-            .map_err(|e| Failure::new(Reason::Windows { call: "CreateThread", words: e.to_string() }, e.raw_os_error().map_or(0, |code| code as u32)))?;
-        let window = match hear.recv_timeout(START_WAIT) {
-            Ok(Ok(window)) => window,
-            Ok(Err(failure)) => return Err(failure),
-            Err(_) => return Err(Failure::new(Reason::NoAnswer, 0)),
-        };
-        let thread = Thread { copies, window };
-        *slot = Some(thread.clone());
-        Ok(thread)
-    }
+    /// Windows' threads and windows, for [`Clips`].
+    struct Real;
 
-    /// Forgets the clipboard thread (it stopped), if it is still `window`'s.
-    fn forget(window: isize) {
-        let mut slot = THREAD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.as_ref().is_some_and(|thread| thread.window == window) {
-            *slot = None;
+    impl Os for Real {
+        fn spawn(&self, copies: mpsc::Receiver<Request>, starter: Starter) -> std::io::Result<()> {
+            std::thread::Builder::new().name("clipboard".into()).spawn(move || run(copies, starter)).map(|_| ())
         }
-    }
 
-    /// Makes the copy on the clipboard thread and waits for how it went (on a worker's thread, never
-    /// the UI's). The second is whether the owner window could be made.
-    fn on_thread(text: &str) -> (Outcome, bool) {
-        // A thread that stopped is started again, once.
-        for _ in 0..2 {
-            let thread = match thread() {
-                Ok(thread) => thread,
-                Err(failure) => return (Outcome::Failed(failure), false),
-            };
-            let (reply, answer) = mpsc::channel();
-            let cancelled = Arc::new(AtomicBool::new(false));
-            if thread.copies.send(Request { text: text.to_owned(), cancelled: cancelled.clone(), reply }).is_err() {
-                forget(thread.window);
-                continue;
-            }
+        fn wake(&self, window: isize) -> bool {
             // SAFETY: a post to a window that may be gone is harmless: it fails.
-            let posted = unsafe { PostMessageW(Some(HWND(thread.window as *mut c_void)), WM_COPY_WAITING, WPARAM(0), LPARAM(0)) };
-            if posted.is_err() {
-                cancelled.store(true, Ordering::Relaxed);
-                forget(thread.window);
-                continue;
-            }
-            return match answer.recv_timeout(ANSWER_WAIT) {
-                Ok(outcome) => (outcome, true),
-                Err(_) => {
-                    // Not made if it has not started: the worker has said it failed.
-                    cancelled.store(true, Ordering::Relaxed);
-                    (Outcome::Failed(Failure::new(Reason::NoAnswer, 0)), true)
-                }
-            };
+            unsafe { PostMessageW(Some(HWND(window as *mut c_void)), WM_COPY_WAITING, WPARAM(0), LPARAM(0)) }.is_ok()
         }
-        (Outcome::Failed(Failure::new(Reason::NoAnswer, 0)), false)
     }
+
+    /// The clipboard thread, once a copy has started it. It runs until the player does.
+    static CLIPS: Clips<Real> = Clips::new(Real);
 
     /// The Windows session this process runs in, read once (None when Windows will not say).
     pub fn session() -> Option<u32> {
@@ -789,8 +778,8 @@ mod win32 {
     }
 
     /// What explains a copy that did not work, read from this process now. `owner_window` is
-    /// whether the window that owns the clipboard could be made.
-    fn diagnose(owner_window: bool) -> Diagnosis {
+    /// what is known of the window that owns the clipboard.
+    fn diagnose(owner_window: OwnerWindow) -> Diagnosis {
         // SAFETY: plain queries into buffers of the sizes given.
         unsafe {
             let window_station = GetProcessWindowStation().ok().and_then(|station| {
@@ -832,10 +821,12 @@ mod win32 {
 
     /// Puts `text` on the clipboard, checks it, and logs one line to `headless.log` when it did not
     /// come out as copied (failed, could not be checked, or changed by another program at once).
-    /// Runs on a worker's thread: it waits for the clipboard thread, which can wait a second or two
-    /// for another program.
+    /// Writes nothing when the window attached is in another Windows session ([`copy_for`]). Runs
+    /// on a worker's thread: it waits for the clipboard thread, which can wait a second or two for
+    /// another program.
     pub fn copy(text: &str) -> Outcome {
-        let (outcome, owner_window) = on_thread(text);
+        let window = window_for_sessions(true, window_session(), session());
+        let (outcome, owner_window) = copy_for(window, || CLIPS.copy(text));
         if outcome != Outcome::Copied {
             crate::state::log_headless(&log_line(&outcome, &diagnose(owner_window)));
         }
@@ -1088,6 +1079,7 @@ mod tests {
         assert_eq!(failed(Reason::Unchanged), "Windows did not change the clipboard");
         assert_eq!(failed(Reason::Unavailable), "there is no clipboard here");
         assert_eq!(failed(Reason::NoAnswer), "the clipboard did not answer in time");
+        assert_eq!(failed(Reason::OtherSession), "the window and the player run in different Windows sessions, each with a clipboard of its own");
         assert_eq!(failed(Reason::ReadBackNoText), "it held no text when read back, though nothing else changed the clipboard");
         assert_eq!(failed(Reason::Windows { call: "EmptyClipboard", words: "Access is denied.".into() }), "Windows refused (EmptyClipboard: Access is denied.)");
     }
@@ -1225,9 +1217,10 @@ mod tests {
         assert!(finish(update, Window::None, |_| true).starts_with("The update command was set on the clipboard but not checked"));
     }
 
-    /// The window is in another Windows session than the player: what the player put on its own
-    /// clipboard is not what the window's user pastes from, so the window's terminal is asked, whatever
-    /// the outcome, and the line never says it was copied.
+    /// The window attached while a write was being made, and is in another Windows session than the
+    /// player: what the player put on its own clipboard is not what the window's user pastes from, so
+    /// the window's terminal is asked, whatever the outcome, and the line never says it was copied.
+    /// (A window the player knows of in another session gets no write at all: `copy_for`.)
     #[test]
     fn a_window_in_another_session_is_asked_even_for_a_copy_that_landed() {
         for outcome in [Outcome::Copied, Outcome::Replaced, Outcome::Unverified(busy()), Outcome::Failed(busy())] {
@@ -1241,6 +1234,41 @@ mod tests {
         let (status, sent) = finished(Outcome::Copied, Window::Elsewhere, false);
         assert_eq!(sent.len(), 1);
         assert_eq!(status, "Could not copy the link: it went to the clipboard of the player's Windows session, which is not this window's");
+    }
+
+    /// A window in another Windows session has a clipboard of its own, so the player does not write
+    /// its own (it would replace what its session holds, and Remote Desktop would carry that to the
+    /// machine at the other end): the copy comes to `OtherSession` with no write made, and `finish`
+    /// hands it to the window, once.
+    #[test]
+    fn a_window_in_another_session_gets_no_write_by_the_player_and_is_asked_once() {
+        let written = RefCell::new(0);
+        let write = || {
+            *written.borrow_mut() += 1;
+            (Outcome::Copied, OwnerWindow::Made)
+        };
+        let (outcome, owner) = copy_for(Window::Elsewhere, write);
+        assert_eq!((outcome.clone(), owner), (Outcome::Failed(Failure::new(Reason::OtherSession, 0)), OwnerWindow::NotKnown));
+        assert_eq!(*written.borrow(), 0, "nothing was written");
+        assert!(!outcome.landed(), "so it goes on to the window");
+        let (status, sent) = finished(outcome, Window::Elsewhere, true);
+        assert_eq!(sent, ["https://music.apple.com/us/song/x/1"], "the text, once");
+        assert_eq!(status, "Asked the terminal to copy the link (the window and the player run in different Windows sessions, each with a clipboard of its own)");
+        // A window that would not take it is told as failed, with the reason.
+        let (status, _) = finished(Outcome::Failed(Failure::new(Reason::OtherSession, 0)), Window::Elsewhere, false);
+        assert_eq!(status, "Could not copy the link: the window and the player run in different Windows sessions, each with a clipboard of its own");
+    }
+
+    #[test]
+    fn a_window_here_or_none_gets_the_players_write() {
+        for window in [Window::Here, Window::None] {
+            let written = RefCell::new(0);
+            let (outcome, owner) = copy_for(window, || {
+                *written.borrow_mut() += 1;
+                (Outcome::Replaced, OwnerWindow::Made)
+            });
+            assert_eq!((outcome, owner, *written.borrow()), (Outcome::Replaced, OwnerWindow::Made, 1), "{window:?}: written once, and its outcome is kept");
+        }
     }
 
     #[test]
@@ -1262,7 +1290,7 @@ mod tests {
     }
 
     fn diagnosis() -> Diagnosis {
-        Diagnosis { window_station: Some("WinSta0".into()), session: Some(1), window_session: Some(2), owner_window: true, job: Job::Forbids { read: false, write: true } }
+        Diagnosis { window_station: Some("WinSta0".into()), session: Some(1), window_session: Some(2), owner_window: OwnerWindow::Made, job: Job::Forbids { read: false, write: true } }
     }
 
     #[test]
@@ -1273,7 +1301,7 @@ mod tests {
             log_line(&failed, &diagnosis),
             "the clipboard was not set: the clipboard is busy: Ditto.exe has it open; Win32 error 5; window station WinSta0; session 1; attached window's session 2; owner window made; a job that forbids clipboard writes"
         );
-        let unknown = Diagnosis { window_station: None, session: None, window_session: None, owner_window: false, job: Job::Unknown };
+        let unknown = Diagnosis { window_station: None, session: None, window_session: None, owner_window: OwnerWindow::NotMade, job: Job::Unknown };
         assert_eq!(
             log_line(&Outcome::Failed(Failure::new(Reason::Windows { call: "CreateWindowExW", words: "no".into() }, 0)), &unknown),
             "the clipboard was not set: Windows refused (CreateWindowExW: no); no Win32 error; window station not known; session not known; attached window's session not known; no owner window; a job that could not be read"
@@ -1281,6 +1309,18 @@ mod tests {
         for job in [Job::NotInJob, Job::Allows, Job::Forbids { read: true, write: false }, Job::Forbids { read: true, write: true }] {
             let line = log_line(&failed, &Diagnosis { job, ..diagnosis.clone() });
             assert!(line.ends_with(job.words()), "{line}");
+        }
+    }
+
+    /// A thread that did not answer may have made its window since: the line says it is not known,
+    /// not that there is none.
+    #[test]
+    fn the_log_line_says_when_the_owner_window_is_not_known() {
+        let line = log_line(&Outcome::Failed(Failure::new(Reason::NoAnswer, 0)), &Diagnosis { owner_window: OwnerWindow::NotKnown, ..diagnosis() });
+        assert!(line.contains("; owner window not known; "), "{line}");
+        assert!(!line.contains("no owner window"), "{line}");
+        for (owner, words) in [(OwnerWindow::Made, "owner window made"), (OwnerWindow::NotMade, "no owner window")] {
+            assert!(log_line(&Outcome::Failed(busy()), &Diagnosis { owner_window: owner, ..diagnosis() }).contains(&format!("; {words}; ")));
         }
     }
 

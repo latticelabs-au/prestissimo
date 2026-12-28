@@ -1135,7 +1135,8 @@ pub trait Doer: Send + 'static {
     /// The account's storefront ("us").
     fn storefront(&mut self) -> Result<String, String>;
     /// Puts `text` on the clipboard and checks it landed: waits for another program that has the
-    /// clipboard open, so only ever on the worker.
+    /// clipboard open, so only ever on the worker. It writes nothing when the window attached is in
+    /// another Windows session (the outcome says so, and the app asks the window).
     fn copy_to_clipboard(&mut self, text: &str) -> clipboard::Outcome;
     /// Pins (`pin`) or unpins a library item. Only the real Apple Music does; fakes refuse.
     fn pin(&mut self, item: &Item, pin: bool) -> Result<(), String> {
