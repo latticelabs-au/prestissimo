@@ -60,6 +60,15 @@ fn after<'a>(term: &'a Terminal<TestBackend>, name: &str) -> &'a Cell {
     &term.backend().buffer()[(x as u16 + name.chars().count() as u16 + 1, y)]
 }
 
+/// Where `needle` starts, in cells, on the first row that has `name`.
+fn column_of(term: &Terminal<TestBackend>, name: &str, needle: &str) -> usize {
+    screen(term)
+        .iter()
+        .find(|l| l.contains(name))
+        .and_then(|l| l.find(needle).map(|b| l[..b].chars().count()))
+        .unwrap_or_else(|| panic!("{needle} on the row of {name}:\n{}", screen(term).join("\n")))
+}
+
 /// Whether `cell` is the explicit mark: an E, bold, in the muted colour on the dim one.
 fn is_mark(cell: &Cell) -> bool {
     cell.symbol() == "E" && cell.fg == Color::Gray && cell.bg == Color::DarkGray && cell.modifier.contains(Modifier::BOLD)
@@ -186,6 +195,98 @@ fn the_search_view_marks_explicit_songs_and_albums_from_apple_music() {
     let col = |name: &str| s.iter().find(|l| l.contains(name)).and_then(|l| l.find("Pine Lowry").map(|b| l[..b].chars().count())).expect("the row");
     assert_eq!(col("Rough Edition"), col("Plain Edition"));
     assert_eq!(col("Rough Edition"), col("Edited Edition"));
+}
+
+/// The three songs of an album, all by the same artist, rated as `ratings` say.
+fn record(album: &str, tag: &str, ratings: [ContentRating; 3]) -> Vec<Song> {
+    ratings
+        .into_iter()
+        .enumerate()
+        .map(|(i, rating)| Song {
+            catalog_id: Some(format!("{tag}-{i}")),
+            name: format!("{tag} Song {}", i + 1),
+            artist: "Band".into(),
+            album: album.into(),
+            track_number: Some(i as u32 + 1),
+            duration_ms: 180_000,
+            rating,
+            ..Default::default()
+        })
+        .collect()
+}
+
+#[test]
+fn the_albums_view_and_an_opened_album_mark_what_is_explicit_and_move_no_column() {
+    let none = ContentRating::None;
+    let mut songs = record("Edited Record", "Edited", [ContentRating::Clean, none, none]);
+    songs.extend(record("Plain Record", "Plain", [none; 3]));
+    songs.extend(record("Rough Record", "Rough", [ContentRating::Explicit, none, ContentRating::Explicit]));
+    // An album's rating is its own: the library keeps Apple's for the album, not the songs'.
+    let catalog = FakeCatalog::new(songs).with_album_rating("Rough Record", ContentRating::Explicit).with_album_rating("Edited Record", ContentRating::Clean);
+    let mut app = new_app(catalog, View::Albums);
+    let mut term = terminal();
+    draw(&mut term, &app);
+    // The Albums view: the explicit album is marked, an edited one and a plain one are not.
+    assert!(is_mark(after(&term, "Rough Record")), "an explicit album:\n{}", screen(&term).join("\n"));
+    assert!(!is_mark(after(&term, "Edited Record")), "an edited album has none");
+    assert!(!is_mark(after(&term, "Plain Record")));
+    let artist = |name: &str| column_of(&term, name, "Band");
+    assert_eq!(artist("Rough Record"), artist("Plain Record"), "the mark moves no column");
+    assert_eq!(artist("Edited Record"), artist("Plain Record"));
+
+    // Open the explicit album (the third): its explicit tracks are marked, the others are not,
+    // and the time column is where it is on every row.
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    draw(&mut term, &app);
+    assert!(is_mark(after(&term, "Rough Song 1")), "an explicit track:\n{}", screen(&term).join("\n"));
+    assert!(!is_mark(after(&term, "Rough Song 2")));
+    assert!(is_mark(after(&term, "Rough Song 3")));
+    let time = |name: &str| column_of(&term, name, "3:00");
+    assert_eq!(time("Rough Song 1"), time("Rough Song 2"), "the mark moves no column");
+    assert_eq!(time("Rough Song 3"), time("Rough Song 2"));
+    // The title row names the album and carries no mark, as the title of an album opened from
+    // search does not: the tracks carry theirs.
+    assert!(!is_mark(after(&term, "Rough Record")), "{}", screen(&term)[1]);
+}
+
+#[test]
+fn a_shelf_drawn_as_a_list_marks_its_explicit_names_and_keeps_the_second_column() {
+    let album = |i: usize, rating: ContentRating| Album { catalog_id: Some(format!("a{i}")), name: format!("Listed Album {i}"), artist: "Made Up Band".into(), rating, ..Default::default() };
+    let song = Song { catalog_id: Some("s3".into()), name: "Listed Song 3".into(), artist: "Made Up Band".into(), duration_ms: 180_000, rating: ContentRating::Explicit, ..Default::default() };
+    // Recently Added draws its last shelf as one vertical list, not as cards.
+    let page = Page {
+        title: "Recently Added".into(),
+        shelves: vec![Shelf {
+            title: "Recently Added".into(),
+            items: vec![
+                Item::Album(album(0, ContentRating::Explicit)),
+                Item::Album(album(1, ContentRating::Clean)),
+                Item::Album(album(2, ContentRating::None)),
+                Item::Song(song),
+            ],
+        }],
+        ..Page::default()
+    };
+    let mut app = App::new(FakeCatalog::demo(50), RecordingEngine::default(), Saved { volume: 0.5, view: View::RecentlyAdded, sidebar: false, ..Saved::default() }).with_seed(5);
+    app.set_browse_source(|_| {});
+    let (notifier, inbox) = prestissimo_tui::inbox();
+    app.set_inbox(inbox);
+    app.resize(W, H);
+    notifier.send(Update::Page { key: prestissimo_tui::app::pages::RECENTLY_ADDED.into(), page: Ok(page) });
+    app.poll_inbox();
+    let mut term = terminal();
+    draw(&mut term, &app);
+    assert!(is_mark(after(&term, "Listed Album 0")), "an explicit album's row:\n{}", screen(&term).join("\n"));
+    assert!(!is_mark(after(&term, "Listed Album 1")), "an edited one has none");
+    assert!(!is_mark(after(&term, "Listed Album 2")));
+    assert!(is_mark(after(&term, "Listed Song 3")), "an explicit song's row");
+    // What each row says it is starts where it does on the others.
+    let by = |name: &str| column_of(&term, name, "Made Up Band");
+    assert_eq!(by("Listed Album 0"), by("Listed Album 2"), "the mark moves no column");
+    assert_eq!(by("Listed Album 1"), by("Listed Album 2"));
+    assert_eq!(by("Listed Song 3"), by("Listed Album 2"));
 }
 
 #[test]
