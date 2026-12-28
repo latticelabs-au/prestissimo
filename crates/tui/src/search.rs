@@ -158,6 +158,31 @@ pub struct SearchAlbum {
     pub loading: Option<String>,
     /// The query it was opened from: a search for any other query closes it.
     pub(crate) query: String,
+    /// Where the cursor goes when the tracks come, for an album listed again while Hide songs
+    /// changed (see [`Wanted`]): they come after a wait, with the list empty until then.
+    pub(crate) wanted: Option<Wanted>,
+}
+
+/// Where an opened album's cursor goes when its tracks are listed again: back on the song it was
+/// on, found by its id (the songs the new Hide songs choice hides or brings back move the rows),
+/// or, when that song is no longer listed, on the row it was on.
+#[derive(Clone, Debug)]
+pub(crate) struct Wanted {
+    key: Option<String>,
+    row: usize,
+}
+
+impl Wanted {
+    /// The song at `row` of `songs` (no id to find it by when there is no such song).
+    pub(crate) fn at(songs: &[Arc<Song>], row: usize) -> Wanted {
+        Wanted { key: songs.get(row).and_then(|s| crate::app::actions::song_key(s)).map(str::to_owned), row }
+    }
+
+    /// The row of the song in `songs`, else the row it was on. The caller fits the cursor to the
+    /// list.
+    pub(crate) fn row_in(&self, songs: &[Arc<Song>]) -> usize {
+        self.key.as_deref().and_then(|key| songs.iter().position(|s| crate::app::actions::song_key(s) == Some(key))).unwrap_or(self.row)
+    }
 }
 
 /// The browse categories (Apple's categories, the charts and the genres).
@@ -800,6 +825,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         a.loading = None;
         a.open.songs = songs.into_iter().map(Arc::new).collect();
         a.open.cursor = Cursor::default();
+        // Listed again under a new Hide songs choice: back on the song the cursor was on.
+        if let Some(wanted) = a.wanted.take() {
+            a.open.cursor.selected = wanted.row_in(&a.open.songs);
+        }
         a.open.cursor.fit(a.open.songs.len(), rows);
         self.dirty = true;
         if self.prefetch_highlight {
@@ -987,7 +1016,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         let mut open = Opened::new(album, songs);
         open.cursor.fit(open.songs.len(), self.open_rows());
         let query = self.search.query.clone();
-        self.search.album = Some(SearchAlbum { open, from_catalog, loading, query });
+        self.search.album = Some(SearchAlbum { open, from_catalog, loading, query, wanted: None });
         // Like opening a folder: the next keys (j, k, Enter, Esc) act on its tracks, not the query.
         self.search.focused = false;
         self.dirty = true;

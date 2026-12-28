@@ -3,6 +3,7 @@
 //! albums, artists and playlists, then Apple Music's; or, with the box empty, the browse
 //! categories. Only the visible rows are touched.
 
+use super::pages_ui::item_explicit;
 use super::{
     centered, hline, opened_rows, put, put_named, put_right, scrollbar, song_cols, song_row, thousands, width, Current, Kind, SongCols,
     ACCENT, DIM, MUTED, SELECTED_BG, WARN,
@@ -32,9 +33,11 @@ pub(super) fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &
     let muted = Style::new().fg(MUTED);
     let s = &app.search;
     if let Some(a) = &s.album {
-        // An album opened from the results: where it came from, as the Albums view says.
+        // An album opened from the results: where it came from, as the Albums view says. Its name
+        // here is plain, as in the Albums view's title (a title never carries the explicit mark):
+        // its tracks below carry theirs.
         let mut x = put(buf, r.x + 1, r.y, "Search › ", r.width, muted);
-        x = put_named(buf, x, r.y, &a.open.item.name, r.right().saturating_sub(x), heading, a.open.item.rating.is_explicit());
+        x = put(buf, x, r.y, &a.open.item.name, r.right().saturating_sub(x), heading);
         x = put(buf, x, r.y, " · ", r.right().saturating_sub(x), muted);
         x = put(buf, x, r.y, &a.open.item.artist, r.right().saturating_sub(x), muted);
         if a.from_catalog {
@@ -209,13 +212,8 @@ fn item_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, item: &Item) {
         Item::Song(s) => (&s.name, &s.artist, "Song", None),
         Item::Album(a) => (&a.name, &a.artist, "Album", a.track_count),
     };
-    let explicit = match item {
-        Item::Song(s) => s.rating.is_explicit(),
-        Item::Album(a) => a.rating.is_explicit(),
-        _ => false,
-    };
     let songs = n.filter(|&n| n > 0).map(|n| count(n as usize, "song", "songs", false));
-    columns(buf, c, x, y, (name, detail, kind, songs.as_deref()), explicit);
+    columns(buf, c, x, y, (name, detail, kind, songs.as_deref()), item_explicit(item));
 }
 
 /// A row of four texts in the song columns; the fourth right-aligned under Time (the others stop

@@ -217,6 +217,14 @@ impl FakeCatalog {
         self
     }
 
+    /// Rates the albums called `name`: an album's rating is its own (Apple's), not its songs'.
+    pub fn with_album_rating(mut self, name: &str, rating: ContentRating) -> Self {
+        for album in self.albums.iter_mut().filter(|a| a.name == name) {
+            album.rating = rating;
+        }
+        self
+    }
+
     /// All songs, sorted by name (the order `songs` pages through).
     pub fn all_songs(&self) -> &[Song] {
         &self.songs

@@ -26,6 +26,7 @@
 //! This module is a child of crate::app (declared there), so its `impl App` block reaches the
 //! app's state the way app.rs itself does; crate::ui's settings_ui draws it.
 
+use super::search::Wanted;
 use super::{App, Cursor, Hold, Nav, PlayState};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
@@ -1386,21 +1387,23 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.hide_changed(hide);
         // An album opened from search lists its songs again under the new choice (which brings
         // back what the choice before it had hidden). One that cannot be asked for again (no
-        // album worker, no catalogue id) only loses the songs the new choice hides.
-        let open = self.search.album.as_ref().map(|a| (a.open.item.clone(), a.from_catalog, a.open.cursor.selected));
-        if let Some((album, from_catalog, selected)) = open {
-            let rows = self.open_rows();
+        // album worker, no catalogue id) only loses the songs the new choice hides. The cursor
+        // stays on the song it was on, whatever rows come or go above it.
+        let open = self.search.album.as_ref().map(|a| {
+            // An album still waiting for its tracks has no song under the cursor: what it was
+            // waiting to put the cursor on stays.
+            let wanted = a.wanted.clone().filter(|_| a.open.songs.is_empty());
+            (a.open.item.clone(), a.from_catalog, wanted.unwrap_or_else(|| Wanted::at(&a.open.songs, a.open.cursor.selected)))
+        });
+        if let Some((album, from_catalog, wanted)) = open {
             if !from_catalog || (album.catalog_id.is_some() && self.album_fetcher.is_some()) {
                 self.open_search_album(album, from_catalog);
-                if let Some(a) = self.search.album.as_mut() {
-                    a.open.cursor.selected = selected;
-                    a.open.cursor.fit(a.open.songs.len(), rows);
-                }
+                self.keep_album_cursor(wanted);
             } else if hide.is_on() {
                 if let Some(a) = self.search.album.as_mut() {
                     a.open.songs.retain(|s| !hide.hides(s.rating));
-                    a.open.cursor.fit(a.open.songs.len(), rows);
                 }
+                self.keep_album_cursor(wanted);
             }
         }
         self.status = Some(match hide {
@@ -1408,6 +1411,20 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Hide::Explicit => "Explicit songs are hidden from search, pages, Autoplay and stations".into(),
             Hide::Clean => "Clean versions are hidden from search, pages, Autoplay and stations: the originals show".into(),
         });
+    }
+
+    /// Puts the cursor of the album opened from search back where `wanted` says, once its songs
+    /// are listed again: at once for a library album, and for an Apple Music album when its
+    /// tracks come ([`App::set_catalog_album_tracks`]).
+    fn keep_album_cursor(&mut self, wanted: Wanted) {
+        let rows = self.open_rows();
+        let Some(a) = self.search.album.as_mut() else { return };
+        if a.loading.is_some() {
+            a.wanted = Some(wanted);
+        } else {
+            a.open.cursor.selected = wanted.row_in(&a.open.songs);
+            a.open.cursor.fit(a.open.songs.len(), rows);
+        }
     }
 
     fn sign_in_again(&mut self) {
@@ -2565,16 +2582,36 @@ mod tests {
         key(&mut app, KeyCode::Esc);
         assert_eq!(app.search_results().len(), 6, "searched again without them");
         assert!(app.search_results().iter().all(|s| !s.rating.is_explicit()));
+        // The library's albums in a search leave too, by their own rating: the explicit one goes,
+        // the edit and the unrated one stay.
+        app.search.albums = vec![
+            Album { name: "Edited".into(), rating: ContentRating::Clean, ..Album::default() },
+            Album { name: "Original".into(), rating: ContentRating::Explicit, ..Album::default() },
+            Album { name: "Plain".into(), ..Album::default() },
+        ];
+        app.drop_hidden_results();
+        assert_eq!(app.search.albums.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Edited", "Plain"]);
         // Apple Music's answers to a search, and an album's tracks opened from it.
         let found = crate::online::Found {
             songs: vec![song(100, true), song(101, false)],
-            top: vec![PageItem::Song(song(102, true)), PageItem::Song(song(103, false))],
+            albums: vec![
+                Album { name: "Edition A".into(), rating: ContentRating::Explicit, ..Album::default() },
+                Album { name: "Edition B".into(), rating: ContentRating::Clean, ..Album::default() },
+                Album { name: "Edition C".into(), ..Album::default() },
+            ],
+            top: vec![
+                PageItem::Song(song(102, true)),
+                PageItem::Song(song(103, false)),
+                PageItem::Album(Album { name: "Top Original".into(), rating: ContentRating::Explicit, ..Album::default() }),
+                PageItem::Album(Album { name: "Top Edition".into(), rating: ContentRating::Clean, ..Album::default() }),
+            ],
             ..Default::default()
         };
         match app.hide_in(Update::CatalogResults { query: "song".into(), found }) {
             Update::CatalogResults { found, .. } => {
                 assert_eq!(found.songs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Song 101"]);
-                assert!(matches!(found.top.as_slice(), [PageItem::Song(s)] if s.name == "Song 103"));
+                assert_eq!(found.albums.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Edition B", "Edition C"], "only the explicit album is left out");
+                assert!(matches!(found.top.as_slice(), [PageItem::Song(s), PageItem::Album(a)] if s.name == "Song 103" && a.name == "Top Edition"), "{:?}", found.top);
             }
             other => panic!("{other:?}"),
         }
@@ -3527,6 +3564,118 @@ mod tests {
         app.search.album.as_mut().unwrap().from_catalog = true;
         key(&mut app, KeyCode::Right);
         assert_eq!(names(&app), ["Song 000", "Song 002", "Song 003"]);
+    }
+
+    /// Six songs of one library album, "Record": song 1 is explicit and song 2 an edit.
+    fn record_of_six() -> Vec<Song> {
+        (0..6)
+            .map(|i| Song { album: "Record".into(), artist: "Band".into(), ..rated(i, match i { 1 => ContentRating::Explicit, 2 => ContentRating::Clean, _ => ContentRating::None }) })
+            .collect()
+    }
+
+    /// The name of the song under the cursor of the album opened from search, and the cursor's row.
+    fn under_cursor(app: &TestApp) -> (String, usize) {
+        let a = app.search.album.as_ref().expect("an album is open");
+        (a.open.songs[a.open.cursor.selected].name.clone(), a.open.cursor.selected)
+    }
+
+    #[test]
+    fn a_library_album_opened_from_search_keeps_its_cursor_on_the_same_song_when_hide_songs_changes() {
+        let mut app = App::new(FakeCatalog::new(record_of_six()), RecordingEngine::default(), Saved { view: View::Search, ..Saved::default() });
+        app.resize(120, 50);
+        ch(&mut app, '/');
+        for c in "record".chars() {
+            ch(&mut app, c);
+        }
+        key(&mut app, KeyCode::Esc);
+        app.open_search_album(Album { name: "Record".into(), artist: "Band".into(), ..Album::default() }, false);
+        app.search.album.as_mut().unwrap().open.cursor.selected = 4;
+        assert_eq!(under_cursor(&app), ("Song 004".to_string(), 4));
+        select(&mut app, Item::HideSongs);
+        // Explicit songs hidden: song 1 leaves the rows above, so song 4 is a row higher.
+        key(&mut app, KeyCode::Right);
+        assert_eq!(under_cursor(&app), ("Song 004".to_string(), 3));
+        // Clean versions hidden: song 1 is back and song 2 is gone, and the cursor is still on song 4.
+        key(&mut app, KeyCode::Right);
+        assert_eq!(under_cursor(&app), ("Song 004".to_string(), 3));
+        // Nothing hidden: both are back.
+        key(&mut app, KeyCode::Right);
+        assert_eq!(under_cursor(&app), ("Song 004".to_string(), 4));
+        // The song under the cursor is the one the choice hides: the cursor stays on its row.
+        app.search.album.as_mut().unwrap().open.cursor.selected = 1;
+        assert_eq!(under_cursor(&app).0, "Song 001");
+        key(&mut app, KeyCode::Right);
+        assert_eq!(under_cursor(&app), ("Song 002".to_string(), 1));
+    }
+
+    #[test]
+    fn an_apple_music_album_opened_from_search_puts_the_cursor_back_on_its_song_when_its_tracks_come() {
+        let (n, inbox) = inbox();
+        let mut app = App::new(FakeCatalog::empty(), RecordingEngine::default(), Saved { view: View::Search, ..Saved::default() });
+        app.resize(120, 50);
+        app.set_inbox(inbox);
+        let asked: Rc<RefCell<Vec<String>>> = Rc::default();
+        let log = asked.clone();
+        app.set_album_fetcher(move |id| log.borrow_mut().push(id));
+        let deliver = |app: &mut TestApp, songs: Vec<Song>| {
+            n.send(Update::CatalogAlbumTracks { album_id: "alb-1".into(), songs });
+            app.poll_inbox();
+            app.prepare();
+        };
+        ch(&mut app, '/');
+        for c in "record".chars() {
+            ch(&mut app, c);
+        }
+        key(&mut app, KeyCode::Esc);
+        app.open_search_album(Album { catalog_id: Some("alb-1".into()), name: "Record".into(), artist: "Band".into(), ..Album::default() }, true);
+        assert_eq!(*asked.borrow(), ["alb-1"]);
+        deliver(&mut app, record_of_six());
+        app.search.album.as_mut().unwrap().open.cursor.selected = 4;
+        assert_eq!(under_cursor(&app), ("Song 004".to_string(), 4));
+        // Explicit songs hidden: the album is asked for again and lists nothing until it comes.
+        select(&mut app, Item::HideSongs);
+        key(&mut app, KeyCode::Right);
+        assert_eq!(*asked.borrow(), ["alb-1", "alb-1"]);
+        assert!(app.search.album.as_ref().unwrap().open.songs.is_empty(), "loading");
+        // Hide songs changes again before the tracks come: the song it waits on is the same.
+        key(&mut app, KeyCode::Right);
+        assert_eq!(asked.borrow().len(), 3);
+        // The tracks come (the ones the choice hides filtered out on the way in): the cursor is
+        // on song 4 again, a row higher than it was, and it is not left on the first track.
+        deliver(&mut app, record_of_six());
+        assert_eq!(under_cursor(&app), ("Song 004".to_string(), 3), "clean versions hidden: song 2 is gone, song 1 stays");
+        // Back to everything: song 4 stays under the cursor when the album comes again.
+        key(&mut app, KeyCode::Right);
+        deliver(&mut app, record_of_six());
+        assert_eq!(under_cursor(&app), ("Song 004".to_string(), 4));
+        // Tracks of the album that come with no choice made leave the cursor on the first.
+        app.open_search_album(Album { catalog_id: Some("alb-1".into()), name: "Record".into(), artist: "Band".into(), ..Album::default() }, true);
+        deliver(&mut app, record_of_six());
+        assert_eq!(under_cursor(&app), ("Song 000".to_string(), 0));
+    }
+
+    #[test]
+    fn the_title_of_an_album_opened_from_search_carries_no_mark_as_in_the_albums_view() {
+        let catalog = || {
+            let songs = (0..3).map(|i| Song { album: "Rough Record".into(), artist: "Band".into(), ..rated(i, ContentRating::Explicit) }).collect();
+            FakeCatalog::new(songs).with_album_rating("Rough Record", ContentRating::Explicit)
+        };
+        let mut app = App::new(catalog(), RecordingEngine::default(), Saved { view: View::Search, ..Saved::default() });
+        app.resize(120, 50);
+        ch(&mut app, '/');
+        for c in "rough".chars() {
+            ch(&mut app, c);
+        }
+        key(&mut app, KeyCode::Esc);
+        app.open_search_album(Album { name: "Rough Record".into(), artist: "Band".into(), rating: ContentRating::Explicit, ..Album::default() }, false);
+        let lines = screen(&app, 120, 50);
+        assert!(lines.iter().any(|l| l.contains("Search › Rough Record · Band")), "the name, plain: {lines:#?}");
+        // The Albums view's title says the name the same way.
+        let mut app = App::new(catalog(), RecordingEngine::default(), Saved { view: View::Albums, ..Saved::default() });
+        app.resize(120, 50);
+        key(&mut app, KeyCode::Enter);
+        let lines = screen(&app, 120, 50);
+        assert!(lines.iter().any(|l| l.contains("Albums › Rough Record  Band")), "{lines:#?}");
     }
 
     struct FakeJobs {
