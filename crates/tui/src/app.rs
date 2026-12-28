@@ -471,6 +471,10 @@ pub struct App<C, E> {
     /// player ([`App::set_headless`]) has none until one attaches ([`App::window_attached`]).
     /// With none, no question can be answered, so a plugin's is answered no at once.
     window: bool,
+    /// The Windows session the window attached runs in, when it said ([`App::window_attached_from`]):
+    /// each session has a clipboard of its own, so a window in another session than the player's
+    /// cannot paste what the player puts on its own.
+    window_session: Option<u32>,
     /// Says a failure out loud for a player nobody may be looking at ([`App::set_failure_notice`]).
     failure_notice: Option<Box<dyn FnMut(&str, bool)>>,
     /// The last failure told while no window was attached that the status line does not keep (the
@@ -618,6 +622,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             quit: false,
             quit_armed: None,
             window: true,
+            window_session: None,
             failure_notice: None,
             unseen_failure: None,
             open_wanted: None,
@@ -773,6 +778,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
     }
 
+    /// A window attached that said which Windows session it runs in (None: it did not), which the
+    /// copy to the clipboard needs ([`crate::clipboard::window_for`]) and the log of a copy that did
+    /// not work reads. Then as [`App::window_attached`].
+    pub fn window_attached_from(&mut self, open: Option<String>, session: Option<u32>) {
+        self.window_session = session;
+        crate::clipboard::note_window_session(session);
+        self.window_attached(open);
+    }
+
     /// A window attached and has the screen: the whole screen is drawn for it, in the mode it is
     /// in, or in the mode of plugin `open` (`prestissimo <plugin id>`). A plugin that has not
     /// loaded yet is waited for: its mode opens once it has. One named after the plugins have
@@ -825,6 +839,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// the window quits Prestissimo ([`App::keep_playing`]).
     pub fn window_gone(&mut self) {
         self.window = false;
+        self.window_session = None;
+        crate::clipboard::note_window_session(None);
         self.open_wanted = None;
         // Nobody looks at the lists: nothing prepares the song under the cursor.
         self.prefetch_highlight = false;
@@ -1054,12 +1070,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.finish_action(message, library_changed);
     }
 
-    /// A copy to the clipboard finished on a worker: the status line says how it went. One that did
-    /// not land is asked of the window attached, through its terminal, once
-    /// ([`crate::clipboard::finish`]); with no window the status line says it failed. Nothing here
-    /// waits: the write was made on the worker, and the window is handed the text.
+    /// A copy to the clipboard finished on a worker: the status line says how it went. One Windows
+    /// did not take, or that went to the clipboard of another Windows session than the window's, is
+    /// asked of the window attached, through its terminal, once ([`crate::clipboard::finish`]);
+    /// with no window the status line says it failed. Nothing here waits: the write was made on the
+    /// worker, and the window is handed the text.
     pub(crate) fn copy_finished(&mut self, done: crate::clipboard::Finished) {
-        let window = self.window;
+        let window = crate::clipboard::window_for(self.window, self.window_session);
         let mut copier = self.window_copier.as_mut();
         let status = crate::clipboard::finish(done, window, |text| copier.as_mut().is_some_and(|copy| copy(text)));
         self.background_status(status);
@@ -1162,7 +1179,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     let _ = reply.send(answer);
                 }
                 crate::inbox::Update::HandOverSent => self.hand_over_sent = true,
-                crate::inbox::Update::WindowAttached { open } => self.window_attached(open),
+                crate::inbox::Update::WindowAttached { open, session } => self.window_attached_from(open, session),
                 crate::inbox::Update::WindowInput(input) => self.window_input(input),
                 crate::inbox::Update::WindowGone => self.window_gone(),
                 crate::inbox::Update::Settings(outcome) => self.settings_outcome(outcome),

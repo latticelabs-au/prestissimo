@@ -1343,7 +1343,7 @@ pub fn answer<D: Doer + ?Sized>(doer: &mut D, request: Request) -> Vec<Reply> {
                 Some(url) => {
                     let outcome = doer.copy_to_clipboard(&url);
                     let said = format!("Link copied: {url}");
-                    vec![Reply::Copied(Finished::new(url, outcome, said, "Could not copy the link"))]
+                    vec![Reply::Copied(Finished::new(url, outcome, said, "the link"))]
                 }
             }
         }
@@ -2462,7 +2462,7 @@ mod tests {
 
     /// What the worker answers Copy Link with: the copy and how it went, for the app to finish.
     fn link_copy(url: &str, outcome: clipboard::Outcome) -> Reply {
-        Reply::Copied(Finished::new(url.to_owned(), outcome, format!("Link copied: {url}"), "Could not copy the link"))
+        Reply::Copied(Finished::new(url.to_owned(), outcome, format!("Link copied: {url}"), "the link"))
     }
 
     /// A copy that did not land reaches the app with its text and how it went, in the same message
@@ -2474,7 +2474,7 @@ mod tests {
         for outcome in [
             clipboard::Outcome::Copied,
             clipboard::Outcome::Replaced,
-            clipboard::Outcome::Unverified,
+            clipboard::Outcome::Unverified(clipboard::Failure::new(clipboard::Reason::ReadBackDiffers, 0)),
             clipboard::Outcome::Failed(clipboard::Failure::new(clipboard::Reason::Busy { holder: Some("Ditto.exe".into()) }, 5)),
             clipboard::Outcome::Failed(clipboard::Failure::new(clipboard::Reason::NoAccess, 0)),
         ] {
@@ -2488,9 +2488,9 @@ mod tests {
         assert!(d.copied.is_empty());
     }
 
-    /// The worker sends it through the inbox as `Update::Copied`, and the app finishes it: a copy that
-    /// landed says so; one that did not goes to the window attached through its terminal, once, and
-    /// the status line says so; with no window it says it failed. Never both ways.
+    /// The worker sends it through the inbox as `Update::Copied`, and the app finishes it: a copy
+    /// Windows took says so; one it did not take goes to the window attached through its terminal,
+    /// once, and the status line says so; with no window it says it failed. Never both ways.
     #[test]
     fn a_copy_link_that_did_not_land_goes_to_the_window_once_and_with_none_says_it_failed() {
         let busy = clipboard::Outcome::Failed(clipboard::Failure::new(clipboard::Reason::Busy { holder: None }, 5));
@@ -2511,9 +2511,7 @@ mod tests {
         app.copy_finished(done.clone());
         assert_eq!(sent.borrow().len(), 1, "once");
         assert!(sent.borrow()[0].starts_with("https://music.apple.com/us/song/"), "{:?}", sent.borrow());
-        let status = app.status().unwrap_or_default().to_owned();
-        assert!(status.starts_with("Could not copy the link here (the clipboard is busy: another program has it open)"), "{status}");
-        assert!(status.contains("sent to the terminal, which sets the clipboard if it allows OSC 52"), "{status}");
+        assert_eq!(app.status(), Some("Asked the terminal to copy the link (the clipboard is busy: another program has it open)"));
 
         app.window_gone();
         app.copy_finished(done);
@@ -2528,9 +2526,28 @@ mod tests {
             kept.borrow_mut().push(text);
             true
         });
-        app.copy_finished(Finished::new(url.into(), clipboard::Outcome::Copied, format!("Link copied: {url}"), "Could not copy the link"));
+        app.copy_finished(Finished::new(url.into(), clipboard::Outcome::Copied, format!("Link copied: {url}"), "the link"));
         assert_eq!(app.status(), Some(format!("Link copied: {url}").as_str()));
         assert_eq!(sent.borrow().len(), 1, "nothing sent for a copy that landed");
+
+        // One Windows took but that could not be read back is not sent again either, and the status
+        // line does not say it was copied.
+        let unchecked = clipboard::Outcome::Unverified(clipboard::Failure::new(clipboard::Reason::Busy { holder: Some("mstsc.exe".into()) }, 5));
+        app.copy_finished(Finished::new(url.into(), unchecked, format!("Link copied: {url}"), "the link"));
+        assert_eq!(sent.borrow().len(), 1, "nothing sent for a copy Windows took");
+        assert_eq!(app.status(), Some("The link was set on the clipboard but not checked: the clipboard is busy: mstsc.exe has it open"));
+
+        // A window that runs in another Windows session than the player: the player's clipboard is
+        // not the window's, so the window is asked even though Windows took the text.
+        let player = clipboard::session().expect("the tests run on Windows, in a session");
+        app.window_attached_from(None, Some(player + 1));
+        app.copy_finished(Finished::new(url.into(), clipboard::Outcome::Copied, format!("Link copied: {url}"), "the link"));
+        assert_eq!(sent.borrow().len(), 2, "asked of a window in another session");
+        assert_eq!(app.status(), Some("Asked the terminal to copy the link (the player's clipboard is in another Windows session than this window)"));
+        // The same session: as before, it is not asked.
+        app.window_attached_from(None, Some(player));
+        app.copy_finished(Finished::new(url.into(), clipboard::Outcome::Copied, format!("Link copied: {url}"), "the link"));
+        assert_eq!(sent.borrow().len(), 2);
     }
 
     /// The next update in the inbox, waiting (a few seconds at most) for the worker thread.

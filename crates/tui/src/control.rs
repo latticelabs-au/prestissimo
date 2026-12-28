@@ -1044,7 +1044,7 @@ fn serve_client(pipe: Pipe, notifier: &Notifier, timeout: Duration, link: Option
                 Ok(ControlRequest::Attach { .. }) if link.is_none() => ControlResponse::Error { message: NO_SCREEN.into() },
                 Ok(request) => {
                     let attach = match &request {
-                        ControlRequest::Attach { width, height, open, .. } => Some((*width, *height, open.clone())),
+                        ControlRequest::Attach { width, height, open, session, .. } => Some((*width, *height, open.clone(), *session)),
                         _ => None,
                     };
                     let response = ask(request, notifier, timeout);
@@ -1069,8 +1069,19 @@ fn serve_client(pipe: Pipe, notifier: &Notifier, timeout: Duration, link: Option
         if !written {
             return;
         }
-        if let (Some((width, height, open)), Some(link)) = (screen, &link) {
-            return serve_screen(&pipe, &mut reader, link, notifier, (width, height), open);
+        if let (Some((width, height, open, session)), Some(link)) = (screen, &link) {
+            return serve_screen(&pipe, &mut reader, link, notifier, (width, height), open, session);
+        }
+    }
+}
+
+/// A window that runs in another Windows session than the player is told in `headless.log`, since
+/// each session has a clipboard of its own: what the player puts on its own is not what that window's
+/// user pastes, so a copy is asked of the window's terminal instead (see [`crate::clipboard`]).
+fn log_other_session(window: Option<u32>) {
+    if let (Some(window), Some(player)) = (window, crate::clipboard::session()) {
+        if window != player {
+            crate::state::log_headless(&format!("a window in Windows session {window} attached to the player in session {player}: each session has its own clipboard, so a copy is asked of the window's terminal"));
         }
     }
 }
@@ -1081,9 +1092,10 @@ fn serve_client(pipe: Pipe, notifier: &Notifier, timeout: Duration, link: Option
 /// window another one has replaced are let go, and so is a line that is no input. A goodbye
 /// ([`prestissimo_protocol::window::Bye`]) does not end this thread: it waits in its read, and the
 /// connection ends only when the window closes it, which a window does on the goodbye.
-fn serve_screen(pipe: &Arc<Pipe>, reader: &mut impl BufRead, link: &WindowLink, notifier: &Notifier, (width, height): (u16, u16), open: Option<String>) {
+fn serve_screen(pipe: &Arc<Pipe>, reader: &mut impl BufRead, link: &WindowLink, notifier: &Notifier, (width, height): (u16, u16), open: Option<String>, session: Option<u32>) {
     let id = link.attach(Box::new(PipeWriter(Arc::clone(pipe))), width, height);
-    notifier.send(Update::WindowAttached { open });
+    log_other_session(session);
+    notifier.send(Update::WindowAttached { open, session });
     let mut line = Vec::with_capacity(256);
     loop {
         line.clear();
@@ -1361,7 +1373,7 @@ mod tests {
     }
 
     fn attach(width: u16, height: u16) -> ControlRequest {
-        ControlRequest::Attach { build: "b".into(), width, height, open: None }
+        ControlRequest::Attach { build: "b".into(), width, height, open: None, session: None }
     }
 
     /// After an `Ok` to an `Attach`, the connection carries the screen: the player's frames come
@@ -1377,10 +1389,13 @@ mod tests {
             let link = WindowLink::new();
             serve_with(&name, n, REPLY_TIMEOUT, Some(link.clone())).unwrap();
             let mut c = Client::new(&name);
-            let ask = ControlRequest::Attach { build: "b".into(), width: 30, height: 4, open: Some("books".into()) };
+            let ask = ControlRequest::Attach { build: "b".into(), width: 30, height: 4, open: Some("books".into()), session: Some(5) };
             assert_eq!(c.ask(&ask), ControlResponse::Ok);
             match heard(&updates) {
-                Update::WindowAttached { open } => assert_eq!(open.as_deref(), Some("books")),
+                Update::WindowAttached { open, session } => {
+                    assert_eq!(open.as_deref(), Some("books"));
+                    assert_eq!(session, Some(5), "the window's session reaches the loop");
+                }
                 other => panic!("{other:?}"),
             }
             assert!(link.attached());

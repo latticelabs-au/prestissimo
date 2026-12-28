@@ -164,12 +164,16 @@ library), as Apple Music does. `m` mutes and unmutes.
 
 Copy Link, and the two commands Settings copies (the update command, and the one that sets up
 claude.ai), write the Windows clipboard themselves and then read it back to check. The status line
-says it is copied only when it is. If another program has the clipboard open it says which one, and
-if Windows gives Prestissimo no access to the clipboard it says that. When the clipboard cannot be
-set and a window is open, the window's terminal is asked to set it instead (OSC 52), and the status
-line says so: Windows Terminal does it while its window has focus, and other terminals may not. A
-copy that worked is never sent to the terminal as well. Why a copy failed is written to
-`headless.log`, never the text.
+says it is copied only when it read back the same. If Windows took the text but the clipboard could
+not be read back (Remote Desktop or a clipboard manager has it open), the line says it was set but
+not checked, and the text is not sent to the terminal as well. If another program has the clipboard
+open it says which one, and if Windows gives Prestissimo no access to the clipboard it says that.
+When the clipboard cannot be set and a window is open, the window's terminal is asked to set it
+instead (OSC 52), and the status line says so: Windows Terminal does it while its window has focus,
+and other terminals may not. The same goes for a window in another Windows session than the player
+(Remote Desktop beside a console session), which has a clipboard of its own. A copy Windows took is
+never sent to the terminal as well. What went wrong with a copy is written to `headless.log`, never
+the text.
 
 Autoplay (on unless you turn it off with `o`): when the queue is about to run out, songs like its
 last one (that artist's top songs and similar artists') follow it, listed under "Autoplay" in the

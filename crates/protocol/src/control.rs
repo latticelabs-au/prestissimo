@@ -102,12 +102,19 @@ pub enum ControlRequest {
     /// plugin whose mode to open (`prestissimo <plugin id>`), when the window was asked for one.
     /// One window has the screen at a time: a new `Attach` takes it, and the window that had it
     /// is sent [`crate::window::Bye::OpenedElsewhere`].
+    ///
+    /// `session` is the Windows session the window runs in, when it can tell. Each session has a
+    /// clipboard of its own, so a player that finds the window in another session than its own asks
+    /// the window's terminal to set the clipboard (OSC 52) instead of putting the text on its own.
+    /// A window from before it existed sends none, and the player takes its session for its own.
     Attach {
         build: String,
         width: u16,
         height: u16,
         #[serde(default)]
         open: Option<String>,
+        #[serde(default)]
+        session: Option<u32>,
     },
 }
 
@@ -254,10 +261,11 @@ mod tests {
     }
 
     #[test]
-    fn attach_round_trips_and_open_is_optional() {
-        let a = ControlRequest::Attach { build: "b".into(), width: 120, height: 40, open: Some("audiobooks".into()) };
+    fn attach_round_trips_and_open_and_session_are_optional() {
+        let a = ControlRequest::Attach { build: "b".into(), width: 120, height: 40, open: Some("audiobooks".into()), session: Some(2) };
         assert_eq!(serde_json::from_str::<ControlRequest>(&serde_json::to_string(&a).unwrap()).unwrap(), a);
-        assert!(matches!(serde_json::from_str::<ControlRequest>(r#"{"op":"attach","build":"b","width":1,"height":1}"#).unwrap(), ControlRequest::Attach { open: None, .. }));
+        assert!(matches!(serde_json::from_str::<ControlRequest>(r#"{"op":"attach","build":"b","width":1,"height":1}"#).unwrap(), ControlRequest::Attach { open: None, session: None, .. }));
+        assert!(matches!(serde_json::from_str::<ControlRequest>(r#"{"op":"attach","build":"b","width":1,"height":1,"session":3}"#).unwrap(), ControlRequest::Attach { session: Some(3), .. }));
     }
 
     #[test]

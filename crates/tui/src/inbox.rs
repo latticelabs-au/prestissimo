@@ -83,8 +83,8 @@ pub enum Update {
     HandOverSent,
     /// A window attached and has the screen (see [`crate::screen::WindowLink`]): the player draws it
     /// whole, at the window's size. `open` is the id of the plugin whose mode the window asked to
-    /// start in.
-    WindowAttached { open: Option<String> },
+    /// start in. `session` is the Windows session the window runs in, when it said.
+    WindowAttached { open: Option<String>, session: Option<u32> },
     /// What the attached window sent: a key, or its new size (the link has the size already). One
     /// from a window that another one has since replaced never comes.
     WindowInput(prestissimo_protocol::window::WindowInput),
@@ -392,7 +392,7 @@ mod tests {
         let (n, inbox) = inbox();
         assert!(!inbox.take_activity());
         let key = WindowInput::Key(Key { code: KeyCode::Down, modifiers: 0, kind: KeyKind::Press, pasted: false });
-        for update in [Update::WindowAttached { open: None }, Update::WindowInput(key), Update::WindowInput(WindowInput::Resize { width: 80, height: 24 }), Update::WindowGone] {
+        for update in [Update::WindowAttached { open: None, session: None }, Update::WindowInput(key), Update::WindowInput(WindowInput::Resize { width: 80, height: 24 }), Update::WindowGone] {
             n.send(update);
             assert!(inbox.take_activity());
         }

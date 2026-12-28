@@ -1363,7 +1363,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.ask_update();
             }
             Item::CopyUpdateCommand => {
-                self.ask_settings_worker(Request::Copy { text: UPDATE_COMMAND.into(), said: "The update command is on the clipboard: paste it into PowerShell".into() });
+                self.ask_settings_worker(Request::Copy {
+                    text: UPDATE_COMMAND.into(),
+                    said: "The update command is on the clipboard: paste it into PowerShell".into(),
+                    what: "the update command".into(),
+                });
             }
             Item::Keys => self.settings.keys = Some(0),
             Item::Help => self.open_target(HELP_URL, "Prestissimo's README is open in your browser"),
@@ -1479,6 +1483,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.ask_settings_worker(Request::Copy {
                     text: WEB_COMMAND.into(),
                     said: format!("Run `{WEB_COMMAND}` in a terminal (it is on the clipboard): it sets up your own relay on Cloudflare"),
+                    what: "the claude.ai setup command".into(),
                 });
             }
             (_, Link::Known(Status::Connected)) => self.change_assistant(a, false),
@@ -1829,8 +1834,9 @@ pub enum Request {
     SignOut,
     /// One GET to [`RELEASES_URL`].
     CheckUpdate,
-    /// Puts `text` on the clipboard; `said` goes to the status line.
-    Copy { text: String, said: String },
+    /// Puts `text` on the clipboard; `said` goes to the status line when it was copied, and `what`
+    /// (the words after "copy": "the update command") names it in the lines for any other outcome.
+    Copy { text: String, said: String, what: String },
     /// Opens a URL or a Windows settings page; `said` goes to the status line.
     Open { target: String, said: String },
     /// The plugin list: fetched when the one kept is a day old (`fetch`, for Browse plugins), or
@@ -1932,9 +1938,9 @@ pub fn answer<J: Jobs + ?Sized>(jobs: &mut J, request: Request) -> Outcome {
             Ok((status, body)) => update_verdict(status, &body, VERSION),
             Err(why) => UpdateCheck::Failed(why),
         }),
-        Request::Copy { text, said } => {
+        Request::Copy { text, said, what } => {
             let outcome = jobs.copy(&text);
-            Outcome::Copied(crate::clipboard::Finished::new(text, outcome, said, "Copying failed"))
+            Outcome::Copied(crate::clipboard::Finished::new(text, outcome, said, what))
         }
         Request::Open { target, said } => Outcome::Done(jobs.open(&target).map(|()| said).map_err(|why| format!("{target} could not be opened: {why}"))),
         Request::PluginIndex { fetch } => Outcome::PluginIndex(jobs.plugin_index(fetch)),
@@ -3688,14 +3694,17 @@ mod tests {
     }
 
     /// Every copy Settings makes (the update command, the claude.ai setup command) ends the same
-    /// way: said on the status line when it landed, and when it did not, asked of the window
-    /// attached through its terminal, once, with the status line saying so; with no window it
-    /// says it failed.
+    /// way: said on the status line when it was copied; when Windows could not take it, asked of the
+    /// window attached through its terminal, once, with the status line saying so first; with no
+    /// window it says it failed. A copy Windows took but that could not be checked is never also sent
+    /// to the window, and the line does not say it was copied.
     #[test]
     fn a_copy_that_did_not_land_goes_to_the_window_once_and_with_no_window_says_it_failed() {
         use crate::clipboard::{Failure, Finished, Outcome as Clip, Reason};
-        let busy = || Clip::Failed(Failure::new(Reason::Busy { holder: Some("Ditto.exe".into()) }, 5));
+        let busy = || Failure::new(Reason::Busy { holder: Some("Ditto.exe".into()) }, 5);
         let said = "The update command is on the clipboard: paste it into PowerShell";
+        let what = "the update command";
+        let copy = |outcome| Outcome::Copied(Finished::new(UPDATE_COMMAND.into(), outcome, said, what));
         let mut first = app();
         let sent: Rc<RefCell<Vec<String>>> = Rc::default();
         let kept = sent.clone();
@@ -3704,26 +3713,30 @@ mod tests {
             true
         });
 
-        first.settings_outcome(Outcome::Copied(Finished::new(UPDATE_COMMAND.into(), Clip::Copied, said, "Copying failed")));
+        first.settings_outcome(copy(Clip::Copied));
         assert_eq!(first.status(), Some(said));
         assert!(sent.borrow().is_empty(), "it landed: the window is not asked");
 
-        first.settings_outcome(Outcome::Copied(Finished::new(UPDATE_COMMAND.into(), busy(), said, "Copying failed")));
+        first.settings_outcome(copy(Clip::Failed(busy())));
         assert_eq!(*sent.borrow(), [UPDATE_COMMAND], "asked of the window, once, with the text");
-        let status = first.status().unwrap_or_default().to_owned();
-        assert!(status.starts_with("Copying failed here (the clipboard is busy: Ditto.exe has it open)") && status.contains("sent to the terminal"), "{status}");
+        assert_eq!(first.status(), Some("Asked the terminal to copy the update command (the clipboard is busy: Ditto.exe has it open)"));
+
+        // Windows took it and it could not be read back: not sent again, and not said to be copied.
+        first.settings_outcome(copy(Clip::Unverified(busy())));
+        assert_eq!(sent.borrow().len(), 1, "Windows took it: nothing more was sent");
+        assert_eq!(first.status(), Some("The update command was set on the clipboard but not checked: the clipboard is busy: Ditto.exe has it open"));
 
         // No window attached: nothing to send to, and the status line says it failed and why.
         first.window_gone();
-        first.settings_outcome(Outcome::Copied(Finished::new(UPDATE_COMMAND.into(), busy(), said, "Copying failed")));
+        first.settings_outcome(copy(Clip::Failed(busy())));
         assert_eq!(sent.borrow().len(), 1, "nothing more was sent");
-        assert_eq!(first.status(), Some("Copying failed: the clipboard is busy: Ditto.exe has it open"));
+        assert_eq!(first.status(), Some("Could not copy the update command: the clipboard is busy: Ditto.exe has it open"));
 
         // A window that would not take it: the same words as with none.
         let mut app = app();
         app.set_window_copier(|_| false);
-        app.settings_outcome(Outcome::Copied(Finished::new(UPDATE_COMMAND.into(), busy(), said, "Copying failed")));
-        assert_eq!(app.status(), Some("Copying failed: the clipboard is busy: Ditto.exe has it open"));
+        app.settings_outcome(copy(Clip::Failed(busy())));
+        assert_eq!(app.status(), Some("Could not copy the update command: the clipboard is busy: Ditto.exe has it open"));
     }
 
     struct FakeJobs {
@@ -3784,7 +3797,7 @@ mod tests {
             Request::Connect(Assistant::Codex),
             Request::Disconnect(Assistant::Codex),
             Request::CheckUpdate,
-            Request::Copy { text: "x".into(), said: "copied".into() },
+            Request::Copy { text: "x".into(), said: "copied".into(), what: "the thing".into() },
             Request::Open { target: "ms-settings:sound".into(), said: "open".into() },
             Request::SignOut,
         ];
@@ -3805,7 +3818,7 @@ mod tests {
         assert!(matches!(&got[1], Outcome::Changed { said: Ok(m), statuses, .. } if m == "Codex: connected" && statuses.len() == 1));
         assert!(matches!(&got[2], Outcome::Changed { said: Err(_), .. }), "a panicking job still answers");
         assert_eq!(got[3], Outcome::Update(UpdateCheck::Newer("99.0.0".into())));
-        assert_eq!(got[4], Outcome::Copied(crate::clipboard::Finished::new("x".into(), crate::clipboard::Outcome::Copied, "copied", "Copying failed")));
+        assert_eq!(got[4], Outcome::Copied(crate::clipboard::Finished::new("x".into(), crate::clipboard::Outcome::Copied, "copied", "the thing")));
         assert!(matches!(&got[5], Outcome::Done(Err(m)) if m.contains("no shell here")));
         assert_eq!(got[6], Outcome::SignedOut(Ok("Signed out".into())));
         assert_eq!(*log.lock().unwrap(), ["connect Codex", "copy x"]);

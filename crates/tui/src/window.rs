@@ -22,9 +22,11 @@
 //! [`RawScreen`] does it as it drops, and a panic hook does it before the panic's message is
 //! printed.
 //!
-//! The player asks for a copy ([`WindowOutput::Copy`]) when it could not set the clipboard itself.
-//! The window writes it to its terminal as OSC 52 ([`osc52`]), on its own between two frames and
-//! never inside one, and the terminal sets the clipboard if it allows that.
+//! The player asks for a copy ([`WindowOutput::Copy`]) when it could not set the clipboard itself,
+//! or when this window runs in another Windows session than the player (its `Attach` says which, and
+//! each session has a clipboard of its own). The window writes it to its terminal as OSC 52
+//! ([`osc52`]), on its own between two frames and never inside one, and the terminal sets the
+//! clipboard if it allows that.
 //!
 //! The connection is opened for overlapped I/O ([`crate::control`]'s `Pipe`): a handle opened for
 //! synchronous I/O would hold every key back while the window waits for the next frame.
@@ -169,7 +171,7 @@ fn attach(name: &str, build: &str, (width, height): (u16, u16), open: Option<&st
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Attach::Start,
         Err(e) => return Attach::Refused(format!("Prestissimo could not reach its player: {e}.")),
     };
-    let request = ControlRequest::Attach { build: build.to_owned(), width, height, open: open.map(str::to_owned) };
+    let request = ControlRequest::Attach { build: build.to_owned(), width, height, open: open.map(str::to_owned), session: crate::clipboard::session() };
     let mut line = serde_json::to_string(&request).expect("a request always encodes");
     line.push('\n');
     if let Err(e) = (&pipe).write_all(line.as_bytes()) {

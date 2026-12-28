@@ -672,7 +672,7 @@ fn a_player_takes_an_attach_of_its_own_build_only() {
     app.set_build(SERVING);
     assert_eq!(app.handle_control(ControlRequest::Play { songs: ten_songs(), start: 0 }), ControlResponse::Ok);
     let sent = app.engine().sent.len();
-    let attach = |build: &str| ControlRequest::Attach { build: build.into(), width: 120, height: 40, open: Some("fixture".into()) };
+    let attach = |build: &str| ControlRequest::Attach { build: build.into(), width: 120, height: 40, open: Some("fixture".into()), session: None };
     assert_eq!(app.handle_control(attach(SERVING)), ControlResponse::Ok);
     assert_eq!(app.handle_control(attach(STARTING)), ControlResponse::Error { message: OTHER_BUILD.into() });
     assert_eq!(app.handle_control(attach("")), ControlResponse::Error { message: OTHER_BUILD.into() });

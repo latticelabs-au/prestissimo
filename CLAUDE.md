@@ -91,8 +91,9 @@ Ignored tests, run by hand only:
   normal suite. `docs/speed.md` records how each published figure is measured, and the figures
   before and after soft close.
 - `crates/tui/src/clipboard.rs`: `the_real_clipboard_round_trips_text` writes the real Windows clipboard
-  (it replaces what you have copied) and reads it back, so run it by hand in a desktop session:
-  `.\build.ps1 test --release -p prestissimo-tui --lib clipboard '--' --ignored --nocapture`.
+  (it replaces what you have copied) and reads it back, and `the_owner_window_is_still_there_after_the_copy`
+  checks that a window of the player owns the clipboard after a copy, so run them by hand in a desktop
+  session: `.\build.ps1 test --release -p prestissimo-tui --lib clipboard '--' --ignored --nocapture`.
 - `crates/mcp/tests/wrangler_dev.rs`: the real Worker under `wrangler dev` (Node and `npm ci` in `relay/`).
 - `plugins/audiobooks/tests/live.rs`: a real Audiobookshelf server, through the plugin. Needs
   `PRESTISSIMO_ABS_SERVER`, `_USER`, `_PASSWORD` and `_BOOK` (a book nobody is listening to: it
@@ -188,11 +189,12 @@ Four executables, all built into `target\release` and expected to sit in one fol
     `prestissimo <plugin id>`, for example `audiobooks`, names a plugin's mode to open in). It is a
     view and nothing more: it opens no library, starts no engine and loads no plugin, and closing it
     stops nothing (with `keep_playing` on, the default). It asks the player on the control pipe to
-    show its screen (`ControlRequest::Attach`: the window's build, size and mode). That connection
-    then carries the terminal's keys and size up (`WindowInput`, one JSON line each) and the
-    player's drawing down (`WindowOutput`: ANSI bytes in frames, a copy for the terminal to put on
-    the clipboard (`Copy`), and a last word, `Bye`), both in `prestissimo_protocol::window`. Two threads, each asleep until there is work. With no player
-    running it starts one first thing (`prestissimo --headless --ready <event> [--open <id>]`
+    show its screen (`ControlRequest::Attach`: the window's build, size, mode and Windows session).
+    That connection then carries the terminal's keys and size up (`WindowInput`, one JSON line each)
+    and the player's drawing down (`WindowOutput`: ANSI bytes in frames, a copy for the terminal to
+    put on the clipboard (`Copy`), and a last word, `Bye`), both in `prestissimo_protocol::window`.
+    Two threads, each asleep until there is work. With no player running it starts one first thing
+    (`prestissimo --headless --ready <event> [--open <id>]`
     through `prestissimo_protocol::spawn`, the one way the window, the icon and prestissimo-mcp
     start a program: detached, or in a console of its own for a window the icon opens), sets up the
     terminal while that starts, and waits on the event and the process: nothing polls. It gives the
@@ -234,22 +236,38 @@ Four executables, all built into `target\release` and expected to sit in one fol
       search results, the Apple Music clients, the prepared next song, each plugin's state), and the
       player plays on. The setting `keep_playing` ("Keep playing when the window closes", on by
       default) off quits it instead.
-    - `clipboard.rs` is every copy (Copy Link, Settings' update command and claude.ai setup command), on the
-      worker that asks for it and never the UI thread: CF_UNICODETEXT written in process through Win32
-      (a message-only window as owner, `OpenClipboard` retried with a backoff for about a second,
-      `EmptyClipboard`, `SetClipboardData`, `CloseClipboard` always), then checked, through the
-      `Clipboard` trait so tests use a fake: the sequence number moved and the text reads back. The
-      outcome is `Copied`, `Replaced` (another program changed it at once), `Unverified` (set, could not be
-      read back) or `Failed` with its reason (busy, naming the program that has it open; no access; other
-      Win32 errors in words). Only `Copied` and `Replaced` mean the write worked; for any other,
-      `clipboard::finish` (called by `App::copy_finished`, as `Update::Copied`) hands the text to the
-      window attached, which writes OSC 52 (`prestissimo_protocol::window::osc52`) to its terminal
-      outside the frames, and the status line says which way it went. With no window it says it failed.
-      A write that worked is never also sent to the window, since two writes close together make Remote
-      Desktop's clipboard drop one. A failure is one line to `headless.log` (the Win32 error, the
-      window station, the session, whether the job forbids clipboard writes), never the text, and nothing
-      in `Debug` shows the text either. There is no `clip.exe`: it gave no reason for a failure,
-      decoded piped text by the console code page and kept a byte order mark as a stray character.
+    - `clipboard.rs` is every copy (Copy Link, Settings' update command and claude.ai setup command),
+      on the worker that asks for it and never the UI thread: CF_UNICODETEXT written in process
+      through Win32 by a thread of its own (`OpenClipboard` retried with a backoff for about a
+      second, `EmptyClipboard`, `SetClipboardData`, `CloseClipboard` always), then checked, through
+      the `Clipboard` trait so tests use a fake: the sequence number moved and the text reads back.
+      That thread holds a message-only window as the clipboard's owner for as long as the player
+      runs, and pumps its messages (also while it waits for the clipboard): the programs that carry
+      the clipboard to another machine skip a clipboard with no owner and sample it some 230 ms after
+      a write, and a program that empties the clipboard waits for its owner's answer. The read-back
+      opens the clipboard with that window too, not NULL. The outcome is `Copied`, `Replaced` (the
+      sequence number moved again: another program changed it at once), `Unverified(why)` (Windows
+      took it and it could not be checked: the read-back failed, or read other text with nothing else
+      having changed the clipboard) or `Failed` with its reason (busy, naming the program that has it
+      open, or only "another program" when none has a window to name; no access; other Win32 errors
+      in words). A sequence number of 0 before the write does not stop it being tried.
+    - Only `Failed` goes on to the window: `clipboard::finish` (called by `App::copy_finished`, as
+      `Update::Copied`) hands the text to the window attached, which writes OSC 52
+      (`prestissimo_protocol::window::osc52`) to its terminal outside the frames, and the status line
+      says which way it went, with what happened first and the reason after, since the line is cut at
+      the window's width. With no window it says it failed. A write Windows took is never also sent
+      to the window, read back or not: two writes close together make Remote Desktop's clipboard drop
+      one, and a listener such as Remote Desktop is what keeps the read-back from being made. The
+      status line says "copied" only for `Copied`; for `Unverified` it says the text was set but not
+      checked. The one exception is a window in another Windows session than the player (the window
+      sends its session in `Attach`): each session has a clipboard of its own, so the player's is not
+      that window's user's, and the window is asked whatever the outcome (`Window::Elsewhere`).
+    - Every outcome but `Copied` is one line to `headless.log`, worded by outcome: the Win32 error and
+      the program that had the clipboard open, the window station, the player's session, the attached
+      window's session, whether the owner window was made, and whether the job forbids clipboard
+      writes. Never the text, and nothing in `Debug` shows the text either. There is no `clip.exe`: it
+      gave no reason for a failure, decoded piped text by the console code page and kept a byte order
+      mark as a stray character.
     - `tray.rs` is the icon by the clock. A left click opens a window (`launch::open_window_in_background`,
       as the Start menu entry does: Windows Terminal, or a console of its own). A right click shows
       Open, Play or Pause, Next, Previous and Quit, and the tooltip names what is heard. The mark

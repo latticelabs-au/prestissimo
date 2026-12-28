@@ -388,8 +388,9 @@ struct Launch {
 /// Runs the built app as the player: its one loop draws for whichever window attaches to its link.
 fn launch<C: Catalog + 'static, E: EngineLink + 'static>(mut app: App<C, E>, start: Launch) -> anyhow::Result<()> {
     let Launch { state_path, media_keys, link, notifier, handed, start_on } = start;
-    // A copy the player could not make on the clipboard goes to the window's terminal (OSC 52): the
-    // link queues it for the window's writer, and never waits.
+    // A copy the player could not make on the clipboard (or that went to another Windows session's
+    // clipboard than the window's) goes to the window's terminal (OSC 52): the link queues it for
+    // the window's writer, and never waits.
     {
         let link = link.clone();
         app.set_window_copier(move |text| link.send_copy(text));
