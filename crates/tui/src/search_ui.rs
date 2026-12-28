@@ -4,7 +4,7 @@
 //! categories. Only the visible rows are touched.
 
 use super::{
-    centered, hline, opened_rows, Kind, put, put_right, scrollbar, song_cols, song_row, thousands, width, Current, SongCols,
+    centered, hline, opened_rows, put, put_named, put_right, scrollbar, song_cols, song_row, thousands, width, Current, Kind, SongCols,
     ACCENT, DIM, MUTED, SELECTED_BG, WARN,
 };
 use crate::app::search::{CatalogState, LandingState, SearchRow, SearchState, Section};
@@ -34,7 +34,7 @@ pub(super) fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &
     if let Some(a) = &s.album {
         // An album opened from the results: where it came from, as the Albums view says.
         let mut x = put(buf, r.x + 1, r.y, "Search › ", r.width, muted);
-        x = put(buf, x, r.y, &a.open.item.name, r.right().saturating_sub(x), heading);
+        x = put_named(buf, x, r.y, &a.open.item.name, r.right().saturating_sub(x), heading, a.open.item.rating.is_explicit());
         x = put(buf, x, r.y, " · ", r.right().saturating_sub(x), muted);
         x = put(buf, x, r.y, &a.open.item.artist, r.right().saturating_sub(x), muted);
         if a.from_catalog {
@@ -194,7 +194,7 @@ fn more_row(buf: &mut Buffer, c: &SongCols, y: u16, section: Section, n: usize) 
 fn album_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, album: &Album) {
     let year = album.year.map_or_else(|| "Album".to_string(), |y| format!("Album · {y}"));
     let songs = album.track_count.filter(|&n| n > 0).map(|n| count(n as usize, "song", "songs", false));
-    columns(buf, c, x, y, (&album.name, &album.artist, &year, songs.as_deref()));
+    columns(buf, c, x, y, (&album.name, &album.artist, &year, songs.as_deref()), album.rating.is_explicit());
 }
 
 /// Any other row (an artist, playlist, station, radio show or category): its name, a line about
@@ -209,13 +209,18 @@ fn item_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, item: &Item) {
         Item::Song(s) => (&s.name, &s.artist, "Song", None),
         Item::Album(a) => (&a.name, &a.artist, "Album", a.track_count),
     };
+    let explicit = match item {
+        Item::Song(s) => s.rating.is_explicit(),
+        Item::Album(a) => a.rating.is_explicit(),
+        _ => false,
+    };
     let songs = n.filter(|&n| n > 0).map(|n| count(n as usize, "song", "songs", false));
-    columns(buf, c, x, y, (name, detail, kind, songs.as_deref()));
+    columns(buf, c, x, y, (name, detail, kind, songs.as_deref()), explicit);
 }
 
 /// A row of four texts in the song columns; the fourth right-aligned under Time (the others stop
 /// short of it).
-fn columns(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, (main, side, third, right): (&str, &str, &str, Option<&str>)) {
+fn columns(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, (main, side, third, right): (&str, &str, &str, Option<&str>), explicit: bool) {
     let muted = Style::new().fg(MUTED);
     let mut end = c.time_right;
     if let Some(text) = right {
@@ -230,14 +235,14 @@ fn columns(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, (main, side, third, r
         let tail_w = width(&tail) as u16;
         let room_t = room(c.title);
         if room_t > tail_w + 3 {
-            let x_end = put(buf, c.title.0, y, main, room_t - tail_w, Style::new());
+            let x_end = put_named(buf, c.title.0, y, main, room_t - tail_w, Style::new(), explicit);
             put(buf, x_end, y, &tail, room_t.saturating_sub(x_end - c.title.0), muted);
         } else {
-            put(buf, c.title.0, y, main, room_t, Style::new());
+            put_named(buf, c.title.0, y, main, room_t, Style::new(), explicit);
         }
         return;
     }
-    put(buf, c.title.0, y, main, room(c.title), Style::new());
+    put_named(buf, c.title.0, y, main, room(c.title), Style::new(), explicit);
     if c.album.1 == 0 {
         // No album column at this width: the kind goes ahead of the detail in the second one,
         // as Apple Music says it ("Album · An Artist").

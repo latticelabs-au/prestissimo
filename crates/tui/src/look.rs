@@ -35,6 +35,38 @@ pub fn lights(mark: &str) -> bool {
     mark == PLAYING_MARK || mark == PAUSED_MARK
 }
 
+/// The mark beside an explicit song or album, as Apple Music's E: a bold E on a dim block, in the
+/// colours of the dim and muted text, so it reads on a selected row and a lit one alike.
+pub const EXPLICIT_MARK: &str = "E";
+/// The cells it takes after a title: a space and the mark.
+pub const EXPLICIT_ROOM: u16 = 2;
+/// A title cut to fit the mark keeps at least this many cells, or the mark is left off a column
+/// too narrow to show both.
+const EXPLICIT_MIN_TITLE: u16 = 4;
+
+/// The style of [`EXPLICIT_MARK`].
+pub fn explicit_style() -> Style {
+    Style::new().fg(MUTED).bg(DIM).add_modifier(Modifier::BOLD)
+}
+
+/// [`put`] for the name of a song or an album: `s` in at most `max` cells and, when `explicit`,
+/// [`EXPLICIT_MARK`] right after it (the name gives up [`EXPLICIT_ROOM`] cells for it, so a long
+/// name is cut before the mark, never over it). A column too narrow for both shows the name
+/// alone. Constant time beyond what `put` does; returns the next x.
+#[inline]
+pub fn put_named(buf: &mut Buffer, x: u16, y: u16, s: &str, max: u16, style: Style, explicit: bool) -> u16 {
+    if !explicit || max < EXPLICIT_ROOM + EXPLICIT_MIN_TITLE {
+        return put(buf, x, y, s, max, style);
+    }
+    let end = put(buf, x, y, s, max - EXPLICIT_ROOM, style);
+    // Inside the column, and inside the frame (a column may run to its edge).
+    let at = end + 1;
+    if at < x.saturating_add(max).min(buf.area.right()) {
+        buf[(at, y)].set_symbol(EXPLICIT_MARK).set_style(explicit_style());
+    }
+    end + EXPLICIT_ROOM
+}
+
 /// Where the length goes on the progress bar of a live broadcast.
 pub const LIVE: &str = "LIVE";
 
@@ -342,6 +374,8 @@ pub struct CardFace<'a> {
     pub third: Option<(Option<f32>, &'a str)>,
     /// Drawn in the accent colour (the song playing).
     pub lit: bool,
+    /// An explicit song or album: [`EXPLICIT_MARK`] follows the title.
+    pub explicit: bool,
 }
 
 /// The cards `left..left + cards` of a shelf of `n`, on the rows of `r` under its header: they
@@ -372,7 +406,7 @@ pub fn shelf_cards<'a>(buf: &mut Buffer, r: Rect, left: usize, cards: usize, n: 
         } else {
             Style::new()
         };
-        put(buf, cx, r.y + 1, card.title, text_w, name_style);
+        put_named(buf, cx, r.y + 1, card.title, text_w, name_style, card.explicit);
         if r.height >= 3 {
             put(buf, cx, r.y + 2, card.second, text_w, Style::new().fg(MUTED));
         }
@@ -411,6 +445,37 @@ mod tests {
         assert_eq!(clock(62.9).as_str(), "1:02");
         assert_eq!(clock(3725.0).as_str(), "1:02:05");
         assert_eq!(clock(f64::NAN).as_str(), "0:00");
+    }
+
+    #[test]
+    fn the_explicit_mark_follows_the_name_and_never_covers_it() {
+        let line = |buf: &Buffer| -> String { (0..buf.area.width).map(|x| buf[(x, 0)].symbol()).collect() };
+        // A short name: the mark right after it, in its own style.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
+        let end = put_named(&mut buf, 2, 0, "Name", 12, Style::new(), true);
+        assert_eq!(end, 2 + 4 + EXPLICIT_ROOM);
+        assert_eq!(line(&buf).trim_end(), "  Name E");
+        let mark = &buf[(7, 0)];
+        assert_eq!((mark.symbol(), mark.fg, mark.bg), (EXPLICIT_MARK, MUTED, DIM));
+        assert!(mark.modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(6, 0)].bg, Color::Reset, "the space before it is plain");
+        // A long name is cut before the mark and the mark stays inside the column.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 1));
+        let end = put_named(&mut buf, 0, 0, "A much longer name than fits", 12, Style::new(), true);
+        assert_eq!(line(&buf).trim_end(), "A much lo… E");
+        assert_eq!(end, 12);
+        // Not explicit: exactly what `put` writes.
+        let (mut a, mut b) = (Buffer::empty(Rect::new(0, 0, 20, 1)), Buffer::empty(Rect::new(0, 0, 20, 1)));
+        assert_eq!(put_named(&mut a, 1, 0, "A much longer name than fits", 12, Style::new(), false), put(&mut b, 1, 0, "A much longer name than fits", 12, Style::new()));
+        assert_eq!(a, b);
+        // A column too narrow for the name and the mark shows the name alone.
+        let mut narrow = Buffer::empty(Rect::new(0, 0, 20, 1));
+        put_named(&mut narrow, 0, 0, "Name", EXPLICIT_ROOM + EXPLICIT_MIN_TITLE - 1, Style::new(), true);
+        assert!(!line(&narrow).contains(EXPLICIT_MARK));
+        // A column that runs past the frame's edge is never written to past it.
+        let mut edge = Buffer::empty(Rect::new(0, 0, 10, 1));
+        put_named(&mut edge, 6, 0, "Name", 12, Style::new(), true);
+        assert_eq!(line(&edge).trim_end(), "      Name");
     }
 
     #[test]

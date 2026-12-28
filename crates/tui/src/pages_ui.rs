@@ -37,6 +37,15 @@ pub fn item_lines(item: &Item) -> (&str, &str) {
     }
 }
 
+/// Whether a song or an album is rated explicit: its name is marked.
+pub fn item_explicit(item: &Item) -> bool {
+    match item {
+        Item::Song(s) => s.rating.is_explicit(),
+        Item::Album(a) => a.rating.is_explicit(),
+        _ => false,
+    }
+}
+
 /// The title row: where the page is ("Home", "Songs › Artist › Album"), and on the right how its
 /// loading goes.
 pub(crate) fn title<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, app: &App<C, E>, page: &PageView) {
@@ -164,7 +173,7 @@ fn shelf<C: Catalog, E: EngineLink>(buf: &mut Buffer, r: Rect, page: &PageView, 
         let (title, second) = item_lines(item);
         // A song, a live station or a station of songs is lit while it plays, loads or is paused.
         let lit = app.item_playing(item);
-        look::CardFace { title, second, third: None, lit }
+        look::CardFace { title, second, third: None, lit, explicit: item_explicit(item) }
     });
 }
 
@@ -217,7 +226,7 @@ fn list(buf: &mut Buffer, r: Rect, page: &PageView, s: usize, selected: bool) {
         // artists need no word for it.
         let room = rows.width.saturating_sub(5);
         let name_w = if rows.width >= 50 && !matches!(sh.items[i], Item::Artist(_)) { room * 3 / 5 } else { room };
-        put(buf, rows.x + 3, y, name, name_w.saturating_sub(1), Style::new());
+        look::put_named(buf, rows.x + 3, y, name, name_w.saturating_sub(1), Style::new(), item_explicit(&sh.items[i]));
         if name_w < room {
             put(buf, rows.x + 3 + name_w, y, second, (room - name_w).saturating_sub(1), Style::new().fg(MUTED));
         }

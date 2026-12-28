@@ -401,7 +401,7 @@ fn shelves_body(buf: &mut Buffer, r: Rect, view: &BlockView, shelves: &Shelves) 
             let card = &shelf.cards[c];
             let title = marked.iter().find(|(m, _)| *m == c).map_or(card.title.as_str(), |(_, t)| t.as_str());
             let third = (card.progress.is_some() || card.detail.is_some()).then(|| (card.progress, card.detail.as_deref().unwrap_or("")));
-            look::CardFace { title, second: &card.subtitle, third, lit: card.mark.as_deref().is_some_and(look::lights) }
+            look::CardFace { title, second: &card.subtitle, third, lit: card.mark.as_deref().is_some_and(look::lights), explicit: false }
         });
     }
 }

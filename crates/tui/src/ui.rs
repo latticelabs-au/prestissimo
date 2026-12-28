@@ -8,14 +8,14 @@
 use crate::app::{blocks_ui, playable, source, App, Cursor, PlayState, View};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
-use prestissimo_apple::{LyricLine, Song};
+use prestissimo_apple::{LyricLine, Rating, Song};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
 use std::fmt::Write as _;
 // The player's look, shared with plugins (and so with the child modules here).
-use crate::look::{centered, clock, hline, scrollbar, put, put_right, width, StackStr, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
+use crate::look::{centered, clock, hline, put, put_named, put_right, scrollbar, width, StackStr, ACCENT, DIM, MUTED, SELECTED_BG, WARN};
 
 /// The actions menu's boxes and the Favourite hearts (PARITY ACTIONS track): a child module, so
 /// it draws with the helpers here.
@@ -490,7 +490,7 @@ fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>
                 let c = &app.albums;
                 collection_rows(buf, head, rows, ("Album", "Artist", "Year"), c.items.len(), c.cursor, |i| {
                     let a = &c.items[i];
-                    (a.name.as_str(), a.artist.as_str(), a.year.map(u32::from), a.track_count)
+                    (a.name.as_str(), a.artist.as_str(), a.year.map(u32::from), a.track_count, a.rating)
                 });
             }
         },
@@ -501,7 +501,7 @@ fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>
                 collection_rows(buf, head, rows, ("Playlist", "Curator", ""), c.items.len(), c.cursor, |i| {
                     let p = &c.items[i];
                     let by = p.curator.as_deref().or(p.description.as_deref()).unwrap_or("");
-                    (p.name.as_str(), by, None, p.track_count)
+                    (p.name.as_str(), by, None, p.track_count, Rating::None)
                 });
             }
         },
@@ -677,7 +677,7 @@ fn song_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>,
     if let Some(state) = mark {
         put(buf, x + 1, y, state_symbol(state), 1, main);
     }
-    put(buf, c.title.0, y, &song.name, c.title.1.saturating_sub(1), main);
+    put_named(buf, c.title.0, y, &song.name, c.title.1.saturating_sub(1), main, song.rating.is_explicit());
     put(buf, c.artist.0, y, &song.artist, c.artist.1.saturating_sub(1), side);
     put(buf, c.album.0, y, &song.album, c.album.1.saturating_sub(1), side);
     row_time(buf, c, x, y, song, side);
@@ -706,7 +706,7 @@ fn album_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>
         }
         put_right(buf, c.title.0.saturating_sub(2), y, num.as_str(), x, side);
     }
-    put(buf, c.title.0, y, &song.name, c.title.1.saturating_sub(1), main);
+    put_named(buf, c.title.0, y, &song.name, c.title.1.saturating_sub(1), main, song.rating.is_explicit());
     // Only a different artist is worth saying.
     if other_artist(song, album_artist) {
         put(buf, c.artist.0, y, &song.artist, c.artist.1.saturating_sub(1), side);
@@ -714,7 +714,9 @@ fn album_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>
     row_time(buf, c, x, y, song, side);
 }
 
-type CollectionRow<'a> = (&'a str, &'a str, Option<u32>, Option<u32>);
+/// A row of a library collection: its name, who it is by, its year, how many songs it has and its
+/// rating (an explicit album is marked).
+type CollectionRow<'a> = (&'a str, &'a str, Option<u32>, Option<u32>, Rating);
 
 fn collection_rows<'a>(
     buf: &mut Buffer,
@@ -748,8 +750,8 @@ fn collection_rows<'a>(
         if i == cursor.selected {
             buf.set_style(Rect::new(r.x, y, r.width, 1), Style::new().bg(SELECTED_BG));
         }
-        let (name, by, year, count) = get(i);
-        put(buf, nx, y, name, name_w.saturating_sub(1), Style::new());
+        let (name, by, year, count, rating) = get(i);
+        put_named(buf, nx, y, name, name_w.saturating_sub(1), Style::new(), rating.is_explicit());
         put(buf, bx, y, by, by_w.saturating_sub(1), Style::new().fg(MUTED));
         if let Some(year) = year {
             let mut s = StackStr::new();
