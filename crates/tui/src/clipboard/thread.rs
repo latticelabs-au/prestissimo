@@ -16,10 +16,15 @@
 //!   gave up on a slow start cancels it. A thread that comes too late finds the claim cancelled,
 //!   destroys the window it made and ends, so none is left running with a window and nobody to
 //!   serve.
+//! - A thread nobody can send to: the queue of copies is the worker's end of the thread, and when
+//!   every end of it is gone ([`serve`] says [`Queue::Disconnected`]) no copy will ever be asked
+//!   of the thread again, and nothing knows its window to wake it with. The thread looks at its
+//!   queue as it starts (a start the worker let go of just as the thread announced) and at every
+//!   wake-up, and ends when there is nobody, destroying its window.
 
 use super::{copy_with, Clipboard, Failure, Outcome, OwnerWindow, Reason};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -105,20 +110,38 @@ pub struct Request {
 pub trait Os {
     /// Starts the clipboard thread. It makes the owner window, and tells `starter` ([`Starter::announce`]);
     /// when that says false it destroys the window and ends. When it cannot make the window it says
-    /// so ([`Starter::failed`]) and ends. Otherwise it runs until the player does, and each time
-    /// [`Os::wake`] is called for its window it makes the copies in `copies` ([`serve`]).
+    /// so ([`Starter::failed`]) and ends. Otherwise it looks at `copies` once ([`serve`]), then runs
+    /// until the player does, and each time [`Os::wake`] is called for its window it makes the
+    /// copies in `copies` ([`serve`]). When `serve` says [`Queue::Disconnected`] (nobody can ask it
+    /// for a copy any more) it destroys its window and ends.
     fn spawn(&self, copies: mpsc::Receiver<Request>, starter: Starter) -> std::io::Result<()>;
     /// Wakes the thread whose window is `window`, to read its queue of copies. False when it cannot
     /// be (the window is gone).
     fn wake(&self, window: isize) -> bool;
 }
 
+/// What [`serve`] found of the queue once the copies in it were made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queue {
+    /// Nothing waits, and a worker may still send to it.
+    Open,
+    /// Nothing waits, and nothing can send to it any more: every worker that had the thread has
+    /// let go of it. The thread has no use, and ends.
+    Disconnected,
+}
+
 /// Makes the copies waiting in `copies`, one by one, on the clipboard thread. A copy whose worker
-/// has cancelled it is left unmade.
-pub fn serve(copies: &mpsc::Receiver<Request>, clipboard: &mut impl Clipboard) {
-    while let Ok(request) = copies.try_recv() {
-        if request.claim.begin() {
-            let _ = request.reply.send(copy_with(clipboard, &request.text));
+/// has cancelled it is left unmade. What was sent before the last sender went is made first.
+pub fn serve(copies: &mpsc::Receiver<Request>, clipboard: &mut impl Clipboard) -> Queue {
+    loop {
+        match copies.try_recv() {
+            Ok(request) => {
+                if request.claim.begin() {
+                    let _ = request.reply.send(copy_with(clipboard, &request.text));
+                }
+            }
+            Err(TryRecvError::Empty) => return Queue::Open,
+            Err(TryRecvError::Disconnected) => return Queue::Disconnected,
         }
     }
 }
@@ -169,7 +192,13 @@ impl<O: Os> Clips<O> {
             // One that has begun is announcing its window now.
             Err(_) => match hear.recv_timeout(self.waits.grace) {
                 Ok(heard) => heard,
-                Err(_) => return Err((Failure::new(Reason::NoAnswer, 0), OwnerWindow::NotKnown)),
+                Err(_) => {
+                    // Given up on. A thread that announces after this finds its queue gone
+                    // when it first looks at it, because the queue's end goes now, before the
+                    // answer's (`hear`, dropped as this returns).
+                    drop(copies);
+                    return Err((Failure::new(Reason::NoAnswer, 0), OwnerWindow::NotKnown));
+                }
             },
         };
         match heard {
@@ -273,7 +302,8 @@ mod tests {
     struct Shared {
         plans: Mutex<VecDeque<Plan>>,
         spawned: AtomicUsize,
-        /// The windows of threads that found nobody waiting for them and destroyed theirs.
+        /// The windows of threads that found nobody waiting for them, or nobody to send them a copy,
+        /// and destroyed theirs.
         destroyed: Mutex<Vec<isize>>,
         /// The windows of threads that found their start's claim cancelled as they came to announce.
         found_cancelled: Mutex<Vec<isize>>,
@@ -366,7 +396,12 @@ mod tests {
                 }
                 _ => {}
             }
-            serve(&copies, &mut clipboard);
+            // The stand-in looks at its queue when it is woken, so a test decides when. (The
+            // Windows thread looks once more as it starts: see `serve_says_when_nobody_can_send_to_the_queue_any_more`.)
+            if serve(&copies, &mut clipboard) == Queue::Disconnected {
+                shared.destroyed.lock().unwrap().push(id);
+                return;
+            }
             if matches!(plan, Plan::ServesOnce) {
                 return;
             }
@@ -532,6 +567,43 @@ mod tests {
         assert_eq!(answer_next.try_recv(), Ok(Outcome::Copied));
         assert_eq!(answer_late.try_recv(), Err(mpsc::TryRecvError::Disconnected), "nobody answers a copy nobody waits for");
         assert!(!taken.cancel(), "the one made was begun");
+    }
+
+    #[test]
+    fn serve_says_when_nobody_can_send_to_the_queue_any_more() {
+        let shared = Arc::new(Shared::default());
+        let mut clipboard = FakeClip { shared: shared.clone(), sequence: 10, held: None };
+        let (copies, queue) = mpsc::channel();
+        assert_eq!(serve(&queue, &mut clipboard), Queue::Open, "empty, and a worker may still send to it");
+        // What was sent before the last sender went is made first: the worker waits for it.
+        let (reply, answer) = mpsc::channel();
+        copies.send(Request { text: "last".into(), claim: Claim::new(), reply }).unwrap();
+        drop(copies);
+        assert_eq!(serve(&queue, &mut clipboard), Queue::Disconnected);
+        assert_eq!(answer.try_recv(), Ok(Outcome::Copied));
+        assert_eq!(shared.sets(), ["last"]);
+        assert_eq!(serve(&queue, &mut clipboard), Queue::Disconnected, "and it stays so");
+    }
+
+    #[test]
+    fn a_thread_nobody_can_send_to_any_more_destroys_its_window_and_ends_when_it_is_woken() {
+        let (clips, shared) = clips(WAITS);
+        // The first thread cannot be woken for the copy, so it is replaced: the copy is cancelled
+        // in its queue, and the worker has let go of it.
+        shared.failing_wakes.store(1, Ordering::SeqCst);
+        assert_eq!(clips.copy("one"), (Outcome::Copied, OwnerWindow::Made), "the second thread made it");
+        assert_eq!(shared.spawned.load(Ordering::SeqCst), 2);
+        assert!(shared.destroyed.lock().unwrap().is_empty(), "the first has not looked at its queue yet");
+        // Woken at last, it finds its queue empty and nobody to send to it.
+        shared.wake_thread(100);
+        eventually("the thread nobody can send to destroys its window", || shared.destroyed.lock().unwrap().contains(&100));
+        shared.end_of(0);
+        assert_eq!(*shared.destroyed.lock().unwrap(), [100], "the one in use is left alone");
+        assert_eq!(shared.sets(), ["one"], "the copy cancelled in its queue was not made by it");
+        // The thread in use goes on, and the ended one is not started again for it.
+        assert_eq!(clips.copy("two"), (Outcome::Copied, OwnerWindow::Made));
+        assert_eq!(shared.spawned.load(Ordering::SeqCst), 2);
+        assert_eq!(shared.sets(), ["one", "two"]);
     }
 
     #[test]

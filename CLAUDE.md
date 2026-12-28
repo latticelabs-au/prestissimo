@@ -278,7 +278,10 @@ Four executables, all built into `target\release` and expected to sit in one fol
       window is never asked for. A thread that stopped (it cannot be sent to or woken, or ended with
       the copy unread) is started again once. The thread's start is claimed the same way: a worker
       that gives up on a slow start cancels it, and the late thread finds the claim cancelled (or its
-      starter gone), destroys the window it made and ends, so none is left behind. The log line says
+      starter gone), destroys the window it made and ends, so none is left behind. A thread nothing
+      can send to (every end of its copy queue is gone: `serve` says `Queue::Disconnected`) looks at
+      its queue as it starts and at each wake-up, destroys its window and ends, so a thread left over
+      from a start the worker gave up on does not go on pumping. The log line says
       "owner window not known" when the thread did not answer, not "no owner window".
     - Every outcome but `Copied` is one line to `headless.log`, worded by outcome: the Win32 error and
       the program that had the clipboard open, the window station, the player's session, the attached

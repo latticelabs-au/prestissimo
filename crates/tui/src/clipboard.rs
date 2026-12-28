@@ -10,7 +10,8 @@
 //! the same.
 //!
 //! The write is made by a thread of its own, which holds a message-only window as the clipboard's
-//! owner and pumps its messages for as long as the player runs. The owner stays after the write:
+//! owner and pumps its messages for as long as the player runs (or until nothing can ask it for a
+//! copy any more, [`thread::Queue`]). The owner stays after the write:
 //! the programs that carry the clipboard to another machine (Remote Desktop, AnyDesk, TeamViewer,
 //! Azure Virtual Desktop) skip a clipboard with no owner, and sample it some 230 ms after a write,
 //! so a window destroyed at once would leave them nothing to forward. A program that empties the
@@ -496,7 +497,7 @@ pub fn copy(text: &str) -> Outcome {
 
 #[cfg(windows)]
 mod win32 {
-    use super::thread::{serve, Clips, Os, Request, Starter};
+    use super::thread::{serve, Clips, Os, Queue, Request, Starter};
     use super::*;
     use std::ffi::c_void;
     use std::mem::size_of;
@@ -711,6 +712,10 @@ mod win32 {
     /// The clipboard thread: it makes the owner window, says so, and then pumps messages for as
     /// long as the player runs. A message posted to the window means copies are waiting in the
     /// queue, which are made one by one ([`serve`]); every other message is the window's to answer.
+    /// It looks at the queue once as it starts too: a worker that gave up on this thread as it
+    /// announced has let go of its end, and no message will ever come for a window nothing knows.
+    /// When the queue has no sender left ([`Queue::Disconnected`]) the thread stops, as it does for
+    /// WM_QUIT: its window is destroyed, and a later copy starts another thread.
     fn run(copies: mpsc::Receiver<Request>, starter: Starter) {
         let owner = match make_owner() {
             Ok(owner) => owner,
@@ -727,7 +732,8 @@ mod win32 {
         }
         let mut clipboard = Win32 { owner };
         let mut msg = MSG::default();
-        loop {
+        let mut sendable = serve(&copies, &mut clipboard) == Queue::Open;
+        while sendable {
             // SAFETY: an out pointer to a local; the message is dispatched as Windows expects.
             match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
                 // WM_QUIT, or an error: this thread stops, and the next copy starts another.
@@ -735,7 +741,7 @@ mod win32 {
                 _ => {}
             }
             if msg.message == WM_COPY_WAITING {
-                serve(&copies, &mut clipboard);
+                sendable = serve(&copies, &mut clipboard) == Queue::Open;
             } else {
                 // SAFETY: the message came from this thread's queue.
                 unsafe {
