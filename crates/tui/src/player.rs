@@ -444,6 +444,13 @@ mod tests {
         n.send(key_input(KeyCode::Char('c'), KeyModifiers::CONTROL.bits(), false));
     }
 
+    /// Quit from the icon by the clock. A key press, `q` too, takes the status line before it acts
+    /// ([`App::handle_key`]), so a test that looks at what the status line said ends the loop this
+    /// way: nothing touches the status line on the way out.
+    fn quit_from_icon(n: &Notifier) {
+        n.send(Update::Tray(crate::tray::TrayAction::Quit));
+    }
+
     /// Sends a request the way the pipe server does and waits for the answer.
     fn ask(n: &Notifier, request: ControlRequest) -> ControlResponse {
         let (reply, answer) = mpsc::channel();
@@ -1919,7 +1926,9 @@ mod tests {
         let copy = |outcome| Update::Copied(Finished::new(url.into(), outcome, format!("Link copied: {url}"), "the link"));
         let leave_search = |app: &mut TestApp| app.handle_key(KeyEvent::new(TermKey::Esc, KeyModifiers::NONE));
 
-        // With a window attached: the copy goes down its connection, and nothing else does.
+        // With a window attached: the copy goes down its connection, and nothing else does. Each
+        // case ends the loop from the icon, not with `q`: any key takes the status line before it
+        // acts, and the status line is what is looked at.
         let (mut app, n) = app_with_inbox(10);
         leave_search(&mut app);
         let link = WindowLink::new();
@@ -1935,7 +1944,7 @@ mod tests {
             let n = n.clone();
             std::thread::spawn(move || {
                 let got = read_within(&mut reader);
-                press(&n, KeyCode::Char('q'));
+                quit_from_icon(&n);
                 got
             })
         };
@@ -1954,7 +1963,7 @@ mod tests {
         let (mut reader, writer) = std::io::pipe().unwrap();
         attach(&link, &n, writer, (200, 60), None);
         n.send(copy(Clip::Copied));
-        press(&n, KeyCode::Char('q'));
+        quit_from_icon(&n);
         drive(&mut app, &mut term, parts(&link), NEVER);
         assert_eq!(app.status(), Some(format!("Link copied: {url}").as_str()));
         assert_eq!(read_within(&mut reader).unwrap(), WindowOutput::Bye(prestissimo_protocol::window::Bye::Quit), "no copy before the goodbye");
@@ -1973,7 +1982,7 @@ mod tests {
             });
         }
         n.send(copy(busy()));
-        press(&n, KeyCode::Char('q'));
+        quit_from_icon(&n);
         drive(&mut app, &mut term, parts(&link), NEVER);
         assert_eq!(*asked.borrow(), 0, "no window to ask");
         assert_eq!(app.status(), Some("Could not copy the link: the clipboard is busy: Ditto.exe has it open"));
@@ -1989,7 +1998,7 @@ mod tests {
         let (mut reader, writer) = std::io::pipe().unwrap();
         attach(&link, &n, writer, (200, 60), None);
         n.send(copy(Clip::Unverified(Failure::new(Reason::Busy { holder: Some("mstsc.exe".into()) }, 5))));
-        press(&n, KeyCode::Char('q'));
+        quit_from_icon(&n);
         drive(&mut app, &mut term, parts(&link), NEVER);
         assert_eq!(app.status(), Some("The link was set on the clipboard but not checked: the clipboard is busy: mstsc.exe has it open"));
         assert_eq!(read_within(&mut reader).unwrap(), WindowOutput::Bye(prestissimo_protocol::window::Bye::Quit), "no copy before the goodbye");
