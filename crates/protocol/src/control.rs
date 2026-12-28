@@ -19,6 +19,17 @@ pub fn pipe_name() -> String {
 /// more, so a queue of a whole library never holds the player's loop.
 pub const QUEUE_MAX: usize = 500;
 
+/// What Apple's content rating says of a song, when it says something: the queue marks an
+/// explicit song, and a hand-over keeps the mark. A song with no rating carries none at all (see
+/// [`SongInfo::rating`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SongRating {
+    Explicit,
+    /// An edited version of something that has an explicit one.
+    Clean,
+}
+
 /// A song as the control protocol carries it (enough to queue, show and play it).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SongInfo {
@@ -28,6 +39,12 @@ pub struct SongInfo {
     pub artist: String,
     pub album: String,
     pub duration_ms: u32,
+    /// Apple's content rating, when the song has one. Left out of what is written when there is
+    /// none, so an answer about unrated songs is the same bytes as before the field existed, and
+    /// missing from an older player's answer (read as no rating). An older player reading one
+    /// that has it skips it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<SongRating>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -158,6 +175,33 @@ mod tests {
         let older = r#"{"kind":"handed_over","songs":[],"current":null,"position":0.0,"playing":false,"volume":50}"#;
         let h = ControlResponse::HandedOver { songs: Vec::new(), current: None, position: 0.0, playing: false, volume: 50, plugin: None };
         assert_eq!(serde_json::from_str::<ControlResponse>(older).unwrap(), h);
+    }
+
+    #[test]
+    fn a_song_carries_its_rating_only_when_it_has_one() {
+        let song = |rating| SongInfo { catalog_id: Some("1".into()), name: "A".into(), artist: "B".into(), album: "C".into(), duration_ms: 5, rating };
+        // No rating: the bytes are what they were before the field existed.
+        let plain = r#"{"catalog_id":"1","name":"A","artist":"B","album":"C","duration_ms":5}"#;
+        assert_eq!(serde_json::to_string(&song(None)).unwrap(), plain);
+        assert_eq!(serde_json::from_str::<SongInfo>(plain).unwrap(), song(None), "an older answer has no rating");
+        assert_eq!(serde_json::to_string(&SongInfo::default()).unwrap(), r#"{"catalog_id":null,"name":"","artist":"","album":"","duration_ms":0}"#);
+        // A rating goes over as the word and reads back.
+        for (rating, word) in [(SongRating::Explicit, "explicit"), (SongRating::Clean, "clean")] {
+            let line = serde_json::to_string(&song(Some(rating))).unwrap();
+            assert_eq!(line, format!(r#"{{"catalog_id":"1","name":"A","artist":"B","album":"C","duration_ms":5,"rating":"{word}"}}"#));
+            assert_eq!(serde_json::from_str::<SongInfo>(&line).unwrap(), song(Some(rating)));
+        }
+        // An older player reads a song that carries one: it skips the word.
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Old {
+            catalog_id: Option<String>,
+            name: String,
+        }
+        let line = serde_json::to_string(&song(Some(SongRating::Explicit))).unwrap();
+        assert_eq!(serde_json::from_str::<Old>(&line).unwrap(), Old { catalog_id: Some("1".into()), name: "A".into() });
+        // In a hand-over's queue, which is where it matters.
+        let h = ControlResponse::HandedOver { songs: vec![song(Some(SongRating::Explicit)), song(None)], current: Some(0), position: 1.0, playing: true, volume: 50, plugin: None };
+        assert_eq!(serde_json::from_str::<ControlResponse>(&serde_json::to_string(&h).unwrap()).unwrap(), h);
     }
 
     #[test]

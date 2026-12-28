@@ -215,7 +215,7 @@ impl Plugin for DllPlugin {
             let name = now.chapter.clone().unwrap_or_else(|| now.title.clone());
             let length = now.chapter_length.max(0.0);
             return Some(NowPlaying {
-                song: SongInfo { name, album: now.title, artist: now.author, duration_ms: (length * 1000.0) as u32, catalog_id: None },
+                song: SongInfo { name, album: now.title, artist: now.author, duration_ms: (length * 1000.0) as u32, catalog_id: None, rating: None },
                 state: if now.playing { "playing" } else { "paused" }.into(),
                 position: (now.position - now.chapter_start).clamp(0.0, length),
                 duration: length,
@@ -229,7 +229,7 @@ impl Plugin for DllPlugin {
         let length = p.length.max(0.0);
         let position = if length > 0.0 { (p.position + moved).clamp(0.0, length) } else { p.position + moved };
         Some(NowPlaying {
-            song: SongInfo { name: p.title, album: p.album, artist: p.artist, duration_ms: (length * 1000.0) as u32, catalog_id: None },
+            song: SongInfo { name: p.title, album: p.album, artist: p.artist, duration_ms: (length * 1000.0) as u32, catalog_id: None, rating: None },
             state: if playing { "playing" } else { "paused" }.into(),
             position,
             duration: length,

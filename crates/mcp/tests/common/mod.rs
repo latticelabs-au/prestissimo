@@ -34,6 +34,7 @@ impl Player for FakePlayer {
                         artist: "Queen".into(),
                         album: "A Night at the Opera".into(),
                         duration_ms: 354_000,
+                        rating: None,
                     },
                     state: "playing".into(),
                     position: 83.0,
@@ -51,6 +52,7 @@ impl Player for FakePlayer {
                         artist: format!("Artist {}", i % 37),
                         album: format!("Album {}", i % 11),
                         duration_ms: 180_000 + i as u32,
+                        rating: None,
                     })
                     .collect(),
             },

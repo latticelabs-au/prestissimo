@@ -562,7 +562,7 @@ mod tests {
 
     fn np(name: &str, artist: &str) -> NowPlaying {
         NowPlaying {
-            song: SongInfo { catalog_id: Some("c1".into()), name: name.into(), artist: artist.into(), album: "Album".into(), duration_ms: 200_000 },
+            song: SongInfo { catalog_id: Some("c1".into()), name: name.into(), artist: artist.into(), album: "Album".into(), duration_ms: 200_000, rating: None },
             state: "playing".into(),
             position: 1.0,
             duration: 200.0,

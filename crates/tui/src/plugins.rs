@@ -42,7 +42,7 @@ use std::time::Instant;
 
 /// A plugin's song as the control pipe has it.
 fn song_info(song: SongRef) -> SongInfo {
-    SongInfo { catalog_id: song.id, name: song.name, artist: song.artist, album: song.album, duration_ms: (song.length.max(0.0) * 1000.0).min(u32::MAX as f64) as u32 }
+    SongInfo { catalog_id: song.id, name: song.name, artist: song.artist, album: song.album, duration_ms: (song.length.max(0.0) * 1000.0).min(u32::MAX as f64) as u32, rating: None }
 }
 
 /// A song from the control pipe as a plugin has it.

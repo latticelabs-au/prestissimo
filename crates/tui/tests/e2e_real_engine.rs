@@ -745,7 +745,7 @@ impl Apple {
     /// The song as the control protocol carries it.
     fn info(&self) -> SongInfo {
         let song = &self.song;
-        SongInfo { catalog_id: song.catalog_id.clone(), name: song.name.clone(), artist: song.artist.clone(), album: song.album.clone(), duration_ms: song.duration_ms }
+        SongInfo { catalog_id: song.catalog_id.clone(), name: song.name.clone(), artist: song.artist.clone(), album: song.album.clone(), duration_ms: song.duration_ms, rating: None }
     }
 }
 

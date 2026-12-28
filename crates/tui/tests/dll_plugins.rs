@@ -571,7 +571,7 @@ impl prestissimo_tui::inproc::Plugin for Speaker {
     fn now_playing(&self, _now: Instant) -> Option<prestissimo_tui::inproc::NowPlaying> {
         let s = self.0.lock().unwrap();
         s.holds.then(|| prestissimo_tui::inproc::NowPlaying {
-            song: prestissimo_tui::inproc::SongInfo { name: "Speaker song".into(), album: "Speaker album".into(), artist: "Speaker artist".into(), duration_ms: 300_000, catalog_id: None },
+            song: prestissimo_tui::inproc::SongInfo { name: "Speaker song".into(), album: "Speaker album".into(), artist: "Speaker artist".into(), duration_ms: 300_000, catalog_id: None, rating: None },
             state: if s.playing { "playing" } else { "paused" }.into(),
             position: match s.pace {
                 Some((speed, since)) if s.playing => 10.0 + since.elapsed().as_secs_f64() * speed,

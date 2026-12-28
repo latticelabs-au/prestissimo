@@ -113,7 +113,7 @@ are served: docs/radio.md.
 | Other versions, more by the artist, featured on, you might also like | have (shelves under an album page's tracks) |
 | Preview | n/a (Prestissimo plays the whole song) |
 | Delete from library | have (`.` on a library album or playlist; asked first) |
-| Explicit mark | have (a small E after the name of an explicit song or album in every list: search, shelves, albums, the queue, the library views; a clean edition and a song with no rating carry none) |
+| Explicit mark | have (a small E after the name of an explicit song or album in every list: search, shelves, albums, the queue, the library views; a clean edition and a song with no rating carry none; the queue keeps its marks when a new build takes over, and for songs an AI client queues) |
 | Explicit and clean editions | have (Apple rates a song or album explicit, clean or not at all, and the library keeps all three after the next sync; Settings' Hide songs leaves out the explicit ones, or the clean versions so the original shows, in the library's search results, Apple Music's songs, albums and Top Results, an album opened from search, pages and their shelves, Autoplay and stations) |
 
 An album or playlist from your library opened from a shelf opens as a page (its songs from the

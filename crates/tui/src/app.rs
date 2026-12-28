@@ -401,12 +401,19 @@ pub const WARM_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A library song as the control protocol carries it.
 pub fn song_info(s: &Song) -> prestissimo_protocol::control::SongInfo {
+    use prestissimo_protocol::control::SongRating;
     prestissimo_protocol::control::SongInfo {
         catalog_id: s.catalog_id.clone(),
         name: s.name.clone(),
         artist: s.artist.clone(),
         album: s.album.clone(),
         duration_ms: s.duration_ms,
+        // A song with no rating carries none: its answer is what it was before ratings.
+        rating: match s.rating {
+            prestissimo_apple::ContentRating::Explicit => Some(SongRating::Explicit),
+            prestissimo_apple::ContentRating::Clean => Some(SongRating::Clean),
+            prestissimo_apple::ContentRating::None => None,
+        },
     }
 }
 
@@ -1364,6 +1371,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// A control-protocol song as the queue holds it; None when it has no catalogue id to play.
     fn control_song(info: prestissimo_protocol::control::SongInfo) -> Option<Arc<Song>> {
+        use prestissimo_protocol::control::SongRating;
         let catalog_id = info.catalog_id.filter(|id| !id.trim().is_empty())?;
         Some(Arc::new(Song {
             catalog_id: Some(catalog_id),
@@ -1371,6 +1379,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             artist: info.artist,
             album: info.album,
             duration_ms: info.duration_ms,
+            // The queue marks an explicit song, so a hand-over and an AI client's queue keep it.
+            rating: match info.rating {
+                Some(SongRating::Explicit) => prestissimo_apple::ContentRating::Explicit,
+                Some(SongRating::Clean) => prestissimo_apple::ContentRating::Clean,
+                None => prestissimo_apple::ContentRating::None,
+            },
             ..Song::default()
         }))
     }
@@ -3060,6 +3074,22 @@ mod tests {
     }
 
     #[test]
+    fn a_song_keeps_its_rating_through_the_control_protocol() {
+        use prestissimo_apple::ContentRating;
+        use prestissimo_protocol::control::SongRating;
+        // Explicit and clean go over as a word; no rating goes over as none, so the answer is the
+        // bytes it was before ratings.
+        for (rating, wire) in [(ContentRating::Explicit, Some(SongRating::Explicit)), (ContentRating::Clean, Some(SongRating::Clean)), (ContentRating::None, None)] {
+            let info = song_info(&Song { rating, ..song(1, true) });
+            assert_eq!(info.rating, wire);
+            assert_eq!(TestApp::control_song(info).expect("a playable song").rating, rating);
+        }
+        // A song from a player that sends no rating has none.
+        let older = prestissimo_protocol::control::SongInfo { catalog_id: Some("c1".into()), name: "Song".into(), ..Default::default() };
+        assert_eq!(TestApp::control_song(older).expect("a playable song").rating, ContentRating::None);
+    }
+
+    #[test]
     fn the_first_ctrl_c_asks_and_a_second_within_two_seconds_quits() {
         let mut a = app(3);
         ctrl_c(&mut a);
@@ -4114,6 +4144,7 @@ mod tests {
                 artist: format!("Artist {}", i % 3),
                 album: format!("Album {}", i / 4),
                 duration_ms: 200_000,
+                rating: None,
             }
         }
 

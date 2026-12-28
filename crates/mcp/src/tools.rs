@@ -9,8 +9,8 @@
 use crate::player::Player;
 pub use prestissimo_sources::pick_playlist;
 use prestissimo_sources::{Catalogue, Library};
-use prestissimo_apple::Song;
-use prestissimo_protocol::control::{ControlRequest, ControlResponse, NowPlaying, SongInfo};
+use prestissimo_apple::{ContentRating, Song};
+use prestissimo_protocol::control::{ControlRequest, ControlResponse, NowPlaying, SongInfo, SongRating};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::fmt::Write as _;
@@ -246,7 +246,13 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 pub fn song_info(s: &Song) -> SongInfo {
-    SongInfo { catalog_id: s.catalog_id.clone(), name: s.name.clone(), artist: s.artist.clone(), album: s.album.clone(), duration_ms: s.duration_ms }
+    // The rating goes to the player so its queue marks an explicit song; no rating is none.
+    let rating = match s.rating {
+        ContentRating::Explicit => Some(SongRating::Explicit),
+        ContentRating::Clean => Some(SongRating::Clean),
+        ContentRating::None => None,
+    };
+    SongInfo { catalog_id: s.catalog_id.clone(), name: s.name.clone(), artist: s.artist.clone(), album: s.album.clone(), duration_ms: s.duration_ms, rating }
 }
 
 fn playable(s: &Song) -> bool {
@@ -574,7 +580,7 @@ mod tests {
             Ok(match (request, self.refuse) {
                 (ControlRequest::NowPlaying, _) => ControlResponse::NowPlaying {
                     now: Some(NowPlaying {
-                        song: SongInfo { catalog_id: Some("1".into()), name: "Song".into(), artist: "Artist".into(), album: "Album".into(), duration_ms: 200_000 },
+                        song: SongInfo { catalog_id: Some("1".into()), name: "Song".into(), artist: "Artist".into(), album: "Album".into(), duration_ms: 200_000, rating: None },
                         state: "playing".into(),
                         position: 83.0,
                         duration: 200.0,
@@ -665,6 +671,16 @@ mod tests {
             ControlRequest::Play { songs, .. } | ControlRequest::Enqueue { songs, .. } => songs.iter().map(|s| s.catalog_id.clone().unwrap_or_default()).collect(),
             _ => Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_song_sent_to_the_player_carries_its_rating_and_an_unrated_one_carries_none() {
+        let rated = |rating| Song { rating, ..song(Some("1"), "A") };
+        assert_eq!(song_info(&rated(ContentRating::Explicit)).rating, Some(SongRating::Explicit));
+        assert_eq!(song_info(&rated(ContentRating::Clean)).rating, Some(SongRating::Clean));
+        assert_eq!(song_info(&rated(ContentRating::None)).rating, None);
+        // What an AI client hears of the song does not change: the rating is for the queue's mark.
+        assert_eq!(describe_info(&song_info(&rated(ContentRating::Explicit))), describe_song(&rated(ContentRating::None)));
     }
 
     #[test]

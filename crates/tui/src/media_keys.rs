@@ -1221,6 +1221,7 @@ mod tests {
             artist: format!("Artist {}", i % 7),
             album: format!("Album {}", i / 10),
             duration_ms: 240_000,
+            rating: None,
         }
     }
 

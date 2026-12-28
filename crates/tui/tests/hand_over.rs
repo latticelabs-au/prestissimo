@@ -13,7 +13,8 @@
 
 use prestissimo_plugin::{HostAnswer, HostCall, PlaybackState, Playing};
 use prestissimo_pluginhost::{AudioOutput, NullOutput, Services};
-use prestissimo_protocol::control::{ControlRequest, ControlResponse, NowPlaying, SongInfo};
+use prestissimo_apple::ContentRating;
+use prestissimo_protocol::control::{ControlRequest, ControlResponse, NowPlaying, SongInfo, SongRating};
 use prestissimo_protocol::{Command, Event as EngineEvent};
 use prestissimo_tui::control::{self, HandedOver, PlayerStart, Serving, COULD_NOT_HAND_OVER, HANDING_OVER, HAS_A_WINDOW, SAME_BUILD};
 use prestissimo_tui::engine::Waker;
@@ -71,14 +72,27 @@ fn log(root: &Path) -> Vec<String> {
     std::fs::read_to_string(root.join("plugins.log")).unwrap_or_default().lines().map(str::to_owned).collect()
 }
 
-/// The first ten playable songs of the catalogue the players here have.
+/// The first ten playable songs of the catalogue the players here have: the third is explicit and
+/// the fifth an edited version, so that a hand-over that lost a rating shows.
 fn ten_songs() -> Vec<SongInfo> {
     FakeCatalog::demo(100)
         .all_songs()
         .iter()
         .filter(|s| s.catalog_id.is_some())
         .take(10)
-        .map(|s| SongInfo { catalog_id: s.catalog_id.clone(), name: s.name.clone(), artist: s.artist.clone(), album: s.album.clone(), duration_ms: s.duration_ms })
+        .enumerate()
+        .map(|(i, s)| SongInfo {
+            catalog_id: s.catalog_id.clone(),
+            name: s.name.clone(),
+            artist: s.artist.clone(),
+            album: s.album.clone(),
+            duration_ms: s.duration_ms,
+            rating: match i {
+                2 => Some(SongRating::Explicit),
+                4 => Some(SongRating::Clean),
+                _ => None,
+            },
+        })
         .collect()
 }
 
@@ -235,6 +249,12 @@ fn a_starting_player_takes_over_from_another_build_and_plays_on() {
     assert_eq!(app.volume_percent(), 35);
     let id = songs[3].catalog_id.clone().unwrap();
     assert!(app.engine().sent.contains(&Command::Play { catalog_id: id, position: Some(position) }), "{:?}", app.engine().sent);
+    // The queue keeps each song's rating: the explicit song is still explicit, so its mark shows.
+    let ratings: Vec<ContentRating> = app.queue().entries().iter().map(|e| e.song.rating).collect();
+    let mut expected = vec![ContentRating::None; 10];
+    expected[2] = ContentRating::Explicit;
+    expected[4] = ContentRating::Clean;
+    assert_eq!(ratings, expected);
     // Loaded once at a time: the headless player's plugin quit before the window's started.
     let started = Instant::now();
     loop {
@@ -516,7 +536,7 @@ fn a_headless_player_that_handed_over_exits_only_once_the_window_has_read_its_an
     let name = unique_name();
     // More than the pipe's buffer holds: much of the answer is still on its way as the window waits.
     let songs: Vec<SongInfo> = (0..5_000)
-        .map(|i| SongInfo { catalog_id: Some(format!("c{i}")), name: format!("Song number {i} with a longer name"), artist: "An Artist".into(), album: "An Album".into(), duration_ms: 200_000 })
+        .map(|i| SongInfo { catalog_id: Some(format!("c{i}")), name: format!("Song number {i} with a longer name"), artist: "An Artist".into(), album: "An Album".into(), duration_ms: 200_000, rating: None })
         .collect();
     let (ready, is_ready) = channel();
     let headless = {
@@ -813,7 +833,7 @@ fn the_ready_event_is_set_once_the_pipe_is_served() {
 fn a_queue_of_fifty_thousand_songs_hands_over_within_budget() {
     let name = unique_name();
     let songs: Vec<SongInfo> = (0..50_000)
-        .map(|i| SongInfo { catalog_id: Some(format!("c{i}")), name: format!("Song number {i} with a longer name"), artist: "An Artist".into(), album: "An Album".into(), duration_ms: 200_000 })
+        .map(|i| SongInfo { catalog_id: Some(format!("c{i}")), name: format!("Song number {i} with a longer name"), artist: "An Artist".into(), album: "An Album".into(), duration_ms: 200_000, rating: None })
         .collect();
     let (ready, is_ready) = channel();
     let headless = {
