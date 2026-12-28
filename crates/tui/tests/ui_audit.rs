@@ -852,10 +852,11 @@ fn every_hint_is_in_one_style_and_keys_and_settings_stay_while_the_width_allows(
     let mut app = app_at(FakeCatalog::demo(200), View::Songs, false, 40, 24);
     press(&mut app, KeyCode::Esc);
     assert!(hints_of(&app, 40, 24).contains(&"? keys".to_owned()));
-    // At 80 columns the line is the one the owner asked for.
+    // At 80 columns the line is the one the owner asked for, with `. actions` on it since #94
+    // (`q quit` goes for the room: `? keys` lists every key).
     let mut app = app_at(FakeCatalog::demo(200), View::Songs, false, 80, 24);
     press(&mut app, KeyCode::Esc);
-    assert_eq!(hints_of(&app, 80, 24).join("  "), "/ search  enter play  space play  n/p next/prev  q quit  , settings  ? keys");
+    assert_eq!(hints_of(&app, 80, 24).join("  "), "/ search  enter play  . actions  space play  n/p next/prev  , settings  ? keys");
 }
 
 #[test]

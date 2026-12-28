@@ -888,9 +888,15 @@ impl Default for HintCtx<'_> {
 /// ([`source::shared_hints`]: space, next, seek, volume, mute, quit, settings and keys are
 /// those, typed once in `source.rs`): when the line does not fit, the highest rank goes first
 /// (the later of equal ranks first). `P` and `S` only while an album or playlist is open.
+/// `. actions` is the one hint that says how to reach the actions menu (Copy Link, Go to Artist,
+/// Add to Playlist and the rest), so it outlasts `a add`, `P play all` and `S shuffle all` at
+/// every width. Its rank is `P`'s and `S`'s, and its place is before theirs (right after `enter
+/// play`, the other key of the row under the cursor), so of the three the later two go first.
+/// Rank 1 would drop `, settings` before it, since the later of equal ranks goes first.
 const OWN_HINTS: [(&str, u8, u16, bool); 11] = [
     ("/ search", 1, 0, false),
     ("enter play", 0, 10, false),
+    (". actions", 2, 15, false),
     ("P play all", 2, 20, true),
     ("S shuffle all", 2, 30, true),
     ("a add", 4, source::at::VOLUME + 10, false),
@@ -898,7 +904,6 @@ const OWN_HINTS: [(&str, u8, u16, bool); 11] = [
     ("s shuffle queue", 4, source::at::VOLUME + 30, false),
     ("o autoplay", 8, source::at::VOLUME + 50, false),
     ("l lyrics", 7, source::at::VOLUME + 60, false),
-    (". more", 4, source::at::VOLUME + 70, false),
     ("1-9 views", 9, source::at::MUTE + 10, false),
 ];
 

@@ -269,10 +269,10 @@ fn an_opened_list_has_its_action_line_on_top_and_keeps_the_selection_visible() {
 
 #[test]
 fn the_help_bar_offers_p_and_s_while_a_list_is_open_and_fits_any_width() {
-    let full = "/ search  enter play  space pause  n/p next/prev  ←/→ seek  +/- volume  a add  A next  s shuffle queue  r repeat  o autoplay  l lyrics  . more  m mute  1-9 views  tab focus sidebar  b show sidebar  q quit  , settings  ? keys";
+    let full = "/ search  enter play  . actions  space pause  n/p next/prev  ←/→ seek  +/- volume  a add  A next  s shuffle queue  r repeat  o autoplay  l lyrics  m mute  1-9 views  tab focus sidebar  b show sidebar  q quit  , settings  ? keys";
     assert_eq!(ui::hint_line(false, 500), full);
     let open = ui::hint_line(true, 500);
-    assert!(open.starts_with("/ search  enter play  P play all  S shuffle all  space pause"), "{open}");
+    assert!(open.starts_with("/ search  enter play  . actions  P play all  S shuffle all  space pause"), "{open}");
     for max in [20usize, 40, 60, 80, 100, 120, 160, 200] {
         for list_open in [false, true] {
             let line = ui::hint_line(list_open, max);
@@ -282,12 +282,13 @@ fn the_help_bar_offers_p_and_s_while_a_list_is_open_and_fits_any_width() {
             assert_eq!(line.contains("P play all"), list_open && max >= 80, "{max} {list_open}: {line}");
         }
     }
-    // Lower-value hints go first.
+    // Lower-value hints go first: `. actions` (#94) outlasts `S shuffle all` and, at 80 columns,
+    // `q quit` too (`? keys` lists every key).
     let narrow = ui::hint_line(true, 80);
-    assert_eq!(narrow, "/ search  enter play  P play all  S shuffle all  space pause  , settings  ? keys");
+    assert_eq!(narrow, "/ search  enter play  . actions  P play all  space pause  , settings  ? keys");
     let closed = ui::hint_line(false, 80);
-    assert_eq!(closed, "/ search  enter play  space pause  n/p next/prev  q quit  , settings  ? keys");
-    assert_eq!(closed.chars().count(), 76);
+    assert_eq!(closed, "/ search  enter play  . actions  space pause  n/p next/prev  , settings  ? keys");
+    assert_eq!(closed.chars().count(), 79);
     assert_eq!(ui::hint_line(false, 79), closed);
 
     // On screen: the bottom row.
@@ -302,6 +303,37 @@ fn the_help_bar_offers_p_and_s_while_a_list_is_open_and_fits_any_width() {
     a.resize(w, h);
     let line = draw(&a, w, h)[(h - 1) as usize].clone();
     assert!(line.contains("P play all") && !line.contains('…'), "dropped, not cut: {line}");
+}
+
+/// #94: `.` opens the actions menu, and the help bar says so in a 120-column window, with an album
+/// or playlist open and with none: `a add`, `P play all` and `S shuffle all` go before it.
+#[test]
+fn the_help_bar_says_dot_opens_the_actions_menu_at_120_columns_with_a_list_open_or_closed() {
+    for list_open in [false, true] {
+        let line = ui::hint_line(list_open, 120);
+        assert!(line.contains(". actions") && !line.contains(". more"), "{list_open}: {line}");
+        assert!(line.chars().count() <= 120, "{list_open}: {line}");
+        // Which of the others stay at 120 is the fit's business, but the keys do.
+        assert!(line.contains("? keys") && line.contains(", settings"), "{list_open}: {line}");
+    }
+    // At every width: wherever one of `a add`, `P play all` and `S shuffle all` is shown, so is
+    // `. actions`, so they are the ones dropped first.
+    for list_open in [false, true] {
+        for max in 20..=260usize {
+            let line = ui::hint_line(list_open, max);
+            if ["a add", "P play all", "S shuffle all"].iter().any(|h| line.contains(h)) {
+                assert!(line.contains(". actions"), "{max} {list_open}: {line}");
+            }
+        }
+    }
+    // The same on screen: the status row of a 120-column window, no list open and then one open.
+    let (w, h) = (120u16, 20u16);
+    let mut a = app_on(View::Playlists);
+    a.resize(w, h);
+    let bottom = |a: &TestApp| draw(a, w, h)[(h - 1) as usize].clone();
+    assert!(bottom(&a).contains(". actions"), "{}", bottom(&a));
+    open_playlist(&mut a, "Mix");
+    assert!(bottom(&a).contains(". actions") && bottom(&a).contains("P play all  S shuffle all"), "{}", bottom(&a));
 }
 
 // ---- Autoplay ----

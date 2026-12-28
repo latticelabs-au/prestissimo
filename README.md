@@ -97,7 +97,7 @@ Artists, `8` Playlists, `9` Queue, `0` the next mode, such as a plugin's (`Alt` 
 `Enter` play (from the search box it also leaves the box), `Esc` back, `Space` pause, `n` / `p`
 next and previous, `Left` / `Right` seek 5 s, `+` / `-` volume, `m` mute, `a` add to queue, `A` play
 next, `s` shuffle the queue, `r` repeat, `o` Autoplay, `l` lyrics (`Shift+Up` / `Shift+Down` scroll unsynced lyrics a line, `Shift+PageUp` / `Shift+PageDown` a page,
-until the next song), `,` Settings, `?` every key, `q`
+until the next song), `.` the actions menu, `,` Settings, `?` every key, `q`
 quit (`Alt+,` and `Alt+?` also while typing a search). `Ctrl+C` asks first: it shows "Press Ctrl+C
 again to quit", and a second one within 2 seconds quits (any other key cancels). The play bar, the
 status line, the volume and mute, the playback keys, `,`, `?`, `q` and `Ctrl+C` are the same in
@@ -107,7 +107,8 @@ all of it in order and `S` shuffles all of it.
 The status line shows, in order: a message (until the next key), the keys of an open menu or
 question, a lasting problem (a fatal engine error such as a refused sign-in, in bold; it stays until
 you play something that starts, sign in or sign out, and a message shows over it for a moment), then
-the keys of where you are. `? keys` and `, settings` are on it in every mode, while you type too. The hints are in one
+the keys of where you are. `? keys` and `, settings` are on it in every mode, while you type too, and in Apple
+Music's mode, while the list or page has the focus, `. actions` (the actions menu) is on it from 80 columns up, with an album or playlist open or not. The hints are in one
 style: a named key in lower case (`enter`, `esc`, `tab`, `space`, `alt+0`) or a letter as typed,
 then a verb. They follow the context: `space play` while paused, `space stop` for a live
 broadcast, `r retry` on a page that did not load, the search box's own keys while you type, and
