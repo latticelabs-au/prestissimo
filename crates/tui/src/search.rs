@@ -832,7 +832,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         a.open.cursor.fit(a.open.songs.len(), rows);
         self.dirty = true;
         if self.prefetch_highlight {
-            // The first track is under the cursor now.
+            // The song under the cursor is known now.
             self.update_prefetch();
         }
     }
