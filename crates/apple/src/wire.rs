@@ -5,7 +5,7 @@
 //! expected, a null, a float duration) so one odd record never costs a whole page. If a page
 //! still fails the typed parse, it is re-read item by item and only the bad items are dropped.
 
-use crate::models::{Album, Artist, Playlist, Rating, Song};
+use crate::models::{Album, Artist, ContentRating, Playlist, Song};
 use anyhow::{Context, Result};
 use serde::de::{DeserializeOwned, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
@@ -138,7 +138,7 @@ pub(crate) struct SongAttrs {
     genre: Option<String>,
     artwork: Option<Artwork>,
     #[serde(rename = "contentRating", deserialize_with = "rating")]
-    rating: Rating,
+    rating: ContentRating,
     #[serde(deserialize_with = "lenient_str")]
     date_added: Option<String>,
     play_params: Option<PlayParams>,
@@ -157,7 +157,7 @@ pub(crate) struct AlbumAttrs {
     track_count: Option<u32>,
     artwork: Option<Artwork>,
     #[serde(rename = "contentRating", deserialize_with = "rating")]
-    rating: Rating,
+    rating: ContentRating,
     #[serde(deserialize_with = "lenient_str")]
     date_added: Option<String>,
     play_params: Option<PlayParams>,
@@ -574,29 +574,29 @@ pub(crate) fn year_prefix(v: &str) -> Option<u16> {
 
 /// `contentRating`: `"explicit"` and `"clean"` (in any case) are those ratings; absent, null, any
 /// other word or any other kind of value is no rating.
-fn rating<'de, D: Deserializer<'de>>(d: D) -> Result<Rating, D::Error> {
+fn rating<'de, D: Deserializer<'de>>(d: D) -> Result<ContentRating, D::Error> {
     struct V;
     impl<'de> Visitor<'de> for V {
-        type Value = Rating;
+        type Value = ContentRating;
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("a content rating")
         }
-        fn visit_str<E>(self, v: &str) -> Result<Rating, E> {
-            Ok(Rating::from_apple(v))
+        fn visit_str<E>(self, v: &str) -> Result<ContentRating, E> {
+            Ok(ContentRating::from_apple(v))
         }
-        fn visit_u64<E>(self, _: u64) -> Result<Rating, E> {
-            Ok(Rating::None)
+        fn visit_u64<E>(self, _: u64) -> Result<ContentRating, E> {
+            Ok(ContentRating::None)
         }
-        fn visit_i64<E>(self, _: i64) -> Result<Rating, E> {
-            Ok(Rating::None)
+        fn visit_i64<E>(self, _: i64) -> Result<ContentRating, E> {
+            Ok(ContentRating::None)
         }
-        fn visit_f64<E>(self, _: f64) -> Result<Rating, E> {
-            Ok(Rating::None)
+        fn visit_f64<E>(self, _: f64) -> Result<ContentRating, E> {
+            Ok(ContentRating::None)
         }
-        fn visit_bool<E>(self, _: bool) -> Result<Rating, E> {
-            Ok(Rating::None)
+        fn visit_bool<E>(self, _: bool) -> Result<ContentRating, E> {
+            Ok(ContentRating::None)
         }
-        lenient_rest!(Rating::None);
+        lenient_rest!(ContentRating::None);
     }
     d.deserialize_any(V)
 }

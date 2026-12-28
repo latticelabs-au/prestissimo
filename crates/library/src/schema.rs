@@ -24,7 +24,7 @@ pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10)
 const FTS_HASH_BYTES: i64 = 64 * 1024 * 1024;
 
 /// Notes on the layout:
-/// - `songs.rating` and `albums.rating` are Apple's content rating, as `Rating::code` writes it
+/// - `songs.rating` and `albums.rating` are Apple's content rating, as `ContentRating::code` writes it
 ///   (0 none, 1 explicit, 2 clean). Version 4 renamed `songs.explicit`, which held only 0 and 1,
 ///   so a library written before it is dropped and the next sync reads the ratings again.
 /// - `songs.id` is the search tie-break order (shorter names first), so FTS5, which returns

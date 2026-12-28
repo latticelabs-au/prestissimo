@@ -10,7 +10,7 @@
 
 use anyhow::{bail, Context, Result};
 
-use crate::{Rating, Song};
+use crate::{ContentRating, Song};
 
 const FORMAT: u8 = 1;
 
@@ -24,7 +24,7 @@ const GENRE: u32 = 1 << 6;
 const ARTWORK: u32 = 1 << 7;
 const EXPLICIT: u32 = 1 << 8;
 const DATE_ADDED: u32 = 1 << 9;
-/// An edited version (`Rating::Clean`). It and `EXPLICIT` are never both set: together they are
+/// An edited version (`ContentRating::Clean`). It and `EXPLICIT` are never both set: together they are
 /// a damaged blob. Blobs written before it was added have no such bit and read as before.
 const CLEAN: u32 = 1 << 10;
 const KNOWN: u32 = (1 << 11) - 1;
@@ -133,9 +133,9 @@ pub fn decode(blob: &[u8]) -> Result<Vec<Song>> {
             genre,
             artwork,
             rating: match (flags & EXPLICIT != 0, flags & CLEAN != 0) {
-                (true, _) => Rating::Explicit,
-                (_, true) => Rating::Clean,
-                _ => Rating::None,
+                (true, _) => ContentRating::Explicit,
+                (_, true) => ContentRating::Clean,
+                _ => ContentRating::None,
             },
             date_added,
         });
@@ -266,7 +266,7 @@ mod tests {
             year: Some(u16::MAX),
             genre: Some("G".into()),
             artwork: Some("https://x/{w}x{h}bb.jpg".into()),
-            rating: Rating::Explicit,
+            rating: ContentRating::Explicit,
             date_added: Some("2024-01-02T03:04:05Z".into()),
         }
     }
@@ -277,9 +277,9 @@ mod tests {
             full(),
             Song::default(),
             full(),
-            Song { rating: Rating::Explicit, ..Song::default() },
-            Song { rating: Rating::Clean, ..full() },
-            Song { rating: Rating::Clean, ..Song::default() },
+            Song { rating: ContentRating::Explicit, ..Song::default() },
+            Song { rating: ContentRating::Clean, ..full() },
+            Song { rating: ContentRating::Clean, ..Song::default() },
         ];
         let mut blob = Vec::new();
         encode(&songs, &mut blob);
@@ -291,16 +291,16 @@ mod tests {
     #[test]
     fn a_song_marked_both_explicit_and_clean_is_a_damaged_blob() {
         let mut blob = Vec::new();
-        encode(&[Song { rating: Rating::Explicit, name: "n".into(), ..Song::default() }], &mut blob);
+        encode(&[Song { rating: ContentRating::Explicit, name: "n".into(), ..Song::default() }], &mut blob);
         // The flag set is the varint after the format byte and the count: set the clean bit too.
         assert_eq!(blob[2] & 0x80, 0x80, "the flag set takes two bytes (the explicit bit is 1 << 8)");
         let mut both = blob.clone();
         both[3] |= (CLEAN >> 7) as u8;
         assert!(decode(&both).is_err());
-        assert_eq!(decode(&blob).unwrap()[0].rating, Rating::Explicit);
+        assert_eq!(decode(&blob).unwrap()[0].rating, ContentRating::Explicit);
         // And an edit alone reads back as clean.
-        encode(&[Song { rating: Rating::Clean, name: "n".into(), ..Song::default() }], &mut blob);
-        assert_eq!(decode(&blob).unwrap()[0].rating, Rating::Clean);
+        encode(&[Song { rating: ContentRating::Clean, name: "n".into(), ..Song::default() }], &mut blob);
+        assert_eq!(decode(&blob).unwrap()[0].rating, ContentRating::Clean);
     }
 
     #[test]

@@ -1776,7 +1776,7 @@ mod tests {
     use crate::inbox::{inbox, Notifier, Update};
     use crate::state::Saved;
     use crossterm::event::{KeyEvent, KeyModifiers};
-    use prestissimo_apple::Rating;
+    use prestissimo_apple::ContentRating;
     use prestissimo_protocol::{Command, Event};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -3082,7 +3082,7 @@ mod tests {
     fn hide_explicit_songs_cleans_the_pages_on_screen_and_asks_a_station_again() {
         let mut t = T::new(View::Home, 120);
         t.take_asked();
-        let explicit = |id: &str| Song { rating: Rating::Explicit, ..song(id) };
+        let explicit = |id: &str| Song { rating: ContentRating::Explicit, ..song(id) };
         let artist_page = Page {
             title: "Made Up Artist".into(),
             shelves: vec![shelf("Top Songs", vec![Item::Song(explicit("e1")), Item::Song(song("c1")), Item::Song(explicit("e2"))])],
@@ -3124,19 +3124,19 @@ mod tests {
     fn hide_clean_versions_cleans_the_pages_on_screen_and_asks_a_station_again() {
         let mut t = T::new(View::Home, 120);
         t.take_asked();
-        let rated = |id: &str, rating: Rating| Song { rating, ..song(id) };
-        let rated_album = |id: &str, rating: Rating| Item::Album(Album { rating, ..album(id) });
+        let rated = |id: &str, rating: ContentRating| Song { rating, ..song(id) };
+        let rated_album = |id: &str, rating: ContentRating| Item::Album(Album { rating, ..album(id) });
         let artist_page = || Page {
             title: "Made Up Artist".into(),
             shelves: vec![
                 shelf("Top Songs", vec![
-                    Item::Song(rated("edit1", Rating::Clean)),
-                    Item::Song(rated("orig1", Rating::Explicit)),
-                    Item::Song(rated("plain1", Rating::None)),
-                    Item::Song(rated("edit2", Rating::Clean)),
+                    Item::Song(rated("edit1", ContentRating::Clean)),
+                    Item::Song(rated("orig1", ContentRating::Explicit)),
+                    Item::Song(rated("plain1", ContentRating::None)),
+                    Item::Song(rated("edit2", ContentRating::Clean)),
                 ]),
-                shelf("Albums", vec![rated_album("alb-clean", Rating::Clean), rated_album("alb-explicit", Rating::Explicit), rated_album("alb-plain", Rating::None)]),
-                shelf("Edited", vec![rated_album("alb-clean2", Rating::Clean)]),
+                shelf("Albums", vec![rated_album("alb-clean", ContentRating::Clean), rated_album("alb-explicit", ContentRating::Explicit), rated_album("alb-plain", ContentRating::None)]),
+                shelf("Edited", vec![rated_album("alb-clean2", ContentRating::Clean)]),
             ],
             ..Page::default()
         };
@@ -3160,17 +3160,17 @@ mod tests {
         // A station whose batch is all edits is asked again (not ended), up to the dry limit.
         t.a.play_station(station("ra.rap", false));
         assert_eq!(t.take_asked(), [BrowseRequest::StationTracks("ra.rap".into())]);
-        t.stations("ra.rap", vec![rated("e3", Rating::Clean), rated("e4", Rating::Clean)]);
+        t.stations("ra.rap", vec![rated("e3", ContentRating::Clean), rated("e4", ContentRating::Clean)]);
         assert_eq!(t.take_asked(), [BrowseRequest::StationTracks("ra.rap".into())], "asked again at once");
         assert!(t.a.pages.station.is_some());
         // A batch with an explicit song and one with no rating plays both: only edits go.
-        t.stations("ra.rap", vec![rated("e5", Rating::Clean), rated("c5", Rating::None), rated("o5", Rating::Explicit)]);
+        t.stations("ra.rap", vec![rated("e5", ContentRating::Clean), rated("c5", ContentRating::None), rated("o5", ContentRating::Explicit)]);
         assert_eq!(t.queue_ids(), ["c5", "o5"]);
         // Nothing but edits, again and again: it gives up and says why.
         t.a.play_station(station("ra.only", false));
         t.take_asked();
         for _ in 0..STATION_DRY_LIMIT {
-            t.stations("ra.only", vec![rated("e6", Rating::Clean)]);
+            t.stations("ra.only", vec![rated("e6", ContentRating::Clean)]);
         }
         assert!(t.a.pages.station.is_none());
         assert!(t.a.status().is_some_and(|s| s.contains("every song it sent is a clean version") && s.contains("set to clean versions")), "{:?}", t.a.status());

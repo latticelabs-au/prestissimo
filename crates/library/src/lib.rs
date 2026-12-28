@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
-pub use prestissimo_apple::{Album, Artist, Playlist, Rating, Song};
+pub use prestissimo_apple::{Album, Artist, ContentRating, Playlist, Song};
 pub use fold::fold;
 
 /// What a sync reads from. Implemented for `prestissimo_apple::Client` by the app; tests use fakes.
@@ -580,7 +580,7 @@ pub(crate) fn row_to_song(r: &Row<'_>) -> rusqlite::Result<Song> {
         year: r.get(9)?,
         genre: r.get(10)?,
         artwork: r.get(11)?,
-        rating: Rating::from_code(r.get(12)?),
+        rating: ContentRating::from_code(r.get(12)?),
         date_added: r.get(13)?,
     })
 }
@@ -596,7 +596,7 @@ pub(crate) fn row_to_album(r: &Row<'_>) -> rusqlite::Result<Album> {
         year: r.get(4)?,
         track_count: r.get(5)?,
         artwork: r.get(6)?,
-        rating: Rating::from_code(r.get(8)?),
+        rating: ContentRating::from_code(r.get(8)?),
         date_added: r.get(7)?,
     })
 }

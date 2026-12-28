@@ -6,7 +6,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use prestissimo_library::{Library, Rating, SongSort, SyncProgress};
+use prestissimo_library::{ContentRating, Library, SongSort, SyncProgress};
 use common::*;
 
 fn sync(lib: &mut Library, source: &FakeSource) -> prestissimo_library::SyncStats {
@@ -229,7 +229,7 @@ fn full_song() -> prestissimo_library::Song {
         year: Some(2005),
         genre: Some("Post-Rock".into()),
         artwork: Some("https://example.com/{w}x{h}bb.jpg".into()),
-        rating: Rating::Explicit,
+        rating: ContentRating::Explicit,
         date_added: Some("2024-01-02T03:04:05Z".into()),
     }
 }
@@ -283,17 +283,17 @@ fn every_song_field_round_trips() {
 #[test]
 fn the_content_rating_of_songs_albums_and_playlist_tracks_survives_a_sync() {
     let _g = serial();
-    let rated = |id: &str, name: &str, rating: Rating| prestissimo_library::Song { rating, ..song(id, name, "Band", "Record") };
+    let rated = |id: &str, name: &str, rating: ContentRating| prestissimo_library::Song { rating, ..song(id, name, "Band", "Record") };
     let songs = vec![
-        rated("1", "Plain Tune", Rating::None),
-        rated("2", "Rough Tune", Rating::Explicit),
-        rated("3", "Edited Tune", Rating::Clean),
+        rated("1", "Plain Tune", ContentRating::None),
+        rated("2", "Rough Tune", ContentRating::Explicit),
+        rated("3", "Edited Tune", ContentRating::Clean),
     ];
-    let rated_album = |id: &str, name: &str, rating: Rating| prestissimo_library::Album { rating, ..album(id, name, "Band", Some(2020)) };
+    let rated_album = |id: &str, name: &str, rating: ContentRating| prestissimo_library::Album { rating, ..album(id, name, "Band", Some(2020)) };
     let albums = vec![
-        rated_album("1", "Plain Record", Rating::None),
-        rated_album("2", "Rough Record", Rating::Explicit),
-        rated_album("3", "Edited Record", Rating::Clean),
+        rated_album("1", "Plain Record", ContentRating::None),
+        rated_album("2", "Rough Record", ContentRating::Explicit),
+        rated_album("3", "Edited Record", ContentRating::Clean),
     ];
     let mut pl = playlist("1", "Mixed");
     pl.track_count = Some(3);
@@ -304,22 +304,22 @@ fn the_content_rating_of_songs_albums_and_playlist_tracks_survives_a_sync() {
     let rating_of = |found: &[prestissimo_library::Song], name: &str| found.iter().find(|s| s.name == name).map(|s| s.rating);
     let all = lib.songs(SongSort::Name, 0, 10).unwrap();
     assert_eq!(all.len(), 3);
-    assert_eq!(rating_of(&all, "Plain Tune"), Some(Rating::None));
-    assert_eq!(rating_of(&all, "Rough Tune"), Some(Rating::Explicit));
-    assert_eq!(rating_of(&all, "Edited Tune"), Some(Rating::Clean));
+    assert_eq!(rating_of(&all, "Plain Tune"), Some(ContentRating::None));
+    assert_eq!(rating_of(&all, "Rough Tune"), Some(ContentRating::Explicit));
+    assert_eq!(rating_of(&all, "Edited Tune"), Some(ContentRating::Clean));
     // Search reads it too, and so does a playlist's blob.
-    assert_eq!(rating_of(&lib.search("edited", 10).unwrap(), "Edited Tune"), Some(Rating::Clean));
+    assert_eq!(rating_of(&lib.search("edited", 10).unwrap(), "Edited Tune"), Some(ContentRating::Clean));
     assert_eq!(lib.playlist_songs("p.1").unwrap(), songs);
     // Albums: the page, and album search (which reads them through its own index).
     let page = lib.albums(0, 10).unwrap();
     let album_rating = |found: &[prestissimo_library::Album], name: &str| found.iter().find(|a| a.name == name).map(|a| a.rating);
-    assert_eq!(album_rating(&page, "Plain Record"), Some(Rating::None));
-    assert_eq!(album_rating(&page, "Rough Record"), Some(Rating::Explicit));
-    assert_eq!(album_rating(&page, "Edited Record"), Some(Rating::Clean));
+    assert_eq!(album_rating(&page, "Plain Record"), Some(ContentRating::None));
+    assert_eq!(album_rating(&page, "Rough Record"), Some(ContentRating::Explicit));
+    assert_eq!(album_rating(&page, "Edited Record"), Some(ContentRating::Clean));
     let found = lib.search_albums("record", 10).unwrap();
     assert_eq!(found.len(), 3);
-    assert_eq!(album_rating(&found, "Edited Record"), Some(Rating::Clean));
-    assert_eq!(album_rating(&found, "Rough Record"), Some(Rating::Explicit));
+    assert_eq!(album_rating(&found, "Edited Record"), Some(ContentRating::Clean));
+    assert_eq!(album_rating(&found, "Rough Record"), Some(ContentRating::Explicit));
 }
 
 /// A library file written before ratings (schema version 3, an `explicit` flag in `songs`) is
@@ -341,13 +341,13 @@ fn a_library_from_before_ratings_is_rebuilt_and_fills_the_rating_on_the_next_syn
     let mut lib = Library::open(db.path()).unwrap();
     assert_eq!(lib.song_count().unwrap(), 0, "the old rows are gone");
     let source = FakeSource {
-        songs: vec![prestissimo_library::Song { rating: Rating::Clean, ..song("1", "Old Tune", "A", "B") }],
+        songs: vec![prestissimo_library::Song { rating: ContentRating::Clean, ..song("1", "Old Tune", "A", "B") }],
         ..FakeSource::default()
     };
     sync(&mut lib, &source);
     let found = lib.search("old tune", 10).unwrap();
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].rating, Rating::Clean);
+    assert_eq!(found[0].rating, ContentRating::Clean);
 }
 
 #[test]

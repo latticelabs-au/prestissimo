@@ -9,7 +9,7 @@
 
 use crate::app::View;
 use anyhow::{Context, Result};
-use prestissimo_apple::Rating;
+use prestissimo_apple::ContentRating;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -116,8 +116,8 @@ impl Hide {
     /// Whether a song or album rated `rating` is left out: only the rating this choice names,
     /// which is one comparison.
     #[inline]
-    pub fn hides(self, rating: Rating) -> bool {
-        matches!((self, rating), (Hide::Explicit, Rating::Explicit) | (Hide::Clean, Rating::Clean))
+    pub fn hides(self, rating: ContentRating) -> bool {
+        matches!((self, rating), (Hide::Explicit, ContentRating::Explicit) | (Hide::Clean, ContentRating::Clean))
     }
 }
 
@@ -473,11 +473,11 @@ mod tests {
 
     #[test]
     fn a_choice_hides_only_the_rating_it_names() {
-        for rating in [Rating::None, Rating::Explicit, Rating::Clean] {
+        for rating in [ContentRating::None, ContentRating::Explicit, ContentRating::Clean] {
             assert!(!Hide::Off.hides(rating), "show all hides nothing");
         }
-        assert_eq!([Rating::None, Rating::Explicit, Rating::Clean].map(|r| Hide::Explicit.hides(r)), [false, true, false]);
-        assert_eq!([Rating::None, Rating::Explicit, Rating::Clean].map(|r| Hide::Clean.hides(r)), [false, false, true]);
+        assert_eq!([ContentRating::None, ContentRating::Explicit, ContentRating::Clean].map(|r| Hide::Explicit.hides(r)), [false, true, false]);
+        assert_eq!([ContentRating::None, ContentRating::Explicit, ContentRating::Clean].map(|r| Hide::Clean.hides(r)), [false, false, true]);
         assert_eq!(Hide::ALL.map(Hide::is_on), [false, true, true]);
     }
 

@@ -8,7 +8,7 @@
 use crate::app::{blocks_ui, playable, source, App, Cursor, PlayState, View};
 use crate::catalog::Catalog;
 use crate::engine::EngineLink;
-use prestissimo_apple::{LyricLine, Rating, Song};
+use prestissimo_apple::{ContentRating, LyricLine, Song};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -501,7 +501,7 @@ fn list<C: Catalog, E: EngineLink>(buf: &mut Buffer, area: Rect, app: &App<C, E>
                 collection_rows(buf, head, rows, ("Playlist", "Curator", ""), c.items.len(), c.cursor, |i| {
                     let p = &c.items[i];
                     let by = p.curator.as_deref().or(p.description.as_deref()).unwrap_or("");
-                    (p.name.as_str(), by, None, p.track_count, Rating::None)
+                    (p.name.as_str(), by, None, p.track_count, ContentRating::None)
                 });
             }
         },
@@ -716,7 +716,7 @@ fn album_row(buf: &mut Buffer, c: &SongCols, x: u16, y: u16, song: Option<&Song>
 
 /// A row of a library collection: its name, who it is by, its year, how many songs it has and its
 /// rating (an explicit album is marked).
-type CollectionRow<'a> = (&'a str, &'a str, Option<u32>, Option<u32>, Rating);
+type CollectionRow<'a> = (&'a str, &'a str, Option<u32>, Option<u32>, ContentRating);
 
 fn collection_rows<'a>(
     buf: &mut Buffer,

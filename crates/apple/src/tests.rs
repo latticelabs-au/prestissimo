@@ -2,7 +2,7 @@
 
 use crate::api::{artwork_url, check_id, lyrics_from_body, search_results};
 use crate::client::{parse_retry_after, retry_wait, Shared};
-use crate::models::{LyricLine, Rating, Song};
+use crate::models::{ContentRating, LyricLine, Song};
 use crate::pages::{collect_pages, MAX_PLANNED_TOTAL, MAX_WORKERS};
 use crate::ttml::{parse_time, parse_ttml};
 use crate::wire::{albums_page, offset_param, playlists_page, songs_page, year_prefix, Page};
@@ -93,7 +93,7 @@ fn library_song_page_maps_every_field() {
             year: Some(2011),
             genre: Some("Alternative".into()),
             artwork: Some("https://is1-ssl.mzstatic.com/image/thumb/x/{w}x{h}bb.jpg".into()),
-            rating: Rating::Explicit,
+            rating: ContentRating::Explicit,
             date_added: None,
         }
     );
@@ -106,7 +106,7 @@ fn library_song_page_maps_every_field() {
     assert_eq!(u.track_number, None);
     assert_eq!(u.genre, None);
     assert_eq!(u.year, None);
-    assert_eq!(u.rating, Rating::None, "no contentRating is no rating");
+    assert_eq!(u.rating, ContentRating::None, "no contentRating is no rating");
 
     // No playParams and no artwork at all: still a song, not playable from the catalogue.
     let g = &p.items[2];
@@ -120,7 +120,7 @@ fn library_song_page_maps_every_field() {
     assert_eq!((r.catalog_id.as_deref(), r.library_id.as_deref()), (None, Some("i.DDDD4444")));
     assert_eq!(r.genre.as_deref(), Some("Jazz"));
     assert_eq!(r.disc_number, None);
-    assert_eq!(r.rating, Rating::Clean, "clean is its own rating, not none and not explicit");
+    assert_eq!(r.rating, ContentRating::Clean, "clean is its own rating, not none and not explicit");
     assert_eq!(r.date_added.as_deref(), Some("2020-01-02T03:04:05Z"));
 }
 
@@ -129,18 +129,18 @@ fn the_content_rating_reads_as_explicit_clean_or_none() {
     // Songs: the two words Apple uses (any case), then absent, null, another word and values of
     // another kind, which are all no rating.
     let cases = [
-        (r#","contentRating":"explicit""#, Rating::Explicit),
-        (r#","contentRating":"Explicit""#, Rating::Explicit),
-        (r#","contentRating":"clean""#, Rating::Clean),
-        (r#","contentRating":"CLEAN""#, Rating::Clean),
-        ("", Rating::None),
-        (r#","contentRating":null"#, Rating::None),
-        (r#","contentRating":"unrated""#, Rating::None),
-        (r##","contentRating":"""##, Rating::None),
-        (r#","contentRating":1"#, Rating::None),
-        (r#","contentRating":true"#, Rating::None),
-        (r#","contentRating":["explicit"]"#, Rating::None),
-        (r#","contentRating":{"clean":1}"#, Rating::None),
+        (r#","contentRating":"explicit""#, ContentRating::Explicit),
+        (r#","contentRating":"Explicit""#, ContentRating::Explicit),
+        (r#","contentRating":"clean""#, ContentRating::Clean),
+        (r#","contentRating":"CLEAN""#, ContentRating::Clean),
+        ("", ContentRating::None),
+        (r#","contentRating":null"#, ContentRating::None),
+        (r#","contentRating":"unrated""#, ContentRating::None),
+        (r##","contentRating":"""##, ContentRating::None),
+        (r#","contentRating":1"#, ContentRating::None),
+        (r#","contentRating":true"#, ContentRating::None),
+        (r#","contentRating":["explicit"]"#, ContentRating::None),
+        (r#","contentRating":{"clean":1}"#, ContentRating::None),
     ];
     for (attr, want) in cases {
         let body = format!(r#"{{"data":[{{"id":"i.R1","type":"library-songs","attributes":{{"name":"n"{attr}}}}}]}}"#);
@@ -155,19 +155,19 @@ fn the_content_rating_reads_as_explicit_clean_or_none() {
       {"id":"1700000102","type":"albums","attributes":{"name":"Same Name","artistName":"A"}},
       {"id":"l.AAA","type":"library-albums","attributes":{"name":"Mine","artistName":"A","contentRating":"clean"}}]}"#;
     let a = albums_page(body).unwrap();
-    assert_eq!(a.items.iter().map(|a| a.rating).collect::<Vec<_>>(), [Rating::Explicit, Rating::Clean, Rating::None, Rating::Clean]);
+    assert_eq!(a.items.iter().map(|a| a.rating).collect::<Vec<_>>(), [ContentRating::Explicit, ContentRating::Clean, ContentRating::None, ContentRating::Clean]);
 }
 
 #[test]
 fn a_rating_keeps_its_number_for_the_library() {
-    for rating in [Rating::None, Rating::Explicit, Rating::Clean] {
-        assert_eq!(Rating::from_code(i64::from(rating.code())), rating);
+    for rating in [ContentRating::None, ContentRating::Explicit, ContentRating::Clean] {
+        assert_eq!(ContentRating::from_code(i64::from(rating.code())), rating);
     }
-    assert_eq!(Rating::from_code(9), Rating::None, "a number nobody wrote is no rating");
-    assert_eq!(Rating::from_code(-1), Rating::None);
-    assert_eq!((Rating::Explicit.is_explicit(), Rating::Explicit.is_clean()), (true, false));
-    assert_eq!((Rating::Clean.is_explicit(), Rating::Clean.is_clean()), (false, true));
-    assert_eq!((Rating::None.is_explicit(), Rating::None.is_clean()), (false, false));
+    assert_eq!(ContentRating::from_code(9), ContentRating::None, "a number nobody wrote is no rating");
+    assert_eq!(ContentRating::from_code(-1), ContentRating::None);
+    assert_eq!((ContentRating::Explicit.is_explicit(), ContentRating::Explicit.is_clean()), (true, false));
+    assert_eq!((ContentRating::Clean.is_explicit(), ContentRating::Clean.is_clean()), (false, true));
+    assert_eq!((ContentRating::None.is_explicit(), ContentRating::None.is_clean()), (false, false));
 }
 
 #[test]
@@ -439,7 +439,7 @@ fn search_maps_all_four_types() {
     assert_eq!(s.album_artist.as_deref(), Some("Various Artists"));
     assert_eq!((s.duration_ms, s.track_number, s.disc_number, s.year), (245_000, Some(3), Some(1), Some(2001)));
     assert_eq!(s.genre.as_deref(), Some("Electronic"));
-    assert_eq!(s.rating, Rating::Explicit);
+    assert_eq!(s.rating, ContentRating::Explicit);
 
     let a = &r.albums[0];
     assert_eq!((a.catalog_id.as_deref(), a.library_id.as_deref()), (Some("1600000100"), None));

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 /// content, so the player can leave either out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Rating {
+pub enum ContentRating {
     /// No rating, or one the player does not read.
     #[default]
     None,
@@ -16,43 +16,43 @@ pub enum Rating {
     Clean,
 }
 
-impl Rating {
+impl ContentRating {
     /// The rating a `contentRating` text names: `"explicit"` and `"clean"` in any case, anything
     /// else none.
-    pub fn from_apple(text: &str) -> Rating {
+    pub fn from_apple(text: &str) -> ContentRating {
         if text.eq_ignore_ascii_case("explicit") {
-            Rating::Explicit
+            ContentRating::Explicit
         } else if text.eq_ignore_ascii_case("clean") {
-            Rating::Clean
+            ContentRating::Clean
         } else {
-            Rating::None
+            ContentRating::None
         }
     }
 
     /// The number the library keeps it as (0 none, 1 explicit, 2 clean).
     pub fn code(self) -> u8 {
         match self {
-            Rating::None => 0,
-            Rating::Explicit => 1,
-            Rating::Clean => 2,
+            ContentRating::None => 0,
+            ContentRating::Explicit => 1,
+            ContentRating::Clean => 2,
         }
     }
 
-    /// The rating a number kept by [`Rating::code`] stands for; none for any other number.
-    pub fn from_code(code: i64) -> Rating {
+    /// The rating a number kept by [`ContentRating::code`] stands for; none for any other number.
+    pub fn from_code(code: i64) -> ContentRating {
         match code {
-            1 => Rating::Explicit,
-            2 => Rating::Clean,
-            _ => Rating::None,
+            1 => ContentRating::Explicit,
+            2 => ContentRating::Clean,
+            _ => ContentRating::None,
         }
     }
 
     pub fn is_explicit(self) -> bool {
-        self == Rating::Explicit
+        self == ContentRating::Explicit
     }
 
     pub fn is_clean(self) -> bool {
-        self == Rating::Clean
+        self == ContentRating::Clean
     }
 }
 
@@ -76,7 +76,7 @@ pub struct Song {
     /// Artwork URL template with `{w}` and `{h}` placeholders.
     pub artwork: Option<String>,
     /// Apple's content rating: explicit, clean (an edited version) or none.
-    pub rating: Rating,
+    pub rating: ContentRating,
     /// ISO 8601, when added to the library.
     pub date_added: Option<String>,
 }
@@ -91,7 +91,7 @@ pub struct Album {
     pub track_count: Option<u32>,
     pub artwork: Option<String>,
     /// Apple's content rating of the album's edition: explicit, clean or none.
-    pub rating: Rating,
+    pub rating: ContentRating,
     pub date_added: Option<String>,
 }
 

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use prestissimo_library::{fold, Album, LibrarySource, Playlist, Rating, Song};
+use prestissimo_library::{fold, Album, ContentRating, LibrarySource, Playlist, Song};
 use anyhow::{bail, Result};
 
 /// Serializes the tests of one binary, so the budget measurements never share the CPU with a
@@ -332,7 +332,7 @@ pub fn big_library(seed: u64) -> BigLibrary {
             year: if rng.chance(90) { Some(rng.range(1960, 2026) as u16) } else { None },
             track_count: Some(13),
             artwork: Some(artwork(&mut rng)),
-            rating: Rating::None,
+            rating: ContentRating::None,
             date_added: Some(iso_date(&mut rng)),
         });
     }
@@ -372,7 +372,7 @@ pub fn big_library(seed: u64) -> BigLibrary {
             year: album.year,
             genre: Some(rng.pick(GENRES).to_string()),
             artwork: album.artwork.clone(),
-            rating: if rng.chance(15) { Rating::Explicit } else { Rating::None },
+            rating: if rng.chance(15) { ContentRating::Explicit } else { ContentRating::None },
             date_added: if rng.chance(98) { Some(iso_date(&mut rng)) } else { None },
         });
     }

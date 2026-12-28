@@ -4,7 +4,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use prestissimo_apple::browse::{Item, Page, Shelf};
-use prestissimo_apple::{Album, Rating, Song};
+use prestissimo_apple::{Album, ContentRating, Song};
 use prestissimo_tui::app::View;
 use prestissimo_tui::online::Found;
 use prestissimo_tui::{ui, App, FakeCatalog, RecordingEngine, Saved, Update};
@@ -65,7 +65,7 @@ fn is_mark(cell: &Cell) -> bool {
     cell.symbol() == "E" && cell.fg == Color::Gray && cell.bg == Color::DarkGray && cell.modifier.contains(Modifier::BOLD)
 }
 
-fn rated(i: usize, rating: Rating) -> Song {
+fn rated(i: usize, rating: ContentRating) -> Song {
     Song {
         catalog_id: Some(format!("{i}")),
         name: format!("Track {i:02}"),
@@ -81,9 +81,9 @@ fn rated(i: usize, rating: Rating) -> Song {
 fn eight_songs() -> Vec<Song> {
     (0..8)
         .map(|i| rated(i, match i {
-            1 | 4 | 6 => Rating::Explicit,
-            2 | 5 => Rating::Clean,
-            _ => Rating::None,
+            1 | 4 | 6 => ContentRating::Explicit,
+            2 | 5 => ContentRating::Clean,
+            _ => ContentRating::None,
         }))
         .collect()
 }
@@ -109,7 +109,7 @@ fn explicit_songs_are_marked_after_their_title_in_the_songs_view_and_the_queue()
     assert_eq!(after(&term, "Track 03").symbol(), " ");
 
     // The same library with no ratings: every column starts where it did.
-    let plain = new_app(FakeCatalog::new((0..8).map(|i| rated(i, Rating::None)).collect()), View::Songs);
+    let plain = new_app(FakeCatalog::new((0..8).map(|i| rated(i, ContentRating::None)).collect()), View::Songs);
     let mut plain_term = terminal();
     draw(&mut plain_term, &plain);
     assert_eq!(artist_columns(&term), artist_columns(&plain_term), "the mark moves no column");
@@ -127,8 +127,8 @@ fn explicit_songs_are_marked_after_their_title_in_the_songs_view_and_the_queue()
 
 #[test]
 fn a_long_explicit_title_is_cut_before_its_mark_and_no_column_moves() {
-    let long = Song { name: "A title that goes on and on and on past the end of the title column, far past it, and then some more".into(), ..rated(3, Rating::Explicit) };
-    let songs = vec![rated(1, Rating::None), long, rated(5, Rating::None)];
+    let long = Song { name: "A title that goes on and on and on past the end of the title column, far past it, and then some more".into(), ..rated(3, ContentRating::Explicit) };
+    let songs = vec![rated(1, ContentRating::None), long, rated(5, ContentRating::None)];
     let app = new_app(FakeCatalog::new(songs), View::Songs);
     let mut term = terminal();
     draw(&mut term, &app);
@@ -151,7 +151,7 @@ fn the_search_view_marks_explicit_songs_and_albums_from_apple_music() {
         artist: "Pine Lowry".into(),
         album: "The Dim Side".into(),
         duration_ms: 240_000,
-        rating: Rating::Explicit,
+        rating: ContentRating::Explicit,
         ..Default::default()
     }];
     let mut app = new_app(FakeCatalog::new(library), View::Search);
@@ -163,11 +163,11 @@ fn the_search_view_marks_explicit_songs_and_albums_from_apple_music() {
     for c in "pine".chars() {
         press(&mut app, KeyCode::Char(c));
     }
-    let album = |name: &str, rating: Rating| Album { catalog_id: Some(format!("am-{name}")), name: name.into(), artist: "Pine Lowry".into(), year: Some(1977), track_count: Some(5), rating, ..Default::default() };
-    let song = |i: usize, rating: Rating| Song { catalog_id: Some(format!("apple-{i}")), name: format!("Catalogue Find {i:02}"), artist: "Somebody Elsewhere".into(), album: "Not In Your Library".into(), duration_ms: 201_000, rating, ..Default::default() };
+    let album = |name: &str, rating: ContentRating| Album { catalog_id: Some(format!("am-{name}")), name: name.into(), artist: "Pine Lowry".into(), year: Some(1977), track_count: Some(5), rating, ..Default::default() };
+    let song = |i: usize, rating: ContentRating| Song { catalog_id: Some(format!("apple-{i}")), name: format!("Catalogue Find {i:02}"), artist: "Somebody Elsewhere".into(), album: "Not In Your Library".into(), duration_ms: 201_000, rating, ..Default::default() };
     let found = Found {
-        songs: vec![song(1, Rating::Explicit), song(2, Rating::Clean), song(3, Rating::None)],
-        albums: vec![album("Rough Edition", Rating::Explicit), album("Edited Edition", Rating::Clean), album("Plain Edition", Rating::None)],
+        songs: vec![song(1, ContentRating::Explicit), song(2, ContentRating::Clean), song(3, ContentRating::None)],
+        albums: vec![album("Rough Edition", ContentRating::Explicit), album("Edited Edition", ContentRating::Clean), album("Plain Edition", ContentRating::None)],
         ..Default::default()
     };
     notifier.send(Update::CatalogResults { query: "pine".into(), found });
@@ -190,13 +190,13 @@ fn the_search_view_marks_explicit_songs_and_albums_from_apple_music() {
 
 #[test]
 fn a_shelf_marks_its_explicit_song_and_album_cards() {
-    let song = |i: usize, rating: Rating| Song { catalog_id: Some(format!("s{i}")), name: format!("Made Up Song {i}"), artist: "Made Up Singer".into(), duration_ms: 180_000, rating, ..Default::default() };
-    let album = |i: usize, rating: Rating| Album { catalog_id: Some(format!("a{i}")), name: format!("Made Up Album {i}"), artist: "Made Up Band".into(), rating, ..Default::default() };
+    let song = |i: usize, rating: ContentRating| Song { catalog_id: Some(format!("s{i}")), name: format!("Made Up Song {i}"), artist: "Made Up Singer".into(), duration_ms: 180_000, rating, ..Default::default() };
+    let album = |i: usize, rating: ContentRating| Album { catalog_id: Some(format!("a{i}")), name: format!("Made Up Album {i}"), artist: "Made Up Band".into(), rating, ..Default::default() };
     let page = Page {
         title: "Home".into(),
         shelves: vec![
-            Shelf { title: "Top Picks".into(), items: vec![Item::Song(song(0, Rating::Explicit)), Item::Song(song(1, Rating::Clean)), Item::Song(song(2, Rating::None))] },
-            Shelf { title: "Recently Played".into(), items: vec![Item::Album(album(0, Rating::Explicit)), Item::Album(album(1, Rating::Clean))] },
+            Shelf { title: "Top Picks".into(), items: vec![Item::Song(song(0, ContentRating::Explicit)), Item::Song(song(1, ContentRating::Clean)), Item::Song(song(2, ContentRating::None))] },
+            Shelf { title: "Recently Played".into(), items: vec![Item::Album(album(0, ContentRating::Explicit)), Item::Album(album(1, ContentRating::Clean))] },
         ],
         ..Page::default()
     };
@@ -230,7 +230,7 @@ fn a_library_of_nothing_but_explicit_songs_pages_as_fast_as_any_other() {
             artist: format!("Artist {}", i / 20),
             album: format!("Album {}", i / 12),
             duration_ms: 180_000,
-            rating: Rating::Explicit,
+            rating: ContentRating::Explicit,
             ..Default::default()
         })
         .collect();

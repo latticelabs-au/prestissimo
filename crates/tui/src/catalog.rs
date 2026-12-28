@@ -3,7 +3,7 @@
 //! tests and the demo library (`PRESTISSIMO_DEMO=1`).
 
 use crate::rng::Rng;
-use prestissimo_apple::{Album, Artist, Playlist, Rating, Song};
+use prestissimo_apple::{Album, Artist, ContentRating, Playlist, Song};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 
@@ -150,7 +150,7 @@ impl FakeCatalog {
                     year: s.year,
                     track_count: Some(0),
                     artwork: None,
-                    rating: Rating::None,
+                    rating: ContentRating::None,
                     date_added: s.date_added.clone(),
                 });
                 tracks.push(Vec::new());
@@ -285,7 +285,7 @@ impl FakeCatalog {
                     year: Some(year),
                     genre: Some(genre.to_string()),
                     artwork: None,
-                    rating: if rng.below(10) == 0 { Rating::Explicit } else { Rating::None },
+                    rating: if rng.below(10) == 0 { ContentRating::Explicit } else { ContentRating::None },
                     date_added: None,
                 });
             }

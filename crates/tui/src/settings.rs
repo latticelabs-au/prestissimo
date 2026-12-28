@@ -2125,7 +2125,7 @@ mod tests {
     use crate::app::View;
     use crossterm::event::{KeyEvent, KeyModifiers};
     use prestissimo_apple::browse::{Shelf, Station};
-    use prestissimo_apple::{Album, Rating};
+    use prestissimo_apple::{Album, ContentRating};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
     use std::cell::RefCell;
@@ -2136,10 +2136,10 @@ mod tests {
     type Asked = Rc<RefCell<Vec<Request>>>;
 
     fn song(i: usize, explicit: bool) -> Song {
-        rated(i, if explicit { Rating::Explicit } else { Rating::None })
+        rated(i, if explicit { ContentRating::Explicit } else { ContentRating::None })
     }
 
-    fn rated(i: usize, rating: Rating) -> Song {
+    fn rated(i: usize, rating: ContentRating) -> Song {
         Song {
             catalog_id: Some(format!("c{i}")),
             library_id: Some(format!("i.{i}")),
@@ -2621,7 +2621,7 @@ mod tests {
         // The library: songs 0 to 11. Edits are 0, 3, 6 and 9; explicit are 1 and 5; the rest have
         // no rating.
         let songs: Vec<Song> = (0..12)
-            .map(|i| rated(i, if i % 3 == 0 { Rating::Clean } else if i % 4 == 1 { Rating::Explicit } else { Rating::None }))
+            .map(|i| rated(i, if i % 3 == 0 { ContentRating::Clean } else if i % 4 == 1 { ContentRating::Explicit } else { ContentRating::None }))
             .collect();
         let mut app = App::new(FakeCatalog::new(songs), RecordingEngine::default(), Saved { view: View::Songs, ..Saved::default() });
         app.resize(120, 50);
@@ -2658,24 +2658,24 @@ mod tests {
         assert_eq!(app.search_results().iter().filter(|s| s.rating.is_explicit()).count(), 2, "the explicit originals stay");
         // The library's albums in a search leave too, by their own rating.
         app.search.albums = vec![
-            Album { name: "Edited".into(), rating: Rating::Clean, ..Album::default() },
-            Album { name: "Original".into(), rating: Rating::Explicit, ..Album::default() },
+            Album { name: "Edited".into(), rating: ContentRating::Clean, ..Album::default() },
+            Album { name: "Original".into(), rating: ContentRating::Explicit, ..Album::default() },
             Album { name: "Plain".into(), ..Album::default() },
         ];
         app.drop_hidden_results();
         assert_eq!(app.search.albums.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Original", "Plain"]);
         // Apple Music's answers: songs, albums and Top Results; and an album's tracks opened from it.
         let found = crate::online::Found {
-            songs: vec![rated(100, Rating::Clean), rated(101, Rating::Explicit), rated(102, Rating::None)],
+            songs: vec![rated(100, ContentRating::Clean), rated(101, ContentRating::Explicit), rated(102, ContentRating::None)],
             albums: vec![
-                Album { name: "Edition A".into(), rating: Rating::Clean, ..Album::default() },
-                Album { name: "Edition B".into(), rating: Rating::Explicit, ..Album::default() },
+                Album { name: "Edition A".into(), rating: ContentRating::Clean, ..Album::default() },
+                Album { name: "Edition B".into(), rating: ContentRating::Explicit, ..Album::default() },
             ],
             top: vec![
-                PageItem::Song(rated(103, Rating::Clean)),
-                PageItem::Song(rated(104, Rating::Explicit)),
-                PageItem::Album(Album { name: "Top Edition".into(), rating: Rating::Clean, ..Album::default() }),
-                PageItem::Album(Album { name: "Top Original".into(), rating: Rating::None, ..Album::default() }),
+                PageItem::Song(rated(103, ContentRating::Clean)),
+                PageItem::Song(rated(104, ContentRating::Explicit)),
+                PageItem::Album(Album { name: "Top Edition".into(), rating: ContentRating::Clean, ..Album::default() }),
+                PageItem::Album(Album { name: "Top Original".into(), rating: ContentRating::None, ..Album::default() }),
             ],
             ..Default::default()
         };
@@ -2687,7 +2687,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        match app.hide_in(Update::CatalogAlbumTracks { album_id: "1".into(), songs: vec![rated(105, Rating::Clean), rated(106, Rating::None)] }) {
+        match app.hide_in(Update::CatalogAlbumTracks { album_id: "1".into(), songs: vec![rated(105, ContentRating::Clean), rated(106, ContentRating::None)] }) {
             Update::CatalogAlbumTracks { songs, .. } => assert_eq!(songs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Song 106"]),
             other => panic!("{other:?}"),
         }
@@ -2696,10 +2696,10 @@ mod tests {
         let shelf = Shelf {
             title: "Hits".into(),
             items: vec![
-                PageItem::Song(rated(20, Rating::Clean)),
-                PageItem::Song(rated(21, Rating::Explicit)),
-                PageItem::Album(Album { name: "Edited".into(), rating: Rating::Clean, ..Album::default() }),
-                PageItem::Album(Album { name: "Original".into(), rating: Rating::Explicit, ..Album::default() }),
+                PageItem::Song(rated(20, ContentRating::Clean)),
+                PageItem::Song(rated(21, ContentRating::Explicit)),
+                PageItem::Album(Album { name: "Edited".into(), rating: ContentRating::Clean, ..Album::default() }),
+                PageItem::Album(Album { name: "Original".into(), rating: ContentRating::Explicit, ..Album::default() }),
             ],
         };
         deliver(&mut app, Update::Page { key: "home".into(), page: Ok(Page { title: "Home".into(), shelves: vec![shelf], ..Page::default() }) });
@@ -2712,20 +2712,20 @@ mod tests {
         let seed = app.queue().current().unwrap().catalog_id.clone().unwrap();
         assert_eq!(autoplay.borrow().len(), 1, "the last song asks for Autoplay");
         let before = app.queue().len();
-        deliver(&mut app, Update::AutoplaySongs { seed, songs: vec![rated(30, Rating::Clean), rated(31, Rating::Explicit), rated(32, Rating::Clean), rated(33, Rating::None)] });
+        deliver(&mut app, Update::AutoplaySongs { seed, songs: vec![rated(30, ContentRating::Clean), rated(31, ContentRating::Explicit), rated(32, ContentRating::Clean), rated(33, ContentRating::None)] });
         assert_eq!(app.queue().len(), before + 2);
         let tail: Vec<&str> = app.queue().entries().iter().rev().take(2).map(|e| e.song.name.as_str()).collect();
         assert_eq!(tail, ["Song 033", "Song 031"]);
         // Stations: only the songs that are not edits play.
         app.play_station(Station { id: "ra.1".into(), name: "Radio".into(), ..Station::default() });
-        deliver(&mut app, Update::StationTracks { station_id: "ra.1".into(), songs: vec![rated(40, Rating::Clean), rated(41, Rating::Explicit), rated(42, Rating::None)] });
+        deliver(&mut app, Update::StationTracks { station_id: "ra.1".into(), songs: vec![rated(40, ContentRating::Clean), rated(41, ContentRating::Explicit), rated(42, ContentRating::None)] });
         let queued: Vec<&str> = app.queue().entries().iter().map(|e| e.song.name.as_str()).collect();
         assert_eq!(queued, ["Song 041", "Song 042"]);
         // Back to Explicit: edits pass and explicit songs do not.
         select(&mut app, Item::HideSongs);
         key(&mut app, KeyCode::Left);
         assert_eq!(app.settings.hide, Hide::Explicit);
-        assert_eq!(app.without_hidden(vec![rated(1, Rating::Clean), rated(2, Rating::Explicit), rated(3, Rating::None)]).len(), 2);
+        assert_eq!(app.without_hidden(vec![rated(1, ContentRating::Clean), rated(2, ContentRating::Explicit), rated(3, ContentRating::None)]).len(), 2);
     }
 
     #[test]
@@ -3503,7 +3503,7 @@ mod tests {
     fn an_album_opened_from_search_lists_its_songs_again_when_hide_songs_changes() {
         // One library album of four songs: song 1 is explicit, song 2 an edit.
         let songs: Vec<Song> = (0..4)
-            .map(|i| Song { album: "Record".into(), artist: "Band".into(), ..rated(i, match i { 1 => Rating::Explicit, 2 => Rating::Clean, _ => Rating::None }) })
+            .map(|i| Song { album: "Record".into(), artist: "Band".into(), ..rated(i, match i { 1 => ContentRating::Explicit, 2 => ContentRating::Clean, _ => ContentRating::None }) })
             .collect();
         let mut app = App::new(FakeCatalog::new(songs), RecordingEngine::default(), Saved { view: View::Search, ..Saved::default() });
         app.resize(120, 50);
