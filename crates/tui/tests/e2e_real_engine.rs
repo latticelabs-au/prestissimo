@@ -39,6 +39,15 @@
 //!
 //!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine closing_the_window '--' --ignored --nocapture --test-threads=1
 //!
+//! One more ignored case, `resuming_after_the_engine_idled_out` (issue #101), runs the app in process
+//! with the real engine, as the launch case does, with the user's own sign-in and library. It plays
+//! a song, pauses it a few seconds in, waits until the engine has exited on its own (its idle limit
+//! is 15 s here, not ten minutes), then presses Space and times that to the song playing, three
+//! times. It measures what a resume after a long pause costs and asserts only that the song plays
+//! from the place it was paused at:
+//!
+//!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine resuming_after '--' --ignored --nocapture --test-threads=1
+//!
 //! Two more tests here are not ignored, and run with the normal suite. Neither starts Prestissimo,
 //! and neither needs a token, network, audio output or control pipe. One checks the pseudo console
 //! driver itself (the one with `pseudo_console_driver` in its name), on `cmd.exe`. The other
@@ -50,13 +59,15 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use prestissimo_library::{Album, LibrarySource, Playlist, Song};
 use prestissimo_protocol::control::{pipe_name, ControlRequest, ControlResponse, NowPlaying, SongInfo};
+use prestissimo_protocol::{Command as EngineCommand, Event};
 use prestissimo_protocol::window::{read_output, Key, KeyCode as WindowKeyCode, KeyKind, WindowInput, WindowOutput};
 use prestissimo_tui::app::search::Section;
 use prestissimo_tui::app::{CatalogState, PlayState, SearchRow, WARM_RETRY};
 use prestissimo_tui::control::player_args;
+use prestissimo_tui::engine::Waker;
 use prestissimo_tui::state::{self, OpenOn};
 use prestissimo_tui::window::{self, Attached, Outcome, Started, Waited, PLAYER_READY_WAIT};
-use prestissimo_tui::{App, FakeCatalog, ProcessEngine, Saved, View};
+use prestissimo_tui::{App, EngineLink, FakeCatalog, ProcessEngine, Saved, View};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -64,7 +75,7 @@ use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
@@ -1367,6 +1378,363 @@ fn the_player_idles_within_45_mb() {
     assert!(mb(held) <= IDLE_LIMIT_MB, "the idle player holds {:.1} MB, more than the {IDLE_LIMIT_MB} MB the owner's figure allows", mb(held));
 }
 
+// ---- resuming after the engine idled out (issue #101) ----
+//
+// The app runs in process with the real engine, as the launch case runs it, on the user's own
+// sign-in and library. A song plays and is paused a few seconds in, the engine exits on its own
+// (it does after `PRESTISSIMO_ENGINE_IDLE_SECS` with nothing to do, ten minutes by default and
+// [`RESUME_IDLE`] here), and Space then resumes it the cold way (`App::toggle_pause`, the paused
+// arm with no engine): a new engine, the song licensed and built again at its place, then played.
+// The case times Space to the song playing, and prints the steps in between.
+
+/// How many times the case pauses, waits for the engine to idle out, and resumes.
+const RESUME_RUNS: usize = 3;
+/// The engine's idle limit for this case, in seconds, as the engine reads it.
+const RESUME_IDLE_SECS: &str = "15";
+/// [`RESUME_IDLE_SECS`] as a time (`the_player_cases_read_...` holds the two equal).
+const RESUME_IDLE: Duration = Duration::from_secs(15);
+/// How long the engine may take to exit after a pause: a warm-up in progress counts as work for it
+/// and is given up after [`WARM_LIMIT`], its idle limit then starts, and its exit takes some
+/// seconds. A budget shorter than that fails on a warm-up the engine itself allows (see
+/// [`ENGINE_GOES`], which is the same sum for the player cases' idle limit).
+const RESUME_ENGINE_GOES: Duration = Duration::from_secs(WARM_LIMIT.as_secs() + RESUME_IDLE.as_secs() + ENGINE_SLACK.as_secs());
+/// A song plays this many seconds in before the case pauses it the first time.
+const PLAYED_BEFORE_PAUSE: f64 = 3.0;
+/// A resumed song plays this long before the case checks it plays on and pauses it again.
+const PLAYED_AFTER_RESUME: Duration = Duration::from_secs(1);
+/// The least a resumed song's place moves on in [`PLAYED_AFTER_RESUME`].
+const LEAST_RESUME_ADVANCE: f64 = 0.5;
+/// How often the case looks at the engine's log for the seed warm-up's line while it waits.
+const SEED_LOOK: Duration = Duration::from_millis(10);
+
+/// One thing the app said to the engine or heard from it. The engine's `Position` reports, four a
+/// second while it plays, are left out.
+#[derive(Clone, Debug)]
+enum Said {
+    Sent(&'static str),
+    Heard(Event),
+}
+
+/// What the app and the engine said to each other, and when the app sent it or read it. The app
+/// reads the engine's events as the case's loop polls it (every 2 ms), so a time here is that late
+/// at most, as every other figure of the in-process cases is.
+#[derive(Clone, Default)]
+struct Timeline(Arc<Mutex<Vec<(Instant, Said)>>>);
+
+impl Timeline {
+    fn note(&self, said: Said) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push((Instant::now(), said));
+    }
+
+    /// How much has been said so far, to read what is said from here on with [`Timeline::since`].
+    fn mark(&self) -> usize {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn since(&self, mark: usize) -> Vec<(Instant, Said)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())[mark..].to_vec()
+    }
+}
+
+/// The word for a command in a timeline: the kind, never the song.
+fn sent_name(cmd: &EngineCommand) -> &'static str {
+    match cmd {
+        EngineCommand::Play { .. } => "Play",
+        EngineCommand::Pause => "Pause",
+        EngineCommand::Resume => "Resume",
+        EngineCommand::Seek { .. } => "Seek",
+        EngineCommand::SetVolume { .. } => "SetVolume",
+        EngineCommand::SetOutput { .. } => "SetOutput",
+        EngineCommand::Stop => "Stop",
+        EngineCommand::Prefetch { .. } => "Prefetch",
+        EngineCommand::Warm { .. } => "Warm",
+        EngineCommand::Shutdown => "Shutdown",
+    }
+}
+
+/// What a step of a timeline says, in words: never a song's id, name or an error's message.
+fn step_label(said: &Said) -> String {
+    match said {
+        Said::Sent(name) => format!("{name} sent"),
+        Said::Heard(Event::Ready { startup_ms }) => format!("Ready (its start-up {startup_ms} ms)"),
+        Said::Heard(Event::Loading { .. }) => "Loading".to_owned(),
+        Said::Heard(Event::Playing { first_audio_ms: Some(ms), .. }) => format!("Playing (first audio {ms} ms after the Play)"),
+        Said::Heard(Event::Playing { first_audio_ms: None, .. }) => "Playing".to_owned(),
+        Said::Heard(Event::Paused { .. }) => "Paused".to_owned(),
+        Said::Heard(Event::Position { .. }) => "Position".to_owned(),
+        Said::Heard(Event::Ended { .. }) => "Ended".to_owned(),
+        Said::Heard(Event::Prefetched { .. }) => "Prefetched".to_owned(),
+        Said::Heard(Event::NoOutputDevice) => "NoOutputDevice".to_owned(),
+        Said::Heard(Event::Error { fatal: true, .. }) => "Error (fatal)".to_owned(),
+        Said::Heard(Event::Error { fatal: false, .. }) => "Error".to_owned(),
+        Said::Heard(Event::Exiting { reason }) => format!("Exiting ({reason})"),
+        Said::Heard(Event::Warmed { ms, .. }) => format!("Warmed ({ms} ms)"),
+    }
+}
+
+/// A link that notes, in a [`Timeline`], every command the app sends and every event it reads, and
+/// passes both on to `inner` (the real [`ProcessEngine`] in the case). The app does not say when its
+/// engine was ready or when it started: this does.
+struct Timed<E: EngineLink> {
+    inner: E,
+    timeline: Timeline,
+}
+
+impl<E: EngineLink> EngineLink for Timed<E> {
+    fn send(&mut self, cmd: EngineCommand) -> anyhow::Result<()> {
+        self.timeline.note(Said::Sent(sent_name(&cmd)));
+        self.inner.send(cmd)
+    }
+
+    fn try_recv(&mut self) -> Option<Event> {
+        let event = self.inner.try_recv()?;
+        if !matches!(event, Event::Position { .. }) {
+            self.timeline.note(Said::Heard(event.clone()));
+        }
+        Some(event)
+    }
+
+    fn set_waker(&mut self, waker: Waker) -> bool {
+        self.inner.set_waker(waker)
+    }
+
+    fn generation(&self) -> u64 {
+        self.inner.generation()
+    }
+
+    fn has_output(&self, device: Option<&str>) -> bool {
+        self.inner.has_output(device)
+    }
+}
+
+/// The two variables the engine the case starts reads from this program's environment: which
+/// program it is, and its idle limit. They are taken out again as the case ends, whichever way, so
+/// that no other case run beside it starts an engine that exits early.
+struct EngineEnv;
+
+impl EngineEnv {
+    fn set(program: &Path, idle_secs: &str) -> EngineEnv {
+        std::env::set_var("PRESTISSIMO_ENGINE", program);
+        std::env::set_var("PRESTISSIMO_ENGINE_IDLE_SECS", idle_secs);
+        EngineEnv
+    }
+}
+
+impl Drop for EngineEnv {
+    fn drop(&mut self) {
+        std::env::remove_var("PRESTISSIMO_ENGINE_IDLE_SECS");
+        std::env::remove_var("PRESTISSIMO_ENGINE");
+    }
+}
+
+/// Looks, while the case waits for a song to play, for the engine's line that says its seed warm-up
+/// is done (`seed warm-up done in N ms`), and notes the time it came. A new engine warms from the
+/// seed as it starts, so the line says whether that warm-up was still running when the song played.
+/// The engine's log rotates past 4 MB as an engine starts, which a log this long would do once: a
+/// case that starts then reads nothing of the new log, and says the line was not seen.
+struct SeedWatch {
+    log: EngineLog,
+    looked: Option<Instant>,
+    done_at: Option<Instant>,
+    engine_ms: Option<u64>,
+}
+
+impl SeedWatch {
+    /// The engine's log at `path` as it is now: what an engine writes from here on is read.
+    fn from_now(path: &Path) -> SeedWatch {
+        SeedWatch { log: EngineLog::at(path), looked: None, done_at: None, engine_ms: None }
+    }
+
+    /// Looks at what the engine has written, at most once in [`SEED_LOOK`] and not again once the line
+    /// has come.
+    fn look(&mut self) {
+        if self.done_at.is_some() || self.looked.is_some_and(|at| at.elapsed() < SEED_LOOK) {
+            return;
+        }
+        self.looked = Some(Instant::now());
+        self.read();
+    }
+
+    /// Looks now, whatever the last look was.
+    fn read(&mut self) {
+        if self.done_at.is_none() {
+            if let Some(ms) = warm_up_ms(&self.log.new_text()) {
+                self.done_at = Some(Instant::now());
+                self.engine_ms = Some(ms);
+            }
+        }
+    }
+}
+
+/// Runs the app until its song plays at least `at_least` seconds in, and fails with what the app
+/// says when it does not within `limit`, or when no audio output is active (nothing can play then).
+fn pump_until_it_plays<C: prestissimo_tui::Catalog, E: EngineLink>(app: &mut App<C, E>, at_least: f64, limit: Duration, when: &str) {
+    let played = pump(app, limit, |a| (a.player().state == PlayState::Playing && a.player().position >= at_least) || a.player().no_output);
+    assert!(!app.player().no_output, "no audio output is active (connect headphones or wake a monitor with speakers), so nothing can play");
+    assert!(
+        played.is_some(),
+        "the song was not playing {at_least} s in within {limit:?} {when}: state {:?}, status {:?}",
+        app.player().state,
+        app.status()
+    );
+}
+
+/// Runs the app until the engine it started has exited (it said so, and its process is gone). The
+/// engine's log is in the failure's message, so a limit missed shows what the engine was still doing.
+/// The app is run meanwhile, as the player's loop runs it, so it hears the engine go as it does.
+fn pump_until_the_engine_idles_out<C: prestissimo_tui::Catalog, E: EngineLink>(app: &mut App<C, E>, me: u32, log: &Path) {
+    let deadline = Instant::now() + RESUME_ENGINE_GOES;
+    loop {
+        let _ = pump(app, Duration::from_millis(50), |_| false);
+        if !app.engine_alive() && engines_of(me).is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the engine was still running {RESUME_ENGINE_GOES:?} after the pause, though it exits after {RESUME_IDLE_SECS} s with nothing to do (after a warm-up of up to {WARM_LIMIT:?}). The engine's log, its last {ENGINE_LOG_LINES} lines:\n{}",
+            engine_log_tail(log, ENGINE_LOG_LINES)
+        );
+    }
+}
+
+#[test]
+#[ignore = "real engine, network, token and audio output: run by hand; takes about 2 minutes"]
+fn resuming_after_the_engine_idled_out() {
+    let engine_exe = built_program("prestissimo-engine.exe");
+    assert!(engine_exe.exists(), "build prestissimo-engine first: {}", engine_exe.display());
+    let apple = Apple::require();
+    let song = apple.info();
+    if pipe_is_served() {
+        println!("note: a Prestissimo player serves the control pipe. This case does not use it, but that player shares the engine's log and the PC with this run: quit it (q in its window, or Quit on its icon) for a cleaner figure");
+    }
+    let _env = EngineEnv::set(&engine_exe, RESUME_IDLE_SECS);
+    let library = prestissimo_library::open(&prestissimo_library::default_path()).expect("library");
+    let timeline = Timeline::default();
+    let link = Timed { inner: ProcessEngine::new().expect("a link to the engine"), timeline: timeline.clone() };
+    let mut app = App::new(library, link, Saved { volume: 0.0, view: View::Songs, autoplay: false, ..Saved::default() });
+    app.set_rows(30);
+    // Settings' warm-up is on by default, so the player warms its engine as it starts. The song under
+    // the list's cursor is not prefetched here (a window attached would): it is the user's, not the
+    // case's, and preparing it beside the resume would make the figure depend on it.
+    app.enable_auto_warm();
+    let (me, log) = (std::process::id(), state::local_dir().join("engine.log"));
+
+    // The first Play starts an engine cold, which is not what is measured: the song plays a few
+    // seconds in, as a song does before a person pauses it.
+    assert_eq!(app.handle_control(ControlRequest::Play { songs: vec![song.clone()], start: 0 }), ControlResponse::Ok);
+    pump_until_it_plays(&mut app, PLAYED_BEFORE_PAUSE, PLAY_LIMIT + Duration::from_secs(PLAYED_BEFORE_PAUSE as u64 + 1), "after the Play");
+
+    let (mut playing_times, mut ready_times, mut ready_to_playing_times) = (Vec::new(), Vec::new(), Vec::new());
+    for run in 1..=RESUME_RUNS {
+        // Pause, and hear the engine say so: the place it paused at is the engine's.
+        let before_pause = timeline.mark();
+        press(&mut app, KeyCode::Char(' '));
+        pump(&mut app, PLAY_LIMIT, |_| timeline.since(before_pause).iter().any(|(_, said)| matches!(said, Said::Heard(Event::Paused { .. })))).unwrap_or_else(|| {
+            panic!("run {run}: the engine did not say it paused within {PLAY_LIMIT:?}: state {:?}, status {:?}", app.player().state, app.status())
+        });
+        assert_eq!(app.player().state, PlayState::Paused, "run {run}: the song is paused");
+
+        // The engine exits on its own, after its idle limit, and says it is idle.
+        pump_until_the_engine_idles_out(&mut app, me, &log);
+        let said = timeline.since(before_pause);
+        assert!(
+            said.iter().any(|(_, said)| matches!(said, Said::Heard(Event::Exiting { reason }) if reason.starts_with("idle for "))),
+            "run {run}: the engine left, but not because it idled: {:?}",
+            said.iter().map(|(_, said)| step_label(said)).collect::<Vec<_>>()
+        );
+        assert_eq!(app.player().state, PlayState::Paused, "run {run}: the song is still paused after the engine left");
+        // The place Space resumes at is the one the app holds now.
+        let paused_at = app.player().position;
+        assert!(paused_at > 0.0, "run {run}: it paused at {paused_at} s, so a resume has a place to go back to");
+        let engines_at_space = engines_of(me).len();
+        assert_eq!(engines_at_space, 0, "run {run}: an engine runs as Space is pressed");
+        let seed_kept = prestissimo_apple::cache_dir().join("warm-seed").join("segment.bin").exists();
+
+        // Space: the cold resume.
+        let mut seed = SeedWatch::from_now(&log);
+        let mark = timeline.mark();
+        let pressed = Instant::now();
+        press(&mut app, KeyCode::Char(' '));
+        let came = pump(&mut app, PLAY_LIMIT, |a| {
+            seed.look();
+            a.player().state == PlayState::Playing || a.player().no_output
+        });
+        let playing = pressed.elapsed();
+        assert!(!app.player().no_output, "run {run}: no audio output is active, so nothing can play");
+        assert!(came.is_some(), "run {run}: the song was not playing {PLAY_LIMIT:?} after Space: state {:?}, status {:?}", app.player().state, app.status());
+        let steps = timeline.since(mark);
+        let resumed_at = app.player().position;
+        assert_eq!(app.queue().current().and_then(|s| s.catalog_id.clone()), song.catalog_id, "run {run}: the song that plays is the song that was paused");
+        assert!(
+            (resumed_at - paused_at).abs() <= PLACE_SLACK,
+            "run {run}: it resumed at {resumed_at:.2} s, not at the {paused_at:.2} s it was paused at"
+        );
+
+        // It plays on from there.
+        let _ = pump(&mut app, PLAYED_AFTER_RESUME, |_| {
+            seed.look();
+            false
+        });
+        seed.read();
+        assert_eq!(app.player().state, PlayState::Playing, "run {run}: the song stopped playing in the second after it resumed");
+        assert!(
+            app.player().position >= resumed_at + LEAST_RESUME_ADVANCE,
+            "run {run}: the song resumed at {resumed_at:.2} s and was at {:.2} s {PLAYED_AFTER_RESUME:?} later",
+            app.player().position
+        );
+
+        // The figures, as the other cases print them, and what the app and the engine did between.
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let offset = |at: Instant| ms(at.saturating_duration_since(pressed));
+        println!(
+            "resume after the engine idled out -> playing: {:.0} ms (run {run} of {RESUME_RUNS}: paused at {paused_at:.1} s, played again from {resumed_at:.1} s; engines running when Space was pressed: {engines_at_space})",
+            ms(playing)
+        );
+        let trace: Vec<String> = steps.iter().filter(|(at, _)| *at <= pressed + playing).map(|(at, said)| format!("{} +{:.0} ms", step_label(said), offset(*at))).collect();
+        println!("  steps from Space: {}", trace.join(", "));
+        let ready = steps.iter().find_map(|(at, said)| match said {
+            Said::Heard(Event::Ready { startup_ms }) => Some((offset(*at), *startup_ms)),
+            _ => None,
+        });
+        match ready {
+            Some((ready_ms, startup_ms)) => {
+                println!(
+                    "  engine: started about {:.0} ms after Space, Ready {ready_ms:.0} ms after Space ({startup_ms} ms of its own start-up), Ready -> playing {:.0} ms",
+                    ready_ms - startup_ms as f64,
+                    ms(playing) - ready_ms
+                );
+                ready_times.push(Duration::from_secs_f64(ready_ms / 1000.0));
+                ready_to_playing_times.push(playing.saturating_sub(Duration::from_secs_f64(ready_ms / 1000.0)));
+            }
+            None => println!("  engine: it said no Ready before the song played"),
+        }
+        // No engine ran as Space was pressed (the case waited for the last one to exit, and an engine
+        // does not exit while a warm-up runs), so no seed warm-up was running then. This engine's own
+        // is what the Play can wait behind.
+        match (seed.done_at, seed.engine_ms) {
+            (Some(done), Some(engine_ms)) => println!(
+                "  seed warm-up (kept at Space: {seed_kept}; none ran as Space was pressed): done {:.0} ms after Space by the engine's log ({engine_ms} ms by its own count); the song played {:.0} ms after Space, so it was {} when the song started playing",
+                offset(done),
+                ms(playing),
+                if done > pressed + playing { "still running" } else { "already done" }
+            ),
+            _ => println!(
+                "  seed warm-up (kept at Space: {seed_kept}; none ran as Space was pressed): no line in the engine's log within {PLAYED_AFTER_RESUME:?} of the song playing, so {}",
+                if seed_kept { "it was still running when the song started playing (or the log rotated as the engine started)" } else { "none ran" }
+            ),
+        }
+        playing_times.push(playing);
+    }
+    report("resume after the engine idled out -> playing", &playing_times);
+    if ready_times.len() == RESUME_RUNS {
+        report("resume after the engine idled out -> the engine's Ready", &ready_times);
+        report("resume after the engine idled out -> Ready to playing", &ready_to_playing_times);
+    }
+
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.should_quit());
+}
+
 /// What the player cases read their figures with, checked where nothing of Prestissimo runs, so a
 /// slip in one shows here and not after twelve minutes of a case: the engine's warm-up line is read
 /// whole or not at all, the engine's log is read from where it was and no earlier, the process list
@@ -1403,6 +1771,7 @@ fn the_player_cases_read_the_engine_log_the_process_list_and_memory() {
     let _ = std::fs::remove_file(&log);
     assert!(engine_log_tail(&log, 2).starts_with("(the engine's log could not be read"), "no log, no lines");
     assert_eq!(ENGINE_IDLE_SECS.parse::<u64>().ok(), Some(ENGINE_IDLE.as_secs()), "the idle limit is one figure, told to the engine as text");
+    assert_eq!(RESUME_IDLE_SECS.parse::<u64>().ok(), Some(RESUME_IDLE.as_secs()), "the resume case's idle limit is one figure, told to the engine as text");
     let mut absent = EngineLog::at(&log);
     assert_eq!(absent.new_text(), "", "a log that does not exist yet has nothing in it");
 
@@ -1442,6 +1811,52 @@ fn the_player_cases_read_the_engine_log_the_process_list_and_memory() {
     if build >= PRIVATE_WORKING_SET_FROM_BUILD {
         assert!(memory.working_set.is_some(), "Windows build {build} gives a private working set (from build {PRIVATE_WORKING_SET_FROM_BUILD}), and the memory call did not");
     }
+}
+
+/// What the resume case reads its steps with, checked where nothing of Prestissimo runs: the link
+/// notes each command the app sends and each event it reads (not the engine's position reports),
+/// in order and in words that name no song, and passes both on; the seed warm-up's line is read
+/// from the log as it is written, and only once it is whole.
+#[test]
+fn the_resume_case_notes_what_the_app_and_the_engine_say() {
+    let mut link = Timed { inner: prestissimo_tui::RecordingEngine::default(), timeline: Timeline::default() };
+    let timeline = link.timeline.clone();
+    link.inner.events.extend([
+        Event::Ready { startup_ms: 5 },
+        Event::Position { catalog_id: "7".into(), position: 1.0, duration: 200.0 },
+        Event::Playing { catalog_id: "7".into(), position: 1.0, duration: 200.0, first_audio_ms: Some(9) },
+        Event::Exiting { reason: "idle for 15 s".into() },
+    ]);
+    let before = timeline.mark();
+    assert_eq!(before, 0);
+    link.send(EngineCommand::Play { catalog_id: "7".into(), position: Some(1.0) }).expect("a Play is sent");
+    link.send(EngineCommand::Prefetch { catalog_ids: vec!["8".into()], from: None }).expect("a Prefetch is sent");
+    while link.try_recv().is_some() {}
+    let steps: Vec<String> = timeline.since(before).iter().map(|(_, said)| step_label(said)).collect();
+    assert_eq!(steps, ["Play sent", "Prefetch sent", "Ready (its start-up 5 ms)", "Playing (first audio 9 ms after the Play)", "Exiting (idle for 15 s)"]);
+    assert_eq!(link.inner.sent.len(), 2, "what the app sends goes on to the engine");
+    assert!(link.inner.events.is_empty(), "what the engine says is read from it");
+    let later = timeline.mark();
+    link.send(EngineCommand::Pause).expect("a Pause is sent");
+    assert_eq!(timeline.since(later).len(), 1, "only what is said after the mark is read");
+    assert_eq!(step_label(&timeline.since(later)[0].1), "Pause sent");
+
+    // The seed warm-up's line is noted when it is whole, with the engine's own figure.
+    let log = std::env::temp_dir().join(format!("prestissimo-e2e-seed-check-{}.log", std::process::id()));
+    std::fs::write(&log, "an earlier engine: seed warm-up done in 9 ms\n").expect("a log of the test's own");
+    let mut seed = SeedWatch::from_now(&log);
+    seed.read();
+    assert!(seed.done_at.is_none(), "a line from before the watch began is not this engine's");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&log).expect("the log, to append to it as the engine does");
+    file.write_all(b"seed warm-up done in 31").expect("a line begun");
+    seed.read();
+    assert!(seed.done_at.is_none(), "a line still being written is not read");
+    file.write_all(b"00 ms\n").expect("the line finished");
+    seed.read();
+    assert!(seed.done_at.is_some());
+    assert_eq!(seed.engine_ms, Some(3100));
+    drop((file, seed));
+    let _ = std::fs::remove_file(&log);
 }
 
 /// The driver itself, on `cmd.exe`, with no Prestissimo and no control pipe. It runs with the
