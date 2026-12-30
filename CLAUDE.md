@@ -373,11 +373,14 @@ Four executables, all built into `target\release` and expected to sit in one fol
   `Media` (the real one in `serve.rs`), so its tests drive the very loop with a stand-in output,
   pipelines and Apple and count preparations. With no audio output (issue #102) it prepares, builds
   and warms nothing ahead (looked for before the seed, a warm-up and each build ahead, as for a
-  Play), says `NoOutputDevice` only to a Play that waits for one (once per Play: the app shows the
-  wait until a Playing, so nothing else may set it), and builds again when Windows says an output arrived
-  (`meter::watch_outputs`, an `IMMNotificationClient`; no timer). A build ahead that fails any way
-  is not prepared again until then, so no failure loops licence requests; only one that lost its
-  output while another is there is built again on that one, once (`Outputs::build_failed`).
+  Play, and taken from Windows' word that the default output went), says `NoOutputDevice` only to a
+  Play that waits for one (once per Play: the app shows the wait until a Playing, so nothing else
+  may set it), and builds again when Windows says an output arrived or another became the default
+  (`meter::watch_outputs`, an `IMMNotificationClient`; no timer). That word covers every endpoint,
+  microphones too, so the loop looks at the default output (`meter::default_output`) and acts only
+  when it changed (`Outputs::changed`). A build ahead that fails any way is not prepared again
+  until then, so no failure loops licence requests; only one that lost its output while another is
+  there is built again on that one, once (`Outputs::build_failed`).
 - **`prestissimo-mcp`** (`crates/mcp`): the stdio MCP server for local AI clients. Player and queue
   operations go to the running player over the named pipe `\\.\pipe\prestissimo-control-<user>`
   (`prestissimo_protocol::control`). Searches never go through the player: it opens `library.db`

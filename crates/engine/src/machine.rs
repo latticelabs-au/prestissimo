@@ -31,12 +31,13 @@
 //!
 //! With no audio output nothing is prepared, built or warmed ahead (issue #102): each round would ask
 //! Apple for a license to build a song that cannot play. The engine finds out by looking before it
-//! builds, or by a build that fails for want of one, tells a Play that waits for one, once
-//! ([`Event::NoOutputDevice`], never with no Play waiting: see [`Outputs::told`]), and
-//! builds again when Windows says an output arrived ([`Msg::Outputs`], from the endpoint
-//! notifications the real engine registers for), never on a timer. A song whose build ahead failed
-//! in any other way is not prepared ahead again until then either, so no failure can loop; one that
-//! lost its output while another is there is built again on that one, once.
+//! builds, by a build that fails for want of one, or by Windows' word that the default output went.
+//! It tells a Play that waits for one, once ([`Event::NoOutputDevice`], never with no Play waiting:
+//! see [`Outputs::told`]), and builds again when Windows says an output arrived or another became
+//! the default ([`Msg::Outputs`], from the endpoint notifications the real engine registers for),
+//! never on a timer. A song whose build ahead failed in any other way is not prepared ahead again
+//! until then either, so no failure can loop; one that lost its output while another is there is
+//! built again on that one, once.
 //!
 //! The loop does nothing to Windows or Apple itself: it asks a [`Media`] (the real one in
 //! crate::serve builds protected pipelines and prepares songs over the network), and says what
@@ -282,6 +283,10 @@ struct Outputs {
     /// Windows has no output, as the last look or a build found: nothing is prepared, built or
     /// warmed ahead until one arrives ([`Outputs::arrived`]).
     away: bool,
+    /// The default output as last looked at (its Windows id; None for none). Windows' word on the
+    /// endpoints covers microphones and outputs that are not the default too, so only a word that
+    /// moves this, or brings an output back, prepares again what was held back ([`Outputs::changed`]).
+    default: Option<String>,
     /// The Play that waits was told there is no output ([`Event::NoOutputDevice`]): each Play is told
     /// once, and only a Play is. The app shows the wait until the song plays, so a missing output
     /// with nothing waiting goes to the log only: the app could not take the warning back when an
@@ -315,13 +320,31 @@ impl Outputs {
         }
     }
 
-    /// Windows said an output arrived or became the default, and there is one: what was held back is
-    /// prepared and built again. Whether it had been away.
+    /// An output arrived or became the default: what was held back is prepared and built again.
+    /// Whether it had been away.
     fn arrived(&mut self) -> bool {
         self.unbuildable.clear();
         self.rebuilt.clear();
         self.told = false;
         std::mem::replace(&mut self.away, false)
+    }
+
+    /// Windows said the endpoints changed, and the default output is `now`: none, and nothing more
+    /// is done ahead from here; one that came back or is another than before, and what was held back
+    /// is prepared and built again (whether it was). Anything else (a microphone, an output that is
+    /// not the default) changes nothing, so it cannot have a song that failed prepared again.
+    fn changed(&mut self, now: Option<String>) -> bool {
+        let Some(id) = now else {
+            self.went_away();
+            self.default = None;
+            return false;
+        };
+        let moved = self.away || self.default.as_deref() != Some(id.as_str());
+        self.default = Some(id);
+        if moved {
+            self.arrived();
+        }
+        moved
     }
 
     /// The build ahead of `id` failed (`why`): the song is not prepared or built ahead again until
@@ -384,6 +407,8 @@ pub(crate) trait Media {
     type Track: Pipeline;
     /// Whether Windows has a default output to play on now.
     fn output_available(&self) -> bool;
+    /// The default output's Windows id now; None when there is none.
+    fn default_output(&self) -> Option<String>;
     /// Prepares `id` at `position` seconds on a worker: a stream lookup, a license request and the
     /// first bytes. The result comes back to the loop as [`Msg::Prepared`].
     fn prepare(&self, id: String, position: f64);
@@ -411,8 +436,9 @@ pub(crate) enum Msg<S> {
     Prepared(String, Result<S>),
     /// A track has engine events to poll.
     Wake,
-    /// Windows says an audio output arrived, became active or became the default (the endpoint
-    /// notifications crate::meter::watch_outputs registers for): the loop looks again.
+    /// Windows says the audio endpoints changed: one was added, removed or changed state, or the
+    /// default output changed (the endpoint notifications crate::meter::watch_outputs registers
+    /// for). The loop looks at the default output again.
     Outputs,
 }
 
@@ -434,8 +460,9 @@ pub(crate) struct Start<T> {
     pub idle_limit: Duration,
     /// How often a playing track's place is reported (`PRESTISSIMO_POSITION_MS`).
     pub position_every: Duration,
-    /// Windows had no output as the engine started, so the seed did not warm.
-    pub output_away: bool,
+    /// The default output as the engine started (its Windows id); None when there was none, so the
+    /// seed did not warm.
+    pub output: Option<String>,
     /// Windows tells the loop when outputs change ([`Msg::Outputs`]). Without that (the
     /// notifications could not be registered) a Play waiting for an output looks every
     /// [`DEVICE_RECHECK`], as it always did.
@@ -483,7 +510,7 @@ fn build_ahead<M: Media>(media: &M, prepared: &mut HashMap<String, M::Song>, id:
 /// given (for ever with None) and gives None when that time came first: the real one reads the
 /// engine's channel, and a test's plays a script.
 pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut(Option<Instant>) -> Option<Msg<M::Song>>, start: Start<M::Track>) -> Exit<M::Track> {
-    let Start { seed, idle_limit, position_every, output_away, notified } = start;
+    let Start { seed, idle_limit, position_every, output, notified } = start;
     let (mut warm_track, mut warming): (Option<M::Track>, Option<(String, Instant)>) = match seed {
         Some((t, since)) => (Some(t), Some(("seed".to_string(), since))),
         None => (None, None),
@@ -510,9 +537,10 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
     let mut next_position = Instant::now();
     let mut last_device_check = Instant::now() - DEVICE_RECHECK;
     let mut outputs = Outputs::default();
-    if output_away {
+    if output.is_none() {
         outputs.went_away();
     }
+    outputs.default = output;
     let mut play_asked = Instant::now();
     let mut auto_advanced: Option<(String, Instant)> = None;
     let mut failed: HashMap<String, Instant> = HashMap::new();
@@ -865,15 +893,14 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 }
             }
             Some(Msg::Outputs) => {
-                // Windows says an output arrived or became the default: what waits for one is
-                // looked at again on this pass (a Play waiting for speakers too), never on a timer.
+                // Windows says the endpoints changed: what waits for an output is looked at again on
+                // this pass (a Play waiting for speakers too), never on a timer.
                 last_device_check = Instant::now() - DEVICE_RECHECK;
-                if media.output_available() {
-                    if outputs.arrived() {
-                        eprintln!("an audio output arrived: preparing and building ahead again");
-                    }
+                if outputs.changed(media.default_output()) {
+                    eprintln!("an audio output arrived or became the default: preparing and building ahead again");
                     // The seed did not warm for want of an output (or failed for want of one): it
-                    // warms now, still with no network and no license.
+                    // warms now, still with no network and no license. A word that changed nothing
+                    // (a microphone) starts nothing.
                     if !warm && warming.is_none() && warm_track.is_none() && track.is_none() && pending.is_none() {
                         if let Some(seed) = media.seed() {
                             match media.start(seed, 0.0, 0.0, true) {
@@ -981,7 +1008,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 last_device_check = Instant::now();
                 if media.output_available() {
                     if outputs.away {
-                        outputs.arrived();
+                        outputs.changed(media.default_output());
                     }
                     let p = pending.take().expect("checked above");
                     let prep = prepared.remove(&p.catalog_id).expect("checked above");
@@ -1608,6 +1635,8 @@ mod tests {
     /// loop asks.
     struct Stand {
         output: Cell<bool>,
+        /// The default output's id, while there is an output.
+        default: RefCell<String>,
         /// Every preparation asked for: the song, and the place.
         prepared: RefCell<Vec<(String, f64)>>,
         /// Every pipeline built: the song, the place, and whether it played at once.
@@ -1627,6 +1656,7 @@ mod tests {
         fn new(output: bool) -> Stand {
             Stand {
                 output: Cell::new(output),
+                default: RefCell::new("{speakers}".into()),
                 prepared: RefCell::default(),
                 built: RefCell::default(),
                 failing: RefCell::default(),
@@ -1657,6 +1687,10 @@ mod tests {
 
         fn output_available(&self) -> bool {
             self.output.get()
+        }
+
+        fn default_output(&self) -> Option<String> {
+            self.output.get().then(|| self.default.borrow().clone())
         }
 
         fn prepare(&self, id: String, position: f64) {
@@ -1751,7 +1785,7 @@ mod tests {
     /// How the loop starts in a test: no seed warming, the output as the stand-in has it at the
     /// start, and Windows telling of outputs.
     fn start(stand: &Stand) -> Start<Built> {
-        Start { seed: None, idle_limit: Duration::from_secs(600), position_every: Duration::from_millis(250), output_away: !stand.output.get(), notified: true }
+        Start { seed: None, idle_limit: Duration::from_secs(600), position_every: Duration::from_millis(250), output: stand.default_output(), notified: true }
     }
 
     /// Runs the loop over `stand` through `script` (see [`drive_from`]), started as [`start`] says.
@@ -1790,6 +1824,11 @@ mod tests {
     /// An output arrives, and Windows says so.
     fn output_arrives() -> Vec<Step> {
         vec![Step::Act(Box::new(|s| s.output.set(true))), Step::Send(Msg::Outputs)]
+    }
+
+    /// Another output becomes the default, and Windows says so.
+    fn default_becomes(id: &'static str) -> Vec<Step> {
+        vec![Step::Act(Box::new(move |s| *s.default.borrow_mut() = id.into())), Step::Send(Msg::Outputs)]
     }
 
     fn no_output_told(heard: &Heard) -> usize {
@@ -2032,10 +2071,12 @@ mod tests {
     fn a_pre_built_track_that_loses_its_output_to_another_one_is_built_again_once() {
         const INVALIDATED: &str = "render failed: HRESULT(0x88890004)";
         let stand = Stand::new(true);
+        *stand.default.borrow_mut() = "{headphones}".into();
         let mut script = vec![prefetch(&["a"]), dwell()];
         script.extend(passes(3));
-        // Windows says the default output changed, and then the pipeline built on the old one fails.
-        script.push(Step::Send(Msg::Outputs));
+        // The headphones go: Windows says the speakers are the default now, and then the pipeline
+        // built on the headphones fails.
+        script.extend(default_becomes("{speakers}"));
         script.push(Step::Act(Box::new(|s| {
             assert_eq!(s.builds_of("a"), 1);
             s.track_says("a", TrackEvent::Error(INVALIDATED.into()));
@@ -2055,10 +2096,11 @@ mod tests {
             assert_eq!(s.builds_of("a"), 2);
             assert_eq!(no_output_told(heard), 0);
         })));
-        script.push(Step::Send(Msg::Outputs));
+        // The headphones are back.
+        script.extend(default_becomes("{headphones}"));
         script.extend(passes(3));
         drive(&stand, script);
-        assert_eq!(stand.preparations_of("a"), 3, "built again once Windows says the outputs changed");
+        assert_eq!(stand.preparations_of("a"), 3, "built again once the default output changed");
         assert_eq!(stand.builds_of("a"), 3);
     }
 
@@ -2078,6 +2120,58 @@ mod tests {
         assert!(stand.built.borrow().is_empty());
         assert_eq!(stand.preparations_of("b"), 1);
         assert_eq!(no_output_told(&heard), 0, "there is an output");
+    }
+
+    /// Windows' word on endpoints that leave the default output as it was (a webcam's microphone
+    /// coming and going, an output that is not the default) prepares nothing again: a song whose
+    /// build failed stays as it is. Only the default output changing does.
+    #[test]
+    fn an_endpoint_change_that_leaves_the_default_output_as_it_was_prepares_nothing_again() {
+        let stand = Stand::new(true);
+        stand.failing.borrow_mut().push_back("no audio track in the init segment".into());
+        let mut script = vec![prefetch(&["a"]), dwell()];
+        script.extend(passes(3));
+        for _ in 0..5 {
+            script.push(Step::Send(Msg::Outputs));
+            script.extend(passes(2));
+        }
+        script.push(dwell());
+        script.extend(passes(3));
+        script.push(Step::Check(Box::new(|s, _| {
+            assert_eq!(s.preparations_of("a"), 1, "no license request for a microphone");
+            assert!(s.built.borrow().is_empty());
+        })));
+        script.extend(default_becomes("{headphones}"));
+        script.extend(passes(3));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(stand.preparations_of("a"), 2, "prepared again once the default output changed");
+        assert_eq!(stand.builds_of("a"), 1);
+        assert_eq!(no_output_told(&heard), 0);
+    }
+
+    /// Windows says the last output went (the default output changed to none): from then on nothing
+    /// is prepared ahead, before any build has found out. Once one arrives, the songs are prepared
+    /// and built.
+    #[test]
+    fn the_last_output_going_stops_preparing_ahead_at_once() {
+        let stand = Stand::new(true);
+        let mut script = vec![prefetch(&["a", "b"])];
+        script.push(Step::Act(Box::new(|s| s.output.set(false))));
+        script.push(Step::Send(Msg::Outputs));
+        script.push(dwell());
+        script.extend(passes(10));
+        script.push(dwell());
+        script.push(Step::Check(Box::new(|s, _| {
+            assert!(s.prepared.borrow().is_empty(), "no license request with no output");
+            assert!(s.built.borrow().is_empty());
+        })));
+        script.extend(output_arrives());
+        script.extend(passes(4));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(stand.preparations_of("a"), 1);
+        assert_eq!(stand.preparations_of("b"), 1);
+        assert_eq!(*stand.built.borrow(), vec![("a".to_string(), 0.0, false)]);
+        assert_eq!(no_output_told(&heard), 0);
     }
 
     /// A Play that waits for an output sets no timer while Windows tells of outputs: it starts when

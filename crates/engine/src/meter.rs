@@ -1,6 +1,6 @@
 //! The default speaker endpoint's peak level: evidence that sound actually leaves the PC,
-//! not just that a playback clock is ticking. Also whether there is an output at all, and Windows'
-//! word when one arrives ([`watch_outputs`]).
+//! not just that a playback clock is ticking. Also whether there is an output at all and which is
+//! the default ([`default_output`]), and Windows' word when the endpoints change ([`watch_outputs`]).
 
 use anyhow::Result;
 use windows::core::{implement, PCWSTR};
@@ -8,9 +8,8 @@ use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, DEVICE_STATE,
-    DEVICE_STATE_ACTIVE,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 
 pub struct Meter(IAudioMeterInformation);
 
@@ -61,9 +60,24 @@ pub fn output_available() -> bool {
     Meter::open().is_ok()
 }
 
+/// The default speaker or headphone output's Windows id right now; None when there is none.
+pub fn default_output() -> Option<String> {
+    prestissimo_media::win::ensure_com();
+    // SAFETY: COM activation of the device enumerator; the id Windows allocated is copied out, then
+    // freed as GetId asks.
+    unsafe {
+        let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let id = e.GetDefaultAudioEndpoint(eRender, eConsole).ok()?.GetId().ok()?;
+        let text = id.to_string().ok();
+        CoTaskMemFree(Some(id.0 as *const _));
+        text
+    }
+}
+
 /// Windows' endpoint notifications, for as long as this lives: whatever it was given is called
-/// when an audio endpoint is added or becomes active, or the default output changes. Windows calls
-/// it on a thread of its own, and nothing runs between changes (no timer).
+/// when an audio endpoint is added, removed or changes state, or the default output changes (to
+/// none too). Windows calls it on a thread of its own, and nothing runs between changes (no
+/// timer).
 pub struct OutputWatch {
     enumerator: IMMDeviceEnumerator,
     client: IMMNotificationClient,
@@ -78,9 +92,12 @@ impl Drop for OutputWatch {
     }
 }
 
-/// Calls `changed` whenever Windows adds an audio endpoint, makes one active, or changes the
-/// default output (an output arriving, say). None when Windows would not take the callback.
-/// `changed` must not wait on anything: Windows asks that of the callback.
+/// Calls `changed` whenever Windows adds, removes or changes the state of an audio endpoint, or
+/// changes the default output (an output arriving, say, or the last one going). Endpoints for
+/// recording (a microphone) are among them: the callback cannot tell them apart without opening
+/// the device, which Windows advises against inside it, so the one who listens looks at the default
+/// output ([`default_output`]) and acts only when that changed. None when Windows would not take
+/// the callback. `changed` must not wait on anything: Windows asks that of the callback.
 pub fn watch_outputs(changed: impl Fn() + Send + Sync + 'static) -> Option<OutputWatch> {
     prestissimo_media::win::ensure_com();
     // SAFETY: COM activation of the device enumerator and registration of our own client, which
@@ -93,17 +110,16 @@ pub fn watch_outputs(changed: impl Fn() + Send + Sync + 'static) -> Option<Outpu
     }
 }
 
-/// The client Windows calls about endpoints: a change that may bring an output is passed on.
+/// The client Windows calls about endpoints: a change that may bring or take the default output is
+/// passed on.
 #[implement(IMMNotificationClient)]
 struct Changes {
     changed: Box<dyn Fn() + Send + Sync>,
 }
 
 impl IMMNotificationClient_Impl for Changes_Impl {
-    fn OnDeviceStateChanged(&self, _device: &PCWSTR, state: DEVICE_STATE) -> windows::core::Result<()> {
-        if state == DEVICE_STATE_ACTIVE {
-            (self.changed)();
-        }
+    fn OnDeviceStateChanged(&self, _device: &PCWSTR, _state: DEVICE_STATE) -> windows::core::Result<()> {
+        (self.changed)();
         Ok(())
     }
 
@@ -113,12 +129,13 @@ impl IMMNotificationClient_Impl for Changes_Impl {
     }
 
     fn OnDeviceRemoved(&self, _device: &PCWSTR) -> windows::core::Result<()> {
+        (self.changed)();
         Ok(())
     }
 
-    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, _role: ERole, device: &PCWSTR) -> windows::core::Result<()> {
-        // A null id: there is no default output any more, which brings nothing.
-        if flow == eRender && !device.is_null() {
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, _role: ERole, _device: &PCWSTR) -> windows::core::Result<()> {
+        // A null id too: there is no default output any more, and nothing is prepared ahead from then.
+        if flow == eRender {
             (self.changed)();
         }
         Ok(())

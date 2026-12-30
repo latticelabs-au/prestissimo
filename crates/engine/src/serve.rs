@@ -154,6 +154,10 @@ impl Media for Real {
         meter::output_available()
     }
 
+    fn default_output(&self) -> Option<String> {
+        meter::default_output()
+    }
+
     fn prepare(&self, id: String, position: f64) {
         let (client, drm, tx) = (self.client.clone(), self.drm.clone(), self.tx.clone());
         std::thread::spawn(move || {
@@ -229,8 +233,9 @@ pub fn serve() -> Result<()> {
             }
         })
     };
-    // Windows says when an output arrives (or the default changes), so nothing waiting for one
-    // needs a timer. Many at once are one message: the loop looks once for all of them.
+    // Windows says when the endpoints change (an output arrives, the default changes, the last one
+    // goes), so nothing waiting for one needs a timer. Many at once are one message: the loop looks
+    // once for all of them.
     let outputs_asked = Arc::new(AtomicBool::new(false));
     let watch = meter::watch_outputs({
         let (tx, asked) = (std::sync::Mutex::new(tx.clone()), outputs_asked.clone());
@@ -247,8 +252,9 @@ pub fn serve() -> Result<()> {
     }
     // Warm from the seed at once: no network, no license, side by side with the Apple client. Not
     // with no output to play on (it would fail): it warms once one arrives.
-    let output = meter::output_available();
+    let output = meter::default_output();
     let seed: Option<(Track, Instant)> = output
+        .is_some()
         .then(|| load_seed(&drm))
         .flatten()
         .and_then(|p| {
@@ -316,7 +322,7 @@ pub fn serve() -> Result<()> {
         }
         msg
     };
-    let start = Start { seed, idle_limit, position_every, output_away: !output, notified: watch.is_some() };
+    let start = Start { seed, idle_limit, position_every, output, notified: watch.is_some() };
     let exit = run(&media, &out, next_msg, start);
     drop(watch);
     match exit {
