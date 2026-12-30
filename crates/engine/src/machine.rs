@@ -221,7 +221,8 @@ enum Second {
     /// It stays built.
     Keep,
     /// It is the next song now: the first wanted song plays, or a Play waits for it, and nothing
-    /// else is built next. It starts by itself as that song ends, as any next song.
+    /// else is built next (or only that song again, which is let go: the Play took the warm-up's
+    /// pipeline instead). It starts by itself as that song ends, as any next song.
     Next,
     /// It is let go.
     LetGo,
@@ -231,7 +232,7 @@ enum Second {
 /// `held`: it named a place in its first song), the song built next (`next`), and the song that
 /// plays or that a Play waits for (`playing`). It stays while it is the second wanted song and the
 /// first is held with nothing playing; it is the next song once the first plays or is waited for
-/// (Space on the held song) with nothing built next; anything else (another song plays, Next
+/// (Space on the held song) with nothing else built next; anything else (another song plays, Next
 /// started this one, the wanted set moved on) lets it go.
 fn second_fate(second: &str, wanted: &[String], held: bool, next: Option<&str>, playing: Option<&str>) -> Second {
     if wanted.get(1).map(String::as_str) != Some(second) {
@@ -239,7 +240,7 @@ fn second_fate(second: &str, wanted: &[String], held: bool, next: Option<&str>, 
     }
     match playing {
         None if held => Second::Keep,
-        Some(id) if wanted.first().map(String::as_str) == Some(id) && next.is_none() => Second::Next,
+        Some(id) if wanted.first().map(String::as_str) == Some(id) && next.is_none_or(|n| n == id) => Second::Next,
         _ => Second::LetGo,
     }
 }
@@ -1103,7 +1104,13 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
             let playing = pending.as_ref().map(|q| q.catalog_id.as_str()).or(track.as_ref().map(|t| t.id()));
             match second_fate(s.id(), &wanted, held, next.as_ref().map(|n| n.id()), playing) {
                 Second::Keep => {}
-                Second::Next => next = second.take(),
+                Second::Next => {
+                    // A song built next that is the one playing now is not needed any more.
+                    if let Some(n) = next.take() {
+                        media.retire(n);
+                    }
+                    next = second.take();
+                }
                 Second::LetGo => {
                     if let Some(s) = second.take() {
                         media.retire(s);
@@ -1468,6 +1475,9 @@ mod tests {
         // The held song plays, or a Play waits for it: the song after it is the next song.
         assert_eq!(second_fate("b", &wanted, true, None, Some("a")), Second::Next);
         assert_eq!(second_fate("b", &wanted, false, None, Some("a")), Second::Next);
+        // The held song plays from the warm-up's pipeline, and its own build is still there: that
+        // one is let go, and the song after it is the next song all the same.
+        assert_eq!(second_fate("b", &wanted, false, Some("a"), Some("a")), Second::Next);
         // Something is built next already, or another song plays (Next started this one, which
         // left the held song as the second; or any other song).
         assert_eq!(second_fate("b", &wanted, true, Some("c"), Some("a")), Second::LetGo);
