@@ -17,6 +17,10 @@
 //! the log), writing its stdin, reading its stdout and finally reaping it all happen on threads
 //! of their own. `send` only queues a line.
 //!
+//! Each line the engine writes to its stderr goes to the log after the time it came and the
+//! engine's process id ([`stamp_lines`]), so the lines of engines that ran one after another, or
+//! side by side (an old and a new player's in a take-over), can be told apart and timed.
+//!
 //! A hung engine (alive, but silent while it owes an answer) is killed by a watchdog thread per
 //! process (see [`Watch`]): the `Exiting` the link then makes up says [`HUNG`], and the app's
 //! restart-once logic takes it from there. What it owes: a first word after its start-up
@@ -29,14 +33,14 @@ use prestissimo_protocol::{Command, Event};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Called from a background thread whenever an engine event is ready.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
@@ -478,23 +482,23 @@ struct Launch {
 }
 
 impl Launch {
-    fn stderr_sink(&self) -> Stdio {
-        let Some(path) = &self.log else { return Stdio::null() };
+    /// The log, rotated when it grew past [`LOG_ROTATE_BYTES`], opened to append to. None when there
+    /// is none, or it cannot be opened: the engine's stderr then goes nowhere.
+    fn log_file(&self) -> Option<File> {
+        let path = self.log.as_ref()?;
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         if std::fs::metadata(path).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
             let _ = std::fs::rename(path, path.with_extension("log.1"));
         }
-        match OpenOptions::new().create(true).append(true).open(path) {
-            Ok(f) => Stdio::from(f),
-            Err(_) => Stdio::null(),
-        }
+        OpenOptions::new().create(true).append(true).open(path).ok()
     }
 
     fn start(&self) -> Result<(Child, ChildStdin, ChildStdout)> {
+        let log = self.log_file();
         let mut cmd = std::process::Command::new(&self.program);
-        cmd.args(&self.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(self.stderr_sink());
+        cmd.args(&self.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if log.is_some() { Stdio::piped() } else { Stdio::null() });
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -507,6 +511,14 @@ impl Launch {
         // this process ends: a closed window, Ctrl+C, Task Manager. Music never outlives the app.
         #[cfg(windows)]
         tie_to_this_process(&child);
+        if let (Some(log), Some(stderr)) = (log, child.stderr.take()) {
+            // A pipe nobody reads would stop the engine at its next line, and a closed one would end
+            // it: an engine whose lines cannot be read is not run.
+            if let Err(e) = stamp_lines(stderr, log, child.id()) {
+                reap(&mut child);
+                anyhow::bail!("starting the engine {}: its log: {e}", self.program.display());
+            }
+        }
         match (child.stdin.take(), child.stdout.take()) {
             (Some(stdin), Some(stdout)) => Ok((child, stdin, stdout)),
             _ => {
@@ -916,6 +928,54 @@ pub(crate) fn read_events<R: Read>(
         let _ = tx.send((generation, Event::Exiting { reason: reason.into() }));
         wake(waker);
     }
+}
+
+/// Writes each line the engine says on its stderr to its log, after the time it came ([`wall_clock`])
+/// and the engine's process id, on a thread of its own that sleeps in its read until the next line
+/// and ends with the engine's stderr. It reads to the end whatever the file does: a pipe nobody reads
+/// would stop the engine at its next line.
+fn stamp_lines(stderr: impl Read + Send + 'static, mut log: File, pid: u32) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("engine-log".into())
+        .stack_size(64 << 10)
+        .spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = Vec::with_capacity(256);
+            loop {
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                let text = String::from_utf8_lossy(&line);
+                let _ = writeln!(log, "{}", stamped(SystemTime::now(), pid, text.trim_end_matches(['\r', '\n'])));
+            }
+        })
+        .map(|_| ())
+}
+
+/// An engine's log line as the log has it: when it came, which engine said it, and what it said.
+pub fn stamped(at: SystemTime, pid: u32, line: &str) -> String {
+    format!("{} prestissimo-engine (pid {pid}): {line}", wall_clock(at))
+}
+
+/// `at` as a wall-clock time in UTC, to the millisecond: `2026-12-30T00:45:09.123Z`.
+pub fn wall_clock(at: SystemTime) -> String {
+    let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = since.as_secs();
+    let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
+    // The civil date of a day count (Howard Hinnant's civil_from_days): eras of 400 years, each
+    // year from 1 March, so that a leap day ends its year.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z", rest / 3_600, rest % 3_600 / 60, rest % 60, since.subsec_millis())
 }
 
 /// Appends a line to a log file, best effort.
@@ -1344,6 +1404,57 @@ mod tests {
             e.send(Command::Pause).unwrap();
         }
         assert_eq!(e.generation(), 2, "the second Play started a second process");
+        drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A log line's time is the wall clock in UTC, to the millisecond, whatever the date.
+    #[test]
+    fn an_engine_log_line_says_when_it_came_and_which_engine_said_it() {
+        let at = |secs: u64| UNIX_EPOCH + Duration::from_millis(secs * 1000 + 123);
+        assert_eq!(wall_clock(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        assert_eq!(wall_clock(at(951_782_400)), "2000-02-29T00:00:00.123Z", "a leap day");
+        assert_eq!(wall_clock(at(1_767_052_800)), "2025-12-30T00:00:00.123Z");
+        assert_eq!(wall_clock(at(1_798_675_509)), "2026-12-31T00:05:09.123Z");
+        assert_eq!(wall_clock(at(4_102_444_799)), "2099-12-31T23:59:59.123Z");
+        assert_eq!(stamped(at(1_798_675_509), 4242, "seed warm-up done in 31 ms"), "2026-12-31T00:05:09.123Z prestissimo-engine (pid 4242): seed warm-up done in 31 ms");
+    }
+
+    /// What an engine says on its stderr reaches the log line by line, each after the time it came
+    /// and the engine's process id (`cmd` stands in for an engine that logs two lines and exits).
+    #[cfg(windows)]
+    #[test]
+    fn each_line_an_engine_logs_carries_the_time_and_its_process_id() {
+        let dir = std::env::temp_dir().join(format!("prestissimo-engine-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("engine.log");
+        let args = ["/C", "echo", "one", "1>&2", "&", "echo", "two", "1>&2"].map(OsString::from).to_vec();
+        let mut e = ProcessEngine::with_command("cmd", args, Some(log.clone()));
+        let wakes = channel_waker(&mut e);
+        e.send(play("1")).unwrap();
+        until_exiting(&mut e, &wakes, Duration::from_secs(10));
+        // The log's thread ends with the engine's stderr, a moment after the engine's output.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let text = loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if text.lines().count() >= 2 || Instant::now() >= deadline {
+                break text;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let mut pids = Vec::new();
+        for (line, said) in lines.iter().zip(["one", "two"]) {
+            let (stamp, rest) = line.split_once(' ').unwrap_or_else(|| panic!("{line}"));
+            assert!(stamp.len() == "2026-12-30T00:45:09.123Z".len() && stamp.as_bytes()[10] == b'T' && stamp.ends_with('Z'), "{line}");
+            let rest = rest.strip_prefix("prestissimo-engine (pid ").unwrap_or_else(|| panic!("{line}"));
+            let (pid, said_here) = rest.split_once("): ").unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(said_here.trim_end(), said, "{line}");
+            pids.push(pid.parse::<u32>().unwrap_or_else(|_| panic!("{line}")));
+        }
+        assert_eq!(pids[0], pids[1], "one engine said both");
+        assert_ne!(pids[0], std::process::id(), "the engine's own id, not the player's");
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
     }
