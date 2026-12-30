@@ -16,7 +16,7 @@
 use crate::apple::radio::RadioStream;
 use crate::apple::Client;
 use crate::drm::{Drm, License};
-use crate::fatal::{check_token, Call};
+use crate::fatal::{check_token, fatal_of, Call};
 use crate::hls::{join, MediaPlaylist, Segment};
 use crate::player::Prepared;
 use anyhow::{anyhow, bail, Context, Result};
@@ -385,6 +385,43 @@ pub fn keys_to_renew<'a>(pl: &'a StreamPlaylist, held: &[LiveKey], now: Instant,
         .collect()
 }
 
+/// Whether a live station's streamer licenses `key` before it feeds the key's next segment: it holds
+/// no licence of it (`held`) that has not run out by `now`. So a key the stream moves on to is
+/// licensed, and one it comes back to after that key's licence ran out is licensed afresh.
+pub fn needs_licence(key: &StreamKey, held: &[LiveKey], now: Instant) -> bool {
+    !held.iter().any(|k| k.uri == key.uri && k.expires.is_none_or(|e| e > now))
+}
+
+/// What a live station's streamer does for the licences of its keys at each reading of its playlist
+/// (`pl`, just read; crate::player): for each key [`keys_to_renew`] names (`margin` before its
+/// licence runs out), it takes a fresh licence (`relicense`), notes when that runs out (`expires`),
+/// and gives back those it took, for the track to keep. A renewal that fails is tried again at a
+/// later reading (sooner at first, see [`crate::machine::Renewal`]), and the station plays on
+/// meanwhile on the licence it has. One that fails for a cause no song can play past (a sign-in
+/// Apple refuses, [`fatal_of`]) comes back as the error, at once.
+pub fn renew_keys<L>(pl: &StreamPlaylist, held: &mut [LiveKey], margin: Duration, relicense: impl Fn(&StreamKey) -> Result<L>, expires: impl Fn(&L) -> Option<Instant>) -> Result<Vec<L>> {
+    let mut fresh = Vec::new();
+    for key in keys_to_renew(pl, held, Instant::now(), margin) {
+        let Some(k) = held.iter_mut().find(|k| k.uri == key.uri) else { continue };
+        let left = k.expires.map_or(0.0, |e| e.saturating_duration_since(Instant::now()).as_secs_f64());
+        match relicense(key) {
+            Ok(licence) => {
+                k.renewal.answered(true, Instant::now());
+                k.expires = expires(&licence);
+                let lasts = k.expires.map_or(0.0, |e| e.saturating_duration_since(Instant::now()).as_secs_f64());
+                eprintln!("renewed the licence of a key of the live stream ({left:.0} s were left): it runs out in {lasts:.0} s");
+                fresh.push(licence);
+            }
+            Err(e) if fatal_of(&e).is_some() => return Err(e),
+            Err(e) => {
+                let failures = k.renewal.answered(false, Instant::now());
+                eprintln!("renewing the licence of a key of the live stream failed ({failures} in a row, {left:.0} s left; tried again at a later reading): {e:#}");
+            }
+        }
+    }
+    Ok(fresh)
+}
+
 /// The segments from `from` on as the player's playlist (a file per segment).
 pub fn media_playlist(pl: &StreamPlaylist, init: &Part) -> MediaPlaylist {
     let seg = |s: &StreamSegment| match s.part.range {
@@ -659,6 +696,78 @@ seg104.mp4
         assert_eq!(keys_to_renew(&pl, std::slice::from_ref(&failed), now, margin).len(), 1);
         failed.renewal.answered(false, now);
         assert!(keys_to_renew(&pl, std::slice::from_ref(&failed), now, margin).is_empty());
+    }
+
+    /// The streamer licenses a key before its next segment when it holds no licence of it that has
+    /// not run out: a key the stream moves on to, and one it comes back to after its licence ran out.
+    #[test]
+    fn a_live_stream_licenses_a_new_key_and_afresh_one_whose_licence_ran_out() {
+        let pl = two_key_window();
+        let (first, second) = (&pl.keys[0], &pl.keys[1]);
+        let now = Instant::now();
+        let secs = Duration::from_secs;
+        let good = [held(first, now + secs(600))];
+        assert!(!needs_licence(first, &good, now), "a licence still good");
+        assert!(needs_licence(second, &good, now), "a key the stream moved on to");
+        let spent = [held(first, now - secs(1)), held(second, now)];
+        assert!(needs_licence(first, &spent, now), "a key whose licence ran out");
+        assert!(needs_licence(second, &spent, now), "one that runs out right now");
+    }
+
+    /// At each reading of its playlist the streamer renews in place each key the stream names whose
+    /// licence comes within the margin of its end, and hands the fresh licences on to be kept; the
+    /// next reading then has nothing to renew. A renewal that fails leaves the key's licence as it is
+    /// and waits for its next try (not the very next reading), and the station plays on. A sign-in
+    /// Apple refuses comes back at once as the error, and nothing more is tried.
+    #[test]
+    fn each_reading_renews_the_live_keys_due_and_a_refused_sign_in_stops_it() {
+        use std::cell::RefCell;
+        let pl = two_key_window();
+        let (first, second) = (&pl.keys[0], &pl.keys[1]);
+        let now = Instant::now();
+        let secs = Duration::from_secs;
+        let margin = secs(90);
+        let asked = RefCell::new(Vec::<String>::new());
+        // A stand-in licence is when it runs out.
+        let answer = |result: fn() -> Result<Instant>| {
+            let asked = &asked;
+            move |key: &StreamKey| -> Result<Instant> {
+                asked.borrow_mut().push(key.uri.clone());
+                result()
+            }
+        };
+        let fresh: fn() -> Result<Instant> = || Ok(Instant::now() + Duration::from_secs(900));
+        let fails: fn() -> Result<Instant> = || Err(anyhow!("no route to host"));
+        let refused: fn() -> Result<Instant> = || Err(anyhow!("license: HTTP 403").context(crate::fatal::Fatal::TokenRefused { status: 403 }));
+
+        // The first key runs out within the margin, the second does not: the first is renewed.
+        let mut keys = vec![held(first, now + secs(60)), held(second, now + secs(600))];
+        let got = renew_keys(&pl, &mut keys, margin, answer(fresh), |l| Some(*l)).unwrap();
+        assert_eq!(got.len(), 1, "its fresh licence, to be kept");
+        assert_eq!(*asked.borrow(), [first.uri.clone()]);
+        assert!(keys[0].expires.is_some_and(|e| e > now + secs(800)), "it now runs out with the fresh licence");
+        // The next reading: nothing is due.
+        let got = renew_keys(&pl, &mut keys, margin, answer(fresh), |l| Some(*l)).unwrap();
+        assert!(got.is_empty());
+        assert_eq!(asked.borrow().len(), 1);
+
+        // A renewal that fails: the station plays on with the licence it has, and the very next
+        // reading does not try again (its next try is half a second on).
+        asked.borrow_mut().clear();
+        let mut keys = vec![held(first, now + secs(60))];
+        let got = renew_keys(&pl, &mut keys, margin, answer(fails), |l| Some(*l)).unwrap();
+        assert!(got.is_empty());
+        assert_eq!(keys[0].expires, Some(now + secs(60)), "its licence as it was");
+        let got = renew_keys(&pl, &mut keys, margin, answer(fresh), |l| Some(*l)).unwrap();
+        assert!(got.is_empty(), "not tried again before its next try");
+        assert_eq!(asked.borrow().len(), 1);
+
+        // A sign-in Apple refuses: the error, at once, and the other key due is not tried.
+        asked.borrow_mut().clear();
+        let mut keys = vec![held(first, now + secs(60)), held(second, now + secs(60))];
+        let e = renew_keys(&pl, &mut keys, margin, answer(refused), |l| Some(*l)).unwrap_err();
+        assert_eq!(crate::fatal::fatal_of(&e), Some(&crate::fatal::Fatal::TokenRefused { status: 403 }));
+        assert_eq!(asked.borrow().len(), 1, "nothing more tried");
     }
 
     #[test]

@@ -6,14 +6,11 @@
 //!
 //! Apple's licences run out 15 minutes after they are taken (issue #106), and the module says
 //! nothing as one does: no renewal message, and the key reads "usable" past its end. The expiry is
-//! enforced only as the pipeline decrypts: a pipeline plays for as long as the licence it was built
-//! on lasts (measured). So each [`License`] knows when it runs out, a song built ahead is built
-//! again from a fresh preparation before its licence runs short of its song, and the song playing
-//! renews its licence through its [`Renew`] (crate::machine schedules both): a second licence for
-//! the same key, in a new session of the same module. A second licence taken before the pipeline
-//! was built kept it playing past the first one's end (measured). That one taken while the pipeline
-//! plays does the same is what the ignored case `songs_play_on_past_the_end_of_their_first_licence`
-//! (prestissimo-tui, `tests/e2e_real_engine.rs`) checks on the PC.
+//! enforced only as the pipeline decrypts. A second licence for the same key, taken in a new session
+//! of the same module after the pipeline was built, keeps that pipeline playing past the first one's
+//! end, playing or built paused and played later (measured). So each [`License`] knows when it runs
+//! out, and every track renews its licence in place through its [`Renew`] before it does
+//! (crate::machine schedules it; a live station's streamer renews its keys', crate::player).
 
 use crate::apple::{cache_dir, Client};
 use crate::fatal::{check_token, Call};

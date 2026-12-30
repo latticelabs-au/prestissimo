@@ -11,9 +11,9 @@
 
 use crate::apple::Client;
 use crate::drm::{Drm, License, Renew};
-use crate::fatal::{check_token, Call};
+use crate::fatal::{check_token, fatal_of, Call, Fatal};
 use crate::hls::{self, MediaPlaylist};
-use crate::machine::RENEW_MARGIN;
+use crate::machine::{keep_fresh, RENEW_MARGIN};
 use crate::radio::{self, Live, LiveKey};
 use prestissimo_media::fmp4::{Output, Sample, SampleReader};
 use prestissimo_media::win::{playready, protected_source};
@@ -67,8 +67,11 @@ struct Store {
     /// A live track: seconds of audio in the source so far (its gap, see [`at_gap`]).
     live_until: Option<f64>,
     /// A live track: the licenses of the keys its stream moved on to, and their renewals (kept while
-    /// it plays, until they run out: see [`renew_live_keys`]).
+    /// it plays, until they run out: see [`live_streamer`]).
     licenses: Vec<License>,
+    /// A live track: a sign-in Apple refused as its streamer licensed a key, for the engine's loop to
+    /// end the engine with ([`Track::fatal`]).
+    fatal: Option<anyhow::Error>,
     /// Bumped by a seek and by the engine running short of samples: wakes a resting streamer.
     nudges: u64,
 }
@@ -556,6 +559,7 @@ impl Track {
                 closed: false,
                 live_until: first_until.filter(|_| live).map(|t| t as f64 / 10_000_000.0),
                 licenses: Vec::new(),
+                fatal: None,
                 nudges: 0,
             }),
             closed: Condvar::new(),
@@ -758,7 +762,7 @@ impl Track {
     }
 
     /// When the newest licence it holds runs out; None when it holds none (the seed), and for a live
-    /// station, whose streamer renews the licences of its keys itself ([`renew_live_keys`]).
+    /// station, whose streamer renews the licences of its keys itself ([`live_streamer`]).
     pub fn licence_expires(&self) -> Option<Instant> {
         if self.live {
             return None;
@@ -766,19 +770,21 @@ impl Track {
         self.licences.iter().filter_map(|l| l.expires).max()
     }
 
+    /// A sign-in Apple refused as a live station's streamer licensed a key, and the error, once.
+    pub fn fatal(&self) -> Option<(Fatal, anyhow::Error)> {
+        let e = self.download.lock().fatal.take()?;
+        Some((fatal_of(&e)?.clone(), e))
+    }
+
     /// What takes a fresh licence for its key; None for the seed.
     pub fn renewer(&self) -> Option<Renew> {
         self.renew.clone()
     }
 
-    /// Keeps a fresh licence for its key (a renewal's) for as long as it plays. The licences it holds
-    /// that have run out go, closed on a thread of their own (a call into Windows): they can decrypt
-    /// nothing, and closing one does not stop playback (measured).
+    /// Keeps a fresh licence for its key (a renewal's) for as long as it lives. The licences it holds
+    /// that have run out go ([`keep_fresh`]), closed on a thread of their own (a call into Windows).
     pub fn keep_licence(&mut self, licence: License) {
-        let now = Instant::now();
-        let (spent, kept): (Vec<License>, Vec<License>) = std::mem::take(&mut self.licences).into_iter().partition(|l| l.expires.is_some_and(|e| e <= now));
-        self.licences = kept;
-        self.licences.push(licence);
+        let spent = keep_fresh(&mut self.licences, [licence], |l| l.expires, Instant::now());
         if !spent.is_empty() {
             let _ = std::thread::Builder::new().name("licence-close".into()).spawn(move || {
                 prestissimo_media::win::ensure_com();
@@ -901,6 +907,15 @@ fn live_streamer(
     wake: Option<Waker>,
 ) -> Result<()> {
     prestissimo_media::win::ensure_com();
+    // A key licensed with a sign-in Apple refuses: the streamer stops, and the engine's loop ends the
+    // engine with the cause (Track::fatal), as from a song's renewal.
+    let refused = |e: anyhow::Error| {
+        eprintln!("licensing a key of the live stream failed for good: {e:#}");
+        dl.lock().fatal = Some(e);
+        if let Some(w) = &wake {
+            w();
+        }
+    };
     let stall = |e: &anyhow::Error| {
         let first = {
             let mut st = dl.lock();
@@ -936,7 +951,21 @@ fn live_streamer(
         if behind {
             eprintln!("the live stream moved on past segment {}: going on from {}", live.next_seq, pl.media_sequence);
         }
-        renew_live_keys(&pl, &mut live, dl);
+        // The licences of the keys the stream names now are renewed before they run out, here: the
+        // streamer reads the playlist every target duration anyway, and only it knows which keys the
+        // stream uses. Those of its keys that ran out go, closed here (a call into Windows) and not
+        // under the lock.
+        match radio::renew_keys(&pl, &mut live.keys, RENEW_MARGIN, |key| (live.relicense)(key), |l: &License| l.expires) {
+            Ok(fresh) if !fresh.is_empty() => {
+                let spent = keep_fresh(&mut dl.lock().licenses, fresh, |l| l.expires, Instant::now());
+                drop(spent);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                refused(e);
+                return Ok(());
+            }
+        }
         let news = first < pl.segments.len();
         for seg in &pl.segments[first..] {
             if !dl.is_open() {
@@ -944,23 +973,24 @@ fn live_streamer(
             }
             // A key it has no licence for (a new one, or one whose licence ran out) is licensed
             // before its first segment is fed.
-            if let Some(key) = seg.key.map(|k| &pl.keys[k]) {
-                let now = Instant::now();
-                if !live.keys.iter().any(|k| k.uri == key.uri && k.expires.is_none_or(|e| e > now)) {
-                    match (live.relicense)(key) {
-                        Ok(lic) => {
-                            live.keys.retain(|k| k.uri != key.uri);
-                            live.keys.push(LiveKey { uri: key.uri.clone(), expires: lic.expires, renewal: Default::default() });
-                            dl.lock().licenses.push(lic);
+            if let Some(key) = seg.key.map(|k| &pl.keys[k]).filter(|key| radio::needs_licence(key, &live.keys, Instant::now())) {
+                match (live.relicense)(key) {
+                    Ok(lic) => {
+                        live.keys.retain(|k| k.uri != key.uri);
+                        live.keys.push(LiveKey { uri: key.uri.clone(), expires: lic.expires, renewal: Default::default() });
+                        dl.lock().licenses.push(lic);
+                    }
+                    Err(e) if fatal_of(&e).is_some() => {
+                        refused(e);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        // What is buffered plays out; the track stops at the gap (Track::poll).
+                        dl.lock().stalled = Some(format!("licensing the stream's next key failed: {e:#}"));
+                        if let Some(w) = &wake {
+                            w();
                         }
-                        Err(e) => {
-                            // What is buffered plays out; the track stops at the gap (Track::poll).
-                            dl.lock().stalled = Some(format!("licensing the stream's next key failed: {e:#}"));
-                            if let Some(w) = &wake {
-                                w();
-                            }
-                            return Ok(());
-                        }
+                        return Ok(());
                     }
                 }
             }
@@ -1013,40 +1043,6 @@ fn live_streamer(
         }
         if !dl.pause(radio::live_refresh(pl.target_duration, news)) {
             return Ok(());
-        }
-    }
-}
-
-/// Renews the licences of the keys a live station's playlist names now (`pl`, just read) that come
-/// within [`RENEW_MARGIN`] of running out ([`radio::keys_to_renew`]), as the engine's loop renews a
-/// song's, but here: the streamer reads the playlist every target duration anyway, and only it knows
-/// which keys the stream uses. A renewal that fails is tried again at a later reading (sooner at
-/// first), and the station plays on meanwhile on the licence it has. The licences of the stream's
-/// keys that ran out are let go.
-fn renew_live_keys(pl: &radio::StreamPlaylist, live: &mut Live, dl: &Download) {
-    for key in radio::keys_to_renew(pl, &live.keys, Instant::now(), RENEW_MARGIN) {
-        let Some(held) = live.keys.iter_mut().find(|k| k.uri == key.uri) else { continue };
-        let left = held.expires.map_or(0.0, |e| e.saturating_duration_since(Instant::now()).as_secs_f64());
-        match (live.relicense)(key) {
-            Ok(lic) => {
-                held.renewal.answered(true, Instant::now());
-                held.expires = lic.expires;
-                let lasts = lic.expires.map_or(0.0, |e| e.saturating_duration_since(Instant::now()).as_secs_f64());
-                eprintln!("renewed the licence of a key of the live stream ({left:.0} s were left): it runs out in {lasts:.0} s");
-                // Those that ran out go, closed here (a call into Windows) and not under the lock.
-                let spent: Vec<License> = {
-                    let mut st = dl.lock();
-                    st.licenses.push(lic);
-                    let (spent, kept) = std::mem::take(&mut st.licenses).into_iter().partition(|l| l.expires.is_some_and(|e| e <= Instant::now()));
-                    st.licenses = kept;
-                    spent
-                };
-                drop(spent);
-            }
-            Err(e) => {
-                let failures = held.renewal.answered(false, Instant::now());
-                eprintln!("renewing the licence of a key of the live stream failed ({failures} in a row, {left:.0} s left; tried again at a later reading): {e:#}");
-            }
         }
     }
 }
@@ -1202,7 +1198,7 @@ mod tests {
 
     fn download() -> Arc<Download> {
         Arc::new(Download {
-            store: Mutex::new(Store { init: Vec::new(), segs: Vec::new(), next_push: 0, stalled: None, closed: false, live_until: None, licenses: Vec::new(), nudges: 0 }),
+            store: Mutex::new(Store { init: Vec::new(), segs: Vec::new(), next_push: 0, stalled: None, closed: false, live_until: None, licenses: Vec::new(), fatal: None, nudges: 0 }),
             closed: Condvar::new(),
         })
     }
@@ -1212,7 +1208,7 @@ mod tests {
     fn store_built_at(start: usize) -> Store {
         let mut segs = vec![None; 12];
         segs[start] = Some(Arc::new(vec![1u8]));
-        Store { init: Vec::new(), segs, next_push: start + 1, stalled: None, closed: false, live_until: None, licenses: Vec::new(), nudges: 0 }
+        Store { init: Vec::new(), segs, next_push: start + 1, stalled: None, closed: false, live_until: None, licenses: Vec::new(), fatal: None, nudges: 0 }
     }
 
     #[test]
