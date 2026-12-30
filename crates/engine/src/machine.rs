@@ -25,7 +25,9 @@
 //! Next the one after it, each from a built pipeline, as fast as from the next song built ahead
 //! while one plays. A new player that takes over names a place and holds nothing: its Play follows
 //! at once, and a second pipeline built meanwhile on this thread would hold it up, so the song
-//! after the one taken over is only prepared, as before there was a second song.
+//! after the one taken over is only prepared, as before there was a second song. A held set whose
+//! first song this engine still plays (the app took it for lost, and the report that it plays is
+//! late) is the songs after it: the song built next stays, and starts by itself as that one ends.
 //!
 //! Warm: Windows pays a protected-path warm-up of seconds on the first protected pipeline of a
 //! process. A Warm command runs one at volume 0 until it plays, then tears it down; the warmth
@@ -786,6 +788,15 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         wanted_from = first_place(&wanted, from);
                         // A take-over names a place and holds nothing: only its song is built.
                         held = holds && !wanted.is_empty();
+                        // The song held is the one this engine still plays: the app took it for lost
+                        // (it went quiet after an error), and the report that says it plays is on its
+                        // way. The set is the songs after it, as the app sends once that report comes,
+                        // so the song built next stays built and starts by itself as this one ends.
+                        if held && track.as_ref().is_some_and(|t| wanted.first().is_some_and(|first| *first == t.id())) {
+                            wanted.remove(0);
+                            wanted_from = None;
+                            held = false;
+                        }
                         let now = Instant::now();
                         wanted_since.retain(|id, _| wanted.contains(id));
                         for id in &wanted {
@@ -2007,6 +2018,38 @@ mod tests {
         assert_eq!(*stand.prepared.borrow(), vec![("c0".to_string(), 0.0), ("c1".to_string(), 0.0), ("c2".to_string(), 0.0), ("c0".to_string(), 40.0)]);
         assert_eq!(played(&heard, "c0"), 2, "from its start, and again from the place it was held at");
         assert_eq!(played(&heard, "c1"), 1);
+    }
+
+    /// The app takes a playing song for lost (it went quiet after an error) and, before the late
+    /// report comes, names it held at its place with the songs after it (a key moved the cursor,
+    /// say). This engine still plays it: the set is the songs after it, so the next song stays built,
+    /// and starts by itself from that pipeline as the song ends, with nothing prepared or built again.
+    #[test]
+    fn a_held_set_for_the_song_still_playing_keeps_the_next_song_built_for_its_end() {
+        let stand = Stand::new(true);
+        let mut script = vec![play_at("c0", None)];
+        script.extend(passes(2));
+        script.push(prefetch(&["c1", "c2"]));
+        script.push(dwell());
+        script.extend(passes(3));
+        script.push(Step::Check(Box::new(|s, _| {
+            assert_eq!(*s.built.borrow(), vec![("c0".to_string(), 0.0, true), ("c1".to_string(), 0.0, false)]);
+        })));
+        script.push(held_prefetch(&["c0", "c1", "c2"], 40.0));
+        script.push(dwell());
+        script.extend(passes(3));
+        script.push(Step::Act(Box::new(|s| s.track_says("c0", TrackEvent::Ended))));
+        script.extend(passes(2));
+        let (heard, exit) = drive(&stand, script);
+        assert_eq!(stand.builds_of("c1"), 1, "the next song started from the pipeline built for it");
+        assert_eq!(stand.preparations_of("c1"), 1, "and was not prepared again");
+        assert_eq!(stand.preparations_of("c0"), 1, "the song still playing is not prepared at the place");
+        assert_eq!(heard.count(|e| matches!(e, Event::Loading { catalog_id } if catalog_id == "c1")), 1, "started by the engine as the song ended");
+        assert_eq!(played(&heard, "c1"), 1);
+        match exit {
+            Exit::Leave(tracks) => assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["c1"]),
+            Exit::Fatal { .. } => panic!("no fatal error"),
+        }
     }
 
     /// A new player that takes over names the song at its place and the song after it, and holds

@@ -60,7 +60,9 @@ pub enum Command {
     /// the second song too, paused from its start, so a Play of either one (Space, or Next) starts a
     /// built pipeline. A new player that takes over does not say it: its Play follows at once and
     /// must never wait behind a second pipeline being built, so the engine builds only the first
-    /// song and prepares the second. Lines from players that predate it read as false.
+    /// song and prepares the second. An engine that still plays the first song (the app took it for
+    /// lost, and the report that it plays is late) takes the set as the songs after it, and keeps
+    /// the next song built for the first one's end. Lines from players that predate it read as false.
     Prefetch {
         catalog_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
