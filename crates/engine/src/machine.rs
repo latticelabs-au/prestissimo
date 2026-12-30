@@ -19,6 +19,12 @@
 //! by itself as the song before it ends ([`hands_over`]), and is let go once a Prefetch wants that
 //! song with no place it serves ([`keeps_build`]).
 //!
+//! A Prefetch that names a place at all (`from`, even 0:00) holds its first song: the app has it
+//! paused with no track (the engine exited under it, say), or a new player is about to take it over,
+//! and nothing plays. Then the song after it, the second wanted, is built paused too
+//! ([`Second`]), so Space starts the held song and Next the one after it, each from a built
+//! pipeline, as fast as from the next song built ahead while one plays.
+//!
 //! Warm: Windows pays a protected-path warm-up of seconds on the first protected pipeline of a
 //! process. A Warm command runs one at volume 0 until it plays, then tears it down; the warmth
 //! stays with the process, so the first real Play skips it.
@@ -203,6 +209,36 @@ pub(crate) fn serves(begins_at: f64, position: f64) -> bool {
 /// one).
 fn hands_over(end: Option<TrackEnd>, next: Option<(&str, f64)>, first_wanted: Option<&str>) -> bool {
     end == Some(TrackEnd::Ended) && next.is_some_and(|(id, begins_at)| begins_at_start(begins_at) && Some(id) == first_wanted)
+}
+
+/// What becomes of the second song built ahead on a loop pass (see the module docs): built after a
+/// held first song, so that Next on it is as fast as Space on the held one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Second {
+    /// It stays built.
+    Keep,
+    /// It is the next song now: the first wanted song plays, or a Play waits for it, and nothing
+    /// else is built next. It starts by itself as that song ends, as any next song.
+    Next,
+    /// It is let go.
+    LetGo,
+}
+
+/// [`Second`] for the second song built ahead, `second`, as of the last Prefetch (`wanted`, and
+/// `held`: it named a place in its first song), the song built next (`next`), and the song that
+/// plays or that a Play waits for (`playing`). It stays while it is the second wanted song and the
+/// first is held with nothing playing; it is the next song once the first plays or is waited for
+/// (Space on the held song) with nothing built next; anything else (another song plays, Next
+/// started this one, the wanted set moved on) lets it go.
+fn second_fate(second: &str, wanted: &[String], held: bool, next: Option<&str>, playing: Option<&str>) -> Second {
+    if wanted.get(1).map(String::as_str) != Some(second) {
+        return Second::LetGo;
+    }
+    match playing {
+        None if held => Second::Keep,
+        Some(id) if wanted.first().map(String::as_str) == Some(id) && next.is_none() => Second::Next,
+        _ => Second::LetGo,
+    }
 }
 
 /// How the playing track's events of one loop pass ended it.
@@ -392,8 +428,31 @@ pub(crate) enum Exit<T> {
 }
 
 /// The tracks a loop that ends still holds, in the order they are torn down.
-fn tracks<T>(track: Option<T>, next: Option<T>, warm_track: Option<T>) -> Vec<T> {
-    track.into_iter().chain(next).chain(warm_track).collect()
+fn tracks<T>(track: Option<T>, next: Option<T>, second: Option<T>, warm_track: Option<T>) -> Vec<T> {
+    track.into_iter().chain(next).chain(second).chain(warm_track).collect()
+}
+
+/// Builds `id`, prepared, paused where its audio begins, so a Play of it is just "start", on an
+/// output that is there. None when it is not built: there is no output (then nothing more is built
+/// ahead until one arrives), or the build failed, which [`Outputs::build_failed`] notes.
+fn build_ahead<M: Media, O: Say>(media: &M, out: &O, prepared: &mut HashMap<String, M::Song>, id: &str, volume: f64, outputs: &mut Outputs) -> Option<M::Track> {
+    if !media.output_available() {
+        outputs.went_away(out);
+        return None;
+    }
+    let prep = prepared.remove(id)?;
+    // From the start, or from the place it was prepared at (the first song of a new player that
+    // takes over mid-song, or the paused song): where its audio begins.
+    let at = prep.begins_at();
+    match media.start(prep, volume, at, false) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            let why = format!("{e:#}");
+            eprintln!("pre-building {id} failed: {why}");
+            outputs.build_failed(id, &why, || media.output_available(), out);
+            None
+        }
+    }
 }
 
 /// Runs the loop until the engine exits. `next_msg` waits for the next message until the time it is
@@ -408,12 +467,17 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
     let mut track: Option<M::Track> = None;
     // The next track, built paused with preload while `track` plays.
     let mut next: Option<M::Track> = None;
+    // The second wanted song, built paused too while the first is held (see [`Second`]).
+    let mut second: Option<M::Track> = None;
     let mut prepared: HashMap<String, M::Song> = HashMap::new();
     let mut inflight: HashSet<String> = HashSet::new();
     let mut wanted: Vec<String> = Vec::new();
     // The place in the first wanted song that the last Prefetch named, for a new player that takes
     // over mid-song (see [`first_place`]): the song is prepared and built there.
     let mut wanted_from: Option<(String, f64)> = None;
+    // The last Prefetch named a place in its first song at all (`from`, 0:00 too): the app holds that
+    // song (paused, or to take over) with nothing playing, and the song after it is built too.
+    let mut held = false;
     // When each wanted id first became wanted (for the dwell).
     let mut wanted_since: HashMap<String, Instant> = HashMap::new();
     let mut pending: Option<Pending> = None;
@@ -470,6 +534,16 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         // tears the warm-up down off this thread and its own pipeline finishes
                         // warming the protected path.
                         let position = position.unwrap_or(0.0).max(0.0);
+                        // A held song is held no longer: a song plays now. A Play of a song after it
+                        // (Next) leaves it, and any song before the one played, behind: they are not
+                        // prepared again before the app's Prefetch names what comes next.
+                        if std::mem::take(&mut held) {
+                            if let Some(i) = wanted.iter().position(|id| *id == catalog_id).filter(|i| *i > 0) {
+                                wanted.drain(..i);
+                                wanted_from = None;
+                                wanted_since.retain(|id, _| wanted.contains(id));
+                            }
+                        }
                         // A seed warm-up (silent, no license: it can never become the user's
                         // song) keeps warming the path alongside the song's preparation and
                         // retires itself; a licensed warm-up is adopted or torn down.
@@ -517,6 +591,15 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             .is_some_and(|(id, at)| id == &catalog_id && at.elapsed() < AUTO_ADVANCE_GRACE);
                         let is_current = track.as_ref().is_some_and(|t| t.id() == catalog_id);
                         let advanced = just_advanced && is_current && position < FROM_START;
+                        // The second song built ahead (see [`Second`]) starts this Play when the next
+                        // one does not (Next while a song is held): they change places, and the held
+                        // song is let go at the end of the pass.
+                        if !advanced
+                            && !next.as_ref().is_some_and(|n| n.id() == catalog_id)
+                            && second.as_ref().is_some_and(|s| starts_built(Some((s.id(), s.begins_at())), &catalog_id, position, || s.reaches(position)))
+                        {
+                            std::mem::swap(&mut next, &mut second);
+                        }
                         // The song built ahead starts this Play when it is that song at a place it
                         // reaches, and it moves there first (a new player taking over mid-song): one
                         // that cannot is let go, and the song is prepared at the place below.
@@ -623,14 +706,14 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         // again on the new one (the song playing is started again by the player).
                         // The output it plays on already changes nothing (see [`moves_output`]).
                         if moves_output(was.as_deref(), device.as_deref()) {
-                            if let Some(n) = next.take() {
-                                media.retire(n);
+                            for t in [next.take(), second.take()].into_iter().flatten() {
+                                media.retire(t);
                             }
                         }
                     }
                     Command::SetVolume { volume: v } => {
                         volume = v.clamp(0.0, 1.0);
-                        for t in track.iter().chain(next.iter()) {
+                        for t in track.iter().chain(next.iter()).chain(second.iter()) {
                             let _ = t.set_volume(volume);
                         }
                     }
@@ -646,10 +729,22 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         wanted = catalog_ids.into_iter().filter(|id| !crate::apple::radio::is_radio_id(id)).collect();
                         // A new player taking over mid-song names the place its first song is built at.
                         wanted_from = first_place(&wanted, from);
+                        held = from.is_some() && !wanted.is_empty();
                         let now = Instant::now();
                         wanted_since.retain(|id, _| wanted.contains(id));
                         for id in &wanted {
                             wanted_since.entry(id.clone()).or_insert(now);
+                        }
+                        // The song built next is the one after the song held now (the app stopped a
+                        // song as it loaded, or lost it to an error, and holds it paused): it stays
+                        // built, as the second, while the held song is built as the next.
+                        if held
+                            && second.is_none()
+                            && track.is_none()
+                            && pending.is_none()
+                            && next.as_ref().is_some_and(|n| wanted.get(1).map(String::as_str) == Some(n.id()) && begins_at_start(n.begins_at()))
+                        {
+                            second = next.take();
                         }
                         // No longer first, or built at a place this Prefetch does not name (see
                         // [`keeps_build`]): torn down off this thread (a teardown can block). A song
@@ -685,11 +780,11 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                     Command::Shutdown => {
                         // Silence first: the app is gone (or quitting), and tearing a protected
                         // pipeline down can take a while. Muting is immediate.
-                        for t in [&track, &next, &warm_track].into_iter().flatten() {
+                        for t in [&track, &next, &second, &warm_track].into_iter().flatten() {
                             let _ = t.set_volume(0.0);
                         }
                         out.emit(Event::Exiting { reason: "shutdown".into() });
-                        return Exit::Leave(tracks(track, next, warm_track));
+                        return Exit::Leave(tracks(track, next, second, warm_track));
                     }
                 }
             }
@@ -728,7 +823,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         // Whatever the song: no song can play now (a Play, a prefetch or a
                         // warm-up found it out alike).
                         if let Some(f) = fatal_of(&e).cloned() {
-                            return Exit::Fatal { fatal: f, cause: e, tracks: tracks(track, next, warm_track) };
+                            return Exit::Fatal { fatal: f, cause: e, tracks: tracks(track, next, second, warm_track) };
                         }
                         // A warm-up whose song cannot be prepared is over (it used to keep the
                         // engine from ever idling out).
@@ -906,17 +1001,20 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         }
         // A pre-built track that fails (for want of an output, say) is not prepared again until an
         // output arrives (see [`Outputs::build_failed`]).
-        if let Some(n) = next.as_mut() {
-            for e in n.poll() {
-                if let TrackEvent::Error(m) = e {
-                    eprintln!("pre-built {} failed: {m}", n.id());
-                    if let Some(n) = next.take() {
-                        let id = n.id().to_string();
-                        media.retire(n);
-                        outputs.build_failed(&id, &m, || media.output_available(), out);
-                    }
-                    break;
+        for slot in [&mut next, &mut second] {
+            let failure = slot.as_mut().and_then(|t| {
+                t.poll().into_iter().find_map(|e| match e {
+                    TrackEvent::Error(m) => Some(m),
+                    _ => None,
+                })
+            });
+            if let (Some(m), Some(t)) = (failure, slot.as_ref()) {
+                eprintln!("pre-built {} failed: {m}", t.id());
+                let id = t.id().to_string();
+                if let Some(t) = slot.take() {
+                    media.retire(t);
                 }
+                outputs.build_failed(&id, &m, || media.output_available(), out);
             }
         }
         if end.is_some() {
@@ -945,6 +1043,21 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
             if Instant::now() >= next_position {
                 out.emit(Event::Position { catalog_id: t.id().to_string(), position: t.position(), duration: t.duration() });
                 next_position = Instant::now() + position_every;
+            }
+        }
+
+        // The second song built ahead stays, becomes the next song (Space started the held one), or
+        // goes (see [`second_fate`]).
+        if let Some(s) = second.as_ref() {
+            let playing = pending.as_ref().map(|q| q.catalog_id.as_str()).or(track.as_ref().map(|t| t.id()));
+            match second_fate(s.id(), &wanted, held, next.as_ref().map(|n| n.id()), playing) {
+                Second::Keep => {}
+                Second::Next => next = second.take(),
+                Second::LetGo => {
+                    if let Some(s) = second.take() {
+                        media.retire(s);
+                    }
+                }
             }
         }
 
@@ -985,7 +1098,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
             }
         }
         failed.retain(|_, at| at.elapsed() < FAILED_BACKOFF);
-        let live: Vec<&str> = track.iter().chain(next.iter()).map(|t| t.id()).collect();
+        let live: Vec<&str> = track.iter().chain(next.iter()).chain(second.iter()).map(|t| t.id()).collect();
         // With no output (a Play waits for speakers, or a build or warm-up found none) nothing is
         // prepared ahead: no song could play before one arrives, and the wanted songs' preparations
         // go stale every ten minutes, so preparing them again would ask Apple for licenses all night.
@@ -1019,25 +1132,18 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         // "start". Only on an output that is there: with none it waits, prepared, for one to arrive.
         if next.is_none() && pending.is_none() && !outputs.away {
             if let Some(id) = wanted.first().filter(|id| prepared.contains_key(*id) && !outputs.unbuildable.contains(*id)) {
-                let not_current = track.as_ref().is_none_or(|t| t.id() != id.as_str());
-                if not_current {
-                    if media.output_available() {
-                        let prep = prepared.remove(id).expect("checked above");
-                        // From the start, or from the place it was prepared at (the first song of a new
-                        // player that takes over mid-song, or the paused song): where its audio begins.
-                        let at = prep.begins_at();
-                        match media.start(prep, volume, at, false) {
-                            Ok(n) => next = Some(n),
-                            Err(e) => {
-                                let why = format!("{e:#}");
-                                eprintln!("pre-building {id} failed: {why}");
-                                outputs.build_failed(id, &why, || media.output_available(), out);
-                            }
-                        }
-                    } else {
-                        outputs.went_away(out);
-                    }
+                if track.as_ref().is_none_or(|t| t.id() != id.as_str()) {
+                    next = build_ahead(media, out, &mut prepared, id, volume, &mut outputs);
                 }
+            }
+        }
+        // The song after a held one is built too (see [`Second`]), once the held one is built or
+        // cannot be: Next on it is then as fast as Space on the held song.
+        if held && second.is_none() && track.is_none() && pending.is_none() && !outputs.away {
+            let first = wanted.first();
+            let first_done = next.is_some() || first.is_some_and(|f| failed.contains_key(f) || outputs.unbuildable.contains(f));
+            if let Some(id) = wanted.get(1).filter(|id| first_done && Some(*id) != first && prepared.contains_key(*id) && !outputs.unbuildable.contains(*id)) {
+                second = build_ahead(media, out, &mut prepared, id, volume, &mut outputs);
             }
         }
 
@@ -1045,7 +1151,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         let busy = playing || pending.is_some() || !inflight.is_empty() || warming.is_some();
         if !busy && last_active.elapsed() >= idle_limit {
             out.emit(Event::Exiting { reason: format!("idle for {} s", idle_limit.as_secs()) });
-            return Exit::Leave(tracks(track, next, warm_track));
+            return Exit::Leave(tracks(track, next, second, warm_track));
         }
     }
 }
@@ -1298,6 +1404,28 @@ mod tests {
         assert!(!hands_over(Some(TrackEnd::Ended), None, Some("b")));
         assert!(!hands_over(Some(TrackEnd::Ended), None, None));
         assert!(!hands_over(Some(TrackEnd::Ended), Some(("b", 0.0)), Some("c")));
+    }
+
+    /// The song built after a held one stays while the held one waits with nothing playing, is the
+    /// next song once the held one plays (Space) or a Play waits for it, and goes otherwise.
+    #[test]
+    fn the_song_built_after_a_held_one_stays_becomes_the_next_or_goes() {
+        let wanted = ids(&["a", "b", "c"]);
+        // The held song waits (built, or not yet), nothing plays.
+        assert_eq!(second_fate("b", &wanted, true, Some("a"), None), Second::Keep);
+        assert_eq!(second_fate("b", &wanted, true, None, None), Second::Keep);
+        // The held song plays, or a Play waits for it: the song after it is the next song.
+        assert_eq!(second_fate("b", &wanted, true, None, Some("a")), Second::Next);
+        assert_eq!(second_fate("b", &wanted, false, None, Some("a")), Second::Next);
+        // Something is built next already, or another song plays (Next started this one, which
+        // left the held song as the second; or any other song).
+        assert_eq!(second_fate("b", &wanted, true, Some("c"), Some("a")), Second::LetGo);
+        assert_eq!(second_fate("a", &wanted, true, None, Some("b")), Second::LetGo);
+        assert_eq!(second_fate("b", &wanted, true, None, Some("x")), Second::LetGo);
+        // No song held any more, or the wanted set moved on.
+        assert_eq!(second_fate("b", &wanted, false, Some("a"), None), Second::LetGo);
+        assert_eq!(second_fate("b", &ids(&["a", "c"]), true, Some("a"), None), Second::LetGo);
+        assert_eq!(second_fate("b", &ids(&["b"]), true, None, None), Second::LetGo);
     }
 
     /// A next song starts from 0:00: one built at a place (for a take-over) never starts by itself as
@@ -1673,6 +1801,115 @@ mod tests {
             Exit::Leave(tracks) => assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a"], "the song playing is torn down as the engine goes"),
             Exit::Fatal { .. } => panic!("no fatal error"),
         }
+    }
+
+    // ---- a song held paused with no engine track (issue #101) ----
+
+    fn prefetch_from(ids: &[&str], from: f64) -> Step {
+        cmd(Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: Some(from) })
+    }
+
+    fn play_at(id: &str, position: Option<f64>) -> Step {
+        cmd(Command::Play { catalog_id: id.into(), position })
+    }
+
+    fn played(heard: &Heard, id: &str) -> usize {
+        heard.count(|e| matches!(e, Event::Playing { catalog_id, .. } if catalog_id == id))
+    }
+
+    /// A new engine for a paused song (the app holds it at 83 s, issue #101): the song is prepared at
+    /// its place and built there, paused, and the next songs are prepared, and the one after it is
+    /// built too. Space (a Play at the place) starts the built song, and Next then starts the next
+    /// one: nothing is prepared or built again, so both are as fast as from a song built ahead.
+    #[test]
+    fn a_held_song_and_the_one_after_it_are_built_so_space_and_then_next_start_at_once() {
+        let stand = Stand::new(true);
+        let mut script = vec![prefetch_from(&["c0", "c1", "c2"], 83.0), dwell()];
+        script.extend(passes(4));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(*s.prepared.borrow(), vec![("c0".to_string(), 83.0), ("c1".to_string(), 0.0), ("c2".to_string(), 0.0)]);
+            assert_eq!(*s.built.borrow(), vec![("c0".to_string(), 83.0, false), ("c1".to_string(), 0.0, false)], "the held song at its place, and the next from its start");
+            assert_eq!(heard.count(|e| matches!(e, Event::Prefetched { .. })), 3);
+            assert_eq!(heard.count(|e| matches!(e, Event::Playing { .. })), 0);
+        })));
+        // Space: a Play at the place.
+        script.push(play_at("c0", Some(83.0)));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(s.prepared.borrow().len(), 3, "no preparation for the Play");
+            assert_eq!(s.built.borrow().len(), 2, "no pipeline built for the Play");
+            assert_eq!(played(heard, "c0"), 1);
+        })));
+        // The app's Prefetch after the Play names the next songs; then Next.
+        script.push(prefetch(&["c1", "c2"]));
+        script.extend(passes(2));
+        script.push(play_at("c1", None));
+        script.extend(passes(2));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(stand.prepared.borrow().len(), 3, "nothing was prepared again");
+        assert_eq!(*stand.built.borrow(), vec![("c0".to_string(), 83.0, false), ("c1".to_string(), 0.0, false)], "nothing was built again");
+        assert_eq!(played(&heard, "c0"), 1);
+        assert_eq!(played(&heard, "c1"), 1);
+        assert_eq!(heard.count(|e| matches!(e, Event::Loading { .. })), 2);
+    }
+
+    /// Next while the song is held starts the song after it from what was built, and the held song is
+    /// let go; the song after that is built next as the app names it.
+    #[test]
+    fn next_while_a_song_is_held_starts_the_one_built_after_it() {
+        let stand = Stand::new(true);
+        let mut script = vec![prefetch_from(&["c0", "c1", "c2"], 83.0), dwell()];
+        script.extend(passes(4));
+        script.push(play_at("c1", None));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(s.prepared.borrow().len(), 3, "no preparation for the Play");
+            assert_eq!(s.built.borrow().len(), 2, "no pipeline built for the Play");
+            assert_eq!(played(heard, "c1"), 1);
+            assert_eq!(played(heard, "c0"), 0);
+        })));
+        script.push(prefetch(&["c2", "c3"]));
+        script.extend(passes(2));
+        let (heard, exit) = drive(&stand, script);
+        assert_eq!(stand.builds_of("c2"), 1, "the song after it is built next from its preparation");
+        assert_eq!(stand.preparations_of("c2"), 1);
+        assert_eq!(stand.preparations_of("c0"), 1, "the held song, played past, is not prepared again");
+        assert_eq!(played(&heard, "c1"), 1);
+        match exit {
+            Exit::Leave(tracks) => assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["c1", "c2"], "the held song was let go"),
+            Exit::Fatal { .. } => panic!("no fatal error"),
+        }
+    }
+
+    /// A song stopped as it loaded (Space while loading) is held paused by the app, with the song
+    /// after it built already: that one stays built, as the second, while the held song is prepared
+    /// and built at its place. Space and then Next start them with nothing built twice.
+    #[test]
+    fn the_next_song_built_already_stays_built_when_the_song_before_it_is_held() {
+        let stand = Stand::new(true);
+        let mut script = vec![cmd(Command::Play { catalog_id: "c0".into(), position: None })];
+        script.extend(passes(2));
+        script.push(prefetch(&["c1", "c2"]));
+        script.push(dwell());
+        script.extend(passes(3));
+        script.push(Step::Check(Box::new(|s, _| {
+            assert_eq!(*s.built.borrow(), vec![("c0".to_string(), 0.0, true), ("c1".to_string(), 0.0, false)]);
+        })));
+        script.push(cmd(Command::Stop));
+        script.push(prefetch_from(&["c0", "c1", "c2"], 40.0));
+        script.push(dwell());
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, _| {
+            assert_eq!(*s.built.borrow(), vec![("c0".to_string(), 0.0, true), ("c1".to_string(), 0.0, false), ("c0".to_string(), 40.0, false)]);
+        })));
+        script.push(play_at("c0", Some(42.0)));
+        script.push(prefetch(&["c1", "c2"]));
+        script.push(play_at("c1", None));
+        script.extend(passes(2));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(stand.builds_of("c1"), 1, "the next song was never built again");
+        assert_eq!(stand.preparations_of("c1"), 1);
+        assert_eq!(*stand.prepared.borrow(), vec![("c0".to_string(), 0.0), ("c1".to_string(), 0.0), ("c2".to_string(), 0.0), ("c0".to_string(), 40.0)]);
+        assert_eq!(played(&heard, "c0"), 2, "from its start, and again from the place it was held at");
+        assert_eq!(played(&heard, "c1"), 1);
     }
 
     // ---- with no audio output (issue #102) ----

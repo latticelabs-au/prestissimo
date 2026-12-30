@@ -56,8 +56,9 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
   for PlayReady costs about a third of a CPU core (on this NVIDIA setup), so it only runs while
   you are using the player. A song you paused before it exited is made ready again when you come
   back: unlocking the PC, waking it, the display coming on or switching to the window starts a new
-  engine that builds the song at its place, so Space resumes it as fast as a resume, not a cold
-  start. If nothing plays, that engine exits again after 10 minutes.
+  engine that builds the song at its place and the next song too, so Space resumes it as fast as
+  a resume, not a cold start, and Next is as fast as ever. If nothing plays, that engine exits
+  again after 10 minutes.
 - With no speakers or headphones connected, the engine prepares nothing ahead (no requests to
   Apple), says once that there is no audio output, and gets the next song ready when Windows says
   one is connected.

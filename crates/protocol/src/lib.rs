@@ -52,8 +52,11 @@ pub enum Command {
     /// `from` is the place in the first song, in seconds, to build it at (None, or under a second:
     /// from its start). A new player that takes over from one that plays a song sends it, so the
     /// engine has that song ready at that place, and the Play that follows only moves on a little.
-    /// Engines from before it ignore it and build the song from its start; lines from players
-    /// that predate it read as None.
+    /// The app sends it too for a paused song the engine holds no track for (it exited under the
+    /// song, say), even at 0:00. Any `from` says the first song is held, with nothing playing: the
+    /// engine then builds the second song too, paused from its start, so a Play of either one (Space,
+    /// or Next) starts a built pipeline. Engines from before it ignore it and build the song from
+    /// its start; lines from players that predate it read as None.
     Prefetch {
         catalog_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
