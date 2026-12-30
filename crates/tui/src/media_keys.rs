@@ -666,7 +666,7 @@ mod platform {
     };
     use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification, POWERBROADCAST_SETTING};
+    use windows::Win32::System::Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY, POWERBROADCAST_SETTING};
     use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
     use windows::Win32::System::WinRT::{ISystemMediaTransportControlsInterop, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
     use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -691,6 +691,9 @@ mod platform {
     const WM_TRAY_MENU: u32 = WM_APP + 4;
     /// "The icon has a failure to say" (see [`Shared::notify`]).
     pub(super) const WM_TRAY_NOTICE: u32 = WM_APP + 5;
+    /// "Ask Windows to say when the person comes back": posted by the thread to itself as it
+    /// starts, so the asking comes after everything already queued (see [`run`]).
+    const WM_PRESENCE: u32 = WM_APP + 6;
 
     pub(super) fn post(window: isize, msg: u32) -> bool {
         unsafe { PostMessageW(Some(HWND(window as *mut core::ffi::c_void)), msg, WPARAM(0), LPARAM(0)) }.is_ok()
@@ -740,11 +743,6 @@ mod platform {
                 *lock(&shared.window) = Some(hwnd.0 as isize);
                 let _ = ready.send(Ok(()));
                 drop(ready);
-                // Windows tells the window when the person comes back (see super::Presence): the
-                // session's changes, and the display's power state. Either may be refused (no
-                // session service, say): the player then only hears less.
-                let session = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
-                let display = unsafe { RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE) }.ok();
                 // What was asked before the window existed: the channel's changes, and the icon.
                 // (A request made after the window was set posts a message; one made before it was
                 // set is seen here, as the flag is set before the window is looked at.)
@@ -753,17 +751,16 @@ mod platform {
                 if shared.tray_wanted.load(Ordering::Acquire) {
                     state.add_tray();
                 }
+                // Windows is asked to say when the person comes back (see super::Presence) only
+                // once the loop reaches this message, after what was queued as the thread started:
+                // the start stays as it was, with nothing slow between publishing the window and
+                // the look at what was asked before it existed (a request made in between would be
+                // seen both there and as its message).
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_PRESENCE, WPARAM(0), LPARAM(0));
+                }
                 pump();
-                if let Some(display) = display {
-                    unsafe {
-                        let _ = UnregisterPowerSettingNotification(display);
-                    }
-                }
-                if session {
-                    unsafe {
-                        let _ = WTSUnRegisterSessionNotification(hwnd);
-                    }
-                }
+                state.stop_presence();
                 // No message may reach the handle from now on.
                 *lock(&shared.window) = None;
                 STATE.with(|slot| slot.borrow_mut().take());
@@ -857,6 +854,9 @@ mod platform {
         taskbar_created: u32,
         /// Which of Windows' words say the person is back.
         presence: RefCell<Presence>,
+        /// What Windows was asked to say about the person (see [`State::start_presence`]): the
+        /// session's changes, and the display's power state.
+        presence_asked: Cell<(bool, Option<HPOWERNOTIFY>)>,
     }
 
     /// Messages about the icon that Windows sends (not posts) can arrive while the thread waits
@@ -900,6 +900,7 @@ mod platform {
                 menu_open: Cell::new(false),
                 taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
                 presence: RefCell::new(Presence::default()),
+                presence_asked: Cell::new((false, None)),
             }
         }
 
@@ -927,6 +928,7 @@ mod platform {
                 }
                 // The session changed (unlocked, connected to), or the power did (a resume, the
                 // display on): the person may be back. The system's answer stands for both.
+                WM_PRESENCE => self.start_presence(),
                 WM_WTSSESSION_CHANGE => {
                     self.heard(Said::Session(wparam.0 as u32));
                     return None;
@@ -1049,6 +1051,34 @@ mod platform {
         fn show_notices(&self) {
             self.say_waiting();
             self.catch_up();
+        }
+
+        /// Asks Windows to tell the window when the person comes back: the session's changes, and
+        /// the display's power state. Either may be refused (no session service, say): the player
+        /// then only hears less.
+        fn start_presence(&self) {
+            let (asked, _) = self.presence_asked.get();
+            if asked {
+                return;
+            }
+            let session = unsafe { WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
+            let display = unsafe { RegisterPowerSettingNotification(HANDLE(self.hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE) }.ok();
+            self.presence_asked.set((session, display));
+        }
+
+        /// Takes back what [`State::start_presence`] asked of Windows, before the window goes.
+        fn stop_presence(&self) {
+            let (session, display) = self.presence_asked.replace((false, None));
+            if let Some(display) = display {
+                unsafe {
+                    let _ = UnregisterPowerSettingNotification(display);
+                }
+            }
+            if session {
+                unsafe {
+                    let _ = WTSUnRegisterSessionNotification(self.hwnd);
+                }
+            }
         }
 
         /// Tells the loop the person is back, when `said` means that (see [`Presence`]).
