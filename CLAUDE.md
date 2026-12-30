@@ -249,13 +249,13 @@ Four executables, all built into `target\release` and expected to sit in one fol
       `Update::PersonBack`), or the window gaining focus (`WindowInput::Focused`). When a song waits
       paused and no engine holds it (`App::paused_without_track`: it idled out, say), the player
       warms a new engine, through `maybe_warm` and its rules (`WARM_RETRY`, never while halted, in
-      the demo, for radio, while a plugin plays or with Settings' warm-up off). While such a song
-      waits, `send_prefetch` names it first, at its place (`from`, sent even at 0:00: any `from`
-      tells the engine the song is held), with the queue's next songs after it. The engine builds
-      the song there and the next one too (`machine.rs`, `Second`), so Space, which sends a Play at
-      the place (an engine that exits leaves the song `Hold::Released`), starts it as a resume,
-      and Next starts the next song as fast as ever. An engine nothing plays on exits again after
-      its idle limit.
+      the demo, for radio, while a plugin plays or a plugin's mode is open, or with Settings'
+      warm-up off). While such a song waits, `send_prefetch` names it first, at its place (`from`,
+      sent even at 0:00: any `from` tells the engine the song is held), with the queue's next songs
+      after it. The engine builds the song there and the next one too (`machine.rs`, `Second`), so
+      Space, which sends a Play at the place (an engine that exits leaves the song
+      `Hold::Released`), starts it as a resume, and Next starts the next song as fast as ever. An
+      engine nothing plays on exits again after its idle limit.
     - `clipboard.rs` is every copy (Copy Link, Settings' update command and claude.ai setup command),
       on the worker that asks for it and never the UI thread: CF_UNICODETEXT written in process
       through Win32 by a thread of its own (`OpenClipboard` retried with a backoff for about a

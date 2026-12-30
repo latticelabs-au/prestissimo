@@ -787,8 +787,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// nothing plays, the engine exits again after its idle limit.
     ///
     /// Only for a paused song (never while it or a plugin plays, never radio), and only as any
-    /// warm-up is ([`App::maybe_warm`]): at most once per [`WARM_RETRY`], never while halted or in
-    /// the demo, and not with Settings' warm-up off.
+    /// warm-up is ([`App::maybe_warm`]): at most once per [`WARM_RETRY`], never while halted, in
+    /// the demo or while a plugin's mode is open, and not with Settings' warm-up off.
     pub fn person_back(&mut self) {
         if self.paused_without_track().is_some() && !self.plugin_heard() {
             self.maybe_warm();
