@@ -716,10 +716,11 @@ seg104.mp4
     }
 
     /// At each reading of its playlist the streamer renews in place each key the stream names whose
-    /// licence comes within the margin of its end, and hands the fresh licences on to be kept; the
-    /// next reading then has nothing to renew. A renewal that fails leaves the key's licence as it is
-    /// and waits for its next try (not the very next reading), and the station plays on. A sign-in
-    /// Apple refuses comes back at once as the error, and nothing more is tried.
+    /// licence comes within the margin of its end (both, when both do), and hands the fresh licences
+    /// on to be kept; the next reading then has nothing to renew. A renewal that fails leaves the
+    /// key's licence as it is and waits for its next try (not the very next reading), and the
+    /// station plays on. A sign-in Apple refuses comes back at once as the error, and nothing more
+    /// is tried.
     #[test]
     fn each_reading_renews_the_live_keys_due_and_a_refused_sign_in_stops_it() {
         use std::cell::RefCell;
@@ -751,6 +752,17 @@ seg104.mp4
         let got = renew_keys(&pl, &mut keys, margin, answer(fresh), |l| Some(*l)).unwrap();
         assert!(got.is_empty());
         assert_eq!(asked.borrow().len(), 1);
+
+        // Both keys run out within the margin: both are renewed at the one reading, each with a fresh
+        // licence of its own.
+        asked.borrow_mut().clear();
+        let mut keys = vec![held(first, now + secs(60)), held(second, now + secs(30))];
+        let got = renew_keys(&pl, &mut keys, margin, answer(fresh), |l| Some(*l)).unwrap();
+        assert_eq!(got.len(), 2, "two fresh licences, to be kept");
+        assert!(got.iter().all(|l| *l > now + secs(800)));
+        assert_eq!(*asked.borrow(), [first.uri.clone(), second.uri.clone()], "each key asked for once");
+        assert!(keys[0].expires.is_some_and(|e| e > now + secs(800)), "the first now runs out with its fresh licence");
+        assert!(keys[1].expires.is_some_and(|e| e > now + secs(800)), "and so does the second");
 
         // A renewal that fails: the station plays on with the licence it has, and the very next
         // reading does not try again (its next try is half a second on).
