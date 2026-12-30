@@ -412,6 +412,8 @@ Four executables, all built into `target\release` and expected to sit in one fol
     it decrypts on). One that does not play (built ahead, the second song of a held set, a paused
     song) decrypts nothing until it starts, so its tries go on past the end, 30 s apart at most,
     until one works, and its Play starts it with that licence; the idle exit still ends them.
+  - `prestissimo-engine play` renews its track's licence by the same rule (`player::play_once`: on
+    a thread, one renewal at a time), so a song or an episode longer than a licence plays through.
   - The renewal's time is one of the loop's timers only while a pipeline holds a licence, and none
     is taken for after the engine's idle exit; the loop itself only keeps the books. A preparation
     that is not built holds a licence nobody renews: it is dropped after 10 minutes (`PREPARED_TTL`).

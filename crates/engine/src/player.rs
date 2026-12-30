@@ -13,7 +13,7 @@ use crate::apple::Client;
 use crate::drm::{Drm, License, Renew};
 use crate::fatal::{check_token, fatal_of, Call, Fatal};
 use crate::hls::{self, MediaPlaylist};
-use crate::machine::{keep_fresh, RENEW_MARGIN};
+use crate::machine::{keep_fresh, renew_due, Renewal, RENEW_MARGIN};
 use crate::radio::{self, Live, LiveKey};
 use prestissimo_media::fmp4::{Output, Sample, SampleReader};
 use prestissimo_media::win::{playready, protected_source};
@@ -1047,7 +1047,10 @@ fn live_streamer(
     }
 }
 
-/// The `play` command: prepare, start, and run until the end or `limit`.
+/// The `play` command: prepare, start, and run until the end or `limit`. The track's licence is
+/// renewed by the engine's rule ([`renew_due`]): on a thread of its own the margin before it runs
+/// out, one renewal at a time, tried again after one that failed, so a song or an episode longer
+/// than a licence plays through. A sign-in Apple refuses ends it with that error.
 pub fn play_once(client: &Client, drm: &Arc<Drm>, catalog_id: &str, volume: f64, limit: Option<Duration>) -> Result<()> {
     let t0 = Instant::now();
     // A live station or an episode (`ra.` ids) through the radio path.
@@ -1062,6 +1065,8 @@ pub fn play_once(client: &Client, drm: &Arc<Drm>, catalog_id: &str, volume: f64,
     let meter = crate::meter::Meter::open().ok();
     let (mut peak, mut last_report, started) = (0f32, Instant::now(), Instant::now());
     let mut last_desc = String::new();
+    let mut renewal = Renewal::default();
+    let mut renewing: Option<JoinHandle<Result<License>>> = None;
     loop {
         if tracing() {
             let d = track._feed.describe();
@@ -1077,6 +1082,36 @@ pub fn play_once(client: &Client, drm: &Arc<Drm>, catalog_id: &str, volume: f64,
                 TrackEvent::Error(m) => anyhow::bail!(m),
                 TrackEvent::Waiting => eprintln!("  waiting for data"),
                 _ => {}
+            }
+        }
+        let now = Instant::now();
+        match renewing.take() {
+            Some(under_way) if under_way.is_finished() => match under_way.join().unwrap_or_else(|_| Err(anyhow!("the renewal panicked"))) {
+                Ok(licence) => {
+                    renewal.answered(true, now);
+                    track.keep_licence(licence);
+                    let left = track.licence_expires().map_or(0.0, |e| e.saturating_duration_since(now).as_secs_f64());
+                    eprintln!("  licence renewed: it runs out in {left:.0} s");
+                }
+                Err(e) if fatal_of(&e).is_some() => return Err(e),
+                Err(e) => {
+                    let failures = renewal.answered(false, now);
+                    eprintln!("  renewing the licence failed ({failures} in a row): {e:#}");
+                }
+            },
+            Some(under_way) => renewing = Some(under_way),
+            None => {
+                let expires = track.licence_expires();
+                if expires.and_then(|e| renew_due(e, RENEW_MARGIN, Some(&renewal), track.is_playing())).is_some_and(|due| due <= now) {
+                    if let Some(renew) = track.renewer() {
+                        let left = expires.map_or(0.0, |e| e.saturating_duration_since(now).as_secs_f64());
+                        eprintln!("  renewing the licence ({left:.0} s left)");
+                        renewing = Some(std::thread::spawn(move || {
+                            prestissimo_media::win::ensure_com();
+                            renew()
+                        }));
+                    }
+                }
             }
         }
         if let Some(m) = &meter {
