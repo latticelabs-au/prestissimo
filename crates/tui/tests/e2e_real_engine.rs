@@ -41,10 +41,14 @@
 //!
 //! One more ignored case, `resuming_after_the_engine_idled_out` (issue #101), runs the app in process
 //! with the real engine, as the launch case does, with the user's own sign-in and library. It plays
-//! a song, pauses it a few seconds in, waits until the engine has exited on its own (its idle limit
-//! is 15 s here, not ten minutes), then presses Space and times that to the song playing, three
-//! times. It measures what a resume after a long pause costs and asserts only that the song plays
-//! from the place it was paused at:
+//! a song, pauses it a few seconds in, and waits until the engine has exited on its own (its idle
+//! limit is 15 s here, not ten minutes). Three times it then presses Space and times that to the
+//! song playing: the cold resume, which asserts only that the song plays from the place it was
+//! paused at. Three more times the person first comes back to the PC (the app hears it as it hears an
+//! unlock, a resume or the window gaining focus), the case waits until the new engine is warm and
+//! has the song built at its place, and then times Space to the song playing: within 250 ms, at the
+//! place. A last time the person comes back and plays nothing, and the engine must exit again after
+//! its idle limit. It prints both figures:
 //!
 //!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine resuming_after '--' --ignored --nocapture --test-threads=1
 //!
@@ -1386,6 +1390,11 @@ fn the_player_idles_within_45_mb() {
 // [`RESUME_IDLE`] here), and Space then resumes it the cold way (`App::toggle_pause`, the paused
 // arm with no engine): a new engine, the song licensed and built again at its place, then played.
 // The case times Space to the song playing, and prints the steps in between.
+//
+// Then the same with the person coming back first (`App::person_back`, what an unlock, a resume, the
+// display coming on or the window gaining focus calls): the app warms a new engine, which builds the
+// paused song at its place, and Space starts that ([`PRESENCE_BUDGET`]). Last, the person comes back
+// and plays nothing: that engine exits again after its idle limit.
 
 /// How many times the case pauses, waits for the engine to idle out, and resumes.
 const RESUME_RUNS: usize = 3;
@@ -1406,6 +1415,18 @@ const PLAYED_AFTER_RESUME: Duration = Duration::from_secs(1);
 const LEAST_RESUME_ADVANCE: f64 = 0.5;
 /// How often the case looks at the engine's log for the seed warm-up's line while it waits.
 const SEED_LOOK: Duration = Duration::from_millis(10);
+/// Space to the song playing, once the person came back and the engine built the song at its place:
+/// a seek and a resume of a pipeline that is built (32 to 64 ms warm, as the README's resume).
+const PRESENCE_BUDGET: Duration = Duration::from_millis(250);
+/// How far from the place it was paused at a song resumed after the person came back may play from.
+const PRESENCE_PLACE_SLACK: f64 = 2.0;
+/// How long the new engine may take, from the person coming back, to be warm and have the song
+/// prepared at its place: its start-up, its seed warm-up (given up after [`WARM_LIMIT`]) and the
+/// preparation, which the Play would have waited for too.
+const PRESENCE_READY_LIMIT: Duration = Duration::from_secs(WARM_LIMIT.as_secs() + PLAY_LIMIT.as_secs());
+/// How long the case waits after the engine has the song prepared before it presses Space: a person
+/// takes a moment after coming back, and the song's pipeline, built paused, finishes loading meanwhile.
+const PRESENCE_SETTLE: Duration = Duration::from_secs(1);
 
 /// One thing the app said to the engine or heard from it. The engine's `Position` reports, four a
 /// second while it plays, are left out.
@@ -1433,6 +1454,11 @@ impl Timeline {
 
     fn since(&self, mark: usize) -> Vec<(Instant, Said)> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())[mark..].to_vec()
+    }
+
+    /// When the app last sent a command of this kind.
+    fn last_sent(&self, name: &str) -> Option<Instant> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find_map(|(at, said)| matches!(said, Said::Sent(n) if *n == name).then_some(*at))
     }
 }
 
@@ -1597,8 +1623,35 @@ fn pump_until_the_engine_idles_out<C: prestissimo_tui::Catalog, E: EngineLink>(a
     }
 }
 
+/// Pauses the song, hears the engine say so, and runs the app until the engine has exited because
+/// it was idle, with the song still paused at a place past its start and no engine running. Returns
+/// that place, which Space resumes at.
+fn pause_until_the_engine_idles_out<C: prestissimo_tui::Catalog, E: EngineLink>(app: &mut App<C, E>, timeline: &Timeline, me: u32, log: &Path, run: &str) -> f64 {
+    // Pause, and hear the engine say so: the place it paused at is the engine's.
+    let before_pause = timeline.mark();
+    press(app, KeyCode::Char(' '));
+    pump(app, PLAY_LIMIT, |_| timeline.since(before_pause).iter().any(|(_, said)| matches!(said, Said::Heard(Event::Paused { .. })))).unwrap_or_else(|| {
+        panic!("{run}: the engine did not say it paused within {PLAY_LIMIT:?}: state {:?}, status {:?}", app.player().state, app.status())
+    });
+    assert_eq!(app.player().state, PlayState::Paused, "{run}: the song is paused");
+
+    // The engine exits on its own, after its idle limit, and says it is idle.
+    pump_until_the_engine_idles_out(app, me, log);
+    let said = timeline.since(before_pause);
+    assert!(
+        said.iter().any(|(_, said)| matches!(said, Said::Heard(Event::Exiting { reason }) if reason.starts_with("idle for "))),
+        "{run}: the engine left, but not because it idled: {:?}",
+        said.iter().map(|(_, said)| step_label(said)).collect::<Vec<_>>()
+    );
+    assert_eq!(app.player().state, PlayState::Paused, "{run}: the song is still paused after the engine left");
+    // The place Space resumes at is the one the app holds now.
+    let paused_at = app.player().position;
+    assert!(paused_at > 0.0, "{run}: it paused at {paused_at} s, so a resume has a place to go back to");
+    paused_at
+}
+
 #[test]
-#[ignore = "real engine, network, token and audio output: run by hand; takes about 2 minutes"]
+#[ignore = "real engine, network, token and audio output: run by hand; takes about 4 minutes"]
 fn resuming_after_the_engine_idled_out() {
     let engine_exe = built_program("prestissimo-engine.exe");
     assert!(engine_exe.exists(), "build prestissimo-engine first: {}", engine_exe.display());
@@ -1626,26 +1679,7 @@ fn resuming_after_the_engine_idled_out() {
 
     let (mut playing_times, mut ready_times, mut ready_to_playing_times) = (Vec::new(), Vec::new(), Vec::new());
     for run in 1..=RESUME_RUNS {
-        // Pause, and hear the engine say so: the place it paused at is the engine's.
-        let before_pause = timeline.mark();
-        press(&mut app, KeyCode::Char(' '));
-        pump(&mut app, PLAY_LIMIT, |_| timeline.since(before_pause).iter().any(|(_, said)| matches!(said, Said::Heard(Event::Paused { .. })))).unwrap_or_else(|| {
-            panic!("run {run}: the engine did not say it paused within {PLAY_LIMIT:?}: state {:?}, status {:?}", app.player().state, app.status())
-        });
-        assert_eq!(app.player().state, PlayState::Paused, "run {run}: the song is paused");
-
-        // The engine exits on its own, after its idle limit, and says it is idle.
-        pump_until_the_engine_idles_out(&mut app, me, &log);
-        let said = timeline.since(before_pause);
-        assert!(
-            said.iter().any(|(_, said)| matches!(said, Said::Heard(Event::Exiting { reason }) if reason.starts_with("idle for "))),
-            "run {run}: the engine left, but not because it idled: {:?}",
-            said.iter().map(|(_, said)| step_label(said)).collect::<Vec<_>>()
-        );
-        assert_eq!(app.player().state, PlayState::Paused, "run {run}: the song is still paused after the engine left");
-        // The place Space resumes at is the one the app holds now.
-        let paused_at = app.player().position;
-        assert!(paused_at > 0.0, "run {run}: it paused at {paused_at} s, so a resume has a place to go back to");
+        let paused_at = pause_until_the_engine_idles_out(&mut app, &timeline, me, &log, &format!("cold run {run}"));
         let engines_at_space = engines_of(me).len();
         assert_eq!(engines_at_space, 0, "run {run}: an engine runs as Space is pressed");
         let seed_kept = prestissimo_apple::cache_dir().join("warm-seed").join("segment.bin").exists();
@@ -1730,6 +1764,107 @@ fn resuming_after_the_engine_idled_out() {
         report("resume after the engine idled out -> the engine's Ready", &ready_times);
         report("resume after the engine idled out -> Ready to playing", &ready_to_playing_times);
     }
+
+    // The person comes back first: a new engine is warmed and builds the song at its place.
+    let song_id = song.catalog_id.clone().expect("a library song with a catalogue id");
+    let (mut presence_times, mut ready_after_times) = (Vec::new(), Vec::new());
+    for run in 1..=RESUME_RUNS {
+        let paused_at = pause_until_the_engine_idles_out(&mut app, &timeline, me, &log, &format!("presence run {run}"));
+        assert_eq!(engines_of(me).len(), 0, "presence run {run}: an engine runs as the person comes back");
+        // The app warms at most once per WARM_RETRY: the person comes back no sooner than that after
+        // the last warm-up it sent (the idle exit can come sooner).
+        if let Some(last) = timeline.last_sent("Warm") {
+            let _ = pump(&mut app, (last + WARM_RETRY).saturating_duration_since(Instant::now()), |_| false);
+        }
+        let mark = timeline.mark();
+        let back = Instant::now();
+        app.person_back();
+        assert!(
+            timeline.since(mark).iter().any(|(_, said)| matches!(said, Said::Sent("Warm"))),
+            "presence run {run}: the person coming back warmed no engine: state {:?}",
+            app.player().state
+        );
+        // Until the new engine is warm and has the song prepared at its place (and built from it).
+        let ready = pump(&mut app, PRESENCE_READY_LIMIT, |a| {
+            let said = timeline.since(mark);
+            let warm = said.iter().any(|(_, said)| matches!(said, Said::Heard(Event::Warmed { .. })));
+            let prepared = said.iter().any(|(_, said)| matches!(said, Said::Heard(Event::Prefetched { catalog_id }) if *catalog_id == song_id));
+            (warm && prepared) || a.player().no_output
+        });
+        assert!(!app.player().no_output, "presence run {run}: no audio output is active, so nothing can play");
+        let ready_after = back.elapsed();
+        let steps: Vec<String> = timeline
+            .since(mark)
+            .iter()
+            .map(|(at, said)| format!("{} +{:.0} ms", step_label(said), at.saturating_duration_since(back).as_secs_f64() * 1000.0))
+            .collect();
+        assert!(ready.is_some(), "presence run {run}: the engine was not warm with the song prepared {PRESENCE_READY_LIMIT:?} after the person came back: {}", steps.join(", "));
+        println!("  presence run {run}, steps from the person coming back: {}", steps.join(", "));
+        let _ = pump(&mut app, PRESENCE_SETTLE, |_| false);
+        assert_eq!(app.player().state, PlayState::Paused, "presence run {run}: the song waits paused until Space");
+
+        let mark = timeline.mark();
+        let pressed = Instant::now();
+        press(&mut app, KeyCode::Char(' '));
+        let came = pump(&mut app, PLAY_LIMIT, |a| a.player().state == PlayState::Playing || a.player().no_output);
+        let playing = pressed.elapsed();
+        assert!(!app.player().no_output, "presence run {run}: no audio output is active, so nothing can play");
+        assert!(came.is_some(), "presence run {run}: the song was not playing {PLAY_LIMIT:?} after Space: state {:?}, status {:?}", app.player().state, app.status());
+        let resumed_at = app.player().position;
+        let said = timeline.since(mark);
+        assert_eq!(app.queue().current().and_then(|s| s.catalog_id.clone()), song.catalog_id, "presence run {run}: the song that plays is the song that was paused");
+        assert!(
+            (resumed_at - paused_at).abs() <= PRESENCE_PLACE_SLACK,
+            "presence run {run}: it resumed at {resumed_at:.2} s, not at the {paused_at:.2} s it was paused at"
+        );
+        assert!(said.iter().any(|(_, said)| matches!(said, Said::Sent("Play"))), "presence run {run}: Space sent no Play");
+        assert!(said.iter().all(|(_, said)| !matches!(said, Said::Sent("Resume"))), "presence run {run}: Space sent a Resume, which a new engine ignores");
+        let trace: Vec<String> = said
+            .iter()
+            .filter(|(at, _)| *at <= pressed + playing)
+            .map(|(at, said)| format!("{} +{:.0} ms", step_label(said), at.saturating_duration_since(pressed).as_secs_f64() * 1000.0))
+            .collect();
+        let _ = pump(&mut app, PLAYED_AFTER_RESUME, |_| false);
+        assert_eq!(app.player().state, PlayState::Playing, "presence run {run}: the song stopped playing in the second after it resumed");
+        assert!(
+            app.player().position >= resumed_at + LEAST_RESUME_ADVANCE,
+            "presence run {run}: the song resumed at {resumed_at:.2} s and was at {:.2} s {PLAYED_AFTER_RESUME:?} later",
+            app.player().position
+        );
+        println!(
+            "resume after the person came back -> playing: {:.0} ms (run {run} of {RESUME_RUNS}: the engine was warm with the song prepared {:.0} ms after the person came back; paused at {paused_at:.1} s, played again from {resumed_at:.1} s)",
+            playing.as_secs_f64() * 1000.0,
+            ready_after.as_secs_f64() * 1000.0
+        );
+        println!("  steps from Space: {}", trace.join(", "));
+        presence_times.push(playing);
+        ready_after_times.push(ready_after);
+    }
+    report("resume after the engine idled out -> playing", &playing_times);
+    report("resume after the person came back -> playing", &presence_times);
+    report("the person coming back -> the engine warm with the song prepared", &ready_after_times);
+    for (i, took) in presence_times.iter().enumerate() {
+        assert!(*took <= PRESENCE_BUDGET, "presence run {}: Space to playing took {took:?}, over the {PRESENCE_BUDGET:?} budget", i + 1);
+    }
+
+    // The person comes back and plays nothing: the engine warmed for the song exits again after its
+    // idle limit, and the song still waits paused at its place.
+    let paused_at = pause_until_the_engine_idles_out(&mut app, &timeline, me, &log, "nothing played");
+    if let Some(last) = timeline.last_sent("Warm") {
+        let _ = pump(&mut app, (last + WARM_RETRY).saturating_duration_since(Instant::now()), |_| false);
+    }
+    let mark = timeline.mark();
+    app.person_back();
+    let ready = pump(&mut app, PRESENCE_READY_LIMIT, |_| timeline.since(mark).iter().any(|(_, said)| matches!(said, Said::Heard(Event::Prefetched { catalog_id }) if *catalog_id == song_id)));
+    assert!(ready.is_some(), "nothing played: the engine did not prepare the song after the person came back");
+    pump_until_the_engine_idles_out(&mut app, me, &log);
+    assert!(
+        timeline.since(mark).iter().any(|(_, said)| matches!(said, Said::Heard(Event::Exiting { reason }) if reason.starts_with("idle for "))),
+        "nothing played: the engine warmed for the song left, but not because it idled"
+    );
+    assert_eq!(app.player().state, PlayState::Paused, "nothing played: the song still waits paused");
+    assert_eq!(app.player().position, paused_at, "nothing played: at its place");
+    println!("the person came back and played nothing: the engine exited after its idle limit, the song still paused at {paused_at:.1} s");
 
     press(&mut app, KeyCode::Char('q'));
     assert!(app.should_quit());
