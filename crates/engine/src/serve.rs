@@ -27,6 +27,7 @@ use crate::player::{load_seed, prepare, retire, save_seed, Prepared, Track, Trac
 use prestissimo_protocol::{decode, Command, Event};
 use anyhow::Result;
 use std::io::BufRead;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -170,7 +171,9 @@ impl Media for Real {
     }
 
     fn start(&self, song: Prepared, volume: f64, position: f64, autoplay: bool) -> Result<Track> {
-        Track::start(Some(&self.client), &self.drm, song, volume, position, autoplay, Some(self.waker.clone()))
+        // The seed has its first bytes and no more to fetch: it never reaches Apple.
+        let client = (song.catalog_id != SEED).then_some(&self.client);
+        Track::start(client, &self.drm, song, volume, position, autoplay, Some(self.waker.clone()))
     }
 
     fn retire(&self, track: Track) {
@@ -184,7 +187,14 @@ impl Media for Real {
     fn set_output(&self, device: Option<String>) -> Option<String> {
         crate::player::set_output(device)
     }
+
+    fn seed(&self) -> Option<Prepared> {
+        load_seed(&self.drm)
+    }
 }
+
+/// The seed warm-up's song id (see crate::player::load_seed).
+const SEED: &str = "seed";
 
 pub fn serve() -> Result<()> {
     let t0 = Instant::now();
@@ -219,8 +229,28 @@ pub fn serve() -> Result<()> {
             }
         })
     };
-    // Warm from the seed at once: no network, no license, side by side with the Apple client.
-    let seed: Option<(Track, Instant)> = load_seed(&drm)
+    // Windows says when an output arrives (or the default changes), so nothing waiting for one
+    // needs a timer. Many at once are one message: the loop looks once for all of them.
+    let outputs_asked = Arc::new(AtomicBool::new(false));
+    let watch = meter::watch_outputs({
+        let (tx, asked) = (std::sync::Mutex::new(tx.clone()), outputs_asked.clone());
+        move || {
+            if !asked.swap(true, Ordering::AcqRel) {
+                if let Ok(tx) = tx.lock() {
+                    let _ = tx.send(Msg::Outputs);
+                }
+            }
+        }
+    });
+    if watch.is_none() {
+        eprintln!("Windows does not tell this engine when an audio output arrives: a Play waiting for one looks every 2 s");
+    }
+    // Warm from the seed at once: no network, no license, side by side with the Apple client. Not
+    // with no output to play on (it would fail): it warms once one arrives.
+    let output = meter::output_available();
+    let seed: Option<(Track, Instant)> = output
+        .then(|| load_seed(&drm))
+        .flatten()
         .and_then(|p| {
             Track::start(None, &drm, p, 0.0, 0.0, true, Some(waker.clone()))
                 .map_err(|e| eprintln!("seed warm-up failed to start: {e:#}"))
@@ -271,15 +301,25 @@ pub fn serve() -> Result<()> {
         })?;
     }
     let media = Real { client, drm, tx, waker };
-    let next_msg = |due: Option<Instant>| match due {
-        Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
-            Ok(m) => Some(m),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Msg::Cmd(Command::Shutdown)),
-        },
-        None => Some(rx.recv().unwrap_or(Msg::Cmd(Command::Shutdown))),
+    let next_msg = |due: Option<Instant>| {
+        let msg = match due {
+            Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(m) => Some(m),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => Some(Msg::Cmd(Command::Shutdown)),
+            },
+            None => Some(rx.recv().unwrap_or(Msg::Cmd(Command::Shutdown))),
+        };
+        // A change after this is a message of its own: the loop looks at the outputs after it took this.
+        if matches!(msg, Some(Msg::Outputs)) {
+            outputs_asked.store(false, Ordering::Release);
+        }
+        msg
     };
-    match run(&media, &out, next_msg, Start { seed, idle_limit, position_every }) {
+    let start = Start { seed, idle_limit, position_every, output_away: !output, notified: watch.is_some() };
+    let exit = run(&media, &out, next_msg, start);
+    drop(watch);
+    match exit {
         Exit::Leave(tracks) => leave(out, move || drop(tracks)),
         Exit::Fatal { fatal, cause, tracks } => exit_fatal(out, fatal, &cause, move || drop(tracks)),
     }

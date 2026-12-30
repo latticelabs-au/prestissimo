@@ -1,9 +1,15 @@
 //! The default speaker endpoint's peak level: evidence that sound actually leaves the PC,
-//! not just that a playback clock is ticking.
+//! not just that a playback clock is ticking. Also whether there is an output at all, and Windows'
+//! word when one arrives ([`watch_outputs`]).
 
 use anyhow::Result;
+use windows::core::{implement, PCWSTR};
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
-use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::Media::Audio::{
+    eConsole, eRender, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE,
+};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
 pub struct Meter(IAudioMeterInformation);
@@ -53,4 +59,72 @@ pub fn render_devices() -> Result<Vec<(String, String, bool)>> {
 /// Whether Windows has a default speaker or headphone output right now.
 pub fn output_available() -> bool {
     Meter::open().is_ok()
+}
+
+/// Windows' endpoint notifications, for as long as this lives: whatever it was given is called
+/// when an audio endpoint is added or becomes active, or the default output changes. Windows calls
+/// it on a thread of its own, and nothing runs between changes (no timer).
+pub struct OutputWatch {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+}
+
+impl Drop for OutputWatch {
+    fn drop(&mut self) {
+        // SAFETY: the client registered with this enumerator in `watch_outputs`.
+        unsafe {
+            let _ = self.enumerator.UnregisterEndpointNotificationCallback(&self.client);
+        }
+    }
+}
+
+/// Calls `changed` whenever Windows adds an audio endpoint, makes one active, or changes the
+/// default output (an output arriving, say). None when Windows would not take the callback.
+/// `changed` must not wait on anything: Windows asks that of the callback.
+pub fn watch_outputs(changed: impl Fn() + Send + Sync + 'static) -> Option<OutputWatch> {
+    prestissimo_media::win::ensure_com();
+    // SAFETY: COM activation of the device enumerator and registration of our own client, which
+    // the enumerator holds a reference to until it is unregistered.
+    unsafe {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let client: IMMNotificationClient = Changes { changed: Box::new(changed) }.into();
+        enumerator.RegisterEndpointNotificationCallback(&client).ok()?;
+        Some(OutputWatch { enumerator, client })
+    }
+}
+
+/// The client Windows calls about endpoints: a change that may bring an output is passed on.
+#[implement(IMMNotificationClient)]
+struct Changes {
+    changed: Box<dyn Fn() + Send + Sync>,
+}
+
+impl IMMNotificationClient_Impl for Changes_Impl {
+    fn OnDeviceStateChanged(&self, _device: &PCWSTR, state: DEVICE_STATE) -> windows::core::Result<()> {
+        if state == DEVICE_STATE_ACTIVE {
+            (self.changed)();
+        }
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _device: &PCWSTR) -> windows::core::Result<()> {
+        (self.changed)();
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _device: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, _role: ERole, device: &PCWSTR) -> windows::core::Result<()> {
+        // A null id: there is no default output any more, which brings nothing.
+        if flow == eRender && !device.is_null() {
+            (self.changed)();
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _device: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
 }

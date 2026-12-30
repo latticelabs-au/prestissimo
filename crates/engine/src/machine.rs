@@ -23,13 +23,20 @@
 //! process. A Warm command runs one at volume 0 until it plays, then tears it down; the warmth
 //! stays with the process, so the first real Play skips it.
 //!
+//! With no audio output nothing is prepared, built or warmed ahead (issue #102): each round would ask
+//! Apple for a license to build a song that cannot play. The engine finds out by looking before it
+//! builds, or by a build that fails for want of one, says so once ([`Event::NoOutputDevice`]), and
+//! builds again when Windows says an output arrived ([`Msg::Outputs`], from the endpoint
+//! notifications the real engine registers for), never on a timer. A song whose build ahead failed
+//! in any other way is not prepared ahead again until then either, so no failure can loop.
+//!
 //! The loop does nothing to Windows or Apple itself: it asks a [`Media`] (the real one in
 //! crate::serve builds protected pipelines and prepares songs over the network), and says what
 //! happens through a [`Say`]. So a test drives the very loop the engine runs, with a stand-in for
 //! the audio output, the pipelines and Apple, and counts what it is asked to do.
 
 use crate::fatal::{fatal_of, Fatal};
-use crate::player::{is_no_license, TrackEvent};
+use crate::player::{is_no_license, is_no_output, TrackEvent};
 use anyhow::Result;
 use prestissimo_protocol::{Command, Event};
 use std::collections::{HashMap, HashSet};
@@ -63,7 +70,8 @@ const WARM_LIMIT: Duration = Duration::from_secs(60);
 struct Timers {
     /// The next position report, while a track plays.
     position: Option<Instant>,
-    /// The next output-device check, while a Play waits for speakers with its song prepared.
+    /// The next output-device check, while a Play waits for speakers with its song prepared, when
+    /// Windows cannot tell the loop that an output arrived ([`Start::notified`]).
     device: Option<Instant>,
     /// The end of the first dwell still running for a wanted song that needs preparing.
     dwell: Option<Instant>,
@@ -207,7 +215,9 @@ enum TrackEnd {
 }
 
 /// The wanted ids to start preparing now, in order: not prepared, not in flight, not playing or
-/// pre-built, not failed within [`FAILED_BACKOFF`], and only as many as free worker slots.
+/// pre-built, not failed within [`FAILED_BACKOFF`], not a song whose build ahead failed (`unbuildable`,
+/// see [`Outputs`]), and only as many as free worker slots.
+#[allow(clippy::too_many_arguments)]
 fn to_prefetch<'a>(
     wanted: &'a [String],
     dwelled: impl Fn(&str) -> bool,
@@ -215,16 +225,65 @@ fn to_prefetch<'a>(
     inflight: &HashSet<String>,
     live: &[&str],
     failed: &HashMap<String, Instant>,
+    unbuildable: &HashSet<String>,
     now: Instant,
     max_workers: usize,
 ) -> Vec<&'a String> {
     let free = max_workers.saturating_sub(inflight.len());
     wanted
         .iter()
-        .filter(|id| dwelled(id) && !is_prepared(id) && !inflight.contains(*id) && !live.contains(&id.as_str()))
+        .filter(|id| dwelled(id) && !is_prepared(id) && !inflight.contains(*id) && !live.contains(&id.as_str()) && !unbuildable.contains(*id))
         .filter(|id| failed.get(*id).is_none_or(|at| now.duration_since(*at) >= FAILED_BACKOFF))
         .take(free)
         .collect()
+}
+
+/// What the loop knows of the audio output, and what it has said of it (issue #102).
+#[derive(Debug, Default)]
+struct Outputs {
+    /// Windows has no output, as the last look or a build found: nothing is prepared, built or
+    /// warmed ahead until one arrives ([`Outputs::arrived`]).
+    away: bool,
+    /// The app was told ([`Event::NoOutputDevice`]) since the output went away: it is told once, and
+    /// again only after one arrived (or for a new Play, which waits for one and hears it for itself).
+    told: bool,
+    /// Songs whose build ahead failed, for want of an output or any other way: not prepared or built
+    /// ahead again until an output arrives, so a build that keeps failing cannot ask Apple for a
+    /// license each time.
+    unbuildable: HashSet<String>,
+}
+
+impl Outputs {
+    /// Windows has no output: nothing more is done ahead, and the app hears it once.
+    fn went_away(&mut self, out: &impl Say) {
+        if !self.away {
+            eprintln!("no audio output: nothing is prepared or built ahead until Windows says one arrived");
+        }
+        self.away = true;
+        if !self.told {
+            self.told = true;
+            out.emit(Event::NoOutputDevice);
+        }
+    }
+
+    /// Windows said an output arrived or became the default, and there is one: what was held back is
+    /// prepared and built again. Whether it had been away.
+    fn arrived(&mut self) -> bool {
+        self.unbuildable.clear();
+        self.told = false;
+        std::mem::replace(&mut self.away, false)
+    }
+
+    /// The build ahead of `id` failed (`why`): the song is not prepared or built ahead again until
+    /// an output arrives. A failure for want of an output (one that went as the pipeline was built,
+    /// see [`is_no_output`]) is the output going away, when there is none now (`output_now`, asked
+    /// only then): another may be the default already.
+    fn build_failed(&mut self, id: &str, why: &str, output_now: impl FnOnce() -> bool, out: &impl Say) {
+        self.unbuildable.insert(id.to_string());
+        if is_no_output(why) && !output_now() {
+            self.went_away(out);
+        }
+    }
 }
 
 /// A prepared song, as the loop reads it ([`crate::player::Prepared`], or a test's stand-in): what a
@@ -278,6 +337,8 @@ pub(crate) trait Media {
     /// Pipelines built from now on play on this output (its Windows id; None for the default).
     /// Returns the one they played on until now.
     fn set_output(&self, device: Option<String>) -> Option<String>;
+    /// The seed to warm from (`seed`, no license: see crate::player::load_seed), when one is kept.
+    fn seed(&self) -> Option<Self::Song>;
 }
 
 /// Where the loop's events go: the engine's stdout ([`crate::outbox::Outbox`]), or a test's list.
@@ -290,6 +351,9 @@ pub(crate) enum Msg<S> {
     Prepared(String, Result<S>),
     /// A track has engine events to poll.
     Wake,
+    /// Windows says an audio output arrived, became active or became the default (the endpoint
+    /// notifications crate::meter::watch_outputs registers for): the loop looks again.
+    Outputs,
 }
 
 struct Pending {
@@ -310,6 +374,12 @@ pub(crate) struct Start<T> {
     pub idle_limit: Duration,
     /// How often a playing track's place is reported (`PRESTISSIMO_POSITION_MS`).
     pub position_every: Duration,
+    /// Windows had no output as the engine started, so the seed did not warm.
+    pub output_away: bool,
+    /// Windows tells the loop when outputs change ([`Msg::Outputs`]). Without that (the
+    /// notifications could not be registered) a Play waiting for an output looks every
+    /// [`DEVICE_RECHECK`], as it always did.
+    pub notified: bool,
 }
 
 /// How the loop ended. It has said `Exiting` already, except for a fatal error, which the caller
@@ -330,7 +400,7 @@ fn tracks<T>(track: Option<T>, next: Option<T>, warm_track: Option<T>) -> Vec<T>
 /// given (for ever with None) and gives None when that time came first: the real one reads the
 /// engine's channel, and a test's plays a script.
 pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut(Option<Instant>) -> Option<Msg<M::Song>>, start: Start<M::Track>) -> Exit<M::Track> {
-    let Start { seed, idle_limit, position_every } = start;
+    let Start { seed, idle_limit, position_every, output_away, notified } = start;
     let (mut warm_track, mut warming): (Option<M::Track>, Option<(String, Instant)>) = match seed {
         Some((t, since)) => (Some(t), Some(("seed".to_string(), since))),
         None => (None, None),
@@ -351,7 +421,10 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
     let mut last_active = Instant::now();
     let mut next_position = Instant::now();
     let mut last_device_check = Instant::now() - DEVICE_RECHECK;
-    let mut announced_no_output = false;
+    let mut outputs = Outputs::default();
+    if output_away {
+        outputs.went_away(out);
+    }
     let mut play_asked = Instant::now();
     let mut auto_advanced: Option<(String, Instant)> = None;
     let mut failed: HashMap<String, Instant> = HashMap::new();
@@ -370,8 +443,11 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
             now,
             playing,
             next_position,
+            // Told of outputs by Windows, a Play waiting for one sets no timer: the notification wakes
+            // the loop.
             pending
                 .as_ref()
+                .filter(|_| !notified)
                 .map(|p| waits_for_speakers(prepared.contains_key(&p.catalog_id), inflight.contains(&p.catalog_id))),
             last_device_check,
             wanted_since
@@ -514,7 +590,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                                 media.prepare(catalog_id.clone(), position);
                             }
                             pending = Some(Pending { catalog_id, position, reprepared: false });
-                            announced_no_output = false;
+                            // This Play hears for itself that it waits for an output.
+                            outputs.told = false;
                             last_device_check = Instant::now() - DEVICE_RECHECK;
                         }
                     }
@@ -592,11 +669,17 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         } else if warming.as_ref().is_some_and(|(id, _)| id == "seed") {
                             warm_asked = Some(catalog_id);
                         } else if warming.is_none() && track.is_none() && pending.is_none() {
-                            if !prepared.contains_key(&catalog_id) && !inflight.contains(&catalog_id) {
-                                inflight.insert(catalog_id.clone());
-                                media.prepare(catalog_id.clone(), 0.0);
+                            // With no output a warm-up could not play, and its song is not licensed
+                            // for nothing: the seed warms once one arrives.
+                            if outputs.away || !media.output_available() {
+                                outputs.went_away(out);
+                            } else {
+                                if !prepared.contains_key(&catalog_id) && !inflight.contains(&catalog_id) {
+                                    inflight.insert(catalog_id.clone());
+                                    media.prepare(catalog_id.clone(), 0.0);
+                                }
+                                warming = Some((catalog_id, Instant::now()));
                             }
-                            warming = Some((catalog_id, Instant::now()));
                         }
                     }
                     Command::Shutdown => {
@@ -662,11 +745,35 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                     }
                 }
             }
+            Some(Msg::Outputs) => {
+                // Windows says an output arrived or became the default: what waits for one is
+                // looked at again on this pass (a Play waiting for speakers too), never on a timer.
+                last_device_check = Instant::now() - DEVICE_RECHECK;
+                if media.output_available() {
+                    if outputs.arrived() {
+                        eprintln!("an audio output arrived: preparing and building ahead again");
+                    }
+                    // The seed did not warm for want of an output (or failed for want of one): it
+                    // warms now, still with no network and no license.
+                    if !warm && warming.is_none() && warm_track.is_none() && track.is_none() && pending.is_none() {
+                        if let Some(seed) = media.seed() {
+                            match media.start(seed, 0.0, 0.0, true) {
+                                Ok(t) => {
+                                    warm_track = Some(t);
+                                    warming = Some(("seed".to_string(), Instant::now()));
+                                }
+                                Err(e) => eprintln!("seed warm-up failed to start: {e:#}"),
+                            }
+                        }
+                    }
+                }
+            }
             Some(Msg::Wake) | None => {}
         }
 
-        // Warm-up: once its song is prepared, play it for a moment at volume 0.
-        if warm_track.is_none() && track.is_none() && pending.is_none() {
+        // Warm-up: once its song is prepared, play it for a moment at volume 0, when there is an
+        // output to play it on (looked at once: with none, it waits for one to arrive).
+        if warm_track.is_none() && track.is_none() && pending.is_none() && !outputs.away {
             if let Some((id, _)) = warming.as_ref().filter(|(id, _)| prepared.contains_key(id)) {
                 if media.output_available() {
                     let prep = prepared.remove(id).expect("checked above");
@@ -674,10 +781,16 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                     match media.start(prep, 0.0, at, true) {
                         Ok(t) => warm_track = Some(t),
                         Err(e) => {
-                            eprintln!("warm-up failed to start: {e:#}");
+                            let why = format!("{e:#}");
+                            eprintln!("warm-up failed to start: {why}");
                             warming = None;
+                            if is_no_output(&why) && !media.output_available() {
+                                outputs.went_away(out);
+                            }
                         }
                     }
+                } else {
+                    outputs.went_away(out);
                 }
             }
         }
@@ -727,6 +840,9 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         eprintln!("warm-up failed: {m}");
                         warming = None;
                         warm_asked = None;
+                        if is_no_output(&m) && !media.output_available() {
+                            outputs.went_away(out);
+                        }
                     }
                     _ => {}
                 }
@@ -740,10 +856,14 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
 
         // Start a pending play once its track is prepared and there is somewhere to play it.
         if let Some(p) = pending.as_ref() {
-            // A new Play backdates the check, so the first try is immediate; then every 2 s.
+            // A new Play backdates the check, so the first try is immediate; then once Windows says an
+            // output arrived (every 2 s when it cannot say, see [`Start::notified`]).
             if prepared.contains_key(&p.catalog_id) && last_device_check.elapsed() >= DEVICE_RECHECK {
                 last_device_check = Instant::now();
                 if media.output_available() {
+                    if outputs.away {
+                        outputs.arrived();
+                    }
                     let p = pending.take().expect("checked above");
                     let prep = prepared.remove(&p.catalog_id).expect("checked above");
                     match media.start(prep, volume, p.position, true) {
@@ -751,9 +871,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         Err(e) => out.emit(Event::Error { catalog_id: Some(p.catalog_id), message: format!("{e:#}"), fatal: false }),
                     }
                     last_active = Instant::now();
-                } else if !announced_no_output {
-                    out.emit(Event::NoOutputDevice);
-                    announced_no_output = true;
+                } else {
+                    outputs.went_away(out);
                 }
             }
         }
@@ -785,12 +904,16 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 }
             }
         }
+        // A pre-built track that fails (for want of an output, say) is not prepared again until an
+        // output arrives (see [`Outputs::build_failed`]).
         if let Some(n) = next.as_mut() {
             for e in n.poll() {
                 if let TrackEvent::Error(m) = e {
                     eprintln!("pre-built {} failed: {m}", n.id());
                     if let Some(n) = next.take() {
+                        let id = n.id().to_string();
                         media.retire(n);
+                        outputs.build_failed(&id, &m, || media.output_available(), out);
                     }
                     break;
                 }
@@ -846,8 +969,9 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
             }
         }
         // A Play still waiting for speakers (ten minutes on) whose preparation went stale is
-        // prepared again once there are speakers, not before (see waits_for_speakers): the device
-        // check keeps running meanwhile, so nothing goes to Apple while the speakers stay away.
+        // prepared again once there are speakers, not before (see waits_for_speakers): it is looked
+        // at again when Windows says an output arrived (or by the device check, when Windows cannot
+        // say), so nothing goes to Apple while the speakers stay away.
         if let Some(q) = pending.as_ref() {
             let stale = !prepared.contains_key(&q.catalog_id) && !inflight.contains(&q.catalog_id);
             if stale && last_device_check.elapsed() >= DEVICE_RECHECK {
@@ -862,11 +986,10 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         }
         failed.retain(|_, at| at.elapsed() < FAILED_BACKOFF);
         let live: Vec<&str> = track.iter().chain(next.iter()).map(|t| t.id()).collect();
-        // While a Play waits for speakers nothing else is prepared either: no song could play
-        // before they return, and the wanted songs' preparations go stale every ten minutes, so
-        // preparing them again would ask Apple for licenses all night.
-        let speakers_away = announced_no_output && pending.is_some();
-        let start: Vec<String> = if speakers_away {
+        // With no output (a Play waits for speakers, or a build or warm-up found none) nothing is
+        // prepared ahead: no song could play before one arrives, and the wanted songs' preparations
+        // go stale every ten minutes, so preparing them again would ask Apple for licenses all night.
+        let start: Vec<String> = if outputs.away {
             Vec::new()
         } else {
             to_prefetch(
@@ -876,6 +999,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 &inflight,
                 &live,
                 &failed,
+                &outputs.unbuildable,
                 Instant::now(),
                 MAX_PREFETCH_WORKERS,
             )
@@ -891,18 +1015,27 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         }
 
         // Pre-build the first wanted track paused: the next one while a track plays, or the song
-        // under the cursor while idle, so Play on it is just "start".
-        if next.is_none() && pending.is_none() {
-            if let Some(id) = wanted.first().filter(|id| prepared.contains_key(*id)) {
+        // under the cursor while idle (or the paused song at its place), so Play on it is just
+        // "start". Only on an output that is there: with none it waits, prepared, for one to arrive.
+        if next.is_none() && pending.is_none() && !outputs.away {
+            if let Some(id) = wanted.first().filter(|id| prepared.contains_key(*id) && !outputs.unbuildable.contains(*id)) {
                 let not_current = track.as_ref().is_none_or(|t| t.id() != id.as_str());
                 if not_current {
-                    let prep = prepared.remove(id).expect("checked above");
-                    // From the start, or from the place it was prepared at (the first song of a new
-                    // player that takes over mid-song): that is where its audio begins.
-                    let at = prep.begins_at();
-                    match media.start(prep, volume, at, false) {
-                        Ok(n) => next = Some(n),
-                        Err(e) => eprintln!("pre-building {id} failed: {e:#}"),
+                    if media.output_available() {
+                        let prep = prepared.remove(id).expect("checked above");
+                        // From the start, or from the place it was prepared at (the first song of a new
+                        // player that takes over mid-song, or the paused song): where its audio begins.
+                        let at = prep.begins_at();
+                        match media.start(prep, volume, at, false) {
+                            Ok(n) => next = Some(n),
+                            Err(e) => {
+                                let why = format!("{e:#}");
+                                eprintln!("pre-building {id} failed: {why}");
+                                outputs.build_failed(id, &why, || media.output_available(), out);
+                            }
+                        }
+                    } else {
+                        outputs.went_away(out);
                     }
                 }
             }
@@ -1067,7 +1200,7 @@ mod tests {
         failed.insert("bad".to_string(), now);
         let none = HashSet::new();
         let pick = |at: Instant| -> Vec<String> {
-            to_prefetch(&wanted, |_| true, |_| false, &none, &[], &failed, at, 3).into_iter().cloned().collect()
+            to_prefetch(&wanted, |_| true, |_| false, &none, &[], &failed, &HashSet::new(), at, 3).into_iter().cloned().collect()
         };
         assert_eq!(pick(now), ids(&["good"]));
         assert_eq!(pick(now + Duration::from_secs(59)), ids(&["good"]));
@@ -1078,7 +1211,7 @@ mod tests {
     fn a_song_is_prepared_only_after_it_stayed_wanted_for_the_dwell() {
         let wanted = ids(&["scrolled-past", "settled"]);
         let none = HashSet::new();
-        let picked: Vec<String> = to_prefetch(&wanted, |id| id == "settled", |_| false, &none, &[], &HashMap::new(), Instant::now(), 3)
+        let picked: Vec<String> = to_prefetch(&wanted, |id| id == "settled", |_| false, &none, &[], &HashMap::new(), &HashSet::new(), Instant::now(), 3)
             .into_iter()
             .cloned()
             .collect();
@@ -1096,6 +1229,7 @@ mod tests {
             &inflight,
             &["c"],
             &HashMap::new(),
+            &HashSet::new(),
             Instant::now(),
             3,
         )
@@ -1105,7 +1239,7 @@ mod tests {
         // 3 workers, 1 busy: two slots, filled in order with the ids that still need work.
         assert_eq!(picked, ids(&["d", "e"]));
         let full: HashSet<String> = ["x", "y", "z"].iter().map(|s| s.to_string()).collect();
-        assert!(to_prefetch(&wanted, |_| true, |_| false, &full, &[], &HashMap::new(), Instant::now(), 3).is_empty());
+        assert!(to_prefetch(&wanted, |_| true, |_| false, &full, &[], &HashMap::new(), &HashSet::new(), Instant::now(), 3).is_empty());
     }
 
     /// The loop's timers for a state with nothing but what the arguments say.
@@ -1213,7 +1347,7 @@ mod tests {
                 now + Duration::from_secs(600),
             );
             assert_eq!(timers.earliest(), Some(now + DWELL));
-            picked += to_prefetch(&wanted, |_| true, |_| false, &inflight, &[], &failed, now, MAX_PREFETCH_WORKERS).len();
+            picked += to_prefetch(&wanted, |_| true, |_| false, &inflight, &[], &failed, &HashSet::new(), now, MAX_PREFETCH_WORKERS).len();
         }
         let took = t.elapsed();
         assert_eq!(picked, 10_000 * MAX_PREFETCH_WORKERS);
@@ -1331,6 +1465,10 @@ mod tests {
         /// Finished preparations, delivered before the script goes on.
         finished: RefCell<VecDeque<Msg<Prep>>>,
         said: Said,
+        /// Until when the loop slept at each pass (None: until a message came).
+        dues: RefCell<Vec<Option<Instant>>>,
+        /// The seed is kept, so the loop can warm from it.
+        has_seed: bool,
     }
 
     impl Stand {
@@ -1342,6 +1480,8 @@ mod tests {
                 failing: RefCell::default(),
                 finished: RefCell::default(),
                 said: Said::default(),
+                dues: RefCell::default(),
+                has_seed: false,
             }
         }
 
@@ -1351,6 +1491,11 @@ mod tests {
 
         fn builds_of(&self, id: &str) -> usize {
             self.built.borrow().iter().filter(|(b, _, _)| b == id).count()
+        }
+
+        /// Makes the pipeline of `id` say `e` on its next poll.
+        fn track_says(&self, id: &str, e: TrackEvent) {
+            self.said.borrow_mut().entry(id.to_string()).or_default().push_back(e);
         }
     }
 
@@ -1369,7 +1514,16 @@ mod tests {
         }
 
         fn start(&self, song: Prep, _volume: f64, position: f64, autoplay: bool) -> Result<Built> {
+            // As Windows says it with no output: the Media Engine cannot make its audio sink.
+            if !self.output.get() {
+                anyhow::bail!("{NO_SINK}");
+            }
             if let Some(why) = self.failing.borrow_mut().pop_front() {
+                // A build that fails for want of an output: the output went as it was built, and
+                // Windows has none from then on.
+                if is_no_output(&why) {
+                    self.output.set(false);
+                }
                 anyhow::bail!("{why}");
             }
             self.built.borrow_mut().push((song.id.clone(), position, autoplay));
@@ -1387,7 +1541,14 @@ mod tests {
         fn set_output(&self, _device: Option<String>) -> Option<String> {
             None
         }
+
+        fn seed(&self) -> Option<Prep> {
+            self.has_seed.then(|| Prep { id: "seed".into(), begins_at: 0.0, at: Instant::now() })
+        }
     }
+
+    /// What a pipeline built with no output fails with, as the engine logs it.
+    const NO_SINK: &str = r#"media engine error code 4 (Err(Error { code: HRESULT(0xC00D36FA), message: "Activate failed to create mediasink." }))"#;
 
     /// What the loop said, in order.
     #[derive(Default)]
@@ -1411,6 +1572,8 @@ mod tests {
         Send(Msg<Prep>),
         /// Time passes (the loop wakes for its timers, as after a dwell): one pass.
         Wait(Duration),
+        /// Changes the stand-in (an output arrives, say), with no pass of its own.
+        Act(Box<dyn FnOnce(&Stand)>),
         /// Looks at what was asked and said so far, with no pass of its own.
         Check(Box<dyn FnOnce(&Stand, &Heard)>),
     }
@@ -1433,28 +1596,52 @@ mod tests {
         (0..n).map(|_| Step::Send(Msg::Wake)).collect()
     }
 
+    /// How the loop starts in a test: no seed warming, the output as the stand-in has it at the
+    /// start, and Windows telling of outputs.
+    fn start(stand: &Stand) -> Start<Built> {
+        Start { seed: None, idle_limit: Duration::from_secs(600), position_every: Duration::from_millis(250), output_away: !stand.output.get(), notified: true }
+    }
+
+    /// Runs the loop over `stand` through `script` (see [`drive_from`]), started as [`start`] says.
+    fn drive(stand: &Stand, script: Vec<Step>) -> (Heard, Exit<Built>) {
+        drive_from(stand, start(stand), script)
+    }
+
     /// Runs the loop over `stand` through `script`: finished preparations are delivered first, as
     /// soon as the loop asks for its next message, then the script's steps; once both are done the
     /// loop is told to shut down.
-    fn drive(stand: &Stand, script: Vec<Step>) -> (Heard, Exit<Built>) {
+    fn drive_from(stand: &Stand, start: Start<Built>, script: Vec<Step>) -> (Heard, Exit<Built>) {
         let heard = Heard::default();
         let mut script: VecDeque<Step> = script.into();
-        let next_msg = |_due: Option<Instant>| loop {
-            if let Some(m) = stand.finished.borrow_mut().pop_front() {
-                return Some(m);
-            }
-            match script.pop_front() {
-                Some(Step::Send(m)) => return Some(m),
-                Some(Step::Wait(d)) => {
-                    std::thread::sleep(d);
-                    return None;
+        let next_msg = |due: Option<Instant>| {
+            stand.dues.borrow_mut().push(due);
+            loop {
+                if let Some(m) = stand.finished.borrow_mut().pop_front() {
+                    return Some(m);
                 }
-                Some(Step::Check(check)) => check(stand, &heard),
-                None => return Some(Msg::Cmd(Command::Shutdown)),
+                match script.pop_front() {
+                    Some(Step::Send(m)) => return Some(m),
+                    Some(Step::Wait(d)) => {
+                        std::thread::sleep(d);
+                        return None;
+                    }
+                    Some(Step::Act(act)) => act(stand),
+                    Some(Step::Check(check)) => check(stand, &heard),
+                    None => return Some(Msg::Cmd(Command::Shutdown)),
+                }
             }
         };
-        let exit = run(stand, &heard, next_msg, Start { seed: None, idle_limit: Duration::from_secs(600), position_every: Duration::from_millis(250) });
+        let exit = run(stand, &heard, next_msg, start);
         (heard, exit)
+    }
+
+    /// An output arrives, and Windows says so.
+    fn output_arrives() -> Vec<Step> {
+        vec![Step::Act(Box::new(|s| s.output.set(true))), Step::Send(Msg::Outputs)]
+    }
+
+    fn no_output_told(heard: &Heard) -> usize {
+        heard.count(|e| matches!(e, Event::NoOutputDevice))
     }
 
     /// The loop as the engine runs it: the song under the cursor is prepared once it has stayed
@@ -1486,5 +1673,182 @@ mod tests {
             Exit::Leave(tracks) => assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a"], "the song playing is torn down as the engine goes"),
             Exit::Fatal { .. } => panic!("no fatal error"),
         }
+    }
+
+    // ---- with no audio output (issue #102) ----
+
+    /// The output goes while the song under the cursor dwells: it is prepared once (one license) and
+    /// then waits, prepared, however many passes run and whatever else is wanted. Nothing is built,
+    /// nothing more is prepared, and the app hears it once. When Windows says an output arrived, the
+    /// song is built, and what else is wanted is prepared, once each.
+    #[test]
+    fn with_no_output_a_song_is_prepared_once_and_built_when_one_arrives() {
+        let stand = Stand::new(true);
+        let mut script = vec![prefetch(&["a"]), Step::Act(Box::new(|s| s.output.set(false))), dwell()];
+        script.extend(passes(5));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(s.preparations_of("a"), 1);
+            assert!(s.built.borrow().is_empty(), "nothing is built with no output");
+            assert_eq!(no_output_told(heard), 1);
+        })));
+        // More is wanted, the dwell passes again, and many passes run: nothing more goes to Apple.
+        script.push(prefetch(&["a", "b"]));
+        script.push(dwell());
+        script.extend(passes(50));
+        script.push(dwell());
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(*s.prepared.borrow(), vec![("a".to_string(), 0.0)], "no preparation while there is no output");
+            assert!(s.built.borrow().is_empty());
+            assert_eq!(no_output_told(heard), 1, "said once");
+        })));
+        script.extend(output_arrives());
+        script.extend(passes(3));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(stand.preparations_of("a"), 1, "the song prepared while there was no output is the one built");
+        assert_eq!(*stand.built.borrow(), vec![("a".to_string(), 0.0, false)], "built ahead once the output arrived");
+        assert_eq!(stand.preparations_of("b"), 1, "the rest is prepared again too, once");
+        assert_eq!(no_output_told(&heard), 1);
+    }
+
+    /// The output goes as the song is built (Windows had one when the loop looked): the build fails
+    /// for want of it, and the song is not prepared again, however many passes and dwells go by,
+    /// until Windows says an output arrived. Then it is prepared and built once more.
+    #[test]
+    fn a_build_that_finds_no_output_is_not_prepared_again_until_one_arrives() {
+        let stand = Stand::new(true);
+        stand.failing.borrow_mut().push_back(NO_SINK.into());
+        let mut script = vec![prefetch(&["a"]), dwell()];
+        script.extend(passes(30));
+        script.push(dwell());
+        script.extend(passes(30));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(s.preparations_of("a"), 1, "no new license request while there is no output");
+            assert!(s.built.borrow().is_empty());
+            assert_eq!(no_output_told(heard), 1);
+        })));
+        script.extend(output_arrives());
+        script.extend(passes(3));
+        script.push(dwell());
+        script.extend(passes(10));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(stand.preparations_of("a"), 2, "prepared once more when the output arrived, and no more");
+        assert_eq!(stand.builds_of("a"), 1);
+        assert_eq!(no_output_told(&heard), 1);
+    }
+
+    /// A pipeline built ahead that fails for want of an output (it went after the build) is not
+    /// prepared again until one arrives, as one that cannot be built at all.
+    #[test]
+    fn a_pre_built_track_that_loses_its_output_is_not_prepared_again_until_one_arrives() {
+        let stand = Stand::new(true);
+        let mut script = vec![prefetch(&["a"]), dwell()];
+        script.extend(passes(3));
+        script.push(Step::Act(Box::new(|s| {
+            assert_eq!(s.builds_of("a"), 1);
+            s.output.set(false);
+            s.track_says("a", TrackEvent::Error(NO_SINK.into()));
+        })));
+        script.extend(passes(30));
+        script.push(dwell());
+        script.extend(passes(30));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(s.preparations_of("a"), 1, "no new license request while there is no output");
+            assert_eq!(no_output_told(heard), 1);
+        })));
+        script.extend(output_arrives());
+        script.extend(passes(3));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(stand.preparations_of("a"), 2);
+        assert_eq!(stand.builds_of("a"), 2, "built again once the output arrived");
+        assert_eq!(no_output_told(&heard), 1);
+    }
+
+    /// A build that fails any other way (no audio track in what Apple sent, say) is not prepared
+    /// again either, so no failure loops; the app is not told of a missing output, and the songs
+    /// after it are prepared as ever.
+    #[test]
+    fn a_build_that_fails_any_other_way_is_not_prepared_again() {
+        let stand = Stand::new(true);
+        stand.failing.borrow_mut().push_back("no audio track in the init segment".into());
+        let mut script = vec![prefetch(&["a", "b"]), dwell()];
+        script.extend(passes(30));
+        script.push(dwell());
+        script.extend(passes(30));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(stand.preparations_of("a"), 1, "one license request, not one per pass");
+        assert!(stand.built.borrow().is_empty());
+        assert_eq!(stand.preparations_of("b"), 1);
+        assert_eq!(no_output_told(&heard), 0, "there is an output");
+    }
+
+    /// A Play that waits for an output sets no timer while Windows tells of outputs: it starts when
+    /// Windows says one arrived, with the song prepared once.
+    #[test]
+    fn a_play_waiting_for_an_output_starts_when_windows_says_one_arrived_with_no_timer() {
+        let stand = Stand::new(false);
+        let mut script = vec![cmd(Command::Play { catalog_id: "a".into(), position: Some(83.0) })];
+        script.extend(passes(10));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(*s.prepared.borrow(), vec![("a".to_string(), 83.0)]);
+            assert!(s.built.borrow().is_empty());
+            assert!(no_output_told(heard) >= 1, "the Play hears that it waits for an output");
+            assert_eq!(s.dues.borrow().last(), Some(&None), "asleep until a message: no device timer");
+        })));
+        script.extend(output_arrives());
+        script.extend(passes(2));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(*stand.built.borrow(), vec![("a".to_string(), 83.0, true)], "started at its place");
+        assert_eq!(stand.preparations_of("a"), 1);
+        assert_eq!(heard.count(|e| matches!(e, Event::Playing { catalog_id, .. } if catalog_id == "a")), 1);
+    }
+
+    /// Without Windows' word on outputs, a Play waiting for one still looks every
+    /// [`DEVICE_RECHECK`], as it always did.
+    #[test]
+    fn without_windows_word_a_play_waiting_for_an_output_looks_every_two_seconds() {
+        let stand = Stand::new(false);
+        let script = vec![
+            cmd(Command::Play { catalog_id: "a".into(), position: None }),
+            Step::Send(Msg::Wake),
+            Step::Check(Box::new(|s, _| {
+                let due = s.dues.borrow().last().copied().flatten();
+                assert!(due.is_some_and(|d| d <= Instant::now() + DEVICE_RECHECK), "{due:?}");
+            })),
+        ];
+        let start = Start { notified: false, ..start(&stand) };
+        drive_from(&stand, start, script);
+    }
+
+    /// With no output as the engine starts, nothing warms (no seed, and a Warm asks Apple for
+    /// nothing) and the app hears it once. When Windows says an output arrived, the seed warms.
+    #[test]
+    fn with_no_output_nothing_warms_until_one_arrives_and_then_the_seed_does() {
+        let mut stand = Stand::new(false);
+        stand.has_seed = true;
+        let mut script = vec![cmd(Command::Warm { catalog_id: "a".into() })];
+        script.extend(passes(5));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert!(s.prepared.borrow().is_empty(), "a warm-up with no output asks Apple for nothing");
+            assert!(s.built.borrow().is_empty(), "the seed does not warm with no output");
+            assert_eq!(no_output_told(heard), 1);
+        })));
+        script.extend(output_arrives());
+        script.extend(passes(2));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(*stand.built.borrow(), vec![("seed".to_string(), 0.0, true)], "the seed warms once an output arrives");
+        assert!(stand.prepared.borrow().is_empty());
+        assert_eq!(no_output_told(&heard), 1);
+    }
+
+    /// A song whose build ahead failed is not among those prepared ahead; the rest are.
+    #[test]
+    fn a_song_whose_build_failed_is_not_prepared_ahead() {
+        let wanted = ids(&["a", "b"]);
+        let unbuildable: HashSet<String> = ["a".to_string()].into();
+        let picked: Vec<String> = to_prefetch(&wanted, |_| true, |_| false, &HashSet::new(), &[], &HashMap::new(), &unbuildable, Instant::now(), 3)
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(picked, ids(&["b"]));
     }
 }

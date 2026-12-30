@@ -360,6 +360,14 @@ pub fn is_no_license(message: &str) -> bool {
     message.contains("0x8004B896")
 }
 
+/// Whether a pipeline error is Windows having no output to play on: none at all
+/// (MF_E_NO_AUDIO_PLAYBACK_DEVICE, 0xC00D36FA: "Activate failed to create mediasink"), or the one it
+/// was built on gone (AUDCLNT_E_DEVICE_INVALIDATED, 0x88890004). Building again cannot help until
+/// an output arrives.
+pub fn is_no_output(message: &str) -> bool {
+    message.contains("0xC00D36FA") || message.contains("0x88890004")
+}
+
 /// What a listener should read for the Windows audio errors that have a plain cause; None for
 /// everything else (the message stays as it is).
 pub fn plain_error(message: &str) -> Option<&'static str> {
@@ -1088,7 +1096,7 @@ pub fn load_seed(drm: &Drm) -> Option<Prepared> {
 #[cfg(test)]
 mod tests {
     use super::{
-        at_gap, fetch_until, is_no_license, plain_error, range_spans, read_ahead_rest, retry_pause, shifted, Download, Store, EPISODE_AHEAD, EPISODE_LOW,
+        at_gap, fetch_until, is_no_license, is_no_output, plain_error, range_spans, read_ahead_rest, retry_pause, shifted, Download, Store, EPISODE_AHEAD, EPISODE_LOW,
         RETRY_PAUSE_MAX, SEGMENTS_PER_FETCH, TRIES_BEFORE_STALL,
     };
     use std::cell::Cell;
@@ -1341,5 +1349,17 @@ mod tests {
         assert!(plain_error("render failed: HRESULT(0x88890004)").is_some_and(|m| m.contains("disconnected")));
         assert!(plain_error(r#"media engine error code 3 (HRESULT(0x8004B896))"#).is_none());
         assert!(plain_error("anything else").is_none());
+    }
+
+    /// The errors that say Windows has no output to play on, as the engine logs them, and the ones
+    /// that do not: an output another app holds is there, and the seed's missing license is its
+    /// expected end.
+    #[test]
+    fn a_missing_output_is_told_apart_from_every_other_failure() {
+        assert!(is_no_output(r#"media engine error code 4 (Err(Error { code: HRESULT(0xC00D36FA), message: "Activate failed to create mediasink." }))"#));
+        assert!(is_no_output("render failed: HRESULT(0x88890004)"));
+        assert!(!is_no_output("media engine error code 4 (HRESULT(0xC00D36FB))"));
+        assert!(!is_no_output(r#"media engine error code 3 (HRESULT(0x8004B896))"#));
+        assert!(!is_no_output("no audio track in the init segment"));
     }
 }
