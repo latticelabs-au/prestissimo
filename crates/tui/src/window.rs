@@ -423,11 +423,13 @@ pub struct RealConsole;
 impl Console for RealConsole {
     fn enter(&self) -> io::Result<()> {
         use crossterm::cursor::Hide;
+        use crossterm::event::EnableFocusChange;
         use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen};
         enable_raw_mode()?;
         // Writing a command to a console turns its escape sequences on: the player's frames are
-        // written as they are.
-        if let Err(e) = crossterm::execute!(io::stdout(), EnterAlternateScreen, Hide) {
+        // written as they are. The terminal is asked to say when the window gains focus (the
+        // console reports it whatever is asked, and a terminal that cannot just says nothing).
+        if let Err(e) = crossterm::execute!(io::stdout(), EnterAlternateScreen, Hide, EnableFocusChange) {
             let _ = disable_raw_mode();
             return Err(e);
         }
@@ -436,8 +438,9 @@ impl Console for RealConsole {
 
     fn restore(&self) {
         use crossterm::cursor::Show;
+        use crossterm::event::DisableFocusChange;
         use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
-        let _ = crossterm::execute!(io::stdout(), Show, LeaveAlternateScreen);
+        let _ = crossterm::execute!(io::stdout(), DisableFocusChange, Show, LeaveAlternateScreen);
         let _ = disable_raw_mode();
     }
 }
@@ -744,7 +747,8 @@ pub fn run(open: Option<String>) -> i32 {
 /// paste as key events, all at once: a Tab with more input already waiting right behind it
 /// (`more_waiting`, asked only for a Tab) is part of a paste, not the user leaving the search box.
 /// A Tab typed alone has nothing behind it yet (not even its own key release). Only the window's
-/// console can tell, so the window works it out and sends it with the key.
+/// console can tell, so the window works it out and sends it with the key. The window gaining
+/// focus is the person coming back to it ([`WindowInput::Focused`]); losing it means nothing.
 pub fn to_input(ev: TermEvent, more_waiting: impl FnOnce() -> bool) -> Option<WindowInput> {
     match ev {
         TermEvent::Key(k) => {
@@ -752,7 +756,8 @@ pub fn to_input(ev: TermEvent, more_waiting: impl FnOnce() -> bool) -> Option<Wi
             Some(WindowInput::Key(key(k, pasted)))
         }
         TermEvent::Resize(width, height) => Some(WindowInput::Resize { width, height }),
-        // Mouse, focus and the like were never the player's.
+        TermEvent::FocusGained => Some(WindowInput::Focused),
+        // The mouse, a paste as text and focus going elsewhere were never the player's.
         _ => None,
     }
 }

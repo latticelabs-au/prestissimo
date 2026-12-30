@@ -71,6 +71,10 @@ pub enum Update {
     /// The icon by the clock shows, or it was lost and could not be shown again (see
     /// [`crate::tray`]): a player whose icon is gone has nobody to quit it from, and idles out.
     TrayShown(bool),
+    /// The person is back at the PC, as Windows tells the message window: the session was unlocked
+    /// or connected to, the PC woke for them, or the display came on (see
+    /// [`crate::media_keys::Presence`]). A paused song is warmed for ([`crate::App::person_back`]).
+    PersonBack,
     /// A remote-control request (from prestissimo-mcp over the control pipe); the answer goes to `reply`.
     Control { request: prestissimo_protocol::control::ControlRequest, reply: std::sync::mpsc::Sender<prestissimo_protocol::control::ControlResponse> },
     /// A starting player's hand-over ([`prestissimo_protocol::control::ControlRequest::HandOver`])

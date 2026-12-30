@@ -30,6 +30,13 @@
 //! cause while the player runs, and never while a window is attached, which shows it on its status
 //! line. It is one more message to the same window, and nothing runs while nothing fails.
 //!
+//! The window also hears when the person comes back to the PC (issue #101): the session unlocked
+//! or connected to (`WM_WTSSESSION_CHANGE`, once the window is registered for it), the PC resumed
+//! from sleep for them (`WM_POWERBROADCAST`), or the display came on (the console display's power
+//! setting, which a Modern Standby PC changes instead of sleeping). [`Presence`] decides which of
+//! these say so, and each reaches the loop as [`Update::PersonBack`](crate::inbox::Update::PersonBack):
+//! a paused song is warmed for then. They are Windows' own messages to the window: nothing polls.
+//!
 //! Two failures are possible. The window cannot be created, or SMTC does not come up on the
 //! thread afterwards (the first song never waits for SMTC): the thread hands the reason on, and
 //! goes on with the icon. [`LazyMediaKeys::logging`] logs either: the player has no status line
@@ -165,6 +172,50 @@ impl Dedup {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What Windows tells the message window that may mean the person is back at the PC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// `WM_WTSSESSION_CHANGE`, with its code (`WTS_SESSION_UNLOCK` and the like).
+    Session(u32),
+    /// The PC resumed from sleep because of the person (`PBT_APMRESUMESUSPEND`: Windows says it
+    /// only for a wake the person made or came to, not for one on a timer with nobody there).
+    Resumed,
+    /// The console display's power state (`GUID_CONSOLE_DISPLAY_STATE`): 0 off, 1 on, 2 dimmed.
+    Display(u32),
+}
+
+/// `WTS_CONSOLE_CONNECT`: the session was connected to at the PC's own console.
+pub const WTS_CONSOLE_CONNECT: u32 = 1;
+/// `WTS_REMOTE_CONNECT`: the session was connected to from another PC.
+pub const WTS_REMOTE_CONNECT: u32 = 3;
+/// `WTS_SESSION_UNLOCK`: the session was unlocked.
+pub const WTS_SESSION_UNLOCK: u32 = 8;
+/// The console display's state when it is on.
+pub const DISPLAY_ON: u32 = 1;
+
+/// Decides which of Windows' words say the person is back: the session unlocked or connected to,
+/// the PC resumed for them, or the display came on from off or dimmed. The display's first word is
+/// its state as the window registers for it (on, while the player starts), which says nothing.
+/// Pure: what the display said last is all it keeps.
+#[derive(Debug, Default)]
+pub struct Presence {
+    display: Option<u32>,
+}
+
+impl Presence {
+    /// Whether `said` means the person is back.
+    pub fn back(&mut self, said: Said) -> bool {
+        match said {
+            Said::Session(code) => matches!(code, WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT | WTS_SESSION_UNLOCK),
+            Said::Resumed => true,
+            Said::Display(state) => {
+                let was = self.display.replace(state);
+                state == DISPLAY_ON && was.is_some_and(|was| was != DISPLAY_ON)
+            }
+        }
+    }
 }
 
 /// What the UI side and the window thread share.
@@ -597,6 +648,7 @@ impl LazyMediaKeys {
 #[cfg(windows)]
 mod platform {
     use super::{lock, Report, Shared, Shown, Status};
+    use super::{Presence, Said};
     use crate::inbox::{MediaKey, Notifier, Update};
     use crate::tray::{self, Click, Clicks, Icon, Shell};
     use std::cell::{Cell, RefCell};
@@ -606,20 +658,26 @@ mod platform {
     use std::sync::{Arc, OnceLock};
     use std::thread::JoinHandle;
     use std::time::Instant;
-    use windows::core::{w, HSTRING};
+    use windows::core::{w, GUID, HSTRING};
     use windows::Foundation::{TimeSpan, TypedEventHandler};
     use windows::Media::{
         MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls, SystemMediaTransportControlsButton,
         SystemMediaTransportControlsButtonPressedEventArgs, SystemMediaTransportControlsTimelineProperties,
     };
-    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Power::{RegisterPowerSettingNotification, UnregisterPowerSettingNotification, POWERBROADCAST_SETTING};
+    use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
     use windows::Win32::System::WinRT::{ISystemMediaTransportControlsInterop, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
     use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
-        TranslateMessage, MSG, WM_APP, WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG, PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, WM_APP, WM_DPICHANGED, WM_POWERBROADCAST,
+        WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
+
+    /// The console display's power setting: on, off or dimmed (`GUID_CONSOLE_DISPLAY_STATE`).
+    const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
 
     pub(super) use windows::Win32::UI::WindowsAndMessaging::WM_QUIT;
     /// "Changes are waiting in the channel."
@@ -682,6 +740,11 @@ mod platform {
                 *lock(&shared.window) = Some(hwnd.0 as isize);
                 let _ = ready.send(Ok(()));
                 drop(ready);
+                // Windows tells the window when the person comes back (see super::Presence): the
+                // session's changes, and the display's power state. Either may be refused (no
+                // session service, say): the player then only hears less.
+                let session = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
+                let display = unsafe { RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE) }.ok();
                 // What was asked before the window existed: the channel's changes, and the icon.
                 // (A request made after the window was set posts a message; one made before it was
                 // set is seen here, as the flag is set before the window is looked at.)
@@ -691,6 +754,16 @@ mod platform {
                     state.add_tray();
                 }
                 pump();
+                if let Some(display) = display {
+                    unsafe {
+                        let _ = UnregisterPowerSettingNotification(display);
+                    }
+                }
+                if session {
+                    unsafe {
+                        let _ = WTSUnRegisterSessionNotification(hwnd);
+                    }
+                }
                 // No message may reach the handle from now on.
                 *lock(&shared.window) = None;
                 STATE.with(|slot| slot.borrow_mut().take());
@@ -782,6 +855,8 @@ mod platform {
         menu_open: Cell<bool>,
         /// The message Explorer broadcasts when its taskbar is made again.
         taskbar_created: u32,
+        /// Which of Windows' words say the person is back.
+        presence: RefCell<Presence>,
     }
 
     /// Messages about the icon that Windows sends (not posts) can arrive while the thread waits
@@ -824,6 +899,7 @@ mod platform {
                 clicks: RefCell::new(Clicks::new(tray::double_click_time())),
                 menu_open: Cell::new(false),
                 taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+                presence: RefCell::new(Presence::default()),
             }
         }
 
@@ -847,6 +923,18 @@ mod platform {
                 WM_DPICHANGED => {
                     self.later.scale.set(true);
                     self.catch_up();
+                    return None;
+                }
+                // The session changed (unlocked, connected to), or the power did (a resume, the
+                // display on): the person may be back. The system's answer stands for both.
+                WM_WTSSESSION_CHANGE => {
+                    self.heard(Said::Session(wparam.0 as u32));
+                    return None;
+                }
+                WM_POWERBROADCAST => {
+                    if let Some(said) = power_said(wparam, lparam) {
+                        self.heard(said);
+                    }
                     return None;
                 }
                 // Explorer was restarted and knows none of its icons: the icon comes back (if the
@@ -963,6 +1051,13 @@ mod platform {
             self.catch_up();
         }
 
+        /// Tells the loop the person is back, when `said` means that (see [`Presence`]).
+        fn heard(&self, said: Said) {
+            if self.presence.borrow_mut().back(said) {
+                self.notifier.send(Update::PersonBack);
+            }
+        }
+
         /// Tells the loop whether the icon shows, when that is not what it last heard.
         fn tell(&self, shown: bool) {
             // With SMTC off, a pass forwarded nothing while no icon showed (see
@@ -1035,6 +1130,27 @@ mod platform {
     /// Explorer's side of the icon: the test's, or the real one.
     fn shell_of(shared: &Shared) -> Arc<dyn Shell> {
         shared.shell.clone().unwrap_or_else(tray::explorer)
+    }
+
+    /// What a `WM_POWERBROADCAST` says of the person: a resume they made or came to, or the
+    /// display's new state. None for everything else.
+    fn power_said(wparam: WPARAM, lparam: LPARAM) -> Option<Said> {
+        match wparam.0 as u32 {
+            PBT_APMRESUMESUSPEND => Some(Said::Resumed),
+            PBT_POWERSETTINGCHANGE if lparam.0 != 0 => {
+                let setting = lparam.0 as *const POWERBROADCAST_SETTING;
+                // SAFETY: for this event `lParam` is a POWERBROADCAST_SETTING that lives for the call,
+                // with `DataLength` bytes of data from `Data`; four are read only when it has four.
+                unsafe {
+                    if (*setting).PowerSetting != GUID_CONSOLE_DISPLAY_STATE || (*setting).DataLength < 4 {
+                        return None;
+                    }
+                    let data = std::ptr::addr_of!((*setting).Data) as *const u32;
+                    Some(Said::Display(data.read_unaligned()))
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Whether Windows' "a setting changed" message says the colours did: its `lParam` names the
@@ -1231,6 +1347,31 @@ mod tests {
 
     fn secs(t0: Instant, s: f64) -> Instant {
         t0 + Duration::from_secs_f64(s)
+    }
+
+    /// The session unlocked or connected to, a resume the person made, and the display coming on
+    /// from off or dimmed each say the person is back; nothing else does. The display's first word
+    /// (its state as the window registers) says nothing, and neither does staying on.
+    #[test]
+    fn the_person_is_back_on_an_unlock_a_connect_a_resume_or_the_display_coming_on() {
+        let mut p = Presence::default();
+        for code in [WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT, WTS_SESSION_UNLOCK] {
+            assert!(p.back(Said::Session(code)), "session code {code}");
+        }
+        // Disconnects, a logon, a logoff, a lock, the remote control codes.
+        for code in [2, 4, 5, 6, 7, 9, 10, 11] {
+            assert!(!p.back(Said::Session(code)), "session code {code}");
+        }
+        assert!(p.back(Said::Resumed));
+        assert!(!p.back(Said::Display(DISPLAY_ON)), "the state as the window registers");
+        assert!(!p.back(Said::Display(DISPLAY_ON)), "still on");
+        assert!(!p.back(Said::Display(0)), "off");
+        assert!(p.back(Said::Display(DISPLAY_ON)), "on again");
+        assert!(!p.back(Said::Display(2)), "dimmed");
+        assert!(p.back(Said::Display(DISPLAY_ON)), "on from dimmed");
+        let mut first_off = Presence::default();
+        assert!(!first_off.back(Said::Display(0)));
+        assert!(first_off.back(Said::Display(DISPLAY_ON)), "the PC started with the display off, and it came on");
     }
 
     #[test]

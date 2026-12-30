@@ -35,9 +35,9 @@
 //! slot, so a frame that is dropped, or added to another, never takes a copy with it, and the writer
 //! sends it between messages, never inside one.
 //!
-//! What the window sends back is a key or its new size ([`WindowInput`]). The player turns a key
-//! back into the event crossterm reported for it ([`key_event`]), so a key means what it means in
-//! a terminal of its own.
+//! What the window sends back is a key, its new size, or that it gained focus ([`WindowInput`]).
+//! The player turns a key back into the event crossterm reported for it ([`key_event`]), so a key
+//! means what it means in a terminal of its own.
 
 use crate::engine::{wake, Waker};
 use crossterm::cursor::{Hide, MoveTo, Show};

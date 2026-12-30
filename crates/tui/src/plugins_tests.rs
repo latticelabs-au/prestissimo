@@ -487,6 +487,31 @@ fn a_station_answer_cannot_start_playing_over_a_book() {
     assert!(app.engine_mut().take_sent().is_empty());
 }
 
+/// The person coming back warms nothing for Apple Music's paused song while a plugin plays: what is
+/// heard is the plugin's (issue #101).
+#[test]
+fn coming_back_warms_nothing_for_a_paused_song_while_a_plugin_plays() {
+    let (mut app, seen) = player();
+    music(&mut app);
+    key(&mut app, KeyCode::Char('0'));
+    says(&mut app, &seen, "take");
+    assert_eq!(app.player().state, PlayState::Paused);
+    // The engine idles out under the paused song while the book plays on.
+    app.on_engine_event(EngineEvent::Exiting { reason: "idle for 600 s".into() });
+    key(&mut app, KeyCode::Char('0'));
+    app.enable_auto_warm();
+    app.engine_mut().take_sent();
+    app.last_warm = None;
+    app.person_back();
+    assert!(app.engine_mut().take_sent().is_empty(), "a book plays");
+    // The book paused: the song waits paused again, and coming back warms for it.
+    says(&mut app, &seen, "paused");
+    app.engine_mut().take_sent();
+    app.last_warm = None;
+    app.person_back();
+    assert!(app.engine_mut().take_sent().iter().any(|cmd| matches!(cmd, Engine::Warm { .. })), "nothing plays now");
+}
+
 #[test]
 fn a_plugins_mode_defers_apple_pages_and_warm_up_until_apple_musics_mode_is_back() {
     let (mut app, _) = player();

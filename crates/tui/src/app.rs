@@ -776,6 +776,22 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             WindowInput::Key(key) if key.pasted => self.handle_pasted_key(crate::screen::key_event(key)),
             WindowInput::Key(key) => self.handle_key(crate::screen::key_event(key)),
             WindowInput::Resize { width, height } => self.resize(width, height),
+            WindowInput::Focused => self.person_back(),
+        }
+    }
+
+    /// The person is back at the PC: the session was unlocked or connected to, the PC woke from
+    /// sleep, the display came on, or the window gained focus. A song paused with no engine (it
+    /// exited after its idle limit) is warmed for, so the engine comes up and builds the song at its
+    /// place ([`App::send_prefetch`] on its Ready), and Space starts it at once (issue #101). If
+    /// nothing plays, the engine exits again after its idle limit.
+    ///
+    /// Only for a paused song (never while it or a plugin plays, never radio), and only as any
+    /// warm-up is ([`App::maybe_warm`]): at most once per [`WARM_RETRY`], never while halted or in
+    /// the demo, and not with Settings' warm-up off.
+    pub fn person_back(&mut self) {
+        if self.paused_without_track().is_some() && !self.plugin_heard() {
+            self.maybe_warm();
         }
     }
 
@@ -1171,6 +1187,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 crate::inbox::Update::MediaKey(key) => self.handle_media_key(key),
                 crate::inbox::Update::Tray(action) => self.handle_tray(action),
                 crate::inbox::Update::TrayShown(shown) => self.set_icon_shown(shown),
+                crate::inbox::Update::PersonBack => self.person_back(),
                 crate::inbox::Update::Control { request, reply } => {
                     let answer = self.handle_control(request);
                     let _ = reply.send(answer);
@@ -3693,6 +3710,111 @@ mod tests {
         assert!(cmds.iter().all(|c| !matches!(c, Command::Prefetch { from: Some(_), .. })), "{cmds:?}");
         ch(&mut a, ' ');
         assert_eq!(sent(&mut a), vec![Command::Resume]);
+    }
+
+    /// A song paused at 83 s whose engine idled out, with a window attached as when the person last
+    /// looked (which turns the warm-up on when Settings has it on, as `main` runs the player).
+    fn paused_after_the_engine_idled_out(warm_up: bool) -> TestApp {
+        let songs = (0..5).map(|i| song(i, true)).collect();
+        let mut a = App::new(FakeCatalog::new(songs), RecordingEngine::default(), Saved { warm_up, ..Saved::default() }).with_seed(11);
+        a.set_rows(10);
+        play_songs_from(&mut a, 0);
+        playing(&mut a, "c0", 0.0);
+        a.window_attached(None);
+        a.on_engine_event(Event::Position { catalog_id: "c0".into(), position: 83.0, duration: 200.0 });
+        ch(&mut a, ' ');
+        a.on_engine_event(Event::Paused { catalog_id: "c0".into(), position: 83.0 });
+        a.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        assert!(!a.engine_alive());
+        sent(&mut a);
+        a
+    }
+
+    /// The person comes back to the PC while a song waits paused and its engine has idled out: the
+    /// engine is warmed, once; as it comes up it is told to build the paused song at its place; and
+    /// Space then plays it there, which the engine starts from what it built (issue #101).
+    #[test]
+    fn the_person_coming_back_warms_for_the_paused_song_and_space_plays_it_at_its_place() {
+        let mut a = paused_after_the_engine_idled_out(true);
+        a.person_back();
+        assert_eq!(sent(&mut a), vec![warm("c0")]);
+        a.person_back();
+        assert!(sent(&mut a).is_empty(), "not again within WARM_RETRY");
+        a.on_engine_event(Event::Ready { startup_ms: 900 });
+        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: vec!["c0".into()], from: Some(83.0) }]);
+        a.on_engine_event(Event::Warmed { catalog_id: "c0".into(), ms: 1200 });
+        a.on_engine_event(Event::Prefetched { catalog_id: "c0".into() });
+        a.person_back();
+        assert!(sent(&mut a).is_empty(), "the engine is up");
+        // The cursor moves while it waits: the paused song stays first, at its place.
+        key(&mut a, KeyCode::Down);
+        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: vec!["c0".into(), "c1".into()], from: Some(83.0) }]);
+        ch(&mut a, ' ');
+        let cmds = sent(&mut a);
+        assert_eq!(cmds, vec![Command::Play { catalog_id: "c0".into(), position: Some(83.0) }, prefetch(&["c1", "c2"])]);
+        assert!(!cmds.contains(&Command::Resume));
+    }
+
+    /// Windows' word (through the inbox: an unlock, a resume, the display on) and the window gaining
+    /// focus each say the person is back.
+    #[test]
+    fn windows_word_and_the_window_gaining_focus_each_say_the_person_is_back() {
+        let mut a = paused_after_the_engine_idled_out(true);
+        let (n, inbox) = crate::inbox::inbox();
+        a.set_inbox(inbox);
+        n.send(crate::Update::PersonBack);
+        a.poll_inbox();
+        assert_eq!(sent(&mut a), vec![warm("c0")]);
+        let mut b = paused_after_the_engine_idled_out(true);
+        b.window_input(prestissimo_protocol::window::WindowInput::Focused);
+        assert_eq!(sent(&mut b), vec![warm("c0")]);
+    }
+
+    /// The person coming back warms nothing unless a song waits paused with no engine: not while it
+    /// plays, not while the engine holds the paused song or is up already, not with no song, not
+    /// after a fatal error, not in the demo, and not with Settings' warm-up off.
+    #[test]
+    fn the_person_coming_back_warms_nothing_unless_a_song_waits_paused_with_no_engine() {
+        let mut a = app(5);
+        play_songs_from(&mut a, 0);
+        playing(&mut a, "c0", 10.0);
+        a.enable_auto_warm();
+        sent(&mut a);
+        a.person_back();
+        assert!(sent(&mut a).is_empty(), "playing");
+        ch(&mut a, ' ');
+        a.on_engine_event(Event::Paused { catalog_id: "c0".into(), position: 10.0 });
+        sent(&mut a);
+        a.person_back();
+        assert!(sent(&mut a).is_empty(), "the engine holds the paused song");
+        a.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        a.on_engine_event(Event::Ready { startup_ms: 900 });
+        sent(&mut a);
+        a.person_back();
+        assert!(sent(&mut a).is_empty(), "an engine is up already");
+
+        let mut none = app(5);
+        none.enable_auto_warm();
+        sent(&mut none);
+        none.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        none.last_warm = None;
+        none.person_back();
+        assert!(sent(&mut none).is_empty(), "no song waits paused");
+
+        let mut halted = paused_after_the_engine_idled_out(true);
+        halted.on_engine_event(Event::Error { catalog_id: None, message: "PlayReady is not available on this PC".into(), fatal: true });
+        sent(&mut halted);
+        halted.person_back();
+        assert!(sent(&mut halted).is_empty(), "no song can play");
+
+        let mut demo = paused_after_the_engine_idled_out(true);
+        demo.set_demo();
+        demo.person_back();
+        assert!(sent(&mut demo).is_empty(), "the demo's songs");
+
+        let mut off = paused_after_the_engine_idled_out(false);
+        off.person_back();
+        assert!(sent(&mut off).is_empty(), "Settings' warm-up is off");
     }
 
     #[test]

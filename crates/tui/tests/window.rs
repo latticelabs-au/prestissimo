@@ -294,10 +294,12 @@ fn two_windows_at_once_share_one_player() {
 fn ctrl_c_is_a_key_for_the_player() {
     let ctrl_c = TermEvent::Key(KeyEvent::new(TermKeyCode::Char('c'), KeyModifiers::CONTROL));
     assert_eq!(to_input(ctrl_c, || false), Some(WindowInput::Key(Key { code: KeyCode::Char('c'), modifiers: 2, kind: KeyKind::Press, pasted: false })));
-    // A resize says the new size. What the player never took (focus, the mouse) is let go, and
-    // so is a media key, which means nothing to it.
+    // A resize says the new size, and the window gaining focus says the person is back (issue
+    // #101). What the player never took (focus going elsewhere, the mouse) is let go, and so is a
+    // media key, which means nothing to it.
     assert_eq!(to_input(TermEvent::Resize(120, 40), || false), Some(WindowInput::Resize { width: 120, height: 40 }));
-    assert_eq!(to_input(TermEvent::FocusGained, || false), None);
+    assert_eq!(to_input(TermEvent::FocusGained, || false), Some(WindowInput::Focused));
+    assert_eq!(to_input(TermEvent::FocusLost, || false), None);
     let media = TermEvent::Key(KeyEvent::new(TermKeyCode::Media(MediaKeyCode::Play), KeyModifiers::NONE));
     assert!(matches!(to_input(media, || false), Some(WindowInput::Key(k)) if k.code == KeyCode::Null));
 }

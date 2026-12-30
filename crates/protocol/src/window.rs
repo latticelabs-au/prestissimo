@@ -1,7 +1,8 @@
 //! What an attached window and the player say to each other (see
 //! [`ControlRequest::Attach`](crate::control::ControlRequest::Attach)).
 //!
-//! The window sends [`WindowInput`], one JSON object per line: a key, or a new size. The player
+//! The window sends [`WindowInput`], one JSON object per line: a key, a new size, or the window
+//! gaining focus. The player
 //! sends [`WindowOutput`], framed: the terminal bytes to write, or a last word. Frames are bytes
 //! and not lines because a screen holds any byte.
 //!
@@ -30,6 +31,9 @@ pub enum WindowInput {
     Key(Key),
     /// The window's new size, in cells. The player draws the whole screen again at that size.
     Resize { width: u16, height: u16 },
+    /// The window gained focus (its terminal said so): the person is looking at it, and the player
+    /// warms what a paused song needs. A terminal that does not report focus never sends it.
+    Focused,
 }
 
 /// A key as crossterm reports it, without crossterm: the window turns its event into this and
@@ -269,6 +273,13 @@ mod tests {
         let line = serde_json::to_string(&input).unwrap();
         assert_eq!(line, r#"{"input":"resize","width":200,"height":60}"#);
         assert_eq!(serde_json::from_str::<WindowInput>(&line).unwrap(), input);
+    }
+
+    #[test]
+    fn the_window_gaining_focus_round_trips_as_one_line() {
+        let line = serde_json::to_string(&WindowInput::Focused).unwrap();
+        assert_eq!(line, r#"{"input":"focused"}"#);
+        assert_eq!(serde_json::from_str::<WindowInput>(&line).unwrap(), WindowInput::Focused);
     }
 
     #[test]
