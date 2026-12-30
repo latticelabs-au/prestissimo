@@ -31,7 +31,8 @@
 //!
 //! With no audio output nothing is prepared, built or warmed ahead (issue #102): each round would ask
 //! Apple for a license to build a song that cannot play. The engine finds out by looking before it
-//! builds, or by a build that fails for want of one, says so once ([`Event::NoOutputDevice`]), and
+//! builds, or by a build that fails for want of one, tells a Play that waits for one, once
+//! ([`Event::NoOutputDevice`], never with no Play waiting: see [`Outputs::told`]), and
 //! builds again when Windows says an output arrived ([`Msg::Outputs`], from the endpoint
 //! notifications the real engine registers for), never on a timer. A song whose build ahead failed
 //! in any other way is not prepared ahead again until then either, so no failure can loop.
@@ -280,8 +281,10 @@ struct Outputs {
     /// Windows has no output, as the last look or a build found: nothing is prepared, built or
     /// warmed ahead until one arrives ([`Outputs::arrived`]).
     away: bool,
-    /// The app was told ([`Event::NoOutputDevice`]) since the output went away: it is told once, and
-    /// again only after one arrived (or for a new Play, which waits for one and hears it for itself).
+    /// The Play that waits was told there is no output ([`Event::NoOutputDevice`]): each Play is told
+    /// once, and only a Play is. The app shows the wait until the song plays, so a missing output
+    /// with nothing waiting goes to the log only: the app could not take the warning back when an
+    /// output arrives, and would say playback waits when nothing does.
     told: bool,
     /// Songs whose build ahead failed, for want of an output or any other way: not prepared or built
     /// ahead again until an output arrives, so a build that keeps failing cannot ask Apple for a
@@ -290,12 +293,17 @@ struct Outputs {
 }
 
 impl Outputs {
-    /// Windows has no output: nothing more is done ahead, and the app hears it once.
-    fn went_away(&mut self, out: &impl Say) {
+    /// Windows has no output: nothing more is done ahead until one arrives.
+    fn went_away(&mut self) {
         if !self.away {
             eprintln!("no audio output: nothing is prepared or built ahead until Windows says one arrived");
         }
         self.away = true;
+    }
+
+    /// A Play waits and Windows has no output: the app hears it, once for this Play.
+    fn play_waits(&mut self, out: &impl Say) {
+        self.went_away();
         if !self.told {
             self.told = true;
             out.emit(Event::NoOutputDevice);
@@ -314,10 +322,10 @@ impl Outputs {
     /// an output arrives. A failure for want of an output (one that went as the pipeline was built,
     /// see [`is_no_output`]) is the output going away, when there is none now (`output_now`, asked
     /// only then): another may be the default already.
-    fn build_failed(&mut self, id: &str, why: &str, output_now: impl FnOnce() -> bool, out: &impl Say) {
+    fn build_failed(&mut self, id: &str, why: &str, output_now: impl FnOnce() -> bool) {
         self.unbuildable.insert(id.to_string());
         if is_no_output(why) && !output_now() {
-            self.went_away(out);
+            self.went_away();
         }
     }
 }
@@ -435,9 +443,9 @@ fn tracks<T>(track: Option<T>, next: Option<T>, second: Option<T>, warm_track: O
 /// Builds `id`, prepared, paused where its audio begins, so a Play of it is just "start", on an
 /// output that is there. None when it is not built: there is no output (then nothing more is built
 /// ahead until one arrives), or the build failed, which [`Outputs::build_failed`] notes.
-fn build_ahead<M: Media, O: Say>(media: &M, out: &O, prepared: &mut HashMap<String, M::Song>, id: &str, volume: f64, outputs: &mut Outputs) -> Option<M::Track> {
+fn build_ahead<M: Media>(media: &M, prepared: &mut HashMap<String, M::Song>, id: &str, volume: f64, outputs: &mut Outputs) -> Option<M::Track> {
     if !media.output_available() {
-        outputs.went_away(out);
+        outputs.went_away();
         return None;
     }
     let prep = prepared.remove(id)?;
@@ -449,7 +457,7 @@ fn build_ahead<M: Media, O: Say>(media: &M, out: &O, prepared: &mut HashMap<Stri
         Err(e) => {
             let why = format!("{e:#}");
             eprintln!("pre-building {id} failed: {why}");
-            outputs.build_failed(id, &why, || media.output_available(), out);
+            outputs.build_failed(id, &why, || media.output_available());
             None
         }
     }
@@ -487,7 +495,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
     let mut last_device_check = Instant::now() - DEVICE_RECHECK;
     let mut outputs = Outputs::default();
     if output_away {
-        outputs.went_away(out);
+        outputs.went_away();
     }
     let mut play_asked = Instant::now();
     let mut auto_advanced: Option<(String, Instant)> = None;
@@ -767,7 +775,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             // With no output a warm-up could not play, and its song is not licensed
                             // for nothing: the seed warms once one arrives.
                             if outputs.away || !media.output_available() {
-                                outputs.went_away(out);
+                                outputs.went_away();
                             } else {
                                 if !prepared.contains_key(&catalog_id) && !inflight.contains(&catalog_id) {
                                     inflight.insert(catalog_id.clone());
@@ -880,12 +888,12 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             eprintln!("warm-up failed to start: {why}");
                             warming = None;
                             if is_no_output(&why) && !media.output_available() {
-                                outputs.went_away(out);
+                                outputs.went_away();
                             }
                         }
                     }
                 } else {
-                    outputs.went_away(out);
+                    outputs.went_away();
                 }
             }
         }
@@ -936,7 +944,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         warming = None;
                         warm_asked = None;
                         if is_no_output(&m) && !media.output_available() {
-                            outputs.went_away(out);
+                            outputs.went_away();
                         }
                     }
                     _ => {}
@@ -967,7 +975,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                     }
                     last_active = Instant::now();
                 } else {
-                    outputs.went_away(out);
+                    outputs.play_waits(out);
                 }
             }
         }
@@ -1014,7 +1022,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 if let Some(t) = slot.take() {
                     media.retire(t);
                 }
-                outputs.build_failed(&id, &m, || media.output_available(), out);
+                outputs.build_failed(&id, &m, || media.output_available());
             }
         }
         if end.is_some() {
@@ -1133,7 +1141,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         if next.is_none() && pending.is_none() && !outputs.away {
             if let Some(id) = wanted.first().filter(|id| prepared.contains_key(*id) && !outputs.unbuildable.contains(*id)) {
                 if track.as_ref().is_none_or(|t| t.id() != id.as_str()) {
-                    next = build_ahead(media, out, &mut prepared, id, volume, &mut outputs);
+                    next = build_ahead(media, &mut prepared, id, volume, &mut outputs);
                 }
             }
         }
@@ -1143,7 +1151,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
             let first = wanted.first();
             let first_done = next.is_some() || first.is_some_and(|f| failed.contains_key(f) || outputs.unbuildable.contains(f));
             if let Some(id) = wanted.get(1).filter(|id| first_done && Some(*id) != first && prepared.contains_key(*id) && !outputs.unbuildable.contains(*id)) {
-                second = build_ahead(media, out, &mut prepared, id, volume, &mut outputs);
+                second = build_ahead(media, &mut prepared, id, volume, &mut outputs);
             }
         }
 
@@ -1916,8 +1924,8 @@ mod tests {
 
     /// The output goes while the song under the cursor dwells: it is prepared once (one license) and
     /// then waits, prepared, however many passes run and whatever else is wanted. Nothing is built,
-    /// nothing more is prepared, and the app hears it once. When Windows says an output arrived, the
-    /// song is built, and what else is wanted is prepared, once each.
+    /// nothing more is prepared, and the app is told nothing, since no Play waits. When Windows says
+    /// an output arrived, the song is built, and what else is wanted is prepared, once each.
     #[test]
     fn with_no_output_a_song_is_prepared_once_and_built_when_one_arrives() {
         let stand = Stand::new(true);
@@ -1926,7 +1934,7 @@ mod tests {
         script.push(Step::Check(Box::new(|s, heard| {
             assert_eq!(s.preparations_of("a"), 1);
             assert!(s.built.borrow().is_empty(), "nothing is built with no output");
-            assert_eq!(no_output_told(heard), 1);
+            assert_eq!(no_output_told(heard), 0, "no Play waits");
         })));
         // More is wanted, the dwell passes again, and many passes run: nothing more goes to Apple.
         script.push(prefetch(&["a", "b"]));
@@ -1936,7 +1944,7 @@ mod tests {
         script.push(Step::Check(Box::new(|s, heard| {
             assert_eq!(*s.prepared.borrow(), vec![("a".to_string(), 0.0)], "no preparation while there is no output");
             assert!(s.built.borrow().is_empty());
-            assert_eq!(no_output_told(heard), 1, "said once");
+            assert_eq!(no_output_told(heard), 0);
         })));
         script.extend(output_arrives());
         script.extend(passes(3));
@@ -1944,7 +1952,7 @@ mod tests {
         assert_eq!(stand.preparations_of("a"), 1, "the song prepared while there was no output is the one built");
         assert_eq!(*stand.built.borrow(), vec![("a".to_string(), 0.0, false)], "built ahead once the output arrived");
         assert_eq!(stand.preparations_of("b"), 1, "the rest is prepared again too, once");
-        assert_eq!(no_output_told(&heard), 1);
+        assert_eq!(no_output_told(&heard), 0);
     }
 
     /// The output goes as the song is built (Windows had one when the loop looked): the build fails
@@ -1961,7 +1969,7 @@ mod tests {
         script.push(Step::Check(Box::new(|s, heard| {
             assert_eq!(s.preparations_of("a"), 1, "no new license request while there is no output");
             assert!(s.built.borrow().is_empty());
-            assert_eq!(no_output_told(heard), 1);
+            assert_eq!(no_output_told(heard), 0, "no Play waits");
         })));
         script.extend(output_arrives());
         script.extend(passes(3));
@@ -1970,7 +1978,7 @@ mod tests {
         let (heard, _) = drive(&stand, script);
         assert_eq!(stand.preparations_of("a"), 2, "prepared once more when the output arrived, and no more");
         assert_eq!(stand.builds_of("a"), 1);
-        assert_eq!(no_output_told(&heard), 1);
+        assert_eq!(no_output_told(&heard), 0);
     }
 
     /// A pipeline built ahead that fails for want of an output (it went after the build) is not
@@ -1990,14 +1998,14 @@ mod tests {
         script.extend(passes(30));
         script.push(Step::Check(Box::new(|s, heard| {
             assert_eq!(s.preparations_of("a"), 1, "no new license request while there is no output");
-            assert_eq!(no_output_told(heard), 1);
+            assert_eq!(no_output_told(heard), 0, "no Play waits");
         })));
         script.extend(output_arrives());
         script.extend(passes(3));
         let (heard, _) = drive(&stand, script);
         assert_eq!(stand.preparations_of("a"), 2);
         assert_eq!(stand.builds_of("a"), 2, "built again once the output arrived");
-        assert_eq!(no_output_told(&heard), 1);
+        assert_eq!(no_output_told(&heard), 0);
     }
 
     /// A build that fails any other way (no audio track in what Apple sent, say) is not prepared
@@ -2028,7 +2036,7 @@ mod tests {
         script.push(Step::Check(Box::new(|s, heard| {
             assert_eq!(*s.prepared.borrow(), vec![("a".to_string(), 83.0)]);
             assert!(s.built.borrow().is_empty());
-            assert!(no_output_told(heard) >= 1, "the Play hears that it waits for an output");
+            assert_eq!(no_output_told(heard), 1, "the Play hears once that it waits for an output");
             assert_eq!(s.dues.borrow().last(), Some(&None), "asleep until a message: no device timer");
         })));
         script.extend(output_arrives());
@@ -2037,6 +2045,34 @@ mod tests {
         assert_eq!(*stand.built.borrow(), vec![("a".to_string(), 83.0, true)], "started at its place");
         assert_eq!(stand.preparations_of("a"), 1);
         assert_eq!(heard.count(|e| matches!(e, Event::Playing { catalog_id, .. } if catalog_id == "a")), 1);
+    }
+
+    /// Only a Play that waits for an output is told there is none, once for that Play: a warm-up, a
+    /// prefetch or a build ahead that finds none says nothing, since the app could not take the
+    /// warning back when an output arrives with nothing playing. The Play plays when one arrives (its
+    /// Playing ends the warning in the app), and the next Play that waits is told again.
+    #[test]
+    fn only_a_play_that_waits_for_an_output_is_told_there_is_none_once_for_each_play() {
+        let stand = Stand::new(false);
+        let mut script = vec![cmd(Command::Warm { catalog_id: "a".into() }), prefetch(&["a", "b"]), dwell()];
+        script.extend(passes(5));
+        script.push(Step::Check(Box::new(|_, heard| assert_eq!(no_output_told(heard), 0, "no Play waits"))));
+        script.push(play_at("a", None));
+        script.extend(passes(10));
+        script.push(Step::Check(Box::new(|_, heard| assert_eq!(no_output_told(heard), 1, "the Play waits: told once"))));
+        script.extend(output_arrives());
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|_, heard| {
+            assert_eq!(played(heard, "a"), 1);
+            assert_eq!(no_output_told(heard), 1);
+        })));
+        // The output goes again, and the next Play waits for one: it is told too.
+        script.push(Step::Act(Box::new(|s| s.output.set(false))));
+        script.push(play_at("b", None));
+        script.extend(passes(10));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(no_output_told(&heard), 2);
+        assert_eq!(played(&heard, "b"), 0);
     }
 
     /// Without Windows' word on outputs, a Play waiting for one still looks every
@@ -2057,7 +2093,8 @@ mod tests {
     }
 
     /// With no output as the engine starts, nothing warms (no seed, and a Warm asks Apple for
-    /// nothing) and the app hears it once. When Windows says an output arrived, the seed warms.
+    /// nothing), and the app is told nothing (no Play waits). When Windows says an output arrived, the
+    /// seed warms.
     #[test]
     fn with_no_output_nothing_warms_until_one_arrives_and_then_the_seed_does() {
         let mut stand = Stand::new(false);
@@ -2067,14 +2104,14 @@ mod tests {
         script.push(Step::Check(Box::new(|s, heard| {
             assert!(s.prepared.borrow().is_empty(), "a warm-up with no output asks Apple for nothing");
             assert!(s.built.borrow().is_empty(), "the seed does not warm with no output");
-            assert_eq!(no_output_told(heard), 1);
+            assert_eq!(no_output_told(heard), 0, "no Play waits");
         })));
         script.extend(output_arrives());
         script.extend(passes(2));
         let (heard, _) = drive(&stand, script);
         assert_eq!(*stand.built.borrow(), vec![("seed".to_string(), 0.0, true)], "the seed warms once an output arrives");
         assert!(stand.prepared.borrow().is_empty());
-        assert_eq!(no_output_told(&heard), 1);
+        assert_eq!(no_output_told(&heard), 0);
     }
 
     /// A song whose build ahead failed is not among those prepared ahead; the rest are.

@@ -84,7 +84,9 @@ pub enum Event {
     Position { catalog_id: String, position: f64, duration: f64 },
     Ended { catalog_id: String },
     Prefetched { catalog_id: String },
-    /// No speakers or headphones are active; playback waits for one.
+    /// No speakers or headphones are active, and a Play waits for one: playback starts when one
+    /// arrives, and its Playing ends the wait. Sent once for each Play that waits, and never while
+    /// none does (a warm-up or a prefetch that finds no output only stops preparing ahead).
     NoOutputDevice,
     /// Something failed: about the song `catalog_id`, or the engine itself when None.
     Error {

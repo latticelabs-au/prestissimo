@@ -60,8 +60,8 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
   a resume, not a cold start, and Next is as fast as ever. If nothing plays, that engine exits
   again after 10 minutes.
 - With no speakers or headphones connected, the engine prepares nothing ahead (no requests to
-  Apple), says once that there is no audio output, and gets the next song ready when Windows says
-  one is connected.
+  Apple) and gets the next song ready when Windows says one is connected. A song you play then
+  waits for one, and the status line says so until it plays.
 
 ## Install
 
