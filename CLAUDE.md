@@ -354,9 +354,9 @@ Four executables, all built into `target\release` and expected to sit in one fol
     what plays and the song after it (`peek`), warms its engine and builds that song at the place it
     plays at (and prepares the next one from its start, without building it, and without `held`:
     the engine builds on the thread that reads the Play, so a second build would hold the switch
-    up) while the old player plays on, so the switch is a prepared start. It sends the engine the Play as the answer arrives (`HandedOver::started`), not
-    once the old player has exited and this one has started: the old engine is muted the moment it
-    answers. The app then takes the song in with no second Play, and what the engine said waits in
+    up) while the old player plays on, so the switch is a prepared start. It sends the engine the
+    Play as the answer arrives (`HandedOver::started`), not once the old player has exited and this
+    one has started: the old engine is muted the moment it answers. The app then takes the song in with no second Play, and what the engine said waits in
     the link until it has (`App::hold_engine_events_for_started_play`). A player that would refuse is never
     prepared for, so a refusal comes as fast as ever. `install.ps1` starts the new player after it
     replaces the programs, but only when a player from the install folder was running and the
