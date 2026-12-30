@@ -13,7 +13,8 @@ use crate::apple::Client;
 use crate::drm::{Drm, License, Renew};
 use crate::fatal::{check_token, Call};
 use crate::hls::{self, MediaPlaylist};
-use crate::radio::{self, Live};
+use crate::machine::RENEW_MARGIN;
+use crate::radio::{self, Live, LiveKey};
 use prestissimo_media::fmp4::{Output, Sample, SampleReader};
 use prestissimo_media::win::{playready, protected_source};
 use anyhow::{anyhow, Context, Result};
@@ -65,7 +66,8 @@ struct Store {
     closed: bool,
     /// A live track: seconds of audio in the source so far (its gap, see [`at_gap`]).
     live_until: Option<f64>,
-    /// A live track: the licenses of the keys its stream moved on to (kept while it plays).
+    /// A live track: the licenses of the keys its stream moved on to, and their renewals (kept while
+    /// it plays, until they run out: see [`renew_live_keys`]).
     licenses: Vec<License>,
     /// Bumped by a seek and by the engine running short of samples: wakes a resting streamer.
     nudges: u64,
@@ -755,8 +757,12 @@ impl Track {
         self.serial
     }
 
-    /// When the newest licence it holds runs out; None when it holds none (the seed).
+    /// When the newest licence it holds runs out; None when it holds none (the seed), and for a live
+    /// station, whose streamer renews the licences of its keys itself ([`renew_live_keys`]).
     pub fn licence_expires(&self) -> Option<Instant> {
+        if self.live {
+            return None;
+        }
         self.licences.iter().filter_map(|l| l.expires).max()
     }
 
@@ -930,17 +936,22 @@ fn live_streamer(
         if behind {
             eprintln!("the live stream moved on past segment {}: going on from {}", live.next_seq, pl.media_sequence);
         }
+        renew_live_keys(&pl, &mut live, dl);
         let news = first < pl.segments.len();
         for seg in &pl.segments[first..] {
             if !dl.is_open() {
                 return Ok(());
             }
+            // A key it has no licence for (a new one, or one whose licence ran out) is licensed
+            // before its first segment is fed.
             if let Some(key) = seg.key.map(|k| &pl.keys[k]) {
-                if !live.keys.contains(&key.uri) {
+                let now = Instant::now();
+                if !live.keys.iter().any(|k| k.uri == key.uri && k.expires.is_none_or(|e| e > now)) {
                     match (live.relicense)(key) {
                         Ok(lic) => {
+                            live.keys.retain(|k| k.uri != key.uri);
+                            live.keys.push(LiveKey { uri: key.uri.clone(), expires: lic.expires, renewal: Default::default() });
                             dl.lock().licenses.push(lic);
-                            live.keys.push(key.uri.clone());
                         }
                         Err(e) => {
                             // What is buffered plays out; the track stops at the gap (Track::poll).
@@ -1002,6 +1013,40 @@ fn live_streamer(
         }
         if !dl.pause(radio::live_refresh(pl.target_duration, news)) {
             return Ok(());
+        }
+    }
+}
+
+/// Renews the licences of the keys a live station's playlist names now (`pl`, just read) that come
+/// within [`RENEW_MARGIN`] of running out ([`radio::keys_to_renew`]), as the engine's loop renews a
+/// song's, but here: the streamer reads the playlist every target duration anyway, and only it knows
+/// which keys the stream uses. A renewal that fails is tried again at a later reading (sooner at
+/// first), and the station plays on meanwhile on the licence it has. The licences of the stream's
+/// keys that ran out are let go.
+fn renew_live_keys(pl: &radio::StreamPlaylist, live: &mut Live, dl: &Download) {
+    for key in radio::keys_to_renew(pl, &live.keys, Instant::now(), RENEW_MARGIN) {
+        let Some(held) = live.keys.iter_mut().find(|k| k.uri == key.uri) else { continue };
+        let left = held.expires.map_or(0.0, |e| e.saturating_duration_since(Instant::now()).as_secs_f64());
+        match (live.relicense)(key) {
+            Ok(lic) => {
+                held.renewal.answered(true, Instant::now());
+                held.expires = lic.expires;
+                let lasts = lic.expires.map_or(0.0, |e| e.saturating_duration_since(Instant::now()).as_secs_f64());
+                eprintln!("renewed the licence of a key of the live stream ({left:.0} s were left): it runs out in {lasts:.0} s");
+                // Those that ran out go, closed here (a call into Windows) and not under the lock.
+                let spent: Vec<License> = {
+                    let mut st = dl.lock();
+                    st.licenses.push(lic);
+                    let (spent, kept) = std::mem::take(&mut st.licenses).into_iter().partition(|l| l.expires.is_some_and(|e| e <= Instant::now()));
+                    st.licenses = kept;
+                    spent
+                };
+                drop(spent);
+            }
+            Err(e) => {
+                let failures = held.renewal.answered(false, Instant::now());
+                eprintln!("renewing the licence of a key of the live stream failed ({failures} in a row, {left:.0} s left; tried again at a later reading): {e:#}");
+            }
         }
     }
 }

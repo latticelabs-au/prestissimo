@@ -82,11 +82,23 @@ pub struct Live {
     pub media_url: String,
     /// The next segment to play.
     pub next_seq: u64,
-    /// The key URIs licensed so far.
-    pub keys: Vec<String>,
+    /// The keys licensed so far.
+    pub keys: Vec<LiveKey>,
     /// The init segment in force.
     pub init: Part,
     pub relicense: Relicense,
+}
+
+/// A key of a live stream that was licensed: its streamer renews the licence while the stream
+/// names the key, and licenses it afresh should the stream come back to it after it ran out
+/// (crate::player). Apple's licences run out 15 minutes after they are taken (issue #106).
+pub struct LiveKey {
+    /// Its `EXT-X-KEY` URI.
+    pub uri: String,
+    /// When its newest licence runs out.
+    pub expires: Option<Instant>,
+    /// What its renewals did so far.
+    pub renewal: crate::machine::Renewal,
 }
 
 // ---- playlists -----------------------------------------------------------------------------------
@@ -353,6 +365,26 @@ pub fn live_refresh(target_duration: f64, news: bool) -> Duration {
     Duration::from_secs_f64(if news { target } else { (target / 2.0).max(1.0) })
 }
 
+/// The keys of a live stream's playlist (`pl`, just read) whose licences its streamer renews now
+/// (crate::player): each key the playlist names that was licensed (`held`) and whose licence has not
+/// run out, once it comes within `margin` of its end ([`crate::machine::renew_due`]: after a renewal
+/// that failed, once its next try is due). A key the playlist no longer names is left to run out,
+/// and one whose licence ran out is licensed afresh as its next segment comes.
+pub fn keys_to_renew<'a>(pl: &'a StreamPlaylist, held: &[LiveKey], now: Instant, margin: Duration) -> Vec<&'a StreamKey> {
+    let mut named: Vec<usize> = pl.segments.iter().filter_map(|s| s.key).collect();
+    named.sort_unstable();
+    named.dedup();
+    named
+        .into_iter()
+        .filter_map(|i| pl.keys.get(i))
+        .filter(|key| {
+            held.iter().find(|k| k.uri == key.uri).is_some_and(|k| {
+                k.expires.filter(|e| *e > now).and_then(|e| crate::machine::renew_due(e, margin, Some(&k.renewal))).is_some_and(|due| due <= now)
+            })
+        })
+        .collect()
+}
+
 /// The segments from `from` on as the player's playlist (a file per segment).
 pub fn media_playlist(pl: &StreamPlaylist, init: &Part) -> MediaPlaylist {
     let seg = |s: &StreamSegment| match s.part.range {
@@ -419,11 +451,14 @@ pub fn prepare(client: &Client, drm: &Arc<Drm>, id: &str, position: f64) -> Resu
     };
     let license = relicense(&key)?;
     let license_ms = t0.elapsed().as_millis() as u64;
-    // The track renews the licence of the key it starts on, as a song does (see crate::drm).
-    let renew: crate::drm::Renew = {
+    // An episode (one key, an hour or more) has its licence renewed by the engine's loop, as a song
+    // does (see crate::drm). A live station's streamer renews the licences of every key its stream
+    // names, this one included (crate::player), so the loop has none to renew.
+    let renew: Option<crate::drm::Renew> = (!live).then(|| {
         let (relicense, key) = (relicense.clone(), key.clone());
-        Arc::new(move || relicense(&key))
-    };
+        Arc::new(move || relicense(&key)) as crate::drm::Renew
+    });
+    let first_key = LiveKey { uri: key.uri.clone(), expires: license.expires, renewal: Default::default() };
     let (init, first, bytes_ms) = bytes.join().map_err(|_| anyhow!("first-bytes thread panicked"))??;
     let mut playlist = media_playlist(&pl, &init_part);
     playlist.key_uri = key.uri.clone();
@@ -433,7 +468,7 @@ pub fn prepare(client: &Client, drm: &Arc<Drm>, id: &str, position: f64) -> Resu
         catalog_id: id.to_string(),
         playlist,
         license,
-        renew: Some(renew),
+        renew,
         init,
         start_segment: start,
         first,
@@ -441,7 +476,7 @@ pub fn prepare(client: &Client, drm: &Arc<Drm>, id: &str, position: f64) -> Resu
         lookup_ms,
         license_ms,
         bytes_ms,
-        live: live.then(|| Live { media_url, next_seq: seg.seq + 1, keys: vec![key.uri], init: init_part, relicense }),
+        live: live.then(|| Live { media_url, next_seq: seg.seq + 1, keys: vec![first_key], init: init_part, relicense }),
         rebase: true,
     })
 }
@@ -576,6 +611,54 @@ seg104.mp4
         assert_eq!(100 * s - rebase(base, 100 * s, fed, false), 48 * s);
         // Nothing fed yet: the base as it was.
         assert_eq!(rebase(base, 0, None, true), base);
+    }
+
+    /// A live window whose stream moves from one key to another: 3 segments under the first, then 2
+    /// under the second.
+    fn two_key_window() -> StreamPlaylist {
+        let (pr, _) = object_b64();
+        let mut t = live_playlist(100, 3);
+        t.push_str(&keys(&pr, "next"));
+        t.push_str("#EXTINF:16.0,\nseg103.mp4\n#EXTINF:16.0,\nseg104.mp4\n");
+        parse_stream(&t, "https://h/p.m3u8").unwrap()
+    }
+
+    /// A key of a live stream that was licensed, and whose licence runs out at `expires`.
+    fn held(key: &StreamKey, expires: Instant) -> LiveKey {
+        LiveKey { uri: key.uri.clone(), expires: Some(expires), renewal: Default::default() }
+    }
+
+    /// The streamer renews a key's licence the margin before it runs out, while the playlist names the
+    /// key: not one it no longer names, nor one never licensed or run out (those are licensed afresh as
+    /// their next segment comes), and after a renewal that failed, once its next try is due.
+    #[test]
+    fn a_live_streams_keys_are_renewed_while_it_names_them_before_their_licences_run_out() {
+        let pl = two_key_window();
+        assert_eq!(pl.keys.len(), 2);
+        let (first, second) = (&pl.keys[0], &pl.keys[1]);
+        let now = Instant::now();
+        let margin = Duration::from_secs(90);
+        let secs = Duration::from_secs;
+        let uris = |keys: Vec<&StreamKey>| keys.into_iter().map(|k| k.uri.clone()).collect::<Vec<_>>();
+        // The first runs out within the margin, the second does not.
+        let both = [held(first, now + secs(60)), held(second, now + secs(600))];
+        assert_eq!(uris(keys_to_renew(&pl, &both, now, margin)), [first.uri.clone()]);
+        // Neither within the margin yet.
+        let fresh = [held(first, now + secs(100)), held(second, now + secs(600))];
+        assert!(keys_to_renew(&pl, &fresh, now, margin).is_empty());
+        // Run out, or never licensed: licensed afresh as their next segment comes, not renewed.
+        let spent = [held(first, now - secs(1))];
+        assert!(keys_to_renew(&pl, &spent, now, margin).is_empty());
+        // A key the stream moved away from (the window no longer names it) is left to run out.
+        let gone = parse_stream(&live_playlist(200, 3).replace("a49728e5", "later"), "https://h/p.m3u8").unwrap();
+        assert!(keys_to_renew(&gone, &both, now, margin).is_empty());
+        // A renewal failed a second ago: tried again half a second after it, so now; one that failed
+        // just now waits for its next try.
+        let mut failed = held(first, now + secs(60));
+        failed.renewal.answered(false, now - secs(1));
+        assert_eq!(keys_to_renew(&pl, std::slice::from_ref(&failed), now, margin).len(), 1);
+        failed.renewal.answered(false, now);
+        assert!(keys_to_renew(&pl, std::slice::from_ref(&failed), now, margin).is_empty());
     }
 
     #[test]
