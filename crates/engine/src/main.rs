@@ -72,7 +72,7 @@ fn main() -> Result<()> {
         let t = Instant::now();
         prestissimo_media::win::ensure_com();
         let client = apple::Client::new()?;
-        let drm = drm::Drm::open()?;
+        let drm = std::sync::Arc::new(drm::Drm::open()?);
         eprintln!("[{:>6} ms] client and DRM module ready", t.elapsed().as_millis());
         if warm_first {
             // Encrypted bytes only: stream lookup and the first segment, no license request.
@@ -84,7 +84,7 @@ fn main() -> Result<()> {
             let (tx, _rx) = std::sync::mpsc::channel();
             let session = prestissimo_media::win::playready::session(&drm.cdm, tx)?; // no request, no license
             let p = player::Prepared {
-                catalog_id: id.clone(), playlist: pl, license: drm::License { session }, init: all, start_segment: 0, first,
+                catalog_id: id.clone(), playlist: pl, license: drm::License { session, expires: None }, renew: None, init: all, start_segment: 0, first,
                 prepared_at: Instant::now(), lookup_ms: 0, license_ms: 0, bytes_ms: 0, live: None, rebase: false,
             };
             let w0 = Instant::now();

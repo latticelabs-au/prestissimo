@@ -18,9 +18,9 @@
 //! block, and neither the report nor the exit may wait on it for ever.
 
 use crate::apple::Client;
-use crate::drm::Drm;
+use crate::drm::{Drm, License};
 use crate::fatal::{fatal_of, forget_dev_token, playready_unavailable, start_client, user_token_present, Fatal};
-use crate::machine::{run, Exit, Media, Msg, Pipeline, Say, Song, Start};
+use crate::machine::{run, Exit, Media, Msg, Pipeline, Say, Song, Start, RENEW_MARGIN};
 use crate::meter;
 use crate::outbox::Outbox;
 use crate::player::{load_seed, prepare, retire, save_seed, Prepared, Track, TrackEvent, Waker};
@@ -87,9 +87,27 @@ impl Song for Prepared {
     fn timings(&self) -> (u64, u64, u64) {
         (self.lookup_ms, self.license_ms, self.bytes_ms)
     }
+
+    fn licence_expires(&self) -> Option<Instant> {
+        self.license.expires
+    }
 }
 
 impl Pipeline for Track {
+    type Licence = License;
+
+    fn serial(&self) -> u64 {
+        Track::serial(self)
+    }
+
+    fn licence_expires(&self) -> Option<Instant> {
+        Track::licence_expires(self)
+    }
+
+    fn keep_licence(&mut self, licence: License) {
+        Track::keep_licence(self, licence)
+    }
+
     fn id(&self) -> &str {
         &self.catalog_id
     }
@@ -140,8 +158,8 @@ impl Pipeline for Track {
 struct Real {
     client: Client,
     drm: Arc<Drm>,
-    /// The loop's channel, for finished preparations.
-    tx: mpsc::Sender<Msg<Prepared>>,
+    /// The loop's channel, for finished preparations and renewals.
+    tx: mpsc::Sender<Msg<Prepared, License>>,
     /// Wakes the loop when a pipeline has events.
     waker: Waker,
 }
@@ -195,6 +213,27 @@ impl Media for Real {
     fn seed(&self) -> Option<Prepared> {
         load_seed(&self.drm)
     }
+
+    fn renew(&self, track: &Track) {
+        let (renew, serial, tx) = (track.renewer(), track.serial(), self.tx.clone());
+        let id = track.catalog_id.clone();
+        std::thread::spawn(move || {
+            prestissimo_media::win::ensure_com();
+            let r = without_panics(&format!("renewing the licence of {id}"), || match renew {
+                Some(renew) => renew(),
+                None => Err(anyhow::anyhow!("{id} has no licence to renew")),
+            });
+            let _ = tx.send(Msg::Renewed(serial, r));
+        });
+    }
+
+    fn let_go(&self, licence: License) {
+        // Closing its session is a call into Windows: not on the loop's thread.
+        let _ = std::thread::Builder::new().name("licence-close".into()).spawn(move || {
+            prestissimo_media::win::ensure_com();
+            drop(licence);
+        });
+    }
 }
 
 /// The seed warm-up's song id (see crate::player::load_seed).
@@ -224,7 +263,7 @@ pub fn serve() -> Result<()> {
         Ok(drm) => Arc::new(drm),
         Err(e) => return exit_fatal(out, playready_unavailable(&e), &e, || {}),
     };
-    let (tx, rx) = mpsc::channel::<Msg<Prepared>>();
+    let (tx, rx) = mpsc::channel::<Msg<Prepared, License>>();
     let waker: Waker = {
         let tx = std::sync::Mutex::new(tx.clone());
         Arc::new(move || {
@@ -322,7 +361,7 @@ pub fn serve() -> Result<()> {
         }
         msg
     };
-    let start = Start { seed, idle_limit, position_every, output, notified: watch.is_some() };
+    let start = Start { seed, idle_limit, position_every, output, notified: watch.is_some(), renew_margin: RENEW_MARGIN };
     let exit = run(&media, &out, next_msg, start);
     drop(watch);
     match exit {

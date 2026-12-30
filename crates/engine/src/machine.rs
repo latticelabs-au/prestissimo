@@ -43,6 +43,19 @@
 //! until then either, so no failure can loop; one that lost its output while another is there is
 //! built again on that one, once.
 //!
+//! Licences (issue #106): Apple's run out 15 minutes after they are taken, and Windows says nothing
+//! as one does (no renewal message, the key stays "usable"): a pipeline whose licence ran out stops
+//! as it decrypts on. So every pipeline the loop holds (the song playing, the song built ahead, the
+//! second song of a held set) has its licence renewed [`Start::renew_margin`] before it runs out:
+//! the [`Media`] takes a fresh licence for the same key in a new session of the same module, on a
+//! worker, and the pipeline keeps it for as long as it lives ([`Msg::Renewed`]). It does so again for
+//! each new licence, so a song of any length plays through. A renewal that fails is tried again,
+//! sooner at first, until the licence runs out ([`renew_due`]); it never stops playback. The
+//! renewal's time is one of the loop's timers only while a pipeline holds a licence. A song built
+//! ahead with less than the margin left when it is to start starts once its licence is renewed (the
+//! Play waits for that renewal alone, see [`Starting`]), and does not start by itself as the song
+//! before it ends: the app's Play for it does.
+//!
 //! The loop does nothing to Windows or Apple itself: it asks a [`Media`] (the real one in
 //! crate::serve builds protected pipelines and prepares songs over the network), and says what
 //! happens through a [`Say`]. So a test drives the very loop the engine runs, with a stand-in for
@@ -55,8 +68,22 @@ use prestissimo_protocol::{Command, Event};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-/// Prepared tracks older than this are dropped (Apple asks for license renewal after ~13 min).
+/// Prepared tracks older than this are dropped: their licence runs out 15 minutes after it was
+/// taken, and only a built pipeline's licence is renewed (see the module docs).
 const PREPARED_TTL: Duration = Duration::from_secs(600);
+/// How long before a licence runs out the engine takes a fresh one ([`Start::renew_margin`]): about
+/// 13.5 minutes into one of Apple's, with time for several tries should the network fail.
+pub(crate) const RENEW_MARGIN: Duration = Duration::from_secs(90);
+/// What a licence lasts when Windows does not say ([`licence_runs_out`]): Apple's, measured from
+/// when it was asked for (917 s, 902 s and 902 s for three songs).
+pub(crate) const LICENCE_LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// A licence Windows says lasts longer than this is renewed as if it lasted this long: a later
+/// time could not be added to the clock.
+const LICENCE_LONGEST: Duration = Duration::from_secs(24 * 3600);
+/// The pauses after the first, second and third renewal that failed in a row; later ones double from
+/// 4 s up to [`RENEW_RETRY_MAX`] (see [`renew_retry`]).
+const RENEW_QUICK_RETRIES: [Duration; 3] = [Duration::from_millis(500), Duration::from_secs(1), Duration::from_secs(2)];
+const RENEW_RETRY_MAX: Duration = Duration::from_secs(30);
 const MAX_PREFETCH_WORKERS: usize = 3;
 const DEVICE_RECHECK: Duration = Duration::from_secs(2);
 /// A Play for the track the engine just advanced to by itself is the TUI's own auto-advance
@@ -92,15 +119,19 @@ struct Timers {
     warm: Option<Instant>,
     /// The idle exit, while nothing keeps the engine busy.
     idle: Option<Instant>,
+    /// The next licence renewal, while a pipeline holds a licence (see [`renew_due`]).
+    renew: Option<Instant>,
 }
 
 impl Timers {
     /// The loop's timers as of `now`: `waiting` is Some(whether it waits for speakers, see
     /// [`waits_for_speakers`]) while a Play waits, `dwell_ends` are the dwell ends of wanted
     /// songs that still need preparing, `warming_since` when the running warm-up was asked for,
-    /// and `busy` whether anything keeps the engine from idling out. A Play waiting for its
-    /// song's preparation gets no timer (the finished preparation wakes the loop), and the idle
-    /// exit none while busy: either, past due, made the loop spin.
+    /// `busy` whether anything keeps the engine from idling out, and `renew_dues` when each held
+    /// pipeline's licence is renewed next ([`renew_due`]: none while none holds one, or while each
+    /// renewal is under way). A Play waiting for its song's preparation gets no timer (the
+    /// finished preparation wakes the loop), and the idle exit none while busy: either, past due,
+    /// made the loop spin.
     #[allow(clippy::too_many_arguments)]
     fn at(
         now: Instant,
@@ -112,6 +143,7 @@ impl Timers {
         warming_since: Option<Instant>,
         busy: bool,
         idle_at: Instant,
+        renew_dues: impl Iterator<Item = Instant>,
     ) -> Timers {
         Timers {
             position: playing.then_some(next_position),
@@ -119,12 +151,128 @@ impl Timers {
             dwell: dwell_ends.filter(|due| *due > now).min(),
             warm: warming_since.map(|since| since + WARM_LIMIT),
             idle: (!busy).then_some(idle_at),
+            renew: renew_dues.min(),
         }
     }
 
     fn earliest(&self) -> Option<Instant> {
-        [self.position, self.device, self.dwell, self.warm, self.idle].into_iter().flatten().min()
+        [self.position, self.device, self.dwell, self.warm, self.idle, self.renew].into_iter().flatten().min()
     }
+}
+
+/// When a licence taken (asked for) at `asked` runs out: at the expiration Windows reports for its
+/// session (`expiration_ms`, milliseconds since 1970 as EME has it; `now_unix_ms` is the clock's now,
+/// and `now` the same moment), or [`LICENCE_LIFETIME`] after it was asked for when Windows reports
+/// none (NaN or 0) or one not after now, which no licence just taken could have.
+pub(crate) fn licence_runs_out(asked: Instant, expiration_ms: Option<f64>, now: Instant, now_unix_ms: f64) -> Instant {
+    let fallback = asked + LICENCE_LIFETIME;
+    match expiration_ms.filter(|e| e.is_finite() && *e > now_unix_ms) {
+        Some(e) => now.checked_add(Duration::from_secs_f64((e - now_unix_ms) / 1000.0).min(LICENCE_LONGEST)).unwrap_or(fallback),
+        None => fallback,
+    }
+}
+
+/// The pause after `failures` renewals that failed in a row: 0.5, 1 and 2 s, then 4, 8, 16 s and
+/// 30 s from then on.
+fn renew_retry(failures: u32) -> Duration {
+    match RENEW_QUICK_RETRIES.get(failures.saturating_sub(1) as usize) {
+        Some(p) => *p,
+        None => {
+            let doublings = (failures as usize - RENEW_QUICK_RETRIES.len()).min(16) as u32;
+            Duration::from_secs(2u64 << doublings).min(RENEW_RETRY_MAX)
+        }
+    }
+}
+
+/// What the renewals of one pipeline's licence did so far (see [`renew_due`]).
+#[derive(Debug, Default)]
+struct Renewal {
+    /// One is under way: its answer comes as [`Msg::Renewed`].
+    asked: bool,
+    /// Renewals that failed in a row.
+    failures: u32,
+    /// The next try, after one that failed ([`renew_retry`]).
+    retry_at: Option<Instant>,
+    /// When the last renewal that worked was answered.
+    renewed_at: Option<Instant>,
+}
+
+/// When a licence that runs out at `expires` is renewed next: `margin` before it runs out, given what
+/// its renewals did so far (`renewal`). After a failure, at the next try; and never sooner than
+/// halfway through a licence a renewal just brought, so one that lasts less than the margin is not
+/// renewed on every pass. None while a renewal is under way, and when that time is not before the
+/// licence runs out: it is not tried any more then, and a pipeline that decrypts on past its end
+/// fails as it always did.
+fn renew_due(expires: Instant, margin: Duration, renewal: Option<&Renewal>) -> Option<Instant> {
+    let mut due = expires.checked_sub(margin).unwrap_or(expires);
+    if let Some(r) = renewal {
+        if r.asked {
+            return None;
+        }
+        if let Some(at) = r.retry_at {
+            due = due.max(at);
+        }
+        if let Some(at) = r.renewed_at {
+            due = due.max(at + expires.saturating_duration_since(at) / 2);
+        }
+    }
+    (due < expires).then_some(due)
+}
+
+/// Whether a licence that runs out at `expires` (None: no licence, as the seed warm-up has) has less
+/// than `margin` left at `now`: a song built ahead with so little left starts only once it is renewed.
+fn licence_short(expires: Option<Instant>, now: Instant, margin: Duration) -> bool {
+    expires.is_some_and(|e| e.saturating_duration_since(now) < margin)
+}
+
+/// The renewals of the licences of the pipelines the loop holds, by their serials
+/// ([`Pipeline::serial`]).
+struct Renewals {
+    margin: Duration,
+    by_serial: HashMap<u64, Renewal>,
+}
+
+impl Renewals {
+    /// When `t`'s licence is renewed next (see [`renew_due`]); None when it holds none.
+    fn due(&self, t: &impl Pipeline) -> Option<Instant> {
+        renew_due(t.licence_expires()?, self.margin, self.by_serial.get(&t.serial()))
+    }
+
+    /// Asks `media` for a fresh licence for `t`, unless one is under way already.
+    fn ask<M: Media>(&mut self, media: &M, t: &M::Track) {
+        let r = self.by_serial.entry(t.serial()).or_default();
+        if !std::mem::replace(&mut r.asked, true) {
+            media.renew(t);
+        }
+    }
+
+    /// The renewal of the pipeline `serial` answered at `now`: `ok` when it brought a licence.
+    /// Returns how many failed in a row.
+    fn answered(&mut self, serial: u64, ok: bool, now: Instant) -> u32 {
+        let r = self.by_serial.entry(serial).or_default();
+        if ok {
+            *r = Renewal { renewed_at: Some(now), ..Renewal::default() };
+        } else {
+            r.asked = false;
+            r.failures += 1;
+            r.retry_at = Some(now + renew_retry(r.failures));
+        }
+        r.failures
+    }
+
+    /// Forgets the pipelines that went: only the `held` serials are kept.
+    fn keep_only(&mut self, held: &[Option<u64>]) {
+        self.by_serial.retain(|serial, _| held.contains(&Some(*serial)));
+    }
+}
+
+/// A Play that starts the song built ahead once its licence is renewed: it had less than the margin
+/// left ([`licence_short`]). The pipeline is the current track meanwhile, built and paused.
+struct Starting {
+    /// The pipeline's serial.
+    serial: u64,
+    /// Where the Play asked for it, to prepare it there should the licence run out unrenewed.
+    position: f64,
 }
 
 /// Whether a waiting Play waits for speakers (the device check runs) rather than for its song's
@@ -384,10 +532,22 @@ pub(crate) trait Song {
     fn prepared_at(&self) -> Instant;
     /// How long its stream lookup, license and first bytes took, in milliseconds, for the log.
     fn timings(&self) -> (u64, u64, u64);
+    /// When its licence runs out, for the log; None when it has none (the seed).
+    fn licence_expires(&self) -> Option<Instant>;
 }
 
 /// A built pipeline, as the loop drives it ([`crate::player::Track`], or a test's stand-in).
 pub(crate) trait Pipeline {
+    /// A licence for its key ([`crate::drm::License`], or a test's stand-in).
+    type Licence;
+    /// A number of its own, never given to another pipeline of this engine: what a renewal's answer
+    /// ([`Msg::Renewed`]) names it by, whatever slot it has moved to meanwhile.
+    fn serial(&self) -> u64;
+    /// When the newest licence it holds runs out; None when it holds none (the seed warm-up, which
+    /// plays with no licence by design).
+    fn licence_expires(&self) -> Option<Instant>;
+    /// Keeps a fresh licence for its key, from a renewal, for as long as it lives.
+    fn keep_licence(&mut self, licence: Self::Licence);
     /// The song's catalogue id (`seed` for the seed warm-up).
     fn id(&self) -> &str;
     /// Seconds; 0 when unknown.
@@ -430,16 +590,28 @@ pub(crate) trait Media {
     fn set_output(&self, device: Option<String>) -> Option<String>;
     /// The seed to warm from (`seed`, no license: see crate::player::load_seed), when one is kept.
     fn seed(&self) -> Option<Self::Song>;
+    /// Takes a fresh licence for `track`'s key in a new session of the same module, on a worker. The
+    /// answer comes back to the loop as [`Msg::Renewed`], under the track's serial.
+    fn renew(&self, track: &Self::Track);
+    /// Lets go of a licence whose pipeline went before its renewal came, off the loop's thread
+    /// (closing its session is a call into Windows).
+    fn let_go(&self, licence: Licence<Self>);
 }
+
+/// The licence type of a [`Media`]'s pipelines.
+pub(crate) type Licence<M> = <<M as Media>::Track as Pipeline>::Licence;
 
 /// Where the loop's events go: the engine's stdout ([`crate::outbox::Outbox`]), or a test's list.
 pub(crate) trait Say {
     fn emit(&self, ev: Event);
 }
 
-pub(crate) enum Msg<S> {
+pub(crate) enum Msg<S, L> {
     Cmd(Command),
     Prepared(String, Result<S>),
+    /// The answer to a renewal ([`Media::renew`]) of the licence of the pipeline with this serial: a
+    /// fresh licence for its key, or why there is none.
+    Renewed(u64, Result<L>),
     /// A track has engine events to poll.
     Wake,
     /// Windows says the audio endpoints changed: one was added, removed or changed state, or the
@@ -473,6 +645,8 @@ pub(crate) struct Start<T> {
     /// notifications could not be registered) a Play waiting for an output looks every
     /// [`DEVICE_RECHECK`], as it always did.
     pub notified: bool,
+    /// How long before a pipeline's licence runs out it is renewed ([`RENEW_MARGIN`]; tests shorten it).
+    pub renew_margin: Duration,
 }
 
 /// How the loop ended. It has said `Exiting` already, except for a fatal error, which the caller
@@ -512,11 +686,34 @@ fn build_ahead<M: Media>(media: &M, prepared: &mut HashMap<String, M::Song>, id:
     }
 }
 
+/// A Play of `catalog_id` at `position` that waits for its song to be prepared there: a preparation
+/// past its time is not used (its license may lapse), nor one that begins after the place asked for
+/// (see [`serves`]), and the song is prepared unless that is under way.
+fn wait_for_preparation<M: Media>(media: &M, prepared: &mut HashMap<String, M::Song>, inflight: &mut HashSet<String>, catalog_id: String, position: f64) -> Pending {
+    if prepared.get(&catalog_id).is_some_and(|p| p.prepared_at().elapsed() >= PREPARED_TTL || !serves(p.begins_at(), position)) {
+        prepared.remove(&catalog_id);
+    }
+    if !prepared.contains_key(&catalog_id) && !inflight.contains(&catalog_id) {
+        inflight.insert(catalog_id.clone());
+        media.prepare(catalog_id.clone(), position);
+    }
+    Pending { catalog_id, position, reprepared: false }
+}
+
+/// Seconds from `now` to `at` (negative once past), for the log.
+fn secs_until(at: Instant, now: Instant) -> f64 {
+    if at >= now {
+        at.duration_since(now).as_secs_f64()
+    } else {
+        -now.duration_since(at).as_secs_f64()
+    }
+}
+
 /// Runs the loop until the engine exits. `next_msg` waits for the next message until the time it is
 /// given (for ever with None) and gives None when that time came first: the real one reads the
 /// engine's channel, and a test's plays a script.
-pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut(Option<Instant>) -> Option<Msg<M::Song>>, start: Start<M::Track>) -> Exit<M::Track> {
-    let Start { seed, idle_limit, position_every, output, notified } = start;
+pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut(Option<Instant>) -> Option<Msg<M::Song, Licence<M>>>, start: Start<M::Track>) -> Exit<M::Track> {
+    let Start { seed, idle_limit, position_every, output, notified, renew_margin } = start;
     let (mut warm_track, mut warming): (Option<M::Track>, Option<(String, Instant)>) = match seed {
         Some((t, since)) => (Some(t), Some(("seed".to_string(), since))),
         None => (None, None),
@@ -555,12 +752,15 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
     let mut warm = false;
     // A Warm the app asked for while the seed warm-up ran: answered when the seed is done.
     let mut warm_asked: Option<String> = None;
+    // The renewals of the held pipelines' licences, and a Play that waits for one (see the module docs).
+    let mut renewals = Renewals { margin: renew_margin, by_serial: HashMap::new() };
+    let mut starting: Option<Starting> = None;
 
     loop {
         // Sleep until a message or the earliest timer (see Timers::at).
         let playing = track.as_ref().is_some_and(|t| t.is_playing());
         let now = Instant::now();
-        let busy = playing || pending.is_some() || !inflight.is_empty() || warming.is_some();
+        let busy = playing || pending.is_some() || !inflight.is_empty() || warming.is_some() || starting.is_some();
         let timers = Timers::at(
             now,
             playing,
@@ -579,6 +779,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
             warming.as_ref().map(|(_, asked)| *asked),
             busy,
             last_active + idle_limit,
+            [&track, &next, &second, &warm_track].into_iter().flatten().filter_map(|t| renewals.due(t)),
         );
         let msg = next_msg(timers.earliest());
 
@@ -592,6 +793,9 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         // tears the warm-up down off this thread and its own pipeline finishes
                         // warming the protected path.
                         let position = position.unwrap_or(0.0).max(0.0);
+                        // This Play replaces one that waited for a renewal: its pipeline is let go
+                        // below as any current track is, or started by this Play.
+                        starting = None;
                         // A held song is held no longer: a song plays now. A Play of a song after it
                         // (Next) leaves it, and any song before the one played, behind: they are not
                         // prepared again before the app's Prefetch names what comes next.
@@ -698,7 +902,19 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                                 let _ = o.set_volume(0.0);
                             }
                             track = next.take();
-                            let resumed = track.as_mut().map_or(Ok(()), |t| t.resume());
+                            // With less than the margin of licence left, it starts once that is
+                            // renewed: the renewal under way, or one asked now (see [`Starting`]).
+                            let resumed = match track.as_mut() {
+                                Some(t) if licence_short(t.licence_expires(), Instant::now(), renew_margin) => {
+                                    let left = t.licence_expires().map_or(0.0, |e| secs_until(e, Instant::now()));
+                                    eprintln!("{}: {left:.0} s of licence left: it starts once that is renewed", t.id());
+                                    renewals.ask(media, t);
+                                    starting = Some(Starting { serial: t.serial(), position });
+                                    Ok(())
+                                }
+                                Some(t) => t.resume(),
+                                None => Ok(()),
+                            };
                             if let Some(o) = old {
                                 media.retire(o);
                             }
@@ -721,22 +937,15 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             }
                             out.emit(Event::Loading { catalog_id: catalog_id.clone() });
                             play_asked = Instant::now();
-                            // A preparation past its time is not used (its license may lapse), nor
-                            // one that begins after the place asked for (see [`serves`]).
-                            if prepared.get(&catalog_id).is_some_and(|p| p.prepared_at().elapsed() >= PREPARED_TTL || !serves(p.begins_at(), position)) {
-                                prepared.remove(&catalog_id);
-                            }
-                            if !prepared.contains_key(&catalog_id) && !inflight.contains(&catalog_id) {
-                                inflight.insert(catalog_id.clone());
-                                media.prepare(catalog_id.clone(), position);
-                            }
-                            pending = Some(Pending { catalog_id, position, reprepared: false });
+                            pending = Some(wait_for_preparation(media, &mut prepared, &mut inflight, catalog_id, position));
                             // This Play hears for itself that it waits for an output.
                             outputs.told = false;
                             last_device_check = Instant::now() - DEVICE_RECHECK;
                         }
                     }
                     Command::Pause => {
+                        // A start that waits for a renewal is called off: the song stays paused.
+                        starting = None;
                         if let Some(t) = track.as_mut() {
                             match t.pause() {
                                 Ok(()) => out.emit(Event::Paused { catalog_id: t.id().to_string(), position: t.position() }),
@@ -745,7 +954,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         }
                     }
                     Command::Resume => {
-                        if let Some(t) = track.as_mut() {
+                        // A start that waits for a renewal starts once that comes.
+                        if let Some(t) = track.as_mut().filter(|_| starting.is_none()) {
                             if let Err(e) = t.resume() {
                                 out.emit(Event::Error { catalog_id: Some(t.id().to_string()), message: format!("resume: {e:#}"), fatal: false });
                             }
@@ -780,6 +990,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             media.retire(t);
                         }
                         pending = None;
+                        starting = None;
                     }
                     Command::Prefetch { catalog_ids, from, held: holds } => {
                         // Radio is prepared on Play only: a live window moves on, and a prepared
@@ -863,7 +1074,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         failed.remove(&id);
                         media.keep_as_seed(&p);
                         let (lookup_ms, license_ms, bytes_ms) = p.timings();
-                        eprintln!("prepared {id}: lookup {lookup_ms} ms, license {license_ms} ms, bytes {bytes_ms} ms");
+                        let lasts = p.licence_expires().map(|e| format!("; its licence runs out in {:.0} s", secs_until(e, Instant::now()))).unwrap_or_default();
+                        eprintln!("prepared {id}: lookup {lookup_ms} ms, license {license_ms} ms, bytes {bytes_ms} ms{lasts}");
                         // A Play waits for it at a place before where it begins (it was prepared for a
                         // later place, and the Play came at an earlier one): prepared again at the Play's.
                         let again = pending.as_ref().filter(|q| q.catalog_id == id && !q.reprepared && !serves(p.begins_at(), q.position)).map(|q| q.position);
@@ -904,6 +1116,58 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             out.emit(Event::Error { catalog_id: Some(id), message: format!("{e:#}"), fatal: false });
                         } else {
                             eprintln!("prefetch {id} failed: {e:#}");
+                        }
+                    }
+                }
+            }
+            Some(Msg::Renewed(serial, r)) => {
+                let now = Instant::now();
+                match [track.as_mut(), next.as_mut(), second.as_mut(), warm_track.as_mut()].into_iter().flatten().find(|t| t.serial() == serial) {
+                    // Its pipeline went meanwhile: the licence goes too.
+                    None => {
+                        if let Ok(licence) = r {
+                            media.let_go(licence);
+                        }
+                    }
+                    Some(t) => match r {
+                        Ok(licence) => {
+                            t.keep_licence(licence);
+                            renewals.answered(serial, true, now);
+                            let left = t.licence_expires().map_or(0.0, |e| secs_until(e, now));
+                            eprintln!("renewed the licence of {}: it runs out in {left:.0} s", t.id());
+                        }
+                        // Tried again shortly, until the licence runs out (see [`renew_due`]); the
+                        // song plays on meanwhile.
+                        Err(e) => {
+                            let failures = renewals.answered(serial, false, now);
+                            let left = t.licence_expires().map_or(0.0, |e| secs_until(e, now));
+                            let again = renewals.due(t).map_or_else(
+                                || "not tried again: it runs out first".to_string(),
+                                |at| format!("trying again in {:.1} s", secs_until(at, now)),
+                            );
+                            eprintln!("renewing the licence of {} failed ({failures} in a row, {left:.0} s left; {again}): {e:#}", t.id());
+                        }
+                    },
+                }
+                // A Play that waited for this renewal starts its song now: renewed, or with licence
+                // still left (the renewal is tried again as it plays). One whose licence ran out is
+                // prepared again at the Play's place, as a song that was not built ahead.
+                if let Some(s) = starting.take_if(|s| s.serial == serial) {
+                    if let Some(t) = track.as_mut().filter(|t| t.serial() == serial) {
+                        if t.licence_expires().is_some_and(|e| e > now) {
+                            if let Err(e) = t.resume() {
+                                out.emit(Event::Error { catalog_id: Some(t.id().to_string()), message: format!("{e:#}"), fatal: false });
+                                if let Some(t) = track.take() {
+                                    media.retire(t);
+                                }
+                            }
+                        } else if let Some(t) = track.take() {
+                            let id = t.id().to_string();
+                            eprintln!("{id}: its licence ran out unrenewed: preparing it again");
+                            media.retire(t);
+                            pending = Some(wait_for_preparation(media, &mut prepared, &mut inflight, id, s.position));
+                            outputs.told = false;
+                            last_device_check = Instant::now() - DEVICE_RECHECK;
                         }
                     }
                 }
@@ -1089,8 +1353,14 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 media.retire(t);
             }
             // Near-gapless: start the pre-built next track now, without waiting for the TUI (only
-            // after a song played to its end: see hands_over).
-            if hands_over(end, next.as_ref().map(|n| (n.id(), n.begins_at())), wanted.first().map(String::as_str)) {
+            // after a song played to its end: see hands_over). With less than the margin of licence
+            // left it does not start by itself: its renewal is asked now, and the app's Play for it
+            // (the app plays the next song as one ends) starts it once renewed.
+            let handing_over = hands_over(end, next.as_ref().map(|n| (n.id(), n.begins_at())), wanted.first().map(String::as_str));
+            if let Some(n) = next.as_ref().filter(|n| handing_over && licence_short(n.licence_expires(), Instant::now(), renew_margin)) {
+                eprintln!("{}: too little licence left to start by itself: renewing it for the app's Play", n.id());
+                renewals.ask(media, n);
+            } else if handing_over {
                 track = next.take();
                 if let Some(t) = track.as_mut() {
                     play_asked = Instant::now();
@@ -1220,8 +1490,24 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
             }
         }
 
+        // Licences: each held pipeline's is renewed before it runs out, on a worker (see
+        // [`renew_due`]); the loop only notes it. What it noted of pipelines that went is forgotten.
+        let now = Instant::now();
+        for t in [&track, &next, &second, &warm_track].into_iter().flatten() {
+            if renewals.due(t).is_some_and(|due| due <= now) {
+                let left = t.licence_expires().map_or(0.0, |e| secs_until(e, now));
+                eprintln!("renewing the licence of {} ({left:.0} s left)", t.id());
+                renewals.ask(media, t);
+            }
+        }
+        renewals.keep_only(&[&track, &next, &second, &warm_track].map(|t| t.as_ref().map(|t| t.serial())));
+        // A Play that waited for a renewal of a pipeline that went (it failed meanwhile) waits no more.
+        if starting.as_ref().is_some_and(|s| track.as_ref().is_none_or(|t| t.serial() != s.serial)) {
+            starting = None;
+        }
+
         // Nothing playing for a while: exit, so the PlayReady watchdog goes with us.
-        let busy = playing || pending.is_some() || !inflight.is_empty() || warming.is_some();
+        let busy = playing || pending.is_some() || !inflight.is_empty() || warming.is_some() || starting.is_some();
         if !busy && last_active.elapsed() >= idle_limit {
             out.emit(Event::Exiting { reason: format!("idle for {} s", idle_limit.as_secs()) });
             return Exit::Leave(tracks(track, next, second, warm_track));
@@ -1423,7 +1709,7 @@ mod tests {
 
     /// The loop's timers for a state with nothing but what the arguments say.
     fn quiet(now: Instant) -> Timers {
-        Timers::at(now, false, now, None, now, std::iter::empty(), None, false, now + Duration::from_secs(600))
+        Timers::at(now, false, now, None, now, std::iter::empty(), None, false, now + Duration::from_secs(600), std::iter::empty())
     }
 
     #[test]
@@ -1432,10 +1718,10 @@ mod tests {
         let long_ago = now - Duration::from_secs(30);
         // A Play backdates the device check so the first try is immediate; its song is still
         // being prepared, and the engine is busy: nothing to wait for but the preparation.
-        let t = Timers::at(now, false, now, Some(false), long_ago, std::iter::empty(), None, true, long_ago);
+        let t = Timers::at(now, false, now, Some(false), long_ago, std::iter::empty(), None, true, long_ago, std::iter::empty());
         assert_eq!(t.earliest(), None, "{t:?}");
         // Prepared, waiting for speakers: the device check every 2 s.
-        let t = Timers::at(now, false, now, Some(true), now, std::iter::empty(), None, true, long_ago);
+        let t = Timers::at(now, false, now, Some(true), now, std::iter::empty(), None, true, long_ago, std::iter::empty());
         assert_eq!(t.earliest(), Some(now + DEVICE_RECHECK));
     }
 
@@ -1445,9 +1731,9 @@ mod tests {
         let overdue = now - Duration::from_secs(1);
         // A prefetch or warm-up running long past the idle limit used to leave an idle deadline
         // in the past: a 100% CPU spin.
-        let busy = Timers::at(now, false, now, None, now, std::iter::empty(), None, true, overdue);
+        let busy = Timers::at(now, false, now, None, now, std::iter::empty(), None, true, overdue, std::iter::empty());
         assert_eq!(busy.earliest(), None);
-        let idle = Timers::at(now, false, now, None, now, std::iter::empty(), None, false, overdue);
+        let idle = Timers::at(now, false, now, None, now, std::iter::empty(), None, false, overdue, std::iter::empty());
         assert_eq!(idle.earliest(), Some(overdue), "due at once: the loop exits on this pass");
         assert_eq!(quiet(now).earliest(), Some(now + Duration::from_secs(600)));
     }
@@ -1456,13 +1742,13 @@ mod tests {
     fn playing_dwells_and_warm_ups_each_bring_their_own_timer() {
         let now = Instant::now();
         let ms = |n: u64| now + Duration::from_millis(n);
-        let playing = Timers::at(now, true, ms(250), None, now, std::iter::empty(), None, true, now);
+        let playing = Timers::at(now, true, ms(250), None, now, std::iter::empty(), None, true, now, std::iter::empty());
         assert_eq!(playing.earliest(), Some(ms(250)));
         // Only dwells still running count (one already over waits for a free worker instead).
-        let dwells = Timers::at(now, false, now, None, now, [ms(390), ms(120), now - Duration::from_millis(5)].into_iter(), None, false, ms(600_000));
+        let dwells = Timers::at(now, false, now, None, now, [ms(390), ms(120), now - Duration::from_millis(5)].into_iter(), None, false, ms(600_000), std::iter::empty());
         assert_eq!(dwells.earliest(), Some(ms(120)));
         let since = now - Duration::from_secs(10);
-        let warming = Timers::at(now, false, now, None, now, std::iter::empty(), Some(since), true, now);
+        let warming = Timers::at(now, false, now, None, now, std::iter::empty(), Some(since), true, now, std::iter::empty());
         assert_eq!(warming.earliest(), Some(since + WARM_LIMIT), "a warm-up is never waited on for ever");
     }
 
@@ -1522,7 +1808,7 @@ mod tests {
         // 2 s, and nothing else (preparing again waits for speakers).
         assert!(waits_for_speakers(true, false));
         assert!(waits_for_speakers(false, false));
-        let t = Timers::at(now, false, now, Some(waits_for_speakers(false, false)), now, std::iter::empty(), None, true, now);
+        let t = Timers::at(now, false, now, Some(waits_for_speakers(false, false)), now, std::iter::empty(), None, true, now, std::iter::empty());
         assert_eq!(t.earliest(), Some(now + DEVICE_RECHECK));
     }
 
@@ -1549,6 +1835,7 @@ mod tests {
                 None,
                 false,
                 now + Duration::from_secs(600),
+                std::iter::empty(),
             );
             assert_eq!(timers.earliest(), Some(now + DWELL));
             picked += to_prefetch(&wanted, |_| true, |_| false, &inflight, &[], &failed, &HashSet::new(), now, MAX_PREFETCH_WORKERS).len();
@@ -1569,6 +1856,8 @@ mod tests {
         id: String,
         begins_at: f64,
         at: Instant,
+        /// When its licence runs out; None for the seed, which has none.
+        expires: Option<Instant>,
     }
 
     impl Song for Prep {
@@ -1583,6 +1872,22 @@ mod tests {
         fn timings(&self) -> (u64, u64, u64) {
             (1, 1, 1)
         }
+
+        fn licence_expires(&self) -> Option<Instant> {
+            self.expires
+        }
+    }
+
+    /// A licence a stand-in renewal brought. Each one let go is counted ([`Stand::released`]).
+    struct Lic {
+        expires: Instant,
+        released: Rc<Cell<usize>>,
+    }
+
+    impl Drop for Lic {
+        fn drop(&mut self) {
+            self.released.set(self.released.get() + 1);
+        }
     }
 
     /// What each built pipeline has to say, by song: the stand-in's own (it plays once started) and
@@ -1592,11 +1897,15 @@ mod tests {
     /// A pipeline the stand-in built.
     struct Built {
         id: String,
+        serial: u64,
         begins_at: f64,
         position: f64,
         playing: bool,
         started: bool,
         events: Said,
+        /// When its newest licence runs out (None for the seed), and the licences renewals brought.
+        expires: Option<Instant>,
+        licences: Vec<Lic>,
     }
 
     impl Built {
@@ -1606,6 +1915,21 @@ mod tests {
     }
 
     impl Pipeline for Built {
+        type Licence = Lic;
+
+        fn serial(&self) -> u64 {
+            self.serial
+        }
+
+        fn licence_expires(&self) -> Option<Instant> {
+            self.expires
+        }
+
+        fn keep_licence(&mut self, licence: Lic) {
+            self.expires = Some(licence.expires);
+            self.licences.push(licence);
+        }
+
         fn id(&self) -> &str {
             &self.id
         }
@@ -1668,8 +1992,8 @@ mod tests {
         built: RefCell<Vec<(String, f64, bool)>>,
         /// Why the next builds fail, in turn (each one once); a build with none left succeeds.
         failing: RefCell<VecDeque<String>>,
-        /// Finished preparations, delivered before the script goes on.
-        finished: RefCell<VecDeque<Msg<Prep>>>,
+        /// Finished preparations and answered renewals, delivered before the script goes on.
+        finished: RefCell<VecDeque<Msg<Prep, Lic>>>,
         /// Preparations finish by themselves (on the next pass); without, a test finishes each in
         /// the order it wants ([`finish`]).
         delivers: Cell<bool>,
@@ -1678,6 +2002,20 @@ mod tests {
         dues: RefCell<Vec<Option<Instant>>>,
         /// The seed is kept, so the loop can warm from it.
         has_seed: bool,
+        /// How long a licence lasts from when it is taken, by a preparation or a renewal.
+        lifetime: Cell<Duration>,
+        /// The serial the next pipeline built gets.
+        serials: Cell<u64>,
+        /// Every renewal asked: the song, and its pipeline's serial.
+        renewals: RefCell<Vec<(String, u64)>>,
+        /// Renewals answer by themselves (on the next pass); without, a test answers each
+        /// ([`Stand::answer`]).
+        renew_delivers: Cell<bool>,
+        /// Why the next renewals fail, in turn (each one once); a renewal with none left brings a
+        /// licence that lasts [`Stand::lifetime`].
+        renew_failing: RefCell<VecDeque<String>>,
+        /// How many licences that renewals brought were let go.
+        released: Rc<Cell<usize>>,
     }
 
     impl Stand {
@@ -1693,7 +2031,26 @@ mod tests {
                 said: Said::default(),
                 dues: RefCell::default(),
                 has_seed: false,
+                lifetime: Cell::new(LICENCE_LIFETIME),
+                serials: Cell::new(1),
+                renewals: RefCell::default(),
+                renew_delivers: Cell::new(true),
+                renew_failing: RefCell::default(),
+                released: Rc::default(),
             }
+        }
+
+        fn renewals_of(&self, id: &str) -> usize {
+            self.renewals.borrow().iter().filter(|(r, _)| r == id).count()
+        }
+
+        /// Answers the renewal of the pipeline `serial` now: with a fresh licence, or failing with `why`.
+        fn answer(&self, serial: u64, why: Option<&str>) {
+            let answer = match why {
+                Some(why) => Err(anyhow::anyhow!("{why}")),
+                None => Ok(Lic { expires: Instant::now() + self.lifetime.get(), released: self.released.clone() }),
+            };
+            self.finished.borrow_mut().push_back(Msg::Renewed(serial, answer));
         }
 
         fn preparations_of(&self, id: &str) -> usize {
@@ -1725,7 +2082,7 @@ mod tests {
         fn prepare(&self, id: String, position: f64) {
             self.prepared.borrow_mut().push((id.clone(), position));
             if self.delivers.get() {
-                self.finished.borrow_mut().push_back(finished(&id, position));
+                self.finished.borrow_mut().push_back(finished_lasting(&id, position, self.lifetime.get()));
             }
         }
 
@@ -1743,7 +2100,18 @@ mod tests {
                 anyhow::bail!("{why}");
             }
             self.built.borrow_mut().push((song.id.clone(), position, autoplay));
-            let mut t = Built { id: song.id, begins_at: song.begins_at, position, playing: false, started: false, events: self.said.clone() };
+            let serial = self.serials.replace(self.serials.get() + 1);
+            let mut t = Built {
+                id: song.id,
+                serial,
+                begins_at: song.begins_at,
+                position,
+                playing: false,
+                started: false,
+                events: self.said.clone(),
+                expires: song.expires,
+                licences: Vec::new(),
+            };
             if autoplay {
                 t.resume()?;
             }
@@ -1759,13 +2127,30 @@ mod tests {
         }
 
         fn seed(&self) -> Option<Prep> {
-            self.has_seed.then(|| Prep { id: "seed".into(), begins_at: 0.0, at: Instant::now() })
+            self.has_seed.then(|| Prep { id: "seed".into(), begins_at: 0.0, at: Instant::now(), expires: None })
         }
+
+        fn renew(&self, track: &Built) {
+            self.renewals.borrow_mut().push((track.id.clone(), track.serial));
+            if self.renew_delivers.get() {
+                let why = self.renew_failing.borrow_mut().pop_front();
+                self.answer(track.serial, why.as_deref());
+            }
+        }
+
+        fn let_go(&self, _licence: Lic) {}
     }
 
-    /// A preparation of `id` at `position` that finished.
-    fn finished(id: &str, position: f64) -> Msg<Prep> {
-        Msg::Prepared(id.to_string(), Ok(Prep { id: id.to_string(), begins_at: position, at: Instant::now() }))
+    /// A preparation of `id` at `position` that finished, with a licence that lasts as long as
+    /// Apple's.
+    fn finished(id: &str, position: f64) -> Msg<Prep, Lic> {
+        finished_lasting(id, position, LICENCE_LIFETIME)
+    }
+
+    /// A preparation of `id` at `position` that finished, with a licence that lasts `lifetime`.
+    fn finished_lasting(id: &str, position: f64, lifetime: Duration) -> Msg<Prep, Lic> {
+        let at = Instant::now();
+        Msg::Prepared(id.to_string(), Ok(Prep { id: id.to_string(), begins_at: position, at, expires: Some(at + lifetime) }))
     }
 
     /// The preparation of `id` at `position` finishes now (see [`Stand::delivers`]): one pass.
@@ -1795,7 +2180,7 @@ mod tests {
     /// One step of a test's script.
     enum Step {
         /// A message for the loop: one pass.
-        Send(Msg<Prep>),
+        Send(Msg<Prep, Lic>),
         /// Time passes (the loop wakes for its timers, as after a dwell): one pass.
         Wait(Duration),
         /// Changes the stand-in (an output arrives, say), with no pass of its own.
@@ -1825,7 +2210,7 @@ mod tests {
     /// How the loop starts in a test: no seed warming, the output as the stand-in has it at the
     /// start, and Windows telling of outputs.
     fn start(stand: &Stand) -> Start<Built> {
-        Start { seed: None, idle_limit: Duration::from_secs(600), position_every: Duration::from_millis(250), output: stand.default_output(), notified: true }
+        Start { seed: None, idle_limit: Duration::from_secs(600), position_every: Duration::from_millis(250), output: stand.default_output(), notified: true, renew_margin: RENEW_MARGIN }
     }
 
     /// Runs the loop over `stand` through `script` (see [`drive_from`]), started as [`start`] says.
@@ -2384,5 +2769,369 @@ mod tests {
             .cloned()
             .collect();
         assert_eq!(picked, ids(&["b"]));
+    }
+
+    // ---- licences that run out (issue #106) ----
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Apple's licences run out 15 minutes after they are taken, as Windows reports or, when it
+    /// reports nothing, as measured.
+    #[test]
+    fn a_licence_runs_out_when_windows_says_or_15_minutes_after_it_was_asked_for() {
+        let now = Instant::now();
+        let asked = now - Duration::from_secs(2);
+        let unix = 1_798_000_000_000.0;
+        assert_eq!(licence_runs_out(asked, Some(unix + 900_000.0), now, unix), now + Duration::from_secs(900));
+        assert_eq!(licence_runs_out(asked, Some(unix + 1_500.0), now, unix), now + ms(1_500));
+        // Windows says nothing (NaN, or 0), or a time not after now: the 15 minutes measured.
+        for said in [None, Some(f64::NAN), Some(0.0), Some(f64::INFINITY), Some(unix), Some(unix - 60_000.0)] {
+            assert_eq!(licence_runs_out(asked, said, now, unix), asked + LICENCE_LIFETIME, "{said:?}");
+        }
+        // A licence for years is renewed as if it lasted a day.
+        assert_eq!(licence_runs_out(asked, Some(unix + 1e15), now, unix), now + LICENCE_LONGEST);
+    }
+
+    #[test]
+    fn a_failed_renewal_is_tried_again_quickly_first_then_every_30_seconds_at_most() {
+        let pauses: Vec<u64> = (1..=9).map(|n| renew_retry(n).as_millis() as u64).collect();
+        assert_eq!(pauses, vec![500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+        assert_eq!(renew_retry(u32::MAX), RENEW_RETRY_MAX);
+    }
+
+    /// A licence is renewed the margin before it runs out; while a renewal is under way, never; after
+    /// one that failed, at the next try; never sooner than halfway through a licence a renewal just
+    /// brought; and not once its time would be at or after the licence's end.
+    #[test]
+    fn a_licence_is_renewed_the_margin_before_it_runs_out_and_never_on_every_pass() {
+        let now = Instant::now();
+        let margin = Duration::from_secs(90);
+        let expires = now + Duration::from_secs(900);
+        assert_eq!(renew_due(expires, margin, None), Some(now + Duration::from_secs(810)));
+        assert_eq!(renew_due(expires, margin, Some(&Renewal::default())), Some(now + Duration::from_secs(810)));
+        assert_eq!(renew_due(expires, margin, Some(&Renewal { asked: true, ..Renewal::default() })), None, "one under way");
+        // Failed 60 s before the end: tried again 0.5 s on.
+        let soon = now + Duration::from_secs(840);
+        let failed = Renewal { failures: 1, retry_at: Some(soon + ms(500)), ..Renewal::default() };
+        assert_eq!(renew_due(expires, margin, Some(&failed)), Some(soon + ms(500)));
+        // The next try would come as it runs out, or after: no more tries.
+        let late = Renewal { failures: 7, retry_at: Some(expires), ..Renewal::default() };
+        assert_eq!(renew_due(expires, margin, Some(&late)), None);
+        // A renewal brought a licence of 60 s, less than the margin: renewed halfway through it,
+        // not at once (and so not on every pass).
+        let renewed = Renewal { renewed_at: Some(now), ..Renewal::default() };
+        assert_eq!(renew_due(now + Duration::from_secs(60), margin, Some(&renewed)), Some(now + Duration::from_secs(30)));
+        // One of Apple's 15 minutes, renewed: the margin before its end, as the first.
+        assert_eq!(renew_due(expires, margin, Some(&renewed)), Some(now + Duration::from_secs(810)));
+        // One that had run out as it came: never renewed again.
+        assert_eq!(renew_due(now, margin, Some(&renewed)), None);
+        // Less than the margin left: too little to start a song built ahead on.
+        assert!(licence_short(Some(now + Duration::from_secs(89)), now, margin));
+        assert!(licence_short(Some(now - Duration::from_secs(5)), now, margin));
+        assert!(!licence_short(Some(now + Duration::from_secs(91)), now, margin));
+        assert!(!licence_short(None, now, margin), "the seed has no licence to renew");
+    }
+
+    /// The loop's next sleep, as the last pass set it.
+    fn last_due(s: &Stand) -> Option<Instant> {
+        s.dues.borrow().last().copied().flatten()
+    }
+
+    /// The song playing has its licence renewed the margin before it runs out (the loop sleeps until
+    /// then), once, and again the margin before the new licence runs out. The pipeline keeps every
+    /// licence it was given while it lives, and they go with it.
+    #[test]
+    fn a_playing_songs_licence_is_renewed_before_it_runs_out_and_again_for_each_new_one() {
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(700));
+        let start = Start { renew_margin: ms(300), position_every: Duration::from_secs(60), ..start(&stand) };
+        let before = Instant::now();
+        let mut script = vec![play_at("a", None)];
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(move |s, heard| {
+            assert_eq!(played(heard, "a"), 1);
+            assert_eq!(s.renewals_of("a"), 0, "not renewed before its time");
+            let due = last_due(s).expect("a timer while a licence is held");
+            assert!(due >= before + ms(400) && due <= Instant::now() + ms(400), "asleep until the margin before it runs out");
+        })));
+        script.push(Step::Wait(ms(450)));
+        script.extend(passes(3));
+        script.push(Step::Check(Box::new(|s, _| {
+            assert_eq!(s.renewals_of("a"), 1, "renewed once");
+            let due = last_due(s).expect("a timer for the new licence");
+            assert!(due > Instant::now() + ms(300) && due <= Instant::now() + ms(400), "the margin before the new licence runs out");
+        })));
+        script.push(Step::Wait(ms(450)));
+        script.extend(passes(2));
+        let (heard, exit) = drive_from(&stand, start, script);
+        assert_eq!(stand.renewals_of("a"), 2, "renewed again for the new licence");
+        assert_eq!(*stand.renewals.borrow(), vec![("a".to_string(), 1), ("a".to_string(), 1)], "each time for the same pipeline");
+        assert_eq!(played(&heard, "a"), 1);
+        assert_eq!(stand.preparations_of("a"), 1, "never prepared again");
+        assert_eq!(heard.count(|e| matches!(e, Event::Error { .. })), 0);
+        let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+        assert_eq!(tracks[0].licences.len(), 2, "kept for as long as it lives");
+        assert_eq!(stand.released.get(), 0);
+        drop(tracks);
+        assert_eq!(stand.released.get(), 2, "and gone with it");
+    }
+
+    /// The song built ahead, paused, has its licence renewed too, and its Play starts it at once,
+    /// with nothing prepared or built again.
+    #[test]
+    fn a_song_built_ahead_has_its_licence_renewed_and_its_play_starts_it_at_once() {
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(800));
+        let start = Start { renew_margin: ms(300), ..start(&stand) };
+        let mut script = vec![prefetch(&["b"]), dwell()];
+        script.extend(passes(3));
+        script.push(Step::Check(Box::new(|s, _| {
+            assert_eq!(*s.built.borrow(), vec![("b".to_string(), 0.0, false)], "built ahead, paused");
+            assert_eq!(s.renewals_of("b"), 0);
+        })));
+        script.push(Step::Wait(ms(550)));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(s.renewals_of("b"), 1, "renewed while it waits for its turn");
+            assert_eq!(played(heard, "b"), 0);
+        })));
+        script.push(play_at("b", None));
+        script.extend(passes(2));
+        let (heard, _) = drive_from(&stand, start, script);
+        assert_eq!(played(&heard, "b"), 1, "started at once");
+        assert_eq!(stand.builds_of("b"), 1);
+        assert_eq!(stand.preparations_of("b"), 1);
+        assert_eq!(stand.renewals_of("b"), 1);
+    }
+
+    /// A prepared song that is not built holds a licence nobody renews (it is dropped after its time
+    /// instead), so with nothing built the loop has no renewal timer. Nor once the song that played
+    /// is stopped. A renewal that answers after its pipeline went is let go.
+    #[test]
+    fn nothing_is_renewed_while_no_pipeline_holds_a_licence_nor_after_it_goes() {
+        // Prepared, never built (no output).
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(600));
+        let start_with = |stand: &Stand| Start { renew_margin: ms(300), position_every: Duration::from_secs(60), ..start(stand) };
+        let mut script = vec![prefetch(&["a"]), Step::Act(Box::new(|s| s.output.set(false))), dwell()];
+        script.extend(passes(3));
+        script.push(Step::Wait(ms(400)));
+        script.push(Step::Check(Box::new(|s, _| {
+            assert_eq!(s.preparations_of("a"), 1);
+            assert!(s.built.borrow().is_empty());
+            assert!(last_due(s).is_none_or(|d| d > Instant::now() + Duration::from_secs(60)), "no timer but the idle exit");
+        })));
+        drive_from(&stand, start_with(&stand), script);
+        assert_eq!(stand.renewals.borrow().len(), 0);
+
+        // Played, then stopped.
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(600));
+        let mut script = vec![play_at("a", None)];
+        script.extend(passes(2));
+        script.push(cmd(Command::Stop));
+        script.push(Step::Check(Box::new(|s, _| {
+            assert!(last_due(s).is_none_or(|d| d > Instant::now() + Duration::from_secs(60)), "no timer but the idle exit");
+        })));
+        script.push(Step::Wait(ms(400)));
+        script.extend(passes(3));
+        drive_from(&stand, start_with(&stand), script);
+        assert_eq!(stand.renewals.borrow().len(), 0, "nothing renewed after the track went");
+
+        // A renewal under way as the track goes: its licence is let go when it comes.
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(600));
+        stand.renew_delivers.set(false);
+        let mut script = vec![play_at("a", None)];
+        script.extend(passes(2));
+        script.push(Step::Wait(ms(350)));
+        script.push(Step::Check(Box::new(|s, _| assert_eq!(s.renewals_of("a"), 1))));
+        script.push(cmd(Command::Stop));
+        script.push(Step::Act(Box::new(|s| {
+            let serial = s.renewals.borrow()[0].1;
+            s.answer(serial, None);
+        })));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, _| assert_eq!(s.released.get(), 1, "let go as it came"))));
+        script.push(Step::Wait(ms(400)));
+        let (heard, exit) = drive_from(&stand, start_with(&stand), script);
+        assert_eq!(stand.renewals_of("a"), 1, "and never asked again");
+        assert_eq!(heard.count(|e| matches!(e, Event::Error { .. })), 0);
+        assert!(matches!(exit, Exit::Leave(tracks) if tracks.is_empty()));
+    }
+
+    /// A renewal that fails (the network, say) is tried again shortly, and the song plays on
+    /// meanwhile: nothing is said to the app, nothing is stopped or prepared again.
+    #[test]
+    fn a_renewal_that_fails_is_tried_again_and_the_song_plays_on() {
+        let stand = Stand::new(true);
+        stand.lifetime.set(Duration::from_secs(2));
+        stand.renew_failing.borrow_mut().push_back("no route to host".into());
+        let start = Start { renew_margin: ms(1_200), position_every: Duration::from_secs(60), ..start(&stand) };
+        let mut script = vec![play_at("a", None)];
+        script.extend(passes(2));
+        script.push(Step::Wait(ms(850)));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(s.renewals_of("a"), 1);
+            assert_eq!(heard.count(|e| matches!(e, Event::Error { .. })), 0, "the song plays on");
+            let due = last_due(s).expect("a timer for the next try");
+            assert!(due <= Instant::now() + ms(500), "tried again within half a second");
+        })));
+        script.push(Step::Wait(ms(550)));
+        script.extend(passes(2));
+        let (heard, exit) = drive_from(&stand, start, script);
+        assert_eq!(stand.renewals_of("a"), 2, "the second try brought a licence");
+        assert_eq!(played(&heard, "a"), 1);
+        assert_eq!(heard.count(|e| matches!(e, Event::Error { .. } | Event::Ended { .. })), 0);
+        assert_eq!(stand.preparations_of("a"), 1);
+        let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+        assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.licences.len(), t.playing)).collect::<Vec<_>>(), [("a", 1, true)]);
+    }
+
+    /// Renewals that keep failing are tried until the licence runs out and then no more: the loop sets
+    /// no renewal timer from then on, however many passes run. The pipeline then fails as it decrypts
+    /// on, as before (the stand-in's does not).
+    #[test]
+    fn renewals_that_keep_failing_stop_when_the_licence_runs_out_and_never_spin() {
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(1_600));
+        stand.renew_failing.borrow_mut().extend((0..20).map(|_| "no route to host".to_string()));
+        let start = Start { renew_margin: ms(1_200), position_every: Duration::from_secs(60), ..start(&stand) };
+        let mut script = vec![play_at("a", None)];
+        script.extend(passes(2));
+        // Due 0.4 s in, then 0.5 s after it fails; the try after that (1 s on) would come after the end.
+        script.push(Step::Wait(ms(450)));
+        script.extend(passes(2));
+        script.push(Step::Wait(ms(650)));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, _| {
+            assert_eq!(s.renewals_of("a"), 2);
+            assert!(last_due(s).is_some_and(|d| d > Instant::now() + Duration::from_secs(30)), "no renewal timer");
+        })));
+        script.extend(passes(30));
+        script.push(Step::Wait(ms(800)));
+        script.extend(passes(30));
+        let (heard, _) = drive_from(&stand, start, script);
+        assert_eq!(stand.renewals_of("a"), 2, "no tries once it would run out first");
+        assert_eq!(heard.count(|e| matches!(e, Event::Error { .. })), 0);
+    }
+
+    /// A song built ahead whose licence has less than the margin left when its Play comes starts
+    /// only once its licence is renewed: the Play asks for the renewal (or waits for the one under
+    /// way), and nothing is prepared or built again.
+    #[test]
+    fn a_song_built_ahead_with_too_little_licence_left_starts_once_it_is_renewed() {
+        for under_way in [false, true] {
+            let stand = Stand::new(true);
+            stand.lifetime.set(Duration::from_secs(1));
+            stand.renew_delivers.set(false);
+            let start = Start { renew_margin: ms(800), ..start(&stand) };
+            let mut script = vec![prefetch(&["b"]), dwell()];
+            script.extend(passes(3));
+            // Its licence comes within the margin of its end: a pass then asks for the renewal (under
+            // way), or no pass runs before the Play (the Play asks).
+            if under_way {
+                script.push(Step::Wait(ms(250)));
+            } else {
+                script.push(Step::Act(Box::new(|_| std::thread::sleep(ms(250)))));
+            }
+            script.push(Step::Check(Box::new(move |s, _| assert_eq!(s.renewals_of("b"), usize::from(under_way)))));
+            script.push(play_at("b", None));
+            script.extend(passes(3));
+            script.push(Step::Check(Box::new(move |s, heard| {
+                assert_eq!(s.renewals_of("b"), 1, "one renewal, asked once (under way: {under_way})");
+                assert_eq!(heard.count(|e| matches!(e, Event::Loading { catalog_id } if catalog_id == "b")), 1);
+                assert_eq!(played(heard, "b"), 0, "not started before its licence is renewed (under way: {under_way})");
+            })));
+            script.push(Step::Act(Box::new(|s| {
+                let serial = s.renewals.borrow()[0].1;
+                s.answer(serial, None);
+            })));
+            script.extend(passes(2));
+            let (heard, exit) = drive_from(&stand, start, script);
+            assert_eq!(played(&heard, "b"), 1, "started once renewed (under way: {under_way})");
+            assert_eq!(stand.builds_of("b"), 1, "from the pipeline built ahead");
+            assert_eq!(stand.preparations_of("b"), 1);
+            let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+            assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.licences.len())).collect::<Vec<_>>(), [("b", 1)]);
+        }
+    }
+
+    /// A song built ahead that waits for its renewal at its Play, when the renewal fails: with licence
+    /// still left it starts (the renewal is tried again as it plays); with none left it is prepared
+    /// again at the Play's place, as a song that was not built ahead.
+    #[test]
+    fn a_start_whose_renewal_fails_plays_on_the_licence_left_or_prepares_the_song_again() {
+        for ran_out in [false, true] {
+            let stand = Stand::new(true);
+            stand.lifetime.set(Duration::from_secs(1));
+            stand.renew_delivers.set(false);
+            let start = Start { renew_margin: ms(800), ..start(&stand) };
+            let mut script = vec![prefetch(&["b"]), dwell()];
+            script.extend(passes(3));
+            let wait = if ran_out { ms(1_100) } else { ms(250) };
+            script.push(Step::Act(Box::new(move |_| std::thread::sleep(wait))));
+            script.push(play_at("b", Some(5.0)));
+            script.push(Step::Act(Box::new(|s| {
+                let serial = s.renewals.borrow()[0].1;
+                s.answer(serial, Some("no route to host"));
+            })));
+            script.extend(passes(3));
+            let (heard, _) = drive_from(&stand, start, script);
+            assert_eq!(played(&heard, "b"), 1, "it plays (ran out: {ran_out})");
+            assert_eq!(heard.count(|e| matches!(e, Event::Error { .. })), 0);
+            if ran_out {
+                assert_eq!(*stand.prepared.borrow(), vec![("b".to_string(), 0.0), ("b".to_string(), 5.0)], "prepared again at the Play's place");
+                assert_eq!(*stand.built.borrow(), vec![("b".to_string(), 0.0, false), ("b".to_string(), 5.0, true)]);
+            } else {
+                assert_eq!(stand.preparations_of("b"), 1, "started on the licence left");
+                assert_eq!(stand.builds_of("b"), 1);
+            }
+        }
+    }
+
+    /// As a song ends, the song built next with less than the margin of licence left does not start
+    /// by itself: its renewal is asked at once, and the app's Play for it (the app plays the next
+    /// song as one ends) starts it once renewed.
+    #[test]
+    fn a_next_song_with_too_little_licence_left_does_not_start_by_itself_as_the_one_before_ends() {
+        let stand = Stand::new(true);
+        stand.renew_delivers.set(false);
+        let start = Start { renew_margin: ms(800), ..start(&stand) };
+        let mut script = vec![play_at("a", None)];
+        script.extend(passes(2));
+        script.push(Step::Act(Box::new(|s| s.lifetime.set(Duration::from_secs(1)))));
+        script.push(prefetch(&["b"]));
+        script.push(dwell());
+        script.extend(passes(3));
+        script.push(Step::Act(Box::new(|s| {
+            assert_eq!(s.built.borrow().len(), 2, "the next song is built");
+            std::thread::sleep(ms(250));
+            s.track_says("a", TrackEvent::Ended);
+        })));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(heard.count(|e| matches!(e, Event::Loading { catalog_id } if catalog_id == "b")), 0, "not started by itself");
+            assert_eq!(s.renewals_of("b"), 1, "its renewal asked as the song before it ended");
+            assert_eq!(s.renewals_of("a"), 0);
+        })));
+        script.push(play_at("b", None));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(played(heard, "b"), 0, "the app's Play waits for the renewal under way");
+            assert_eq!(s.renewals_of("b"), 1);
+        })));
+        script.push(Step::Act(Box::new(|s| {
+            let serial = s.renewals.borrow()[0].1;
+            s.answer(serial, None);
+        })));
+        script.extend(passes(2));
+        let (heard, _) = drive_from(&stand, start, script);
+        assert_eq!(played(&heard, "b"), 1);
+        assert_eq!(stand.builds_of("b"), 1);
+        assert_eq!(stand.preparations_of("b"), 1);
     }
 }

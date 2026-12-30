@@ -419,6 +419,11 @@ pub fn prepare(client: &Client, drm: &Arc<Drm>, id: &str, position: f64) -> Resu
     };
     let license = relicense(&key)?;
     let license_ms = t0.elapsed().as_millis() as u64;
+    // The track renews the licence of the key it starts on, as a song does (see crate::drm).
+    let renew: crate::drm::Renew = {
+        let (relicense, key) = (relicense.clone(), key.clone());
+        Arc::new(move || relicense(&key))
+    };
     let (init, first, bytes_ms) = bytes.join().map_err(|_| anyhow!("first-bytes thread panicked"))??;
     let mut playlist = media_playlist(&pl, &init_part);
     playlist.key_uri = key.uri.clone();
@@ -428,6 +433,7 @@ pub fn prepare(client: &Client, drm: &Arc<Drm>, id: &str, position: f64) -> Resu
         catalog_id: id.to_string(),
         playlist,
         license,
+        renew: Some(renew),
         init,
         start_segment: start,
         first,

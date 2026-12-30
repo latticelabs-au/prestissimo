@@ -10,13 +10,14 @@
 //! Radio streams count their sample times from when they began: they are moved to start at 0:00.
 
 use crate::apple::Client;
-use crate::drm::{Drm, License};
+use crate::drm::{Drm, License, Renew};
 use crate::fatal::{check_token, Call};
 use crate::hls::{self, MediaPlaylist};
 use crate::radio::{self, Live};
 use prestissimo_media::fmp4::{Output, Sample, SampleReader};
 use prestissimo_media::win::{playready, protected_source};
 use anyhow::{anyhow, Context, Result};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -216,6 +217,9 @@ pub struct Prepared {
     pub catalog_id: String,
     pub playlist: MediaPlaylist,
     pub license: License,
+    /// Takes a fresh licence for the same key, as the track renews its licence before it runs out
+    /// (see crate::drm). None for the seed, which has no licence.
+    pub renew: Option<Renew>,
     pub init: Vec<u8>,
     /// The segment playback starts in, and its bytes.
     pub start_segment: usize,
@@ -259,7 +263,7 @@ impl Prepared {
 }
 
 /// Stream lookup, license and the first audio bytes for one track, starting at `position` s.
-pub fn prepare(client: &Client, drm: &Drm, catalog_id: &str, position: f64) -> Result<Prepared> {
+pub fn prepare(client: &Client, drm: &Arc<Drm>, catalog_id: &str, position: f64) -> Result<Prepared> {
     let t0 = Instant::now();
     let assets = client.web_playback(catalog_id).map_err(|e| check_token(e, Call::WebPlayback))?;
     let asset = ["ctrp256", "ctrp64"]
@@ -290,13 +294,19 @@ pub fn prepare(client: &Client, drm: &Drm, catalog_id: &str, position: f64) -> R
         };
         Ok((init_bytes, first, t0.elapsed().as_millis() as u64))
     });
-    let license = drm.license(client, catalog_id, &playlist.key_id, &playlist.key_uri)?;
+    // The licence, and the way to take it again for the same key as the track renews it.
+    let renew: Renew = {
+        let (client, drm, id, key_id, key_uri) = (client.clone(), drm.clone(), catalog_id.to_string(), playlist.key_id, playlist.key_uri.clone());
+        Arc::new(move || drm.license(&client, &id, &key_id, &key_uri))
+    };
+    let license = renew()?;
     let license_ms = t0.elapsed().as_millis() as u64;
     let (init, first, bytes_ms) = bytes.join().map_err(|_| anyhow!("first-bytes thread panicked"))??;
     Ok(Prepared {
         catalog_id: catalog_id.to_string(),
         playlist,
         license,
+        renew: Some(renew),
         init,
         start_segment,
         first,
@@ -400,13 +410,21 @@ fn output() -> Option<String> {
 /// Called (from a Media Foundation thread) whenever a track has engine events to poll.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// The serial the next track built gets (see [`Track::serial`]).
+static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
+
 /// A track playing (or paused) through the protected pipeline.
 pub struct Track {
     pub catalog_id: String,
     pub duration: f64,
     engine: IMFMediaEngineEx,
     events: mpsc::Receiver<(u32, usize, u32)>,
-    _license: License,
+    /// The licences of its key: the one it was prepared with and every renewal's that has not run
+    /// out yet (see [`Track::keep_licence`]). They drop after the engine is shut down.
+    licences: Vec<License>,
+    /// Takes a fresh licence for its key (None for the seed, which has none).
+    renew: Option<Renew>,
+    serial: u64,
     pub(crate) _feed: protected_source::Feed,
     _streamer: JoinHandle<Result<()>>,
     download: Arc<Download>,
@@ -638,7 +656,9 @@ impl Track {
             duration: if live { 0.0 } else { p.playlist.duration() },
             engine,
             events,
-            _license: p.license,
+            licences: vec![p.license],
+            renew: p.renew,
+            serial: NEXT_SERIAL.fetch_add(1, Ordering::Relaxed),
             _feed: feed,
             _streamer: streamer,
             download,
@@ -730,6 +750,37 @@ impl Track {
         Ok(unsafe { self.engine.SetVolume(volume.clamp(0.0, 1.0)) }?)
     }
 
+    /// A number no other track of this process has: what a renewal's answer names it by.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// When the newest licence it holds runs out; None when it holds none (the seed).
+    pub fn licence_expires(&self) -> Option<Instant> {
+        self.licences.iter().filter_map(|l| l.expires).max()
+    }
+
+    /// What takes a fresh licence for its key; None for the seed.
+    pub fn renewer(&self) -> Option<Renew> {
+        self.renew.clone()
+    }
+
+    /// Keeps a fresh licence for its key (a renewal's) for as long as it plays. The licences it holds
+    /// that have run out go, closed on a thread of their own (a call into Windows): they can decrypt
+    /// nothing, and closing one does not stop playback (measured).
+    pub fn keep_licence(&mut self, licence: License) {
+        let now = Instant::now();
+        let (spent, kept): (Vec<License>, Vec<License>) = std::mem::take(&mut self.licences).into_iter().partition(|l| l.expires.is_some_and(|e| e <= now));
+        self.licences = kept;
+        self.licences.push(licence);
+        if !spent.is_empty() {
+            let _ = std::thread::Builder::new().name("licence-close".into()).spawn(move || {
+                prestissimo_media::win::ensure_com();
+                drop(spent);
+            });
+        }
+    }
+
     /// Where its audio begins, in seconds: the start of the segment it was built from
     /// ([`Prepared::begins_at`]). 0 for a song built from its start. A song built at a place (for a
     /// new player that takes over mid-song) has nothing before it: its download goes forward from
@@ -813,7 +864,7 @@ impl Drop for Track {
     fn drop(&mut self) {
         // The streamer stops, at once even while it pauses between tries.
         self.download.close();
-        // SAFETY: tearing down our own engine; the license drops after it.
+        // SAFETY: tearing down our own engine; its licences drop after it.
         unsafe {
             let _ = self.engine.Pause();
             let _ = self.engine.Shutdown();
@@ -1080,7 +1131,8 @@ pub fn load_seed(drm: &Drm) -> Option<Prepared> {
     Some(Prepared {
         catalog_id: "seed".into(),
         playlist,
-        license: License { session },
+        license: License { session, expires: None },
+        renew: None,
         init,
         start_segment: 0,
         first,

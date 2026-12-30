@@ -3,14 +3,22 @@
 //! Apple's AES-CTR streams carry a bare CENC key id; we wrap it in a PlayReady header, let the
 //! system module build the SOAP challenge, and post it to Apple's license endpoint with
 //! `key-system: com.microsoft.playready`. The module keeps the key; we never see it.
+//!
+//! Apple's licences run out 15 minutes after they are taken (issue #106), and the module says
+//! nothing as one does: no renewal message, and the key reads "usable" past its end. The expiry is
+//! enforced only as the pipeline decrypts. A second licence for the same key, taken in a new session
+//! of the same module, keeps a pipeline playing past the first one's end (measured), so each
+//! [`License`] knows when it runs out, and a track renews its licence through its [`Renew`] before
+//! that (crate::machine schedules it).
 
 use crate::apple::{cache_dir, Client};
 use crate::fatal::{check_token, Call};
+use crate::machine::licence_runs_out;
 use prestissimo_media::win::playready::{self, SessionEvent};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::w;
 use windows::Win32::Media::MediaFoundation::{IMFContentDecryptionModule, IMFContentDecryptionModuleSession};
 
@@ -34,7 +42,14 @@ unsafe impl Sync for Drm {}
 /// A licensed key: keep it alive while its track plays.
 pub struct License {
     pub session: IMFContentDecryptionModuleSession,
+    /// When it runs out (see [`licence_runs_out`]); None for a session that holds no licence (the
+    /// seed warm-up's, by design).
+    pub expires: Option<Instant>,
 }
+
+/// Takes a fresh licence for one key (a song's, or a radio stream's) in a new session of the module:
+/// what a track renews its licence with.
+pub type Renew = Arc<dyn Fn() -> Result<License> + Send + Sync>;
 
 // SAFETY: the session is a free-threaded Media Foundation object and every engine thread joins
 // the multithreaded apartment (`ensure_com`) before touching it: a live radio track's streamer
@@ -83,6 +98,7 @@ impl Drm {
             }
         };
         let challenge = soap_challenge(&message)?;
+        let asked = Instant::now();
         let lic = post(&challenge)?;
         // SAFETY: a plain call; the response lives across it.
         unsafe { session.Update(&lic) }.context("the module rejected Apple's license")?;
@@ -90,7 +106,11 @@ impl Drm {
         loop {
             let statuses = playready::key_statuses(&session).unwrap_or_default();
             if statuses.iter().any(|(_, s)| *s == "usable") {
-                return Ok(License { session });
+                // SAFETY: a plain call on our own session.
+                let expiration = unsafe { session.GetExpiration() }.ok();
+                let unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
+                let expires = licence_runs_out(asked, expiration, Instant::now(), unix_ms);
+                return Ok(License { session, expires: Some(expires) });
             }
             if let Some((_, s)) = statuses.iter().find(|(_, s)| *s != "status-pending") {
                 bail!("key status {s}");

@@ -52,11 +52,22 @@
 //!
 //!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine resuming_after '--' --ignored --nocapture --test-threads=1
 //!
-//! Two more tests here are not ignored, and run with the normal suite. Neither starts Prestissimo,
-//! and neither needs a token, network, audio output or control pipe. One checks the pseudo console
-//! driver itself (the one with `pseudo_console_driver` in its name), on `cmd.exe`. The other
+//! One more ignored case, `a_song_plays_on_past_the_end_of_its_first_licence` (issue #106), runs
+//! `prestissimo-engine serve` on its own, over its pipes, with a song of four minutes or more from
+//! the user's library. The engine prepares the song and builds it ahead, paused; 13 minutes later
+//! the case plays it. Apple's licences run out 15 minutes after they are taken, so its first licence
+//! runs out about 2 minutes in, and the song must play on for a minute past that: it does only once
+//! the engine has renewed the licence. It prints the timeline (the preparation, the licence's end,
+//! the Play, each renewal, where the song was every 30 seconds) and takes about 17 minutes:
+//!
+//!   .\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine first_licence '--' --ignored --nocapture --test-threads=1
+//!
+//! Three more tests here are not ignored, and run with the normal suite. None starts Prestissimo,
+//! and none needs a token, network, audio output or control pipe. One checks the pseudo console
+//! driver itself (the one with `pseudo_console_driver` in its name), on `cmd.exe`. Another
 //! (`the_player_cases_read`) checks the helpers the player cases read their figures with: the
-//! engine's log, the process list and the memory call.
+//! engine's log, the process list and the memory call. The third (`the_licence_case_reads`) checks
+//! how the licence case reads the engine's lines on a licence's time left.
 //!
 //! Prints timings only (never lyrics or library contents beyond the queried word).
 
@@ -739,6 +750,11 @@ struct Apple {
 
 impl Apple {
     fn require() -> Apple {
+        Apple::require_song_of(MIN_SONG_MS)
+    }
+
+    /// The sign-in, and a song of at least `min_ms` from the library.
+    fn require_song_of(min_ms: u32) -> Apple {
         let token = std::env::var("PRESTISSIMO_USER_TOKEN")
             .ok()
             .filter(|t| !t.trim().is_empty())
@@ -752,8 +768,8 @@ impl Apple {
             .songs(prestissimo_library::SongSort::Name, 0, 2000)
             .expect("the library's songs")
             .into_iter()
-            .find(|s| s.catalog_id.as_deref().is_some_and(|id| !prestissimo_apple::radio::is_radio_id(id)) && s.duration_ms >= MIN_SONG_MS)
-            .unwrap_or_else(|| panic!("no song of {} s or more with a catalogue id in the first 2,000 songs of the library: sync it first", MIN_SONG_MS / 1000));
+            .find(|s| s.catalog_id.as_deref().is_some_and(|id| !prestissimo_apple::radio::is_radio_id(id)) && s.duration_ms >= min_ms)
+            .unwrap_or_else(|| panic!("no song of {} s or more with a catalogue id in the first 2,000 songs of the library: sync it first", min_ms / 1000));
         Apple { token, song }
     }
 
@@ -1868,6 +1884,245 @@ fn resuming_after_the_engine_idled_out() {
 
     press(&mut app, KeyCode::Char('q'));
     assert!(app.should_quit());
+}
+
+/// The licence case's song lasts at least this long: it plays from 13 minutes after its licence was
+/// taken until a minute past that licence's end (about 3 minutes in), and some more.
+const LICENCE_SONG_MS: u32 = 240_000;
+/// How long after the song was prepared and built the licence case plays it: as the probes did, so
+/// its first licence (15 minutes) runs out about 2 minutes into the song (issue #106).
+const LICENCE_PLAY_AFTER: Duration = Duration::from_secs(13 * 60);
+/// How far past its first licence's end the song must play on.
+const LICENCE_PLAYS_PAST: Duration = Duration::from_secs(60);
+/// The engine's idle limit in the licence case, as text: longer than the case, so it never exits
+/// while the song waits, built, for its Play.
+const LICENCE_IDLE_SECS: &str = "3600";
+/// How long the engine may take to start, and the song to be prepared and built.
+const LICENCE_PREPARE_LIMIT: Duration = Duration::from_secs(60);
+/// A song playing reports its place four times a second: one not heard of for this long has stopped.
+const LICENCE_POSITION_GAP: Duration = Duration::from_secs(3);
+
+/// What the engine's log says a licence's time left is, in seconds, in the lines the licence case
+/// reads: `prepared <id>: lookup ... ms; its licence runs out in 900 s` and `renewed the licence of
+/// <id>: it runs out in 900 s`. None for any other line.
+fn licence_runs_out_in(line: &str) -> Option<f64> {
+    let rest = &line[line.find("runs out in ")? + "runs out in ".len()..];
+    rest.strip_suffix(" s").or_else(|| rest.split(" s").next())?.trim().parse().ok()
+}
+
+/// `prestissimo-engine serve` with its input, output and log in pipes, as the licence case drives
+/// it: what it says (its events, and its log's lines) comes with the time it came. It is told to
+/// shut down, and ended if it does not, as the case ends whichever way.
+struct EngineProcess {
+    child: Child,
+    input: std::process::ChildStdin,
+    events: mpsc::Receiver<(Instant, Event)>,
+    log: mpsc::Receiver<(Instant, String)>,
+}
+
+impl EngineProcess {
+    fn start(exe: &Path, idle_secs: &str) -> EngineProcess {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = Command::new(exe)
+            .arg("serve")
+            .env("PRESTISSIMO_ENGINE_IDLE_SECS", idle_secs)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap_or_else(|e| panic!("could not start {}: {e}", exe.display()));
+        let input = child.stdin.take().expect("its input");
+        let (events_tx, events) = mpsc::channel();
+        let stdout = child.stdout.take().expect("its output");
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if let Ok(event) = prestissimo_protocol::decode::<Event>(&line) {
+                    if events_tx.send((Instant::now(), event)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let (log_tx, log) = mpsc::channel();
+        let stderr = child.stderr.take().expect("its log");
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { return };
+                if log_tx.send((Instant::now(), line)).is_err() {
+                    return;
+                }
+            }
+        });
+        EngineProcess { child, input, events, log }
+    }
+
+    fn send(&mut self, cmd: &EngineCommand) {
+        let mut line = prestissimo_protocol::encode(cmd);
+        line.push('\n');
+        self.input.write_all(line.as_bytes()).and_then(|()| self.input.flush()).expect("the engine reads its input");
+    }
+}
+
+impl Drop for EngineProcess {
+    fn drop(&mut self) {
+        let mut line = prestissimo_protocol::encode(&EngineCommand::Shutdown);
+        line.push('\n');
+        let _ = self.input.write_all(line.as_bytes()).and_then(|()| self.input.flush());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if self.child.try_wait().ok().flatten().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A song from the user's library is prepared (and built ahead, paused) by a real engine, waits 13
+/// minutes, and is played: its first licence runs out about 2 minutes in, and the song must play on
+/// for a minute past that, as it does only once the engine has renewed its licence (issue #106).
+/// The timeline is printed: when the song was prepared, its licence's end, the Play, each renewal
+/// the engine made, and where the song was every 30 seconds. It plays at volume 0, and prints no
+/// song id or name.
+#[test]
+#[ignore = "real engine, network, token and audio output: run by hand; takes about 17 minutes"]
+fn a_song_plays_on_past_the_end_of_its_first_licence() {
+    let engine_exe = built_program("prestissimo-engine.exe");
+    assert!(engine_exe.exists(), "build prestissimo-engine first: {}", engine_exe.display());
+    let apple = Apple::require_song_of(LICENCE_SONG_MS);
+    let song = apple.song.catalog_id.clone().expect("a song with a catalogue id");
+    if pipe_is_served() {
+        println!("note: a Prestissimo player serves the control pipe. This case does not use it, but its engine shares the PC with this one: quit it (q in its window, or Quit on its icon) for a cleaner run");
+    }
+    let t0 = Instant::now();
+    let at = |when: Instant| when.saturating_duration_since(t0).as_secs_f64();
+    let mut timeline: Vec<(f64, String)> = Vec::new();
+    let mut engine = EngineProcess::start(&engine_exe, LICENCE_IDLE_SECS);
+    // The renewals the engine made, as its log says them: when, and when the new licence runs out.
+    let mut renewals: Vec<(Instant, Instant)> = Vec::new();
+    let mut first_licence_end: Option<Instant> = None;
+
+    // What the engine said since the last look: its events (failing on an error, an exit or no
+    // output), and its log's lines on the song's licence.
+    let hear = |engine: &EngineProcess, timeline: &mut Vec<(f64, String)>, first_licence_end: &mut Option<Instant>, renewals: &mut Vec<(Instant, Instant)>| -> Vec<(Instant, Event)> {
+        let mut heard = Vec::new();
+        while let Ok((when, line)) = engine.log.try_recv() {
+            let Some(left) = licence_runs_out_in(&line) else { continue };
+            let ends = when + Duration::from_secs_f64(left.max(0.0));
+            if line.starts_with(&format!("prepared {song}:")) && first_licence_end.is_none() {
+                *first_licence_end = Some(ends);
+                timeline.push((at(when), format!("prepared; its licence runs out at {:.1} s", at(ends))));
+            } else if line.starts_with(&format!("renewed the licence of {song}:")) {
+                renewals.push((when, ends));
+                timeline.push((at(when), format!("licence renewed; the new one runs out at {:.1} s", at(ends))));
+            }
+        }
+        while let Ok((when, event)) = engine.events.try_recv() {
+            match &event {
+                Event::Error { message, .. } => panic!("the engine failed at {:.1} s: {message}\ntimeline: {timeline:#?}", at(when)),
+                Event::Exiting { reason } => panic!("the engine exited at {:.1} s ({reason})\ntimeline: {timeline:#?}", at(when)),
+                Event::NoOutputDevice => panic!("no audio output is active (connect headphones or wake a monitor with speakers), so nothing can play"),
+                _ => {}
+            }
+            heard.push((when, event));
+        }
+        heard
+    };
+
+    // Prepared, and built ahead paused, as the song under the cursor or the next song is.
+    engine.send(&EngineCommand::SetVolume { volume: 0.0 });
+    engine.send(&EngineCommand::Prefetch { catalog_ids: vec![song.clone()], from: None, held: false });
+    timeline.push((at(Instant::now()), "Prefetch sent".to_owned()));
+    let mut prepared_at = None;
+    while prepared_at.is_none() || first_licence_end.is_none() {
+        assert!(t0.elapsed() < LICENCE_PREPARE_LIMIT, "the song was not prepared within {LICENCE_PREPARE_LIMIT:?}\ntimeline: {timeline:#?}");
+        for (when, event) in hear(&engine, &mut timeline, &mut first_licence_end, &mut renewals) {
+            if matches!(&event, Event::Prefetched { catalog_id } if *catalog_id == song) {
+                prepared_at = Some(when);
+                timeline.push((at(when), "Prefetched".to_owned()));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (prepared_at, first_licence_end) = (prepared_at.expect("checked above"), first_licence_end.expect("checked above"));
+
+    // It waits, built, for its turn.
+    while prepared_at.elapsed() < LICENCE_PLAY_AFTER {
+        let _ = hear(&engine, &mut timeline, &mut Some(first_licence_end), &mut renewals);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(Instant::now() < first_licence_end, "the first licence ran out before the Play: it lasted less than {LICENCE_PLAY_AFTER:?}\ntimeline: {timeline:#?}");
+
+    // Played: it starts from the pipeline built ahead, and must play on past its first licence's end.
+    let play_sent = Instant::now();
+    engine.send(&EngineCommand::Play { catalog_id: song.clone(), position: None });
+    timeline.push((at(play_sent), format!("Play sent; {:.0} s of the first licence left", first_licence_end.saturating_duration_since(play_sent).as_secs_f64())));
+    let until = first_licence_end + LICENCE_PLAYS_PAST;
+    let (mut playing_since, mut last_position, mut next_note) = (None::<Instant>, None::<(Instant, f64)>, Instant::now());
+    while Instant::now() < until {
+        for (when, event) in hear(&engine, &mut timeline, &mut Some(first_licence_end), &mut renewals) {
+            match event {
+                Event::Playing { first_audio_ms, .. } if playing_since.is_none() => {
+                    playing_since = Some(when);
+                    timeline.push((at(when), format!("Playing (first audio {} ms after the Play)", first_audio_ms.map_or("?".to_owned(), |ms| ms.to_string()))));
+                }
+                Event::Position { position, .. } => last_position = Some((when, position)),
+                Event::Ended { .. } => panic!("the song ended at {:.1} s, before the case was done: it lasts at least {} s\ntimeline: {timeline:#?}", at(when), LICENCE_SONG_MS / 1000),
+                _ => {}
+            }
+        }
+        if let (Some(since), Some((when, position))) = (playing_since, last_position) {
+            assert!(
+                when.elapsed() < LICENCE_POSITION_GAP,
+                "the song stopped: no place reported for {:.1} s, at {position:.1} s into it ({:.1} s after its first licence's end)\ntimeline: {timeline:#?}",
+                when.elapsed().as_secs_f64(),
+                secs_between(first_licence_end, Instant::now())
+            );
+            if Instant::now() >= next_note {
+                timeline.push((at(when), format!("at {position:.1} s into the song ({:.0} s since it started)", when.duration_since(since).as_secs_f64())));
+                next_note = Instant::now() + Duration::from_secs(30);
+            }
+        } else {
+            assert!(play_sent.elapsed() < PLAY_LIMIT, "the song was not playing {PLAY_LIMIT:?} after the Play\ntimeline: {timeline:#?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (since, (when, position)) = (playing_since.expect("it played"), last_position.expect("it reported its place"));
+    timeline.push((at(when), format!("still playing {:.0} s past the first licence's end, at {position:.1} s into the song", secs_between(first_licence_end, when))));
+    println!("timeline (seconds since the case began):");
+    for (t, what) in &timeline {
+        println!("  {t:7.1} s  {what}");
+    }
+    assert!(renewals.iter().any(|(renewed, _)| *renewed < first_licence_end), "the engine renewed the licence before it ran out\ntimeline: {timeline:#?}");
+    assert!(
+        position >= when.duration_since(since).as_secs_f64() - 3.0,
+        "the song played in real time: {position:.1} s in, {:.1} s after it started",
+        when.duration_since(since).as_secs_f64()
+    );
+}
+
+/// Seconds from `from` to `to`, negative when `to` is earlier.
+fn secs_between(from: Instant, to: Instant) -> f64 {
+    if to >= from {
+        to.duration_since(from).as_secs_f64()
+    } else {
+        -from.duration_since(to).as_secs_f64()
+    }
+}
+
+/// The licence case reads the engine's log lines on a licence's time left, checked where nothing
+/// of Prestissimo runs: the line a preparation writes and the line a renewal writes, and no other.
+#[test]
+fn the_licence_case_reads_the_engines_licence_lines() {
+    assert_eq!(licence_runs_out_in("prepared 7: lookup 120 ms, license 380 ms, bytes 410 ms; its licence runs out in 900 s"), Some(900.0));
+    assert_eq!(licence_runs_out_in("renewed the licence of 7: it runs out in 901 s"), Some(901.0));
+    assert_eq!(licence_runs_out_in("prepared 7: lookup 120 ms, license 380 ms, bytes 410 ms"), None, "Windows gave no time and the engine said none");
+    assert_eq!(licence_runs_out_in("renewing the licence of 7 (90 s left)"), None);
+    assert_eq!(licence_runs_out_in("seed warm-up done in 3100 ms"), None);
 }
 
 /// What the player cases read their figures with, checked where nothing of Prestissimo runs, so a
