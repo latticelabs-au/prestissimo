@@ -61,8 +61,8 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
   again after 10 minutes.
 - With no speakers or headphones connected, the engine prepares nothing ahead (no requests to
   Apple) from the moment Windows says the last one went, and gets the next song ready when Windows
-  says one is connected. A song you play then waits for one, and the status line says so until it
-  plays.
+  says one is connected. A song you play then waits for one, and the status line says so while it
+  waits: until it plays, or you pause or stop it.
 
 ## Install
 

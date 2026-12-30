@@ -293,9 +293,10 @@ struct Outputs {
     /// moves this, or brings an output back, prepares again what was held back ([`Outputs::changed`]).
     default: Option<String>,
     /// The Play that waits was told there is no output ([`Event::NoOutputDevice`]): each Play is told
-    /// once, and only a Play is. The app shows the wait until the song plays, so a missing output
-    /// with nothing waiting goes to the log only: the app could not take the warning back when an
-    /// output arrives, and would say playback waits when nothing does.
+    /// once, and only a Play is. The app shows the wait until that Play plays, fails or is stopped, or
+    /// this engine exits, so a missing output with nothing waiting goes to the log only: the app could
+    /// not take the warning back when an output arrives, and would say playback waits when nothing
+    /// does.
     told: bool,
     /// Songs whose build ahead failed, for want of an output or any other way: not prepared or built
     /// ahead again until an output arrives, so a build that keeps failing cannot ask Apple for a

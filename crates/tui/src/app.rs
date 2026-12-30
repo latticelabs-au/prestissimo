@@ -340,7 +340,10 @@ pub struct Player {
     pub shown: f64,
     /// When `position` was last reported (or set by our own seek or resume).
     at: Option<Instant>,
-    /// The engine reported no active speakers or headphones.
+    /// A Play waits for an output: the engine said there are no active speakers or headphones
+    /// (`Event::NoOutputDevice`). It lasts only as long as that wait: the song playing, an error
+    /// that ends its Play, a Stop the app sends (Space while it loads, say) and the engine exiting
+    /// each take it down.
     pub no_output: bool,
     /// The engine process is up (false after it exits when idle or crashes).
     pub engine_alive: bool,
@@ -2358,6 +2361,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     // ---- playback ----
 
     fn send(&mut self, cmd: Command) -> bool {
+        // A Stop ends the Play that waits for an output, if one does (the engine drops it without a
+        // word): the warning goes with it.
+        if matches!(cmd, Command::Stop | Command::Shutdown) {
+            self.player.no_output = false;
+        }
         // Apple Music is about to play: a plugin playing pauses first.
         if matches!(cmd, Command::Play { .. } | Command::Resume) {
             self.reclaim_audio();
@@ -2977,7 +2985,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.status = Some(format!("Playback error: {message}"));
                 let p = &mut self.player;
                 match p.state {
-                    PlayState::Loading => p.state = PlayState::Stopped,
+                    PlayState::Loading => {
+                        p.state = PlayState::Stopped;
+                        // Its Play is over, and with it any wait for an output.
+                        p.no_output = false;
+                    }
                     PlayState::Playing if p.hold == Hold::Held => {
                         // The protocol does not say whether the song survived (a failed seek is
                         // harmless; a media error drops the song): positions keep coming if it
@@ -2992,6 +3004,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.player.engine_alive = false;
                 self.last_prefetch = None;
                 let p = &mut self.player;
+                // No engine, so no Play waits for an output: a Play sent again hears for itself.
+                p.no_output = false;
                 // Restart a song the engine was busy with when it went away (or that was idling
                 // out as we sent Play), but not one it fell silent on long ago: that song was
                 // already gone, and starting it now would surprise the listener. An engine the
@@ -4101,6 +4115,42 @@ mod tests {
         ch(&mut a, '=');
         assert_eq!(a.volume_percent(), 5);
         assert_eq!(a.saved().volume, 0.05);
+    }
+
+    /// The no-output warning lasts only while a Play waits for an output: Space while the song loads
+    /// stops it, and the warning goes with it, even before any output comes back. So do the Stop
+    /// media key, an error that ends the Play, and the engine exiting.
+    #[test]
+    fn the_no_output_warning_goes_when_the_play_that_waits_for_an_output_ends() {
+        let waiting = || {
+            let mut a = app(3);
+            play_songs_from(&mut a, 0);
+            a.on_engine_event(Event::Loading { catalog_id: "c0".into() });
+            a.on_engine_event(Event::NoOutputDevice);
+            assert!(a.player().no_output);
+            assert_eq!(a.player().state, PlayState::Loading);
+            sent(&mut a);
+            a
+        };
+        let mut a = waiting();
+        ch(&mut a, ' ');
+        assert_eq!(sent(&mut a), vec![Command::Stop], "the load is stopped");
+        assert_eq!(a.player().state, PlayState::Paused);
+        assert!(!a.player().no_output, "nothing waits for an output any more");
+
+        let mut b = waiting();
+        media(&mut b, Mk::Stop);
+        assert_eq!(sent(&mut b), vec![Command::Stop]);
+        assert!(!b.player().no_output);
+
+        let mut c = waiting();
+        c.on_engine_event(Event::Error { catalog_id: Some("c0".into()), message: "license denied".into(), fatal: false });
+        assert_eq!(c.player().state, PlayState::Stopped);
+        assert!(!c.player().no_output);
+
+        let mut d = waiting();
+        d.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        assert!(!d.player().no_output, "a Play sent again is told again if it waits");
     }
 
     #[test]

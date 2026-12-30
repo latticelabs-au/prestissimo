@@ -94,7 +94,10 @@ pub enum Event {
     Prefetched { catalog_id: String },
     /// No speakers or headphones are active, and a Play waits for one: playback starts when one
     /// arrives, and its Playing ends the wait. Sent once for each Play that waits, and never while
-    /// none does (a warm-up or a prefetch that finds no output only stops preparing ahead).
+    /// none does (a warm-up or a prefetch that finds no output only stops preparing ahead). The wait
+    /// also ends when the Play fails (its Error), when the app sends Stop (the engine says nothing
+    /// then) and when the engine exits, and the app takes its warning down for each. Another Play
+    /// takes the place of the one that waits, and is told again if it waits too.
     NoOutputDevice,
     /// Something failed: about the song `catalog_id`, or the engine itself when None.
     Error {
