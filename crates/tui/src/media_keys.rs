@@ -854,9 +854,10 @@ mod platform {
         taskbar_created: u32,
         /// Which of Windows' words say the person is back.
         presence: RefCell<Presence>,
-        /// What Windows was asked to say about the person (see [`State::start_presence`]): the
-        /// session's changes, and the display's power state.
-        presence_asked: Cell<(bool, Option<HPOWERNOTIFY>)>,
+        /// Whether Windows was asked to say when the person comes back (see
+        /// [`State::start_presence`]), and what it took: the session's changes (registered or not)
+        /// and the display's power state (its handle, when registered). None until asked.
+        presence_asked: Cell<Option<(bool, Option<HPOWERNOTIFY>)>>,
     }
 
     /// Messages about the icon that Windows sends (not posts) can arrive while the thread waits
@@ -900,7 +901,7 @@ mod platform {
                 menu_open: Cell::new(false),
                 taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
                 presence: RefCell::new(Presence::default()),
-                presence_asked: Cell::new((false, None)),
+                presence_asked: Cell::new(None),
             }
         }
 
@@ -926,9 +927,11 @@ mod platform {
                     self.catch_up();
                     return None;
                 }
+                // The loop has reached the asking (see run): Windows is asked to say when the
+                // person comes back.
+                WM_PRESENCE => self.start_presence(),
                 // The session changed (unlocked, connected to), or the power did (a resume, the
                 // display on): the person may be back. The system's answer stands for both.
-                WM_PRESENCE => self.start_presence(),
                 WM_WTSSESSION_CHANGE => {
                     self.heard(Said::Session(wparam.0 as u32));
                     return None;
@@ -1057,18 +1060,17 @@ mod platform {
         /// the display's power state. Either may be refused (no session service, say): the player
         /// then only hears less.
         fn start_presence(&self) {
-            let (asked, _) = self.presence_asked.get();
-            if asked {
+            if self.presence_asked.get().is_some() {
                 return;
             }
             let session = unsafe { WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
             let display = unsafe { RegisterPowerSettingNotification(HANDLE(self.hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE) }.ok();
-            self.presence_asked.set((session, display));
+            self.presence_asked.set(Some((session, display)));
         }
 
         /// Takes back what [`State::start_presence`] asked of Windows, before the window goes.
         fn stop_presence(&self) {
-            let (session, display) = self.presence_asked.replace((false, None));
+            let Some((session, display)) = self.presence_asked.take() else { return };
             if let Some(display) = display {
                 unsafe {
                     let _ = UnregisterPowerSettingNotification(display);
