@@ -2962,13 +2962,19 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     p.retried = true;
                     self.start_current((pos > 0.5).then_some(pos), false);
                     self.update_prefetch();
-                } else if matches!(p.state, PlayState::Loading | PlayState::Playing) {
-                    p.state = PlayState::Paused;
-                    p.position = p.shown;
-                    p.at = None;
-                    p.report_due = None;
-                    let stopped = self.tell_engine_stopped(&reason);
-                    self.status = Some(stopped);
+                } else {
+                    // No engine holds a track for the song now. A new one (warmed by another key, a
+                    // media key or a window attaching) is sent a Play at the place on Space, never a
+                    // Resume it would ignore (issue #101).
+                    p.hold = Hold::Released;
+                    if matches!(p.state, PlayState::Loading | PlayState::Playing) {
+                        p.state = PlayState::Paused;
+                        p.position = p.shown;
+                        p.at = None;
+                        p.report_due = None;
+                        let stopped = self.tell_engine_stopped(&reason);
+                        self.status = Some(stopped);
+                    }
                 }
             }
         }
@@ -3571,6 +3577,50 @@ mod tests {
             vec![Command::Play { catalog_id: "c0".into(), position: Some(12.5) }, prefetch(&["c1", "c2"])],
             "resuming a stopped engine replays from the paused position and re-sends the prefetch"
         );
+    }
+
+    /// The engine idles out under a paused song, and something else warms a new engine before Space
+    /// (another key, a media key, a window attaching). The new engine holds no track for the song,
+    /// so Space plays it at its place: a Resume would go unanswered, and two seconds later the
+    /// status line would ask for Space again (issue #101).
+    #[test]
+    fn space_after_a_new_engine_warmed_plays_the_paused_song_at_its_place() {
+        let mut a = app(3);
+        unfocus(&mut a);
+        play_songs_from(&mut a, 0);
+        playing(&mut a, "c0", 0.0);
+        a.on_engine_event(Event::Position { catalog_id: "c0".into(), position: 83.0, duration: 200.0 });
+        ch(&mut a, ' ');
+        a.on_engine_event(Event::Paused { catalog_id: "c0".into(), position: 83.0 });
+        a.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        sent(&mut a);
+        // A key warms a new engine, which comes up.
+        a.enable_auto_warm();
+        key(&mut a, KeyCode::Down);
+        assert!(sent(&mut a).contains(&warm("c0")));
+        a.on_engine_event(Event::Ready { startup_ms: 900 });
+        a.on_engine_event(Event::Warmed { catalog_id: "c0".into(), ms: 1200 });
+        assert!(a.engine_alive());
+        sent(&mut a);
+        ch(&mut a, ' ');
+        let cmds = sent(&mut a);
+        assert_eq!(cmds.first(), Some(&Command::Play { catalog_id: "c0".into(), position: Some(83.0) }), "{cmds:?}");
+        assert!(!cmds.contains(&Command::Resume), "{cmds:?}");
+        assert_eq!(a.player().state, PlayState::Loading);
+        // A seek while paused with no engine track is remembered, not sent to an engine that would
+        // ignore it.
+        let mut b = app(3);
+        unfocus(&mut b);
+        play_songs_from(&mut b, 0);
+        playing(&mut b, "c0", 20.0);
+        ch(&mut b, ' ');
+        b.on_engine_event(Event::Paused { catalog_id: "c0".into(), position: 20.0 });
+        b.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        b.on_engine_event(Event::Ready { startup_ms: 900 });
+        sent(&mut b);
+        b.seek_to(40.0);
+        assert!(sent(&mut b).iter().all(|c| !matches!(c, Command::Seek { .. })));
+        assert_eq!(b.player().position, 40.0);
     }
 
     #[test]
