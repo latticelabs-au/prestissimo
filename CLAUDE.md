@@ -88,8 +88,12 @@ Ignored tests, run by hand only:
   (`.\build.ps1 build --release --workspace`), no other Prestissimo running (q in its window, or
   Quit on its icon: closing the window leaves it running) and `'--' --ignored --test-threads=1`. And
   a check of the pseudo console driver itself, on `cmd.exe`, which is not ignored and runs with the
-  normal suite. `docs/speed.md` records how each published figure is measured, and the figures
-  before and after soft close.
+  normal suite. And `resuming_after_the_engine_idled_out` (issue #101): the app in process with the
+  real engine (its idle limit 15 s), three cold resumes after the engine idled out under a paused
+  song, then three after the person came back (`App::person_back`), each timed from Space to playing
+  (the second within 250 ms); `'--' --ignored --nocapture --test-threads=1`, about 4 minutes.
+  `docs/speed.md` records how each published figure is measured, and the figures before and after
+  soft close.
 - `crates/tui/src/clipboard.rs`: `the_real_clipboard_round_trips_text` writes the real Windows clipboard
   (it replaces what you have copied) and reads it back, and `the_owner_window_is_still_there_after_the_copy`
   checks that a window of the player owns the clipboard after a copy, so run them by hand in a desktop
@@ -177,7 +181,9 @@ Running and diagnostics:
   runs: with one already running (the player stays after its window closes), it shows that
   player's library, so quit it first (`q`, or Quit on its icon).
 - `prestissimo-engine play <song id | ra. id | search terms> --seconds 20`, `prestissimo-engine devices`.
-- `PRESTISSIMO_TRACE=1` gives millisecond-stamped engine traces.
+- `PRESTISSIMO_TRACE=1` gives millisecond-stamped engine traces. Every line of `engine.log` starts
+  with the wall-clock time it came (UTC, to the millisecond) and the engine's process id: the player
+  reads the engine's stderr and writes it there (`engine.rs`, `stamp_lines`).
 
 ## Architecture
 
@@ -190,7 +196,9 @@ Four executables, all built into `target\release` and expected to sit in one fol
     view and nothing more: it opens no library, starts no engine and loads no plugin, and closing it
     stops nothing (with `keep_playing` on, the default). It asks the player on the control pipe to
     show its screen (`ControlRequest::Attach`: the window's build, size, mode and Windows session).
-    That connection then carries the terminal's keys and size up (`WindowInput`, one JSON line each)
+    That connection then carries the terminal's keys, its size and the window gaining focus up
+    (`WindowInput`, one JSON line each; the window asks its terminal for focus reports, and
+    `Focused` is sent only when the terminal gives one)
     and the player's drawing down (`WindowOutput`: ANSI bytes in frames, a copy for the terminal to
     put on the clipboard (`Copy`), and a last word, `Bye`), both in `prestissimo_protocol::window`.
     Two threads, each asleep until there is work. With no player running it starts one first thing
@@ -236,6 +244,16 @@ Four executables, all built into `target\release` and expected to sit in one fol
       search results, the Apple Music clients, the prepared next song, each plugin's state), and the
       player plays on. The setting `keep_playing` ("Keep playing when the window closes", on by
       default) off quits it instead.
+    - The person coming back to the PC (`App::person_back`, issue #101): the session unlocked or
+      connected to, a resume from sleep they made, the display coming on (from the message window,
+      `Update::PersonBack`), or the window gaining focus (`WindowInput::Focused`). When a song waits
+      paused and no engine holds it (`App::paused_without_track`: it idled out, say), the player
+      warms a new engine, through `maybe_warm` and its rules (`WARM_RETRY`, never while halted, in
+      the demo, for radio, while a plugin plays or with Settings' warm-up off). While such a song
+      waits, `send_prefetch` names it first and alone, at its place (`from`), so the engine builds
+      it there and Space, which sends a Play at the place (an engine that exits leaves the song
+      `Hold::Released`), starts it as a resume. An engine nothing plays on exits again after its
+      idle limit.
     - `clipboard.rs` is every copy (Copy Link, Settings' update command and claude.ai setup command),
       on the worker that asks for it and never the UI thread: CF_UNICODETEXT written in process
       through Win32 by a thread of its own (`OpenClipboard` retried with a backoff for about a
@@ -296,7 +314,10 @@ Four executables, all built into `target\release` and expected to sit in one fol
       embed-resource, which uses llvm-rc under `cargo xwin`) follows the taskbar's theme. It lives on
       the one message window thread that also holds the media keys and the overlay
       (`media_keys.rs`); its clicks reach the loop through the inbox (`Update::Tray`, and
-      `Update::TrayShown` for whether the icon shows). Its tests go through a stand-in `Shell`.
+      `Update::TrayShown` for whether the icon shows). Its tests go through a stand-in `Shell`. The
+      same window is registered for session changes (`WTSRegisterSessionNotification`) and the
+      console display's power state, and hears `WM_POWERBROADCAST`; `media_keys::Presence` decides
+      which of these say the person is back.
     - A failure nobody may see (the engine failing or not loading, a sign-in Apple refuses or that
       could not open, a plugin that stops) is told by the app (`failures.rs`: `App::set_failure_notice`
       and `tell_failure`). The player's notice (`main.rs`) writes it to `headless.log` and asks the
@@ -346,6 +367,13 @@ Four executables, all built into `target\release` and expected to sit in one fol
   exits after `PRESTISSIMO_ENGINE_IDLE_SECS` (default 600) with nothing playing, and after a fatal
   error (sign-in refused or missing, PlayReady unavailable). Speed comes from `Prefetch` and `Warm`
   commands and from building the next track paused so the handover at a track's end is near gapless.
+  Its control loop is `machine.rs` (`run`): everything it does to Windows and Apple goes through a
+  `Media` (the real one in `serve.rs`), so its tests drive the very loop with a stand-in output,
+  pipelines and Apple and count preparations. With no audio output (issue #102) it prepares, builds
+  and warms nothing ahead (looked for before the seed, a warm-up and each build ahead, as for a
+  Play), says `NoOutputDevice` once, and builds again when Windows says an output arrived
+  (`meter::watch_outputs`, an `IMMNotificationClient`; no timer). A build ahead that fails any way
+  is not prepared again until then, so no failure loops licence requests.
 - **`prestissimo-mcp`** (`crates/mcp`): the stdio MCP server for local AI clients. Player and queue
   operations go to the running player over the named pipe `\\.\pipe\prestissimo-control-<user>`
   (`prestissimo_protocol::control`). Searches never go through the player: it opens `library.db`

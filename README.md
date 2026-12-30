@@ -28,6 +28,10 @@ Measured head to head against Apple Music on an M1 MacBook Air, same songs, same
 | Pause | 108 to 124 ms | 0 to 1 ms |
 | Resume | 166 to 208 ms | 32 to 64 ms |
 
+The Resume row is for a song the engine still holds. After the engine has exited under a paused
+song (10 idle minutes), Space starts a new one cold, unless you came back to the PC first (see How
+it works), which gets the song ready again.
+
 Memory while playing: about 105 MB (engine plus Windows' protected media process) against about
 490 MB for Apple Music on the Mac. Search over a 50,000-song library answers in under 2 ms; the
 first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
@@ -50,7 +54,13 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
   paused, and hands over when a song ends (about 11 ms gap).
 - The engine exits after 10 idle minutes: while it runs, Windows' display-protection watchdog
   for PlayReady costs about a third of a CPU core (on this NVIDIA setup), so it only runs while
-  you are using the player.
+  you are using the player. A song you paused before it exited is made ready again when you come
+  back: unlocking the PC, waking it, the display coming on or switching to the window starts a new
+  engine that builds the song at its place, so Space resumes it as fast as a resume, not a cold
+  start. If nothing plays, that engine exits again after 10 minutes.
+- With no speakers or headphones connected, the engine prepares nothing ahead (no requests to
+  Apple), says once that there is no audio output, and gets the next song ready when Windows says
+  one is connected.
 
 ## Install
 
@@ -228,7 +238,7 @@ once. A window that opens after a failure shows it on its status line.
 `q`, a second `Ctrl+C` within 2 seconds, or Quit on the icon quits Prestissimo: the music stops, the
 plugins finish, the icon goes and an open window closes. Until then the player stays, so the next
 open finds it warm. Idle it costs memory and no CPU, and the playback engine still exits after 10
-idle minutes. With no icon (no Explorer in the session, say) a player with no window, nothing
+idle minutes; a paused song is made ready again when you come back to the PC or the window. With no icon (no Explorer in the session, say) a player with no window, nothing
 playing and no request for 15 minutes exits.
 
 Settings › Playback has "Keep playing when the window closes", on by default. Off, closing the

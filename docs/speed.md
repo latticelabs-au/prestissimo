@@ -91,6 +91,45 @@ No committed case measures these published figures yet: the 1.55 s for a new son
 not rested (both cases above rest it 1.5 s before Enter), and Seek to 1:00. They stay as the
 README has them until a case is added.
 
+### Resuming after the engine idled out (issue #101)
+
+The README's Resume row holds while the engine lives. The engine exits after its idle limit with
+nothing playing, and a resume after that is measured by `resuming_after_the_engine_idled_out`, in
+the same file. It runs the app in process with the real engine, as the launch case does, on the
+saved sign-in and the synced library, at volume 0, with the engine's idle limit at 15 s
+(`PRESTISSIMO_ENGINE_IDLE_SECS`, set by the case) so a run takes seconds, not ten minutes. It needs
+the network and an active audio output, and no other Prestissimo running (a running player shares
+the engine's log and the PC, and the case says so):
+
+```
+.\build.ps1 build --release --workspace
+.\build.ps1 test --release -p prestissimo-tui --test e2e_real_engine resuming_after '--' --ignored --nocapture --test-threads=1
+```
+
+The case plays the first library song of 90 s or more, 3 s in. Then each run pauses it, waits for
+the engine to say it paused, and waits until the engine has exited because it was idle, with no
+engine process left and the song still paused at its place. Space is pressed through the app as a
+key, and the time is taken from the key to the app holding the song as playing (the in-process
+cases poll every 2 ms, so a figure is that late at most).
+
+| Figure | Line printed | Runs | Budget |
+|---|---|---|---|
+| Cold resume: Space with no engine, to playing | `resume after the engine idled out -> playing: N ms`, then `median N ms, p95 N ms` | 3 | none; it must play within 1 s of the place it was paused at |
+| Resume after the person came back: Space, with the new engine warm and the song built at its place, to playing | `resume after the person came back -> playing: N ms`, then `median N ms, p95 N ms` | 3, after the cold ones | 250 ms each, within 2 s of the place, a Play and never a Resume |
+| The person coming back, to the engine warm with the song prepared at its place | `the person coming back -> the engine warm with the song prepared: median N ms, p95 N ms` | 3 | none (on the PC it is bounded by the engine's seed warm-up) |
+
+For a run after the person came back, the case calls what an unlock, a resume, the display coming
+on or the window gaining focus calls (`App::person_back`), at least `WARM_RETRY` (30 s) after the
+app's last warm-up, as the app allows. It waits until the engine said it is warm (`Warmed`) and
+that the song is prepared (`Prefetched`), then 1 s more, as a person takes a moment before Space
+and the song's pipeline, built paused, finishes loading meanwhile. Each run also prints the steps
+between, each with its time: the commands the app sent and the events it heard. The cold runs add
+when the engine said `Ready`, and whether its seed warm-up was done when the song played. The
+engine's log has the wall-clock time and the engine's process id on every line, so a trace there
+(`PRESTISSIMO_TRACE=1`) can be lined up with these steps. Last, the person comes back once more and
+plays nothing: the case checks that the engine exits again after its idle limit, with the song
+still paused at its place.
+
 ### In process, at 50,000 songs
 
 These run the app on ratatui's test backend with a `FakeCatalog`, so they need no pipe and no
