@@ -35,7 +35,8 @@
 //! ([`Event::NoOutputDevice`], never with no Play waiting: see [`Outputs::told`]), and
 //! builds again when Windows says an output arrived ([`Msg::Outputs`], from the endpoint
 //! notifications the real engine registers for), never on a timer. A song whose build ahead failed
-//! in any other way is not prepared ahead again until then either, so no failure can loop.
+//! in any other way is not prepared ahead again until then either, so no failure can loop; one that
+//! lost its output while another is there is built again on that one, once.
 //!
 //! The loop does nothing to Windows or Apple itself: it asks a [`Media`] (the real one in
 //! crate::serve builds protected pipelines and prepares songs over the network), and says what
@@ -290,6 +291,10 @@ struct Outputs {
     /// ahead again until an output arrives, so a build that keeps failing cannot ask Apple for a
     /// license each time.
     unbuildable: HashSet<String>,
+    /// Songs whose build ahead failed for want of an output while another was there already (the
+    /// one it was built on went, and another is the default): built once more, on that one, and
+    /// unbuildable if that fails too. Forgotten when an output arrives, as `unbuildable` is.
+    rebuilt: HashSet<String>,
 }
 
 impl Outputs {
@@ -314,6 +319,7 @@ impl Outputs {
     /// prepared and built again. Whether it had been away.
     fn arrived(&mut self) -> bool {
         self.unbuildable.clear();
+        self.rebuilt.clear();
         self.told = false;
         std::mem::replace(&mut self.away, false)
     }
@@ -321,12 +327,22 @@ impl Outputs {
     /// The build ahead of `id` failed (`why`): the song is not prepared or built ahead again until
     /// an output arrives. A failure for want of an output (one that went as the pipeline was built,
     /// see [`is_no_output`]) is the output going away, when there is none now (`output_now`, asked
-    /// only then): another may be the default already.
+    /// only then). When there is one (headphones went and the speakers are the default now, or the
+    /// default was changed), the song is built again on it, once: Windows may have said so before
+    /// the pipeline failed, and with no word to come the song would not be built ahead again, and
+    /// its start would not be gapless.
     fn build_failed(&mut self, id: &str, why: &str, output_now: impl FnOnce() -> bool) {
-        self.unbuildable.insert(id.to_string());
-        if is_no_output(why) && !output_now() {
-            self.went_away();
+        if is_no_output(why) {
+            if output_now() {
+                if self.rebuilt.insert(id.to_string()) {
+                    eprintln!("{id} lost its output to another one: building it again there, once");
+                    return;
+                }
+            } else {
+                self.went_away();
+            }
         }
+        self.unbuildable.insert(id.to_string());
     }
 }
 
@@ -2006,6 +2022,44 @@ mod tests {
         assert_eq!(stand.preparations_of("a"), 2);
         assert_eq!(stand.builds_of("a"), 2, "built again once the output arrived");
         assert_eq!(no_output_told(&heard), 0);
+    }
+
+    /// A pipeline built ahead that loses its output while another output is there (headphones went
+    /// and the speakers are the default now) is built again on that one, once, even when Windows
+    /// said the default changed before the pipeline failed. Failing so again, it is not prepared
+    /// again until Windows says an output arrived or the default changed.
+    #[test]
+    fn a_pre_built_track_that_loses_its_output_to_another_one_is_built_again_once() {
+        const INVALIDATED: &str = "render failed: HRESULT(0x88890004)";
+        let stand = Stand::new(true);
+        let mut script = vec![prefetch(&["a"]), dwell()];
+        script.extend(passes(3));
+        // Windows says the default output changed, and then the pipeline built on the old one fails.
+        script.push(Step::Send(Msg::Outputs));
+        script.push(Step::Act(Box::new(|s| {
+            assert_eq!(s.builds_of("a"), 1);
+            s.track_says("a", TrackEvent::Error(INVALIDATED.into()));
+        })));
+        script.extend(passes(5));
+        script.push(Step::Check(Box::new(|s, _| {
+            assert_eq!(s.preparations_of("a"), 2, "prepared again for the output there is");
+            assert_eq!(s.builds_of("a"), 2, "and built again on it");
+        })));
+        // It fails the same way again: once more is all.
+        script.push(Step::Act(Box::new(|s| s.track_says("a", TrackEvent::Error(INVALIDATED.into())))));
+        script.extend(passes(30));
+        script.push(dwell());
+        script.extend(passes(30));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(s.preparations_of("a"), 2, "not prepared in a loop");
+            assert_eq!(s.builds_of("a"), 2);
+            assert_eq!(no_output_told(heard), 0);
+        })));
+        script.push(Step::Send(Msg::Outputs));
+        script.extend(passes(3));
+        drive(&stand, script);
+        assert_eq!(stand.preparations_of("a"), 3, "built again once Windows says the outputs changed");
+        assert_eq!(stand.builds_of("a"), 3);
     }
 
     /// A build that fails any other way (no audio track in what Apple sent, say) is not prepared
