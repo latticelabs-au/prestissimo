@@ -53,14 +53,20 @@ pub enum Command {
     /// from its start). A new player that takes over from one that plays a song sends it, so the
     /// engine has that song ready at that place, and the Play that follows only moves on a little.
     /// The app sends it too for a paused song the engine holds no track for (it exited under the
-    /// song, say), even at 0:00. Any `from` says the first song is held, with nothing playing: the
-    /// engine then builds the second song too, paused from its start, so a Play of either one (Space,
-    /// or Next) starts a built pipeline. Engines from before it ignore it and build the song from
-    /// its start; lines from players that predate it read as None.
+    /// song, say). Engines from before it ignore it and build the song from its start; lines from
+    /// players that predate it read as None.
+    ///
+    /// `held` says the app holds the first song paused, with nothing playing: the engine then builds
+    /// the second song too, paused from its start, so a Play of either one (Space, or Next) starts a
+    /// built pipeline. A new player that takes over does not say it: its Play follows at once and
+    /// must never wait behind a second pipeline being built, so the engine builds only the first
+    /// song and prepares the second. Lines from players that predate it read as false.
     Prefetch {
         catalog_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<f64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        held: bool,
     },
     /// Get ready without a sound: prepare this song and run its protected pipeline for a moment
     /// at volume 0, so Windows' one-time protected-path warm-up (seconds, once per engine
@@ -143,16 +149,29 @@ mod tests {
     #[test]
     fn a_prefetch_line_says_the_place_of_its_first_song_only_when_it_has_one() {
         // An ordinary prefetch reads and writes as it always did.
-        let plain = Command::Prefetch { catalog_ids: vec!["7".into(), "8".into()], from: None };
+        let plain = Command::Prefetch { catalog_ids: vec!["7".into(), "8".into()], from: None, held: false };
         assert_eq!(encode(&plain), r#"{"cmd":"prefetch","catalog_ids":["7","8"]}"#);
         assert_eq!(decode::<Command>(&encode(&plain)).unwrap(), plain);
-        // A new player taking over from one that plays the song names the place.
-        let taking_over = Command::Prefetch { catalog_ids: vec!["7".into()], from: Some(42.5) };
+        // A new player taking over from one that plays the song names the place, and holds nothing.
+        let taking_over = Command::Prefetch { catalog_ids: vec!["7".into()], from: Some(42.5), held: false };
         assert_eq!(encode(&taking_over), r#"{"cmd":"prefetch","catalog_ids":["7"],"from":42.5}"#);
         assert_eq!(decode::<Command>(&encode(&taking_over)).unwrap(), taking_over);
         // A line from a player that predates the field has none, and one that says null has none.
-        assert_eq!(decode::<Command>(r#"{"cmd":"prefetch","catalog_ids":["7"]}"#).unwrap(), Command::Prefetch { catalog_ids: vec!["7".into()], from: None });
-        assert_eq!(decode::<Command>(r#"{"cmd":"prefetch","catalog_ids":["7"],"from":null}"#).unwrap(), Command::Prefetch { catalog_ids: vec!["7".into()], from: None });
+        assert_eq!(decode::<Command>(r#"{"cmd":"prefetch","catalog_ids":["7"]}"#).unwrap(), Command::Prefetch { catalog_ids: vec!["7".into()], from: None, held: false });
+        assert_eq!(decode::<Command>(r#"{"cmd":"prefetch","catalog_ids":["7"],"from":null}"#).unwrap(), Command::Prefetch { catalog_ids: vec!["7".into()], from: None, held: false });
+    }
+
+    #[test]
+    fn a_prefetch_line_says_its_first_song_is_held_only_when_it_is() {
+        // A paused song the engine holds no track for: its place, and that it is held.
+        let held = Command::Prefetch { catalog_ids: vec!["7".into(), "8".into()], from: Some(83.0), held: true };
+        assert_eq!(encode(&held), r#"{"cmd":"prefetch","catalog_ids":["7","8"],"from":83.0,"held":true}"#);
+        assert_eq!(decode::<Command>(&encode(&held)).unwrap(), held);
+        // A line from a player that predates the field holds nothing, whatever place it names.
+        assert_eq!(
+            decode::<Command>(r#"{"cmd":"prefetch","catalog_ids":["7","8"],"from":83.0}"#).unwrap(),
+            Command::Prefetch { catalog_ids: vec!["7".into(), "8".into()], from: Some(83.0), held: false }
+        );
     }
 
     #[test]

@@ -251,11 +251,11 @@ Four executables, all built into `target\release` and expected to sit in one fol
       warms a new engine, through `maybe_warm` and its rules (`WARM_RETRY`, never while halted, in
       the demo, for radio, while a plugin plays or a plugin's mode is open, or with Settings'
       warm-up off). While such a song waits, `send_prefetch` names it first, at its place (`from`,
-      sent even at 0:00: any `from` tells the engine the song is held), with the queue's next songs
-      after it. The engine builds the song there and the next one too (`machine.rs`, `Second`), so
-      Space, which sends a Play at the place (an engine that exits leaves the song
-      `Hold::Released`), starts it as a resume, and Next starts the next song as fast as ever. An
-      engine nothing plays on exits again after its idle limit.
+      sent even at 0:00) and held (`held`: the app holds it paused and nothing plays), with the
+      queue's next songs after it. The engine builds the song there and the next one too
+      (`machine.rs`, `Second`), so Space, which sends a Play at the place (an engine that exits
+      leaves the song `Hold::Released`), starts it as a resume, and Next starts the next song as
+      fast as ever. An engine nothing plays on exits again after its idle limit.
     - `clipboard.rs` is every copy (Copy Link, Settings' update command and claude.ai setup command),
       on the worker that asks for it and never the UI thread: CF_UNICODETEXT written in process
       through Win32 by a thread of its own (`OpenClipboard` retried with a backoff for about a
@@ -352,8 +352,9 @@ Four executables, all built into `target\release` and expected to sit in one fol
     shutting down, and the starter waits for its pipe (`HAND_OVER_WAIT`).
     The new player prepares the song before it asks (`control::start_player_prepared`): it looks at
     what plays and the song after it (`peek`), warms its engine and builds that song at the place it
-    plays at (the next one from its start) while the old player plays on, so the switch is a
-    prepared start. It sends the engine the Play as the answer arrives (`HandedOver::started`), not
+    plays at (and prepares the next one from its start, without building it, and without `held`:
+    the engine builds on the thread that reads the Play, so a second build would hold the switch
+    up) while the old player plays on, so the switch is a prepared start. It sends the engine the Play as the answer arrives (`HandedOver::started`), not
     once the old player has exited and this one has started: the old engine is muted the moment it
     answers. The app then takes the song in with no second Play, and what the engine said waits in
     the link until it has (`App::hold_engine_events_for_started_play`). A player that would refuse is never

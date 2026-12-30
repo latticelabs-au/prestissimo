@@ -138,7 +138,8 @@ impl EngineLink for RecordingEngine {
 /// song there, with its first bytes from there, so the Play that follows at about that place only
 /// moves on a little, however far into the song it is. None builds it from its start. `next` is the
 /// song that follows it there, when there is one: it is prepared from its start, after the first,
-/// and is not waited for.
+/// and is not waited for. It is not built: the Prefetch holds nothing (`held` is false), since the
+/// Play follows at once and must not wait behind a second pipeline being built.
 ///
 /// The `Prefetched` the wait ends on is normally that of the song at the place: an engine that
 /// starts has its warm-up seed (kept by any engine that prepared a song from its start, the other
@@ -165,7 +166,7 @@ pub fn prepare_song<E: EngineLink + ?Sized>(engine: &mut E, catalog_id: &str, ne
     }));
     let mut heard = Vec::new();
     let told = output.map(|device| Command::SetOutput { device: Some(device.to_owned()) });
-    let prefetch = Command::Prefetch { catalog_ids: std::iter::once(catalog_id).chain(next).map(str::to_owned).collect(), from };
+    let prefetch = Command::Prefetch { catalog_ids: std::iter::once(catalog_id).chain(next).map(str::to_owned).collect(), from, held: false };
     let prepare = [Command::Warm { catalog_id: catalog_id.to_owned() }, prefetch];
     for command in told.into_iter().chain(prepare) {
         if engine.send(command).is_err() {
@@ -1111,7 +1112,7 @@ mod tests {
     }
 
     fn warm_and_prefetch(id: &str, from: Option<f64>) -> Vec<Command> {
-        vec![Command::Warm { catalog_id: id.into() }, Command::Prefetch { catalog_ids: vec![id.into()], from }]
+        vec![Command::Warm { catalog_id: id.into() }, Command::Prefetch { catalog_ids: vec![id.into()], from, held: false }]
     }
 
     /// The song is prepared when the engine says so: Warm and Prefetch go, in that order, and what the
@@ -1146,7 +1147,7 @@ mod tests {
         engine.says()(Event::Prefetched { catalog_id: "7".into() });
         let heard = prepare_song(&mut engine, "7", Some("8"), Some(42.5), None, Duration::from_secs(5));
         assert_eq!(heard, [Event::Prefetched { catalog_id: "7".into() }]);
-        assert_eq!(engine.sent, [Command::Warm { catalog_id: "7".into() }, Command::Prefetch { catalog_ids: vec!["7".into(), "8".into()], from: Some(42.5) }]);
+        assert_eq!(engine.sent, [Command::Warm { catalog_id: "7".into() }, Command::Prefetch { catalog_ids: vec!["7".into(), "8".into()], from: Some(42.5), held: false }]);
     }
 
     /// The output chosen in Settings goes first, so the song is built on the output it plays on; the
@@ -1334,7 +1335,7 @@ mod tests {
         e.send(Command::SetVolume { volume: 0.4 }).unwrap();
         e.send(Command::SetOutput { device: Some("{endpoint}".into()) }).unwrap();
         e.send(Command::Pause).unwrap();
-        e.send(Command::Prefetch { catalog_ids: vec!["1".into()], from: None }).unwrap();
+        e.send(Command::Prefetch { catalog_ids: vec!["1".into()], from: None, held: false }).unwrap();
         e.send(Command::Shutdown).unwrap();
         assert!(!e.is_running());
         assert_eq!(e.generation(), 0);

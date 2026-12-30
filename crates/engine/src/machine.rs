@@ -19,11 +19,13 @@
 //! by itself as the song before it ends ([`hands_over`]), and is let go once a Prefetch wants that
 //! song with no place it serves ([`keeps_build`]).
 //!
-//! A Prefetch that names a place at all (`from`, even 0:00) holds its first song: the app has it
-//! paused with no track (the engine exited under it, say), or a new player is about to take it over,
-//! and nothing plays. Then the song after it, the second wanted, is built paused too
-//! ([`Second`]), so Space starts the held song and Next the one after it, each from a built
-//! pipeline, as fast as from the next song built ahead while one plays.
+//! A Prefetch that says its first song is held (`held`) comes from an app that has that song
+//! paused with no track (the engine exited under it, say), with nothing playing. Then the song
+//! after it, the second wanted, is built paused too ([`Second`]), so Space starts the held song and
+//! Next the one after it, each from a built pipeline, as fast as from the next song built ahead
+//! while one plays. A new player that takes over names a place and holds nothing: its Play follows
+//! at once, and a second pipeline built meanwhile on this thread would hold it up, so the song
+//! after the one taken over is only prepared, as before there was a second song.
 //!
 //! Warm: Windows pays a protected-path warm-up of seconds on the first protected pipeline of a
 //! process. A Warm command runs one at volume 0 until it plays, then tears it down; the warmth
@@ -229,7 +231,7 @@ enum Second {
 }
 
 /// [`Second`] for the second song built ahead, `second`, as of the last Prefetch (`wanted`, and
-/// `held`: it named a place in its first song), the song built next (`next`), and the song that
+/// `held`: it said its first song is held), the song built next (`next`), and the song that
 /// plays or that a Play waits for (`playing`). It stays while it is the second wanted song and the
 /// first is held with nothing playing; it is the next song once the first plays or is waited for
 /// (Space on the held song) with nothing else built next; anything else (another song plays, Next
@@ -527,8 +529,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
     // The place in the first wanted song that the last Prefetch named, for a new player that takes
     // over mid-song (see [`first_place`]): the song is prepared and built there.
     let mut wanted_from: Option<(String, f64)> = None;
-    // The last Prefetch named a place in its first song at all (`from`, 0:00 too): the app holds that
-    // song (paused, or to take over) with nothing playing, and the song after it is built too.
+    // The last Prefetch said its first song is held (`held`): the app has that song paused with no
+    // track and nothing plays, and the song after it is built too.
     let mut held = false;
     // When each wanted id first became wanted (for the dwell).
     let mut wanted_since: HashMap<String, Instant> = HashMap::new();
@@ -776,13 +778,14 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         }
                         pending = None;
                     }
-                    Command::Prefetch { catalog_ids, from } => {
+                    Command::Prefetch { catalog_ids, from, held: holds } => {
                         // Radio is prepared on Play only: a live window moves on, and a prepared
                         // one would start behind it.
                         wanted = catalog_ids.into_iter().filter(|id| !crate::apple::radio::is_radio_id(id)).collect();
                         // A new player taking over mid-song names the place its first song is built at.
                         wanted_from = first_place(&wanted, from);
-                        held = from.is_some() && !wanted.is_empty();
+                        // A take-over names a place and holds nothing: only its song is built.
+                        held = holds && !wanted.is_empty();
                         let now = Instant::now();
                         wanted_since.retain(|id, _| wanted.contains(id));
                         for id in &wanted {
@@ -1655,6 +1658,9 @@ mod tests {
         failing: RefCell<VecDeque<String>>,
         /// Finished preparations, delivered before the script goes on.
         finished: RefCell<VecDeque<Msg<Prep>>>,
+        /// Preparations finish by themselves (on the next pass); without, a test finishes each in
+        /// the order it wants ([`finish`]).
+        delivers: Cell<bool>,
         said: Said,
         /// Until when the loop slept at each pass (None: until a message came).
         dues: RefCell<Vec<Option<Instant>>>,
@@ -1671,6 +1677,7 @@ mod tests {
                 built: RefCell::default(),
                 failing: RefCell::default(),
                 finished: RefCell::default(),
+                delivers: Cell::new(true),
                 said: Said::default(),
                 dues: RefCell::default(),
                 has_seed: false,
@@ -1705,8 +1712,9 @@ mod tests {
 
         fn prepare(&self, id: String, position: f64) {
             self.prepared.borrow_mut().push((id.clone(), position));
-            let prep = Prep { id: id.clone(), begins_at: position, at: Instant::now() };
-            self.finished.borrow_mut().push_back(Msg::Prepared(id, Ok(prep)));
+            if self.delivers.get() {
+                self.finished.borrow_mut().push_back(finished(&id, position));
+            }
         }
 
         fn start(&self, song: Prep, _volume: f64, position: f64, autoplay: bool) -> Result<Built> {
@@ -1741,6 +1749,16 @@ mod tests {
         fn seed(&self) -> Option<Prep> {
             self.has_seed.then(|| Prep { id: "seed".into(), begins_at: 0.0, at: Instant::now() })
         }
+    }
+
+    /// A preparation of `id` at `position` that finished.
+    fn finished(id: &str, position: f64) -> Msg<Prep> {
+        Msg::Prepared(id.to_string(), Ok(Prep { id: id.to_string(), begins_at: position, at: Instant::now() }))
+    }
+
+    /// The preparation of `id` at `position` finishes now (see [`Stand::delivers`]): one pass.
+    fn finish(id: &str, position: f64) -> Step {
+        Step::Send(finished(id, position))
     }
 
     /// What a pipeline built with no output fails with, as the engine logs it.
@@ -1779,7 +1797,7 @@ mod tests {
     }
 
     fn prefetch(ids: &[&str]) -> Step {
-        cmd(Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: None })
+        cmd(Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: None, held: false })
     }
 
     /// Long enough for every dwell to end.
@@ -1878,8 +1896,14 @@ mod tests {
 
     // ---- a song held paused with no engine track (issue #101) ----
 
-    fn prefetch_from(ids: &[&str], from: f64) -> Step {
-        cmd(Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: Some(from) })
+    /// The app's Prefetch for a song it holds paused with no engine track, at `from`.
+    fn held_prefetch(ids: &[&str], from: f64) -> Step {
+        cmd(Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: Some(from), held: true })
+    }
+
+    /// A new player's Prefetch as it takes over the song that plays at `from` elsewhere.
+    fn take_over_prefetch(ids: &[&str], from: f64) -> Step {
+        cmd(Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: Some(from), held: false })
     }
 
     fn play_at(id: &str, position: Option<f64>) -> Step {
@@ -1897,7 +1921,7 @@ mod tests {
     #[test]
     fn a_held_song_and_the_one_after_it_are_built_so_space_and_then_next_start_at_once() {
         let stand = Stand::new(true);
-        let mut script = vec![prefetch_from(&["c0", "c1", "c2"], 83.0), dwell()];
+        let mut script = vec![held_prefetch(&["c0", "c1", "c2"], 83.0), dwell()];
         script.extend(passes(4));
         script.push(Step::Check(Box::new(|s, heard| {
             assert_eq!(*s.prepared.borrow(), vec![("c0".to_string(), 83.0), ("c1".to_string(), 0.0), ("c2".to_string(), 0.0)]);
@@ -1930,7 +1954,7 @@ mod tests {
     #[test]
     fn next_while_a_song_is_held_starts_the_one_built_after_it() {
         let stand = Stand::new(true);
-        let mut script = vec![prefetch_from(&["c0", "c1", "c2"], 83.0), dwell()];
+        let mut script = vec![held_prefetch(&["c0", "c1", "c2"], 83.0), dwell()];
         script.extend(passes(4));
         script.push(play_at("c1", None));
         script.push(Step::Check(Box::new(|s, heard| {
@@ -1967,7 +1991,7 @@ mod tests {
             assert_eq!(*s.built.borrow(), vec![("c0".to_string(), 0.0, true), ("c1".to_string(), 0.0, false)]);
         })));
         script.push(cmd(Command::Stop));
-        script.push(prefetch_from(&["c0", "c1", "c2"], 40.0));
+        script.push(held_prefetch(&["c0", "c1", "c2"], 40.0));
         script.push(dwell());
         script.extend(passes(2));
         script.push(Step::Check(Box::new(|s, _| {
@@ -1983,6 +2007,40 @@ mod tests {
         assert_eq!(*stand.prepared.borrow(), vec![("c0".to_string(), 0.0), ("c1".to_string(), 0.0), ("c2".to_string(), 0.0), ("c0".to_string(), 40.0)]);
         assert_eq!(played(&heard, "c0"), 2, "from its start, and again from the place it was held at");
         assert_eq!(played(&heard, "c1"), 1);
+    }
+
+    /// A new player that takes over names the song at its place and the song after it, and holds
+    /// nothing: the engine builds only the song taken over, whichever preparation finishes first,
+    /// and only prepares the next. The take-over's Play, which follows at once, starts that pipeline
+    /// with nothing else built before it, so it never waits behind a second build. The next song is
+    /// built once the app names it next, from its preparation.
+    #[test]
+    fn a_take_over_builds_only_its_song_so_its_play_never_waits_behind_a_second_build() {
+        for next_first in [false, true] {
+            let stand = Stand::new(true);
+            stand.delivers.set(false);
+            let mut script = vec![take_over_prefetch(&["c0", "c1"], 83.0), dwell()];
+            let order = if next_first { [("c1", 0.0), ("c0", 83.0)] } else { [("c0", 83.0), ("c1", 0.0)] };
+            script.extend(order.map(|(id, at)| finish(id, at)));
+            script.extend(passes(3));
+            script.push(Step::Check(Box::new(move |s, heard| {
+                assert_eq!(*s.prepared.borrow(), vec![("c0".to_string(), 83.0), ("c1".to_string(), 0.0)], "next first: {next_first}");
+                assert_eq!(*s.built.borrow(), vec![("c0".to_string(), 83.0, false)], "the song taken over, at its place, and nothing else (next first: {next_first})");
+                assert_eq!(heard.count(|e| matches!(e, Event::Prefetched { .. })), 2);
+            })));
+            // The Play at the place the hand-over's answer gave, a little on.
+            script.push(play_at("c0", Some(84.5)));
+            script.push(Step::Check(Box::new(move |s, heard| {
+                assert_eq!(s.built.borrow().len(), 1, "the Play started the built song, with nothing built before it (next first: {next_first})");
+                assert_eq!(played(heard, "c0"), 1);
+            })));
+            // The app's Prefetch after the Play names the next song: built from its preparation.
+            script.push(prefetch(&["c1", "c2"]));
+            script.extend(passes(2));
+            drive(&stand, script);
+            assert_eq!(stand.builds_of("c1"), 1, "next first: {next_first}");
+            assert_eq!(stand.preparations_of("c1"), 1, "not prepared again (next first: {next_first})");
+        }
     }
 
     // ---- with no audio output (issue #102) ----

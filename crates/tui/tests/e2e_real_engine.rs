@@ -1965,7 +1965,7 @@ fn the_resume_case_notes_what_the_app_and_the_engine_say() {
     let before = timeline.mark();
     assert_eq!(before, 0);
     link.send(EngineCommand::Play { catalog_id: "7".into(), position: Some(1.0) }).expect("a Play is sent");
-    link.send(EngineCommand::Prefetch { catalog_ids: vec!["8".into()], from: None }).expect("a Prefetch is sent");
+    link.send(EngineCommand::Prefetch { catalog_ids: vec!["8".into()], from: None, held: false }).expect("a Prefetch is sent");
     while link.try_recv().is_some() {}
     let steps: Vec<String> = timeline.since(before).iter().map(|(_, said)| step_label(said)).collect();
     assert_eq!(steps, ["Play sent", "Prefetch sent", "Ready (its start-up 5 ms)", "Playing (first audio 9 ms after the Play)", "Exiting (idle for 15 s)"]);

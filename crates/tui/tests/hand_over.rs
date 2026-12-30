@@ -962,12 +962,13 @@ fn commands(stamps: &Stamps) -> Vec<Command> {
 
 /// Whether `sent` begins as a new build prepares `id` at the place it plays at there: `Warm`, then a
 /// `Prefetch` at 42 s in, or a little after (the player there plays on while it is looked at), of
-/// that song and the one after it, which is prepared from its start.
+/// that song and the one after it, which is prepared from its start, holding nothing (so the engine
+/// builds only the song, and the Play never waits behind a second build).
 fn prepares_at_the_place(sent: &[Command], id: &str) -> bool {
     let songs = ten_songs();
     let after = songs.iter().position(|s| s.catalog_id.as_deref() == Some(id)).and_then(|i| songs.get(i + 1)).and_then(|s| s.catalog_id.clone());
     match sent {
-        [Command::Warm { catalog_id: warmed }, Command::Prefetch { catalog_ids, from: Some(place) }, ..] => {
+        [Command::Warm { catalog_id: warmed }, Command::Prefetch { catalog_ids, from: Some(place), held: false }, ..] => {
             warmed == id && catalog_ids.as_slice() == [Some(id.to_owned()), after].into_iter().flatten().collect::<Vec<_>>().as_slice() && (42.0..43.0).contains(place)
         }
         _ => false,

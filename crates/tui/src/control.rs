@@ -23,7 +23,8 @@
 //! looks at what the player it takes over from plays, and the song after it ([`peek`]), and when a
 //! song plays and that player will hand over, warms its own engine and prepares that song at the
 //! place it plays at there ([`prepare_song`](crate::engine::prepare_song)), and the next one from
-//! its start, while the other player plays on. The answer to its hand-over then gives the exact
+//! its start (prepared, not built: the Play that follows must not wait behind a second pipeline),
+//! while the other player plays on. The answer to its hand-over then gives the exact
 //! place, a little further on, and the song starts from it in an engine that has the song built
 //! there and downloaded past it. It starts at once, as the answer arrives, and not once the other
 //! player has let the pipe go and this one has started: that player's engine is muted the moment it
@@ -626,7 +627,8 @@ pub fn peek(name: &str, build: &str) -> Option<Peeked> {
 /// the engine said come back with it, for the app that takes `engine` over to hear.
 ///
 /// The song after it is prepared too, from its start, so a song that ends before the answer comes
-/// does not leave the take-over with nothing prepared.
+/// does not leave the take-over with nothing prepared. It is only prepared, never built before the
+/// Play: the engine builds on the thread that reads the Play, which would wait behind that build.
 ///
 /// The song is prepared on the audio output chosen in Settings, read from the state file `state`
 /// only then: `engine` is told it first, and keeps it ([`crate::engine::EngineLink::has_output`]), so
@@ -2087,7 +2089,7 @@ mod tests {
                 true
             }
         }
-        let prepare = [Command::Warm { catalog_id: "c3".into() }, Command::Prefetch { catalog_ids: vec!["c3".into()], from: Some(42.5) }];
+        let prepare = [Command::Warm { catalog_id: "c3".into() }, Command::Prefetch { catalog_ids: vec!["c3".into()], from: Some(42.5), held: false }];
         // With no output chosen (no state file), and with one chosen in Settings.
         let state = state_with_output("prepared");
         for (path, output) in [(state.join("missing.json"), None), (state.join("state.json"), Some("{endpoint}"))] {

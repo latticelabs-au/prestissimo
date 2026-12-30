@@ -2465,10 +2465,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             return;
         }
         // A paused song the engine holds no track for (it exited under the song, say) goes first, at
-        // its place, and the queue's next songs after it: the engine builds the paused song there
-        // and the next one from its start, so Space starts the one and Next the other at once (issue
-        // #101). The place is named even at 0:00: it tells the engine the song is held, and nothing
-        // plays.
+        // its place, and the queue's next songs after it, and the set says the song is held with
+        // nothing playing: the engine builds the paused song there and the next one from its start,
+        // so Space starts the one and Next the other at once (issue #101). The place is named even
+        // at 0:00, so a held set always has one.
         let paused = self.paused_without_track();
         let from = paused.as_ref().map(|(_, place)| *place);
         let mut ids = self.queue.upcoming_ids(PREFETCH_AHEAD);
@@ -2494,7 +2494,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if (!empty_too && set.0.is_empty()) || self.last_prefetch.as_ref() == Some(&set) {
             return;
         }
-        if self.send(Command::Prefetch { catalog_ids: set.0.clone(), from: set.1 }) {
+        if self.send(Command::Prefetch { catalog_ids: set.0.clone(), from: set.1, held: set.1.is_some() }) {
             self.last_prefetch = Some(set);
         }
     }
@@ -3137,7 +3137,7 @@ mod tests {
     }
 
     fn prefetch(ids: &[&str]) -> Command {
-        Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: None }
+        Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: None, held: false }
     }
 
     fn playing(app: &mut TestApp, id: &str, pos: f64) {
@@ -3568,7 +3568,7 @@ mod tests {
         assert_eq!(cur(&a), "c5");
         let next2 = a.queue().upcoming_ids(2);
         assert_ne!(next2, ["c6", "c7"]);
-        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: next2, from: None }]);
+        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: next2, from: None, held: false }]);
         ch(&mut a, 's');
         assert!(!a.queue().shuffle());
         assert_eq!(cur(&a), "c5");
@@ -3699,16 +3699,16 @@ mod tests {
         assert_eq!(sent(&mut a), vec![Command::Play { catalog_id: "c0".into(), position: Some(83.0) }, prefetch(&["c1", "c2", "c3"])]);
     }
 
-    /// The Prefetch for a song held paused with no engine track: its songs, the held one first, and
-    /// its place.
+    /// The Prefetch for a song held paused with no engine track: its songs, the held one first, its
+    /// place, and that it is held.
     fn held_prefetch(ids: &[&str], place: f64) -> Command {
-        Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: Some(place) }
+        Command::Prefetch { catalog_ids: ids.iter().map(|s| s.to_string()).collect(), from: Some(place), held: true }
     }
 
     /// After the engine idled out under a paused song and a key warmed a new one, the engine is told
     /// the queue's next songs too, after the paused one, so it has the next song ready as ever, and
-    /// Next plays it (issue #101). A song paused at its start is named at 0:00, which still says it
-    /// is held.
+    /// Next plays it (issue #101). A song paused at its start is named at 0:00, and held all the
+    /// same.
     #[test]
     fn next_after_the_engine_idled_out_and_a_key_warmed_a_new_one_finds_the_next_song_prefetched() {
         let mut a = app(5);
@@ -3752,7 +3752,7 @@ mod tests {
         a.enable_highlight_prefetch();
         key(&mut a, KeyCode::Down);
         let cmds = sent(&mut a);
-        assert!(cmds.iter().all(|c| !matches!(c, Command::Prefetch { from: Some(_), .. })), "{cmds:?}");
+        assert!(cmds.iter().all(|c| !matches!(c, Command::Prefetch { from: Some(_), .. } | Command::Prefetch { held: true, .. })), "{cmds:?}");
         ch(&mut a, ' ');
         assert_eq!(sent(&mut a), vec![Command::Resume]);
     }
@@ -4325,7 +4325,7 @@ mod tests {
         assert_eq!(a.view(), View::Songs);
         sent(&mut a);
         key(&mut a, KeyCode::Down);
-        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: vec!["c1".into()], from: None }]);
+        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: vec!["c1".into()], from: None, held: false }]);
         key(&mut a, KeyCode::Enter); // plays song 001; queue next: 002, 003
         a.on_engine_event(Event::Playing { catalog_id: "c1".into(), position: 0.0, duration: 200.0, first_audio_ms: Some(10) });
         sent(&mut a);
@@ -4333,7 +4333,7 @@ mod tests {
         key(&mut a, KeyCode::Down);
         key(&mut a, KeyCode::Down); // cursor on song 004
         let last = sent(&mut a).into_iter().filter(|c| matches!(c, Command::Prefetch { .. })).last();
-        assert_eq!(last, Some(Command::Prefetch { catalog_ids: vec!["c2".into(), "c3".into(), "c4".into()], from: None }));
+        assert_eq!(last, Some(Command::Prefetch { catalog_ids: vec!["c2".into(), "c3".into(), "c4".into()], from: None, held: false }));
     }
 
     /// The cursor comes to rest on a song while the engine is still coming up (a launch warms it
@@ -4353,7 +4353,7 @@ mod tests {
         assert!(before.iter().all(|c| !matches!(c, Command::Prefetch { .. })), "a stopped engine is sent no prefetch: {before:?}");
         a.on_engine_event(Event::Ready { startup_ms: 1500 });
         assert!(a.engine_alive());
-        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: vec!["c1".into()], from: None }]);
+        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: vec!["c1".into()], from: None, held: false }]);
         // Told once: the same set is not sent again by the keys that follow, nor by a second Ready.
         a.on_engine_event(Event::Ready { startup_ms: 1500 });
         assert!(sent(&mut a).is_empty());
