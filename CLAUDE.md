@@ -92,11 +92,13 @@ Ignored tests, run by hand only:
   real engine (its idle limit 15 s), three cold resumes after the engine idled out under a paused
   song, then three after the person came back (`App::person_back`), each timed from Space to playing
   (the second within 250 ms); `'--' --ignored --nocapture --test-threads=1`, about 4 minutes. And
-  `a_song_plays_on_past_the_end_of_its_first_licence` (issue #106): the real engine on its own, over
-  its pipes, prepares and builds a song of 4 minutes or more from the library, plays it 13 minutes
-  later, and the song must play on a minute past its first licence's end, which it does only once the
-  engine renewed the licence; it prints the timeline. `first_licence '--' --ignored --nocapture
-  --test-threads=1`, about 17 minutes.
+  `songs_play_on_past_the_end_of_their_first_licence` (issue #106): the real engine on its own, over
+  its pipes, with two songs of 4 minutes or more from the library. One plays on one pipeline (sought
+  back to its start every 3 minutes) until a minute past its first licence's end, which needs the
+  licence the engine renews as a song plays; the other, built ahead as it starts, must be built again
+  from a fresh licence before its first one runs short, and its Play after that one's end must start
+  it at once and play for a minute. It prints the timeline. `first_licence '--' --ignored --nocapture
+  --test-threads=1`, about 18 minutes.
   `docs/speed.md` records how each published figure is measured, and the figures before and after
   soft close.
 - `crates/tui/src/clipboard.rs`: `the_real_clipboard_round_trips_text` writes the real Windows clipboard
@@ -388,25 +390,37 @@ Four executables, all built into `target\release` and expected to sit in one fol
   ahead that fails any way is not prepared again until then, so no failure loops licence requests;
   only one that lost its output while another is there is built again on that one, once
   (`Outputs::build_failed`).
-  Licences and their renewal (issue #106): Apple's licences run out 15 minutes after they are taken,
-  and Windows says nothing as one does (no renewal message; the key reads "usable" past its end, and
-  the pipeline fails with `0x8004C009` as it decrypts on). Each `drm::License` knows when it runs
-  out (the session's `GetExpiration`, else 15 minutes from when it was asked for,
-  `machine::licence_runs_out`). 90 s before that (`RENEW_MARGIN`) the loop asks the `Media` to take
-  a fresh licence for the same key in a new session of the same module, on a worker (`Media::renew`,
-  through the track's `drm::Renew`), and the track keeps it while it lives (`Msg::Renewed`,
-  `Pipeline::keep_licence`; those that ran out are closed off the loop's thread), again for each
-  new licence, so a song of any length plays through. That covers every track the loop holds: the
-  song playing, the song built ahead and the second song of a held set; a preparation that is not
-  built is dropped after 10 minutes instead (`PREPARED_TTL`). A renewal that fails is tried again
-  after 0.5, 1 and 2 s, then doubling to 30 s, until the licence runs out (`renew_due`), and never
-  stops playback; a licence that still runs out fails the pipeline as before. A song built ahead
-  with less than 90 s left starts only once it is renewed: its Play waits for that renewal alone
-  (`Starting`; failing that it starts on what is left, or is prepared again once nothing is), and a
-  song that ends does not hand over to it by itself (the app's Play for it does). The renewal is one
-  of the loop's timers only while a track holds a licence; the loop itself only keeps the books. A
-  live station renews the licence of the key it started on; keys its stream moves on to are licensed
-  as they come and not renewed.
+  Licences (issue #106): Apple's licences run out 15 minutes after they are taken, and Windows says
+  nothing as one does (no renewal message; the key reads "usable" past its end, and the pipeline
+  fails with `0x8004C009` as it decrypts on). A pipeline plays for as long as the licence it was
+  built on lasts (measured). Each `drm::License` knows when it runs out (the session's
+  `GetExpiration`, else 15 minutes from when it was asked for, `machine::licence_runs_out`).
+  - The song built ahead and the second song of a held set are built again from a fresh preparation
+    once their licence would not last their song plus 90 s (`machine::rebuild_due`: with at most
+    7.5 minutes left for a long song, and never sooner than a minute after the loop got it), on a
+    worker like any preparation. The new pipeline takes the old one's place as soon as it is built,
+    so a Play or a song's end always finds one ready; a rebuild that fails leaves the old one, and
+    tries again after the usual minute. One with less than 90 s left (it could not be built again in
+    time) is not started: its Play prepares it afresh, and a song that ends does not hand over to it.
+    A preparation that is not built is dropped after 10 minutes instead (`PREPARED_TTL`).
+  - The song playing has its licence renewed 90 s before it runs out (`RENEW_MARGIN`): the loop
+    asks the `Media` to take a fresh licence for the same key in a new session of the same module,
+    on a worker (`Media::renew`, through the track's `drm::Renew`), and the track keeps it while it
+    lives (`Msg::Renewed`, `Pipeline::keep_licence`; those that ran out are closed off the loop's
+    thread), again for each new licence, so a song longer than a licence plays on. A renewal that
+    fails is tried again after 0.5, 1 and 2 s, then doubling to 30 s, until the licence runs out
+    (`renew_due`), and never stops playback; a sign-in Apple refuses ends the engine with that cause,
+    as from a preparation. That a renewal serves a pipeline built before it is what the ignored
+    `songs_play_on_past_the_end_of_their_first_licence` checks on the PC (a second licence taken
+    before a pipeline was built kept it playing past the first one's end, measured).
+  - Each of these times is one of the loop's timers only while a pipeline holds a licence, and none
+    is taken for after the engine's idle exit; the loop itself only keeps the books
+    (`machine::LicenceTimes`, which the stand-in tests shorten).
+  - A live station's streamer renews the licence of every key its stream's playlist names, 90 s
+    before it runs out, as it reads the playlist again each target duration
+    (`player::renew_live_keys`; a failure is tried again at a later reading), and licenses afresh a
+    key the stream comes back to after its licence ran out. A key no longer named is left to run
+    out. A radio episode has its one key renewed by the loop, as a song.
 - **`prestissimo-mcp`** (`crates/mcp`): the stdio MCP server for local AI clients. Player and queue
   operations go to the running player over the named pipe `\\.\pipe\prestissimo-control-<user>`
   (`prestissimo_protocol::control`). Searches never go through the player: it opens `library.db`

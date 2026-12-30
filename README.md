@@ -49,9 +49,9 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
   song, wraps its key id in a PlayReady header, lets Windows' PlayReady module build the license
   challenge and posts it to Apple's license server, then feeds the still-encrypted samples to a
   protected Media Foundation pipeline. The key never leaves Windows' protected process. Apple's
-  licenses run out 15 minutes after they are taken, so the engine takes a fresh one for the song
-  playing (and the next one, built ahead) before that: a song of any length plays through, however
-  long it waited to start.
+  licenses run out 15 minutes after they are taken, so the next song, built ahead, is built again
+  from a fresh license before its own runs short (it still starts at once, however long it waited),
+  and the song playing gets a fresh license before its own runs out.
 - Speed comes from prediction: the engine warms Windows' protected path silently on launch,
   prepares the song under the cursor and the next songs in the queue, pre-builds the next one
   paused, and hands over when a song ends (about 11 ms gap).
