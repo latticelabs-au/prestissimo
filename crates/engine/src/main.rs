@@ -9,6 +9,7 @@ use prestissimo_apple as apple;
 mod drm;
 mod fatal;
 mod hls;
+mod machine;
 mod meter;
 mod outbox;
 mod player;
