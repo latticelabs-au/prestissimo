@@ -511,7 +511,8 @@ pub struct App<C, E> {
     handing_over: Option<Instant>,
     /// The answer to the hand-over has reached the asking player.
     hand_over_sent: bool,
-    last_prefetch: Option<Vec<String>>,
+    /// The last Prefetch sent: its songs, and the place in the first one it named.
+    last_prefetch: Option<(Vec<String>, Option<f64>)>,
     /// The link's process generation when we last played: a change means a fresh engine process
     /// that has not seen our prefetch.
     engine_generation: u64,
@@ -2446,7 +2447,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             // plays the song and has nothing built to lose.
             return;
         }
-        let mut ids = self.queue.upcoming_ids(PREFETCH_AHEAD);
+        // A paused song the engine holds no track for (it exited under the song, say) goes first,
+        // alone and at its place: the engine builds it there, and Space starts it at once (issue
+        // #101). The queue's next songs follow the Play, as they do after any.
+        let paused = self.paused_without_track();
+        let from = paused.as_ref().map(|(_, place)| *place).filter(|place| *place > 0.0);
+        let mut ids = match paused {
+            Some((id, _)) => vec![id],
+            None => self.queue.upcoming_ids(PREFETCH_AHEAD),
+        };
         if self.prefetch_highlight {
             if let Some(h) = self.highlighted_id() {
                 if !ids.contains(&h) && self.current_id() != Some(h.as_str()) {
@@ -2461,12 +2470,30 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
             }
         }
-        if (!empty_too && ids.is_empty()) || self.last_prefetch.as_ref() == Some(&ids) {
+        let set = (ids, from);
+        if (!empty_too && set.0.is_empty()) || self.last_prefetch.as_ref() == Some(&set) {
             return;
         }
-        if self.send(Command::Prefetch { catalog_ids: ids.clone(), from: None }) {
-            self.last_prefetch = Some(ids);
+        if self.send(Command::Prefetch { catalog_ids: set.0.clone(), from: set.1 }) {
+            self.last_prefetch = Some(set);
         }
+    }
+
+    /// The paused song the engine holds no track for, and its place: the engine exited under it,
+    /// or it was stopped while it loaded, or lost after an error. Space plays it at that place
+    /// (see [`App::toggle_pause`]). Never radio: a live broadcast is joined live, and the engine
+    /// prepares no radio ahead.
+    fn paused_without_track(&self) -> Option<(String, f64)> {
+        let p = &self.player;
+        if p.state != PlayState::Paused || p.hold == Hold::Held {
+            return None;
+        }
+        let song = self.queue.current()?;
+        let id = song.catalog_id.clone()?;
+        if prestissimo_apple::radio::is_radio_id(&id) || self.is_live(song) {
+            return None;
+        }
+        Some((id, p.position))
     }
 
     /// Keep the queue and resume point, but let go of the engine's stream.
@@ -3621,6 +3648,51 @@ mod tests {
         b.seek_to(40.0);
         assert!(sent(&mut b).iter().all(|c| !matches!(c, Command::Seek { .. })));
         assert_eq!(b.player().position, 40.0);
+    }
+
+    /// While a paused song has no engine track (the engine exited under it), the engine is told to
+    /// build that song at its place, first and alone: an engine that comes up has it ready, and
+    /// Space starts it at once (issue #101). The song under the cursor comes after it, and the
+    /// queue's next songs follow the Play.
+    #[test]
+    fn a_paused_song_with_no_engine_track_is_prefetched_first_at_its_place() {
+        let mut a = app(5);
+        play_songs_from(&mut a, 0);
+        playing(&mut a, "c0", 0.0);
+        a.on_engine_event(Event::Position { catalog_id: "c0".into(), position: 83.0, duration: 200.0 });
+        ch(&mut a, ' ');
+        a.on_engine_event(Event::Paused { catalog_id: "c0".into(), position: 83.0 });
+        a.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        sent(&mut a);
+        a.on_engine_event(Event::Ready { startup_ms: 900 });
+        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: vec!["c0".into()], from: Some(83.0) }]);
+        a.on_engine_event(Event::Ready { startup_ms: 900 });
+        assert!(sent(&mut a).is_empty(), "the same set, at the same place, is not sent again");
+        // The cursor moves to another song: it follows the paused one, which stays first at its place.
+        a.enable_highlight_prefetch();
+        key(&mut a, KeyCode::Down);
+        assert_eq!(sent(&mut a), vec![Command::Prefetch { catalog_ids: vec!["c0".into(), "c1".into()], from: Some(83.0) }]);
+        // Space plays it at the place; the queue's next songs follow the Play.
+        ch(&mut a, ' ');
+        assert_eq!(sent(&mut a), vec![Command::Play { catalog_id: "c0".into(), position: Some(83.0) }, prefetch(&["c1", "c2"])]);
+    }
+
+    /// A paused song the engine still holds keeps the queue's next songs prefetched, as ever: the
+    /// engine has the song, and Space resumes it.
+    #[test]
+    fn a_paused_song_the_engine_holds_keeps_the_next_songs_prefetched() {
+        let mut a = app(5);
+        play_songs_from(&mut a, 0);
+        playing(&mut a, "c0", 0.0);
+        ch(&mut a, ' ');
+        a.on_engine_event(Event::Paused { catalog_id: "c0".into(), position: 12.0 });
+        sent(&mut a);
+        a.enable_highlight_prefetch();
+        key(&mut a, KeyCode::Down);
+        let cmds = sent(&mut a);
+        assert!(cmds.iter().all(|c| !matches!(c, Command::Prefetch { from: Some(_), .. })), "{cmds:?}");
+        ch(&mut a, ' ');
+        assert_eq!(sent(&mut a), vec![Command::Resume]);
     }
 
     #[test]
