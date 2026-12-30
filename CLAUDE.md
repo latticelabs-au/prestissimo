@@ -406,9 +406,12 @@ Four executables, all built into `target\release` and expected to sit in one fol
     (`Msg::Renewed`, `Pipeline::keep_licence`; those that ran out are closed off the loop's thread,
     `machine::keep_fresh`). A renewal whose track went is closed off the loop's thread too
     (`Media::let_go`).
-  - A renewal that fails is tried again after 0.5, 1 and 2 s, then doubling to 30 s, until the
-    licence runs out (`renew_due`), and never stops playback; a sign-in Apple refuses ends the
-    engine with that cause, as from a preparation.
+  - A renewal that fails is tried again after 0.5, 1 and 2 s, then doubling to 30 s (`renew_due`),
+    and never stops playback; a sign-in Apple refuses ends the engine with that cause, as from a
+    preparation. For a pipeline that plays the tries stop as the licence runs out (it then fails as
+    it decrypts on). One that does not play (built ahead, the second song of a held set, a paused
+    song) decrypts nothing until it starts, so its tries go on past the end, 30 s apart at most,
+    until one works, and its Play starts it with that licence; the idle exit still ends them.
   - The renewal's time is one of the loop's timers only while a pipeline holds a licence, and none
     is taken for after the engine's idle exit; the loop itself only keeps the books. A preparation
     that is not built holds a licence nobody renews: it is dropped after 10 minutes (`PREPARED_TTL`).

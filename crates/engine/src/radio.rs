@@ -367,9 +367,10 @@ pub fn live_refresh(target_duration: f64, news: bool) -> Duration {
 
 /// The keys of a live stream's playlist (`pl`, just read) whose licences its streamer renews now
 /// (crate::player): each key the playlist names that was licensed (`held`) and whose licence has not
-/// run out, once it comes within `margin` of its end ([`crate::machine::renew_due`]: after a renewal
-/// that failed, once its next try is due). A key the playlist no longer names is left to run out,
-/// and one whose licence ran out is licensed afresh as its next segment comes.
+/// run out, once it comes within `margin` of its end ([`crate::machine::renew_due`], as for a
+/// pipeline that plays: after a renewal that failed, once its next try is due). A key the playlist
+/// no longer names is left to run out, and one whose licence ran out is licensed afresh as its next
+/// segment comes.
 pub fn keys_to_renew<'a>(pl: &'a StreamPlaylist, held: &[LiveKey], now: Instant, margin: Duration) -> Vec<&'a StreamKey> {
     let mut named: Vec<usize> = pl.segments.iter().filter_map(|s| s.key).collect();
     named.sort_unstable();
@@ -379,7 +380,7 @@ pub fn keys_to_renew<'a>(pl: &'a StreamPlaylist, held: &[LiveKey], now: Instant,
         .filter_map(|i| pl.keys.get(i))
         .filter(|key| {
             held.iter().find(|k| k.uri == key.uri).is_some_and(|k| {
-                k.expires.filter(|e| *e > now).and_then(|e| crate::machine::renew_due(e, margin, Some(&k.renewal))).is_some_and(|due| due <= now)
+                k.expires.filter(|e| *e > now).and_then(|e| crate::machine::renew_due(e, margin, Some(&k.renewal), true)).is_some_and(|due| due <= now)
             })
         })
         .collect()

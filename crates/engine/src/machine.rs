@@ -52,10 +52,11 @@
 //! before it runs out. The [`Media`] takes the fresh licence on a worker, and the pipeline keeps it
 //! for as long as it lives ([`Msg::Renewed`]), again for each new licence, so a song of any length
 //! plays through, and a song built ahead starts as fast as ever however long it waited. A renewal
-//! that fails is tried again, sooner at first, until the licence runs out ([`renew_due`]); a failure
-//! never stops playback, but a sign-in Apple refuses ends the engine, as it does from a
-//! preparation. The renewal's time is one of the loop's timers only while a pipeline holds a
-//! licence, and none is taken when the engine would idle out first.
+//! that fails is tried again, sooner at first ([`renew_due`]): until the licence runs out for a
+//! pipeline that plays, and on past its end, until one works, for one that does not, which decrypts
+//! nothing until it starts. A failure never stops playback, but a sign-in Apple refuses ends the
+//! engine, as it does from a preparation. The renewal's time is one of the loop's timers only while
+//! a pipeline holds a licence, and none is taken when the engine would idle out first.
 //!
 //! The loop does nothing to Windows or Apple itself: it asks a [`Media`] (the real one in
 //! crate::serve builds protected pipelines and prepares songs over the network), and says what
@@ -218,10 +219,17 @@ impl Renewal {
 /// When a licence that runs out at `expires` is renewed next: `margin` before it runs out, given what
 /// its renewals did so far (`renewal`). After a failure, at the next try; and never sooner than
 /// halfway through a licence a renewal just brought, so one that lasts less than the margin is not
-/// renewed on every pass. None while a renewal is under way, and when that time is not before the
-/// licence runs out: it is not tried any more then, and a pipeline that decrypts on past its end
-/// fails as it always did.
-pub(crate) fn renew_due(expires: Instant, margin: Duration, renewal: Option<&Renewal>) -> Option<Instant> {
+/// renewed on every pass. None while a renewal is under way.
+///
+/// Past the licence's end it depends on whether its pipeline plays (`playing`). One that plays
+/// decrypts as it goes: once that time is not before the licence runs out, it is not tried any more
+/// (None), and the pipeline fails as it decrypts on, as it always did. One that does not play (the
+/// song built ahead, the second song of a held set, a paused song) decrypts nothing until it starts,
+/// so its renewals go on past the end, at the same pauses (30 s apart at most, [`RENEW_RETRY_MAX`]),
+/// until one works: its Play then starts it with a fresh licence, however long the network was
+/// gone. A renewal that worked but brought a licence that had run out already is tried again only
+/// after the longest pause, so that cannot loop.
+pub(crate) fn renew_due(expires: Instant, margin: Duration, renewal: Option<&Renewal>, playing: bool) -> Option<Instant> {
     let mut due = expires.checked_sub(margin).unwrap_or(expires);
     if let Some(r) = renewal {
         if r.asked {
@@ -234,7 +242,16 @@ pub(crate) fn renew_due(expires: Instant, margin: Duration, renewal: Option<&Ren
             due = due.max(at + expires.saturating_duration_since(at) / 2);
         }
     }
-    (due < expires).then_some(due)
+    if due < expires {
+        return Some(due);
+    }
+    if playing {
+        return None;
+    }
+    Some(match renewal.and_then(|r| r.renewed_at) {
+        Some(at) => due.max(at + RENEW_RETRY_MAX),
+        None => due,
+    })
 }
 
 /// Adds `fresh` licences to those a track holds (`held`, each running out when `expires` says) and
@@ -257,9 +274,10 @@ struct Renewals {
 }
 
 impl Renewals {
-    /// When `t`'s licence is renewed next (see [`renew_due`]); None when it holds none.
+    /// When `t`'s licence is renewed next (see [`renew_due`]: on past its end while it does not play);
+    /// None when it holds none.
     fn due(&self, t: &impl Pipeline) -> Option<Instant> {
-        renew_due(t.licence_expires()?, self.margin, self.by_serial.get(&t.serial()))
+        renew_due(t.licence_expires()?, self.margin, self.by_serial.get(&t.serial()), t.is_playing())
     }
 
     /// Asks `media` for a fresh licence for `t`, unless one is under way already.
@@ -1135,8 +1153,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             let left = t.licence_expires().map_or(0.0, |e| secs_until(e, now));
                             eprintln!("renewed the licence of {}: it runs out in {left:.0} s", t.id());
                         }
-                        // Tried again shortly, until the licence runs out (see [`renew_due`]); the
-                        // song plays on meanwhile.
+                        // Tried again shortly (see [`renew_due`]): until the licence runs out while
+                        // it plays, on past that while it does not. The song plays on meanwhile.
                         Err(e) => {
                             let failures = renewals.answered(serial, false, now);
                             let left = t.licence_expires().map_or(0.0, |e| secs_until(e, now));
@@ -2819,31 +2837,44 @@ mod tests {
     }
 
     /// A licence is renewed the margin before it runs out; while a renewal is under way, never; after
-    /// one that failed, at the next try; never sooner than halfway through a licence a renewal just
-    /// brought; and not once its time would be at or after the licence's end.
+    /// one that failed, at the next try; and never sooner than halfway through a licence a renewal
+    /// just brought: alike whether its pipeline plays or not. Once its time would be at or after the
+    /// licence's end, one that plays is not tried any more, and one that does not is tried on.
     #[test]
     fn a_licence_is_renewed_the_margin_before_it_runs_out_and_never_on_every_pass() {
         let now = Instant::now();
         let margin = secs(90);
         let expires = now + secs(900);
-        assert_eq!(renew_due(expires, margin, None), Some(now + secs(810)));
-        assert_eq!(renew_due(expires, margin, Some(&Renewal::default())), Some(now + secs(810)));
-        assert_eq!(renew_due(expires, margin, Some(&Renewal { asked: true, ..Renewal::default() })), None, "one under way");
-        // Failed 60 s before the end: tried again 0.5 s on.
-        let soon = now + secs(840);
-        let failed = Renewal { failures: 1, retry_at: Some(soon + ms(500)), ..Renewal::default() };
-        assert_eq!(renew_due(expires, margin, Some(&failed)), Some(soon + ms(500)));
-        // The next try would come as it runs out, or after: no more tries.
+        for playing in [true, false] {
+            assert_eq!(renew_due(expires, margin, None, playing), Some(now + secs(810)));
+            assert_eq!(renew_due(expires, margin, Some(&Renewal::default()), playing), Some(now + secs(810)));
+            assert_eq!(renew_due(expires, margin, Some(&Renewal { asked: true, ..Renewal::default() }), playing), None, "one under way");
+            // Failed 60 s before the end: tried again 0.5 s on.
+            let soon = now + secs(840);
+            let failed = Renewal { failures: 1, retry_at: Some(soon + ms(500)), ..Renewal::default() };
+            assert_eq!(renew_due(expires, margin, Some(&failed), playing), Some(soon + ms(500)));
+            // A renewal brought a licence of 60 s, less than the margin: renewed halfway through it,
+            // not at once (and so not on every pass).
+            let renewed = Renewal { renewed_at: Some(now), ..Renewal::default() };
+            assert_eq!(renew_due(now + secs(60), margin, Some(&renewed), playing), Some(now + secs(30)));
+            // One of Apple's 15 minutes, renewed: the margin before its end, as the first.
+            assert_eq!(renew_due(expires, margin, Some(&renewed), playing), Some(now + secs(810)));
+            // Run out before any renewal was tried: renewed at once.
+            assert_eq!(renew_due(now - secs(5), margin, None, playing), Some(now - secs(95)));
+        }
+        // The next try would come as it runs out, or after: no more tries for a pipeline that plays,
+        // and that try, and the ones after it, for one that does not.
         let late = Renewal { failures: 7, retry_at: Some(expires), ..Renewal::default() };
-        assert_eq!(renew_due(expires, margin, Some(&late)), None);
-        // A renewal brought a licence of 60 s, less than the margin: renewed halfway through it,
-        // not at once (and so not on every pass).
+        assert_eq!(renew_due(expires, margin, Some(&late), true), None);
+        assert_eq!(renew_due(expires, margin, Some(&late), false), Some(expires));
+        let later = Renewal { failures: 9, retry_at: Some(expires + secs(60)), ..Renewal::default() };
+        assert_eq!(renew_due(expires, margin, Some(&later), true), None);
+        assert_eq!(renew_due(expires, margin, Some(&later), false), Some(expires + secs(60)));
+        // A renewal brought a licence that had run out as it came: never renewed again when it plays,
+        // and only after the longest pause when it does not, so it cannot loop.
         let renewed = Renewal { renewed_at: Some(now), ..Renewal::default() };
-        assert_eq!(renew_due(now + secs(60), margin, Some(&renewed)), Some(now + secs(30)));
-        // One of Apple's 15 minutes, renewed: the margin before its end, as the first.
-        assert_eq!(renew_due(expires, margin, Some(&renewed)), Some(now + secs(810)));
-        // One that had run out as it came: never renewed again.
-        assert_eq!(renew_due(now, margin, Some(&renewed)), None);
+        assert_eq!(renew_due(now, margin, Some(&renewed), true), None);
+        assert_eq!(renew_due(now, margin, Some(&renewed), false), Some(now + RENEW_RETRY_MAX));
     }
 
     /// A track takes in each fresh licence and gives up those that ran out (to be closed off the
@@ -3118,9 +3149,9 @@ mod tests {
         assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.licences.len(), t.playing)).collect::<Vec<_>>(), [("a", 1, true)]);
     }
 
-    /// Renewals that keep failing are tried until the licence runs out and then no more: the loop sets
-    /// no renewal timer from then on, however many passes run. The pipeline then fails as it decrypts
-    /// on, as before (the stand-in's does not).
+    /// The song playing has renewals that keep failing tried until its licence runs out and then no
+    /// more: the loop sets no renewal timer from then on, however many passes run. The pipeline then
+    /// fails as it decrypts on, as before (the stand-in's does not).
     #[test]
     fn renewals_that_keep_failing_stop_when_the_licence_runs_out_and_never_spin() {
         let stand = Stand::new(true);
@@ -3143,6 +3174,59 @@ mod tests {
         let (heard, _) = drive_from(&stand, renewing(&stand, ms(1_200)), script);
         assert_eq!(stand.renewals_of("a"), 2, "no tries once it would run out first");
         assert_eq!(heard.count(|e| matches!(e, Event::Error { .. })), 0);
+    }
+
+    /// The song built ahead, paused, decrypts nothing until it starts, so renewals of its licence that
+    /// keep failing (the network gone as it came within the margin of its end) are tried on past its
+    /// end, a timer set for each, and the first that works serves it. Its Play then starts that very
+    /// pipeline with the fresh licence, with nothing prepared or built again and no error.
+    #[test]
+    fn a_song_built_ahead_has_its_licence_renewed_past_its_end_and_its_play_starts_it() {
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(1_600));
+        stand.renew_failing.borrow_mut().extend(["no route to host".to_string(), "no route to host".to_string()]);
+        // By when it was built: its licence runs out no later than its lifetime after that.
+        let built = Rc::new(Cell::new(Instant::now()));
+        let mut script = vec![prefetch(&["b"]), dwell()];
+        script.extend(passes(3));
+        let at = built.clone();
+        script.push(Step::Check(Box::new(move |s, _| {
+            assert_eq!(*s.built.borrow(), vec![("b".to_string(), 0.0, false)], "built ahead, paused");
+            assert_eq!(s.renewals_of("b"), 0);
+            at.set(Instant::now());
+        })));
+        // Due 0.4 s in, then 0.5 s after it fails, within its licence; the try after that (1 s on)
+        // comes after the end.
+        script.push(Step::Wait(ms(450)));
+        script.extend(passes(2));
+        script.push(Step::Wait(ms(650)));
+        script.extend(passes(2));
+        let at = built.clone();
+        script.push(Step::Check(Box::new(move |s, heard| {
+            assert_eq!(s.renewals_of("b"), 2, "both failed");
+            let due = last_due(s).expect("a timer for the next try");
+            assert!(due > at.get() + ms(1_600), "the next try comes after its licence ran out");
+            assert!(due <= Instant::now() + secs(1), "and is the loop's timer");
+            assert_eq!(heard.count(|e| matches!(e, Event::Error { .. })), 0);
+        })));
+        script.push(Step::Wait(ms(1_100)));
+        script.extend(passes(2));
+        let at = built.clone();
+        script.push(Step::Check(Box::new(move |s, _| {
+            assert!(Instant::now() > at.get() + ms(1_600), "past its first licence's end");
+            assert_eq!(s.renewals_of("b"), 3, "tried again past the end, and that one worked");
+        })));
+        script.push(play_at("b", None));
+        script.extend(passes(2));
+        let (heard, exit) = drive_from(&stand, renewing(&stand, ms(1_200)), script);
+        assert_eq!(played(&heard, "b"), 1);
+        assert_eq!(heard.count(|e| matches!(e, Event::Error { .. })), 0);
+        assert_eq!(stand.preparations_of("b"), 1, "never prepared again");
+        assert_eq!(stand.builds_of("b"), 1, "never built again");
+        assert_eq!(*stand.renewals.borrow(), vec![("b".to_string(), 1); 3], "each time for the pipeline built ahead");
+        let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+        assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.serial, t.playing, t.licences.len())).collect::<Vec<_>>(), [("b", 1, true, 1)], "that pipeline plays, with the fresh licence");
+        assert!(tracks[0].expires.is_some_and(|e| e > built.get() + ms(2_000)), "which runs out well after the first");
     }
 
     /// A sign-in Apple refuses as a licence is renewed ends the engine at once with that cause, as it
