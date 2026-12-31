@@ -30,7 +30,7 @@
 //! `headless.log`); a row with no catalogue id (the writer never writes one, as only songs that
 //! have one are queued: a file edited by hand may) is left out, and the current song becomes the
 //! next one that stays. A song that Apple has taken off the catalogue since is not known here: the
-//! engine says so when it cannot play it ([`crate::app::App::skip_unplayable_restored`]).
+//! engine says so when Apple will not serve it ([`crate::app::App::skip_unplayable_restored`]).
 //!
 //! This module reads and writes files and knows nothing of the app.
 

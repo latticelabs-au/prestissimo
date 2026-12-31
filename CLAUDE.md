@@ -349,11 +349,18 @@ Four executables, all built into `target\release` and expected to sit in one fol
         more of a station's, and the media overlay leaves it out (`App::overlay_playing`).
       - A song Apple took off the catalogue since is not known when the file is read. The engine
         reports it when it cannot play it, and `App::skip_unplayable_restored` moves the queue on
-        (the Play it was asked for goes on with the next song at once; one only built ahead leaves
-        the queue paused at the next song's start), with no error on the status line for a song nobody
+        for one error only: Apple's answer that the song has no assets
+        (`webPlayback HTTP {status}: no assets (failureType ..)`, made in `prestissimo-apple`'s
+        `Client::web_playback`; `queue_keep::apple_will_not_serve` reads it, a test holds the words,
+        and a 5xx, 408, 429, 401 or 403 is no word on the song). Any other failure (a connection that
+        broke, a licence, an output that went) is shown as any playback error is, with the queue
+        where it was. The Play the person asked for goes on with the next song at once; one they
+        stopped while it loaded (Space again, with the error already on its way) leaves the queue
+        paused at the next song's start. A failed build ahead says nothing to the app (the engine
+        only logs it), so it never gets here. No error reaches the status line for a song nobody
         chose. It holds only while no song of the queue has played and the person has not changed it
-        (the revision it was counted at), and for at most `RESTORED_SKIPS` (3) songs in a row: the
-        engine's words do not say a song is gone, and a network that is down fails every song alike.
+        (the revision it was counted at), and for at most `RESTORED_SKIPS` (3) songs in a row: Apple
+        may say the same of every song alike, which must not walk the queue to its end.
       - Budgets the tests hold: the snapshot of a 50,000-song queue within 16 ms (a pointer), the file
         of 50,000 songs read and checked within 500 ms (the hand-over's budget) and handed to the
         writer within 16 ms.

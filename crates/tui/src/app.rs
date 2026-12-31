@@ -3008,7 +3008,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
                 // A song of the queue restored from the last run that the engine cannot play is
                 // passed over, with nothing said for a song nobody chose ([`queue_keep`]).
-                if catalog_id.is_some() && self.skip_unplayable_restored() {
+                if catalog_id.is_some() && self.skip_unplayable_restored(&message) {
                     return;
                 }
                 self.status = Some(format!("Playback error: {message}"));

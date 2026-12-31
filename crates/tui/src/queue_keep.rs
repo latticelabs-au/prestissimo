@@ -24,14 +24,18 @@
 //! player that took a queue over from another player of another build has that queue, and restores
 //! none.
 //!
-//! A song of a restored queue that the engine cannot play (Apple took it off the catalogue after
-//! the queue was kept) is passed over, as a queue passes a song that cannot play: the error for the
-//! current song, while no song of the queue has played yet, moves the queue on to the next song
-//! ([`App::skip_unplayable_restored`]), which plays at once when the person had started the one that
-//! failed, and stays paused at its start when nobody had. Nothing is said on the status line for it.
-//! The engine's words do not say a song is gone (a network that is down fails every song alike), so
-//! at most [`RESTORED_SKIPS`] songs in a row are passed over: the next error is shown as any
-//! playback error is, and the queue is not walked to its end.
+//! A song of a restored queue that Apple will not serve (it took the song off the catalogue after
+//! the queue was kept) is passed over: the engine's error for the current song, while no song of the
+//! queue has played yet, moves the queue on to the next song ([`App::skip_unplayable_restored`]).
+//! Only the engine's words for that, Apple's answer that the song has no assets (`webPlayback HTTP
+//! 200: no assets ...`, [`apple_will_not_serve`]), count: a dropped connection, an Apple server
+//! error or a licence that would not come fail a song for a moment, and are shown as any playback
+//! error is, with the queue where it was. A song the person started (Space, Enter) goes on with the
+//! next one at once; one they stopped while it loaded (Space again, the error already on its way)
+//! leaves the queue paused at the next song's start. Nothing is said on the status line for a song
+//! nobody chose. Apple may say the same of every song alike (an account it serves nothing to), so at
+//! most [`RESTORED_SKIPS`] songs in a row are passed over: the next error is shown, and the queue is
+//! not walked to its end.
 //!
 //! Until something plays, a restored queue asks for nothing (no Autoplay songs, no more of a
 //! station's songs: the network is not touched for a queue nobody started), and the media overlay
@@ -47,9 +51,26 @@ use prestissimo_protocol::control::NowPlaying;
 use std::hash::{Hash, Hasher};
 
 /// How many songs of a restored queue, one after another, are passed over for the engine's error
-/// before it is shown as any other: a song taken off the catalogue is one, an album a few, and a
-/// network that is down is every song, which must not walk the queue to its end.
+/// before it is shown as any other: a song taken off the catalogue is one, an album a few, and an
+/// account Apple serves nothing to is every song, which must not walk the queue to its end.
 const RESTORED_SKIPS: u8 = 3;
+
+/// Whether the engine's words for a song's failure say that Apple will not serve the song: its
+/// stream source answered, and had no assets for it. That is the error `prestissimo-apple` makes
+/// for it (`webPlayback HTTP {status}: no assets (failureType ..)`, `Client::web_playback`; a test
+/// holds the words), which the engine passes on with any context in front. An answer that says
+/// Apple could not serve it now (a 5xx, 408 or 429), or that the sign-in is refused (401, 403),
+/// is no word on the song. Neither is a failure that has no such answer: a connection that broke
+/// (`webPlayback: ...`), a licence, a first read of the stream, an output that went.
+fn apple_will_not_serve(message: &str) -> bool {
+    const ANSWER: &str = "webPlayback HTTP ";
+    let Some(at) = message.find(ANSWER) else { return false };
+    let rest = &message[at + ANSWER.len()..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (status, after) = rest.split_at(digits);
+    let Ok(status) = status.parse::<u16>() else { return false };
+    after.starts_with(": no assets") && status < 500 && !matches!(status, 401 | 403 | 408 | 429)
+}
 
 /// What says whether the queue changed since it was kept: the queue's revision, and a number for
 /// the station playing (0 for none).
@@ -125,17 +146,19 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.send_prefetch(false);
     }
 
-    /// The engine could not play the queue's current song, and the queue is one restored from the
-    /// last run of which no song has played: it moves on to the next song, as a queue passes a song
-    /// that cannot play. The song the person had started (Space, Enter) goes on with the next one
-    /// at once; one nobody had (the engine only built it ahead) leaves the queue paused at the next
-    /// song's start. True when the error is dealt with and is not to be shown.
+    /// The engine says Apple will not serve the queue's current song ([`apple_will_not_serve`] of
+    /// `message`), and the queue is one restored from the last run of which no song has played: it
+    /// moves on to the next song, as a queue passes a song that cannot play. The song the person had
+    /// started (Space, Enter) goes on with the next one at once; one they stopped while it loaded
+    /// (Space again, and the error was already on its way) leaves the queue paused at the next
+    /// song's start. True when the error is dealt with and is not to be shown; any other failure of
+    /// the song is shown, with the queue where it was.
     ///
     /// It holds only for the queue as it was restored (any change the person makes ends it: the
     /// next song they pick is theirs, and its error is shown), and for [`RESTORED_SKIPS`] songs.
-    pub(super) fn skip_unplayable_restored(&mut self) -> bool {
+    pub(super) fn skip_unplayable_restored(&mut self, message: &str) -> bool {
         let (rev, left) = self.restored_skips;
-        if left == 0 || rev != self.queue.rev() {
+        if left == 0 || rev != self.queue.rev() || !apple_will_not_serve(message) {
             return false;
         }
         let asked = match self.player.state {
@@ -144,8 +167,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             _ => return false,
         };
         let Some(next) = self.queue.next_index(false).filter(|&i| Some(i) != self.queue.pos()) else {
-            // Nothing to move on to: a song nobody asked for is left alone, and one that was asked
-            // for says why it did not play, as any does.
+            // Nothing to move on to: a song the person stopped is left alone, and one they are
+            // waiting on says why it did not play, as any does.
             return !asked;
         };
         self.queue.jump(next);
@@ -561,15 +584,17 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_song_the_engine_fails_to_build_ahead_is_passed_over_silently_and_stays_paused() {
+    fn a_restored_song_stopped_while_it_loads_is_passed_over_silently_and_stays_paused() {
         let mut b = restored_on(3);
         b.on_engine_event(failing("c3"));
         assert_eq!(cur(&b), "c4");
         let p = b.player();
-        assert_eq!((p.state, p.position, p.shown, p.duration, p.hold), (PlayState::Paused, 0.0, 0.0, 200.0, Hold::Released), "paused at the start of the next song, nothing played");
+        assert_eq!((p.state, p.position, p.shown, p.duration, p.hold), (PlayState::Paused, 0.0, 0.0, 200.0, Hold::Released), "paused at the start of the next song, as the person left it");
         assert!(no_error(&b));
         assert_eq!(b.queue_cursor.selected, b.queue().pos().unwrap(), "the queue view follows");
-        assert_eq!(sent(&mut b), vec![Command::Prefetch { catalog_ids: vec!["c4".into(), "c5".into(), "c6".into()], from: Some(0.0), held: true }], "the engine builds the new song, held at its start");
+        let cmds = sent(&mut b);
+        assert!(cmds.contains(&Command::Prefetch { catalog_ids: vec!["c4".into(), "c5".into(), "c6".into()], from: Some(0.0), held: true }), "the engine builds the new song, held at its start: {cmds:?}");
+        assert!(cmds.iter().all(|c| !matches!(c, Command::Play { .. })), "nothing starts by itself: {cmds:?}");
         // Space plays that one.
         key(&mut b, KeyCode::Char(' '));
         assert_eq!(sent(&mut b)[0], Command::Play { catalog_id: "c4".into(), position: None });
@@ -600,6 +625,12 @@ mod tests {
         b.on_engine_event(failing("c4"));
         assert_eq!((cur(&b), b.player().state), ("c4".to_string(), PlayState::Stopped));
         assert!(b.status().is_some_and(|s| s.starts_with("Playback error: ")), "{:?}", b.status());
+        // Space starts it, and Space again stops the load. The engine's answer for the Play, that
+        // Apple will not serve the song, was on its way already.
+        key(&mut b, KeyCode::Char(' '));
+        key(&mut b, KeyCode::Char(' '));
+        assert_eq!(b.player().state, PlayState::Paused);
+        assert!(sent(&mut b).contains(&Command::Stop), "the load was stopped");
         // A queue nobody restored has no skips at all.
         let mut c = plain(3);
         c.on_engine_event(failing("c3"));
@@ -612,13 +643,74 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_song_with_nothing_after_it_shows_its_error_only_when_it_was_asked_for() {
+    fn only_apples_word_that_it_will_not_serve_the_song_passes_it_over() {
+        // A failure of the moment (a connection that broke, an Apple server error, a licence that
+        // would not come, an output that went) is shown, and the queue stays on the person's song.
+        for message in [
+            "webPlayback: io: connection reset",
+            "webPlayback HTTP 503: no assets (failureType null, null)",
+            "webPlayback HTTP 429: no assets (failureType null, null)",
+            "webPlayback HTTP 200: <html>",
+            "license HTTP 500: no license (status 500, errorCode null)",
+            "first bytes: timed out",
+            "media engine error 0xC00D36B4",
+            "no assets",
+        ] {
+            let mut b = restored_on(3);
+            key(&mut b, KeyCode::Char(' '));
+            b.on_engine_event(Event::Error { catalog_id: Some("c3".into()), message: message.into(), fatal: false });
+            assert_eq!((cur(&b), b.player().state), ("c3".to_string(), PlayState::Stopped), "{message}");
+            assert!(b.status().is_some_and(|s| s.starts_with("Playback error: ")), "{message}: {:?}", b.status());
+            assert!(!b.queue_unkept(), "{message}: the queue stays as it was kept");
+        }
+        // Apple's answer that the song has no assets does, with the engine's context in front of it.
+        let mut b = restored_on(3);
+        key(&mut b, KeyCode::Char(' '));
+        b.on_engine_event(Event::Error { catalog_id: Some("c3".into()), message: "preparing c3: webPlayback HTTP 200: no assets (failureType \"3076\", null)".into(), fatal: false });
+        assert_eq!((cur(&b), b.player().state), ("c4".to_string(), PlayState::Loading));
+        assert!(no_error(&b));
+    }
+
+    #[test]
+    fn apples_no_assets_answer_is_told_by_the_words_the_apple_client_makes_it_with() {
+        // The skip reads prestissimo-apple's own wording. Should it change, this fails rather than
+        // every song Apple will not serve turning into a playback error again.
+        let src = include_str!("../../apple/src/client.rs");
+        let template = "webPlayback HTTP {status}: no assets";
+        assert!(src.contains(&format!("\"{template}")), "prestissimo-apple no longer words the answer as {template}: update apple_will_not_serve");
+        let filled = format!("{} (failureType 3, \"gone\")", template.replace("{status}", "200"));
+        assert!(apple_will_not_serve(&filled), "{filled}");
+        // What it says of the answers around it.
+        for (message, serves) in [
+            ("webPlayback HTTP 200: no assets (failureType 3, null)", true),
+            ("preparing c3: webPlayback HTTP 404: no assets (failureType null, null)", true),
+            ("webPlayback HTTP 401: no assets (failureType \"\", null)", false),
+            ("webPlayback HTTP 403: no assets (failureType \"\", null)", false),
+            ("webPlayback HTTP 408: no assets (failureType null, null)", false),
+            ("webPlayback HTTP 429: no assets (failureType null, null)", false),
+            ("webPlayback HTTP 500: no assets (failureType null, null)", false),
+            ("webPlayback HTTP 503: no assets (failureType null, null)", false),
+            ("webPlayback HTTP : no assets", false),
+            ("webPlayback HTTP 99999: no assets", false),
+            ("webPlayback HTTP 200: {\"songList\": []}", false),
+            ("webPlayback: io: connection reset", false),
+            ("license HTTP 200: no assets", false),
+            ("", false),
+        ] {
+            assert_eq!(apple_will_not_serve(message), serves, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_restored_song_with_nothing_after_it_shows_its_error_only_when_the_person_waits_on_it() {
         let mut b = restored_on(9);
-        // Built ahead and failed: nobody asked for it, nothing moves, nothing is said.
+        // Started and stopped while it loaded, and the error comes: nothing moves, nothing is said.
+        key(&mut b, KeyCode::Char(' '));
+        key(&mut b, KeyCode::Char(' '));
         b.on_engine_event(failing("c9"));
         assert_eq!((cur(&b), b.player().state), ("c9".to_string(), PlayState::Paused));
         assert!(no_error(&b));
-        // Space asks for it, and there is nothing to move on to: it says why it did not play.
+        // Space asks for it again, and there is nothing to move on to: it says why it did not play.
         key(&mut b, KeyCode::Char(' '));
         b.on_engine_event(failing("c9"));
         assert_eq!((cur(&b), b.player().state), ("c9".to_string(), PlayState::Stopped));
