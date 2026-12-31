@@ -484,9 +484,12 @@ Library crates:
   note beside it (`<name>.exposed`, `may_have_been_seen`) is written first, since its secret may
   have been seen: prestissimo-relay refuses such a relay.json until `prestissimo connect claude-web`
   saves new secrets, and `prestissimo setup --check` says the token may have been seen. `write`
-  removes the note, as `remove` does with the file. The plain file is replaced only while it still
-  holds what was read, checked just before the rename; one program's changes take turns (a lock),
-  so a secret saved meanwhile in the same program is never replaced. `encrypt_if_plain` encrypts without decrypting anything: the player that runs plugins
+  removes the note just before its rename, and puts it back should the rename fail, so its Err
+  always means nothing was saved and a secret it saved never has a note beside it; `remove`
+  deletes the file, then the note if it can (beside no file a note says nothing). The plain file
+  is replaced only while it still holds what was read, checked just before the rename; one
+  program's changes take turns (a lock), so a secret saved meanwhile in the same program is never
+  replaced. `encrypt_if_plain` encrypts without decrypting anything: the player that runs plugins
   has a worker pass every plugin's `secrets.json` through it as it starts
   (`encrypt_plain_secrets`), those of plugins turned off or removed included. A file this account
   cannot decrypt (DPAPI's NTE_BAD_KEY_STATE, ERROR_INVALID_DATA or NTE_BAD_DATA) is

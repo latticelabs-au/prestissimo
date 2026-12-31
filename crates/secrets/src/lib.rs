@@ -14,7 +14,8 @@
 //! seen already: that is written down first, in a note beside it (`<name>.exposed`), which
 //! [`may_have_been_seen`] reads, so the program that uses the secret can act on it (prestissimo-relay
 //! refuses such a relay.json until `prestissimo connect claude-web` makes new secrets). Saving a new
-//! secret removes the note.
+//! secret removes the note, before the new file takes the old one's place: a save that fails leaves
+//! the old secret and its note as they were, and one that is reported saved has no note beside it.
 //!
 //! A plain file is replaced only while it still holds what was read, checked just before the
 //! rename: a secret saved meanwhile by this program is never replaced (its writes take turns), and
@@ -189,7 +190,8 @@ pub fn read(path: &Path) -> Result<Option<SecretBytes>, Error> {
 /// Saves `secret` at `path`, encrypted to the current user, in a file only this account can
 /// open: a new file beside it (from its creation on), flushed, then renamed over the old one. The
 /// folder is made when it is missing. A new secret has been seen by nobody: the note beside an
-/// earlier one that may have been is removed.
+/// earlier one that may have been is removed just before the rename, and put back should the
+/// rename fail. An Err means nothing was saved: the old secret, and its note, are as they were.
 pub fn write(path: &Path, secret: &[u8]) -> io::Result<()> {
     write_with(path, secret, &Dpapi)
 }
@@ -207,7 +209,9 @@ pub fn may_have_been_seen(path: &Path) -> bool {
     fs::symlink_metadata(seen_note(path)).is_ok()
 }
 
-/// Deletes the secret file at `path` and the note beside it, if any. Whether there was a file.
+/// Deletes the secret file at `path`, then the note beside it, if any. Whether there was a file;
+/// an Err means it is still there. A note that cannot go now is left: beside no file it says
+/// nothing, and the next [`write`] removes it before its secret is in place.
 pub fn remove(path: &Path) -> io::Result<bool> {
     let _turn = turn();
     let had = match fs::remove_file(path) {
@@ -215,7 +219,7 @@ pub fn remove(path: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(e),
     };
-    forget_seen(path)?;
+    let _ = forget_seen(path);
     Ok(had)
 }
 
@@ -291,32 +295,46 @@ fn encrypt_if_plain_with(path: &Path, cipher: &dyn Cipher) -> Result<(), Error> 
 
 /// Rewrites the plain file at `path`, which held `plain` when it was read, encrypted and owner-only,
 /// whoever could open it. When others could, the note that its secret may have been seen goes
-/// beside it first; when only this account could, a note left from before is removed afterwards.
-/// Nothing is replaced if the file changed since it was read.
+/// beside it first; when only this account could, a note left from before is removed (see
+/// [`put`]). Nothing is replaced if the file changed since it was read.
 fn encrypt_plain(path: &Path, plain: &[u8], cipher: &dyn Cipher) -> io::Result<()> {
     let shared = !owner_only::is_owner_only(path).unwrap_or(false);
     let blob = cipher.encrypt(plain)?;
     let _turn = turn();
-    replace(path, &blob, || {
+    put(path, &blob, shared, || {
         if SecretBytes(fs::read(path)?).as_bytes() != plain {
             return Err(io::Error::other(format!("{} changed while it was being encrypted", path.display())));
         }
-        if shared {
-            note_seen(path)?;
-        }
         Ok(())
-    })?;
-    if !shared {
-        forget_seen(path)?;
-    }
-    Ok(())
+    })
 }
 
 fn write_with(path: &Path, secret: &[u8], cipher: &dyn Cipher) -> io::Result<()> {
     let blob = cipher.encrypt(secret)?;
     let _turn = turn();
-    replace(path, &blob, || Ok(()))?;
-    forget_seen(path)
+    put(path, &blob, false, || Ok(()))
+}
+
+/// Puts `blob` at `path` once `ready` agrees (see [`replace`]), with the note beside it saying what
+/// is known of the secret there afterwards: `seen` writes it, otherwise one left from an earlier
+/// secret is removed. Both happen just before the rename, so nothing can fail once the new file is
+/// in place: an Err leaves the old file and its note as they were (a note removed for a rename that
+/// then failed is put back).
+fn put(path: &Path, blob: &[u8], seen: bool, ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let mut forgot = false;
+    let done = replace(path, blob, || {
+        ready()?;
+        if seen {
+            note_seen(path)
+        } else {
+            forgot = forget_seen(path)?;
+            Ok(())
+        }
+    });
+    if done.is_err() && forgot {
+        let _ = note_seen(path);
+    }
+    done
 }
 
 /// This program's changes to secret files, one at a time: a plain file encrypted on one thread
@@ -344,10 +362,13 @@ fn note_seen(path: &Path) -> io::Result<()> {
     )
 }
 
-fn forget_seen(path: &Path) -> io::Result<()> {
-    match fs::remove_file(seen_note(path)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+/// Removes the note beside `path`: whether there was one. The error names the note.
+fn forget_seen(path: &Path) -> io::Result<bool> {
+    let note = seen_note(path);
+    match fs::remove_file(&note) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io::Error::new(e.kind(), format!("could not remove {}: {e}", note.display()))),
     }
 }
 
@@ -491,6 +512,14 @@ mod tests {
             fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
         }
         fs::File::open(path).is_err()
+    }
+
+    /// Makes the note beside `path` one that cannot be removed: a folder with a file in it.
+    fn stuck_note(path: &Path) {
+        let note = seen_note(path);
+        let _ = fs::remove_file(&note);
+        fs::create_dir_all(&note).unwrap();
+        fs::write(note.join("held"), b"").unwrap();
     }
 
     #[test]
@@ -684,6 +713,68 @@ mod tests {
                 assert!(!read_may_pass(&io::Error::from_raw_os_error(code)), "{code}");
             }
         }
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_removed_means_nothing_is_saved_and_the_old_secret_and_note_stay() {
+        let dir = TempDir::new("stuck-note");
+        let path = dir.0.join("relay.json");
+        plain_shared(&path, SECRET);
+        read_with(&path, &ME).unwrap();
+        let before = fs::read(&path).unwrap();
+        stuck_note(&path);
+        let e = write_with(&path, b"a-new-made-up-secret", &ME).unwrap_err();
+        assert!(e.to_string().starts_with(&format!("could not remove {}", seen_note(&path).display())), "{e}");
+        // Not saved: the old secret, still noted as maybe seen, and nothing left beside it.
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(read_with(&path, &ME).unwrap().unwrap().as_bytes(), SECRET);
+        assert!(may_have_been_seen(&path));
+        assert_eq!(dir.names(), ["relay.json", "relay.json.exposed"]);
+        // Once it can go, the save goes through, and a saved secret has no note beside it.
+        fs::remove_dir_all(seen_note(&path)).unwrap();
+        note_seen(&path).unwrap();
+        write_with(&path, b"a-new-made-up-secret", &ME).unwrap();
+        assert_eq!(read_with(&path, &ME).unwrap().unwrap().as_bytes(), b"a-new-made-up-secret");
+        assert!(!may_have_been_seen(&path));
+        assert_eq!(dir.names(), ["relay.json"]);
+    }
+
+    #[test]
+    fn a_note_removed_for_a_save_that_then_fails_is_put_back() {
+        let dir = TempDir::new("put-back");
+        let path = dir.0.join("secrets.json");
+        // Nothing can be renamed over a folder: the save fails after the note went.
+        fs::create_dir_all(&path).unwrap();
+        note_seen(&path).unwrap();
+        assert!(write_with(&path, SECRET, &ME).is_err());
+        assert!(may_have_been_seen(&path), "what was known stays");
+        assert_eq!(dir.names(), ["secrets.json", "secrets.json.exposed"]);
+        // Nor is the note lost when a plain file only this account can open is not encrypted.
+        let token = dir.0.join("user-token.txt");
+        plain_owner_only(&token, SECRET);
+        note_seen(&token).unwrap();
+        assert!(encrypt_plain(&token, b"changed-since", &ME).is_err());
+        assert!(may_have_been_seen(&token) && !is_encrypted_file(&token).unwrap());
+    }
+
+    #[test]
+    fn a_secret_removed_is_removed_even_when_its_note_cannot_be() {
+        let dir = TempDir::new("remove-stuck");
+        let path = dir.0.join("relay.json");
+        write_with(&path, SECRET, &ME).unwrap();
+        stuck_note(&path);
+        assert!(remove(&path).unwrap(), "the file is gone, and that is what is reported");
+        assert!(!path.exists());
+        assert!(read_with(&path, &ME).unwrap().is_none());
+        // The note left beside no file is removed before the next secret is in place, or that
+        // save is not made.
+        assert!(write_with(&path, SECRET, &ME).is_err());
+        assert!(!path.exists());
+        fs::remove_dir_all(seen_note(&path)).unwrap();
+        note_seen(&path).unwrap();
+        write_with(&path, SECRET, &ME).unwrap();
+        assert!(!may_have_been_seen(&path));
+        assert_eq!(dir.names(), ["relay.json"]);
     }
 
     #[test]
