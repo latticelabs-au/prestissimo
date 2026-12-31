@@ -35,7 +35,7 @@ pub use player::{NowState, OutputFactory, PlayerService, RELEASE_AFTER, RESTART_
 /// The audio outputs the player service plays to: [`NullOutput`] is a silent one, for tests.
 pub use prestissimo_bookplayer::{devices as output_devices, AudioOutput, Device as OutputDevice, Error, ErrorKind, Format, NullOutput, Wake};
 pub use runner::{RunState, Runner};
-pub use storage::Storage;
+pub use storage::{encrypt_plain_secrets, Storage};
 pub use watch::{changed, now_ms, WatchHub, APPLE_MUSIC, SEEK_SLACK};
 
 use std::ffi::OsString;
@@ -51,7 +51,13 @@ pub fn plugins_dir() -> Option<PathBuf> {
 /// `%APPDATA%\prestissimo\plugin-data\<id>`. None when `%APPDATA%` is unset, empty or not a full
 /// path.
 pub fn data_dir(id: &str) -> Option<PathBuf> {
-    under(std::env::var_os("APPDATA"), &["prestissimo", "plugin-data", id])
+    data_root().map(|root| root.join(id))
+}
+
+/// `%APPDATA%\prestissimo\plugin-data`, where each plugin's data folder is ([`data_dir`]). None
+/// when `%APPDATA%` is unset, empty or not a full path.
+pub fn data_root() -> Option<PathBuf> {
+    under(std::env::var_os("APPDATA"), &["prestissimo", "plugin-data"])
 }
 
 /// `parts` under the folder `base` names, when it names a full path.

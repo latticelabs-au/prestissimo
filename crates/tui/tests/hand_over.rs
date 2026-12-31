@@ -64,7 +64,7 @@ fn folder(name: &str) -> PathBuf {
 }
 
 fn places(root: &Path) -> PluginPlaces {
-    PluginPlaces { folder: Some(root.join("plugins")), state: root.join("state.json"), log: root.join("plugins.log") }
+    PluginPlaces { folder: Some(root.join("plugins")), state: root.join("state.json"), log: root.join("plugins.log"), data: None }
 }
 
 /// The plugins' log, line by line.

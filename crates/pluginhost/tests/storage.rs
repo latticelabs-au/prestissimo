@@ -197,6 +197,49 @@ fn a_plain_secrets_json_from_an_earlier_release_is_encrypted_and_another_account
 }
 
 #[test]
+fn every_plain_secrets_json_is_encrypted_at_a_start_even_a_turned_off_plugins() {
+    // Plugins no Runner starts: one turned off, one removed (its data stays), one already
+    // encrypted, and a folder with no secrets.
+    let root = folder("ahead");
+    let data = root.join("data");
+    let plain = |id: &str, shared: bool| {
+        let dir = data.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.json");
+        let text = format!("{{\"token\": \"{SECRET}-{id}\"}}");
+        if shared {
+            // Restored from a backup, say: the folder's access list, which other accounts are on.
+            std::fs::write(&path, text).unwrap();
+        } else {
+            let mut f = private_file::create_new(&path).unwrap();
+            std::io::Write::write_all(&mut f, text.as_bytes()).unwrap();
+        }
+        path
+    };
+    let off = plain("turned-off", false);
+    let removed = plain("removed", true);
+    let encrypted = data.join("encrypted").join("secrets.json");
+    prestissimo_secrets::write(&encrypted, br#"{"token": "kept"}"#).unwrap();
+    let before = std::fs::read(&encrypted).unwrap();
+    std::fs::create_dir_all(data.join("no-secrets")).unwrap();
+
+    prestissimo_pluginhost::encrypt_plain_secrets(&data);
+    assert_eq!(saved_secrets(&off), json!({"token": format!("{SECRET}-turned-off")}));
+    assert_eq!(saved_secrets(&removed), json!({"token": format!("{SECRET}-removed")}));
+    for path in [&off, &removed] {
+        assert!(!holds(&std::fs::read(path).unwrap(), SECRET) && private_file::is_owner_only(path).unwrap());
+    }
+    // Others could open the removed plugin's: noted as maybe seen. Nobody else the other's.
+    assert!(prestissimo_secrets::may_have_been_seen(&removed) && !prestissimo_secrets::may_have_been_seen(&off));
+    assert_eq!(std::fs::read(&encrypted).unwrap(), before, "an encrypted one is left as it is");
+    assert_eq!(std::fs::read_dir(data.join("no-secrets")).unwrap().count(), 0, "and nothing is made where there is none");
+    // Again: nothing left to do. No folder at all: nothing to do.
+    prestissimo_pluginhost::encrypt_plain_secrets(&data);
+    assert_eq!(saved_secrets(&off), json!({"token": format!("{SECRET}-turned-off")}));
+    prestissimo_pluginhost::encrypt_plain_secrets(&root.join("missing"));
+}
+
+#[test]
 fn a_plugin_without_an_app_data_folder_keeps_no_settings_and_says_why() {
     let root = folder("no_folder");
     let logs = Arc::new(Mutex::new(Vec::<String>::new()));

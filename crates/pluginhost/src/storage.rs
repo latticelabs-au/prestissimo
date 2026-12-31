@@ -7,8 +7,9 @@
 //! - `secrets.json`: secrets by key, encrypted to the user's Windows account, in a file only that
 //!   account can open from the moment it exists (prestissimo-secrets, which also reads it). It is
 //!   rewritten the same way, through a new file made owner-only. A plain `secrets.json` from an
-//!   earlier release is encrypted as it is read. A secret's text is never logged, and no Debug form
-//!   shows it.
+//!   earlier release is encrypted as it is read, and every plugin's as the player that runs
+//!   plugins starts ([`encrypt_plain_secrets`]), those nothing asks for included. A secret's text
+//!   is never logged, and no Debug form shows it.
 //!
 //! A file that cannot be read as JSON (edited by hand, say) is moved aside to `.bad` beside it,
 //! and the store starts empty: a plugin is never left unable to keep its settings. So is a
@@ -141,6 +142,21 @@ fn write_secrets<T: Serialize>(path: &Path, store: &T) -> Result<(), String> {
         serde_json::to_vec_pretty(store).map_err(|e| format!("Prestissimo could not write {}: {}.", name(path), plain(&e)))?,
     );
     prestissimo_secrets::write(path, bytes.as_bytes()).map_err(|e| format!("Prestissimo could not write {}: {}.", name(path), plain(&e)))
+}
+
+/// Encrypts each plugin's plain `secrets.json` from an earlier release under `root`
+/// (`%APPDATA%\prestissimo\plugin-data`, [`crate::data_root`]), as the player that runs plugins
+/// starts: those of plugins turned off, that cannot load or that were removed too, whose secrets
+/// nothing else would read. An encrypted one is only looked at (its first bytes), never decrypted.
+/// Blocks: a worker's job, never the UI thread's. Quiet: one that cannot be done now is tried at
+/// the next start, and the plugin's own first read does it too. A folder that is a link is left.
+pub fn encrypt_plain_secrets(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for entry in entries.filter_map(Result::ok) {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = prestissimo_secrets::encrypt_if_plain(&entry.path().join(SECRETS));
+        }
+    }
 }
 
 impl Storage {

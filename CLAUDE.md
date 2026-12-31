@@ -486,13 +486,16 @@ Library crates:
   saves new secrets, and `prestissimo setup --check` says the token may have been seen. `write`
   removes the note, as `remove` does with the file. The plain file is replaced only while it still
   holds what was read, checked just before the rename; one program's changes take turns (a lock),
-  so a secret saved meanwhile in the same program is never replaced. A file this account cannot
-  decrypt (DPAPI's NTE_BAD_KEY_STATE, ERROR_INVALID_DATA or NTE_BAD_DATA) is
-  `Error::NotThisAccount`, told in a plain sentence: the token's readers then count no token (the
-  app opens the sign-in), prestissimo-relay stops, and the plugin host moves `secrets.json` aside
-  to `.bad`. Any other failure to decrypt may pass (`Error::Io`): the token still counts,
-  prestissimo-relay tries again on its backoff, and the plugin host keeps the file. Off Windows
-  nothing is encrypted (its own tests use a stand-in cipher).
+  so a secret saved meanwhile in the same program is never replaced. `encrypt_if_plain` encrypts
+  without decrypting anything: the player that runs plugins has a worker pass every plugin's
+  `secrets.json` through it as it starts (`encrypt_plain_secrets`), those of plugins turned off or
+  removed included. A file this account cannot decrypt (DPAPI's NTE_BAD_KEY_STATE,
+  ERROR_INVALID_DATA or NTE_BAD_DATA) is `Error::NotThisAccount`, told in a plain sentence: the
+  token's readers then count no token (the app opens the sign-in), prestissimo-relay stops, and
+  the plugin host moves `secrets.json` aside to `.bad`. Any other failure to decrypt may pass
+  (`Error::Io`): the token still counts, prestissimo-relay tries again on its backoff, and the
+  plugin host keeps the file. Off Windows nothing is encrypted (its own tests use a stand-in
+  cipher).
 - `prestissimo-media`: fMP4 and CENC parsing plus Windows PlayReady and a protected Media Foundation
   source. Vendored from snowlark under MPL-2.0; the four files listed in `crates/media/NOTICE.md`
   stay as vendored, bar the changes that file lists. The rest of the repo is AGPL-3.0-only with the plugin exception
@@ -667,10 +670,10 @@ User data: `%APPDATA%\prestissimo\` holds `user-token.txt` (encrypted to the use
 and openable only by it; `PRESTISSIMO_USER_TOKEN` overrides it), `relay.json` (encrypted the same
 way), and `plugin-data\<id>\` for each plugin (`settings.json`, the encrypted, owner-only
 `secrets.json`, and `downloads\`: Audiobooks' downloaded books, one folder per book). Plain secret
-files from earlier releases are encrypted as they are first read, whoever could open them; one
-other accounts could open gets a `<name>.exposed` note beside it until a new secret is saved
-(prestissimo-secrets). The old compiled-in Audiobooks' `audiobookshelf.json` and
-`audiobooks.json` there are carried over once by the plugin and removed.
+files from earlier releases are encrypted as they are first read, whoever could open them, and
+plugins' as the player starts; one other accounts could open gets a `<name>.exposed` note beside
+it until a new secret is saved (prestissimo-secrets). The old compiled-in Audiobooks'
+`audiobookshelf.json` and `audiobooks.json` there are carried over once by the plugin and removed.
 `%LOCALAPPDATA%\prestissimo\` holds `library.db`, `headless.log`, `relay.log`, `plugins.log`,
 `plugin-index.json` (the plugin list, kept a day) and `plugins\` (the plugins, with `.incoming\`
 for downloads under way); its old `audiobooks\` folder is no longer read.

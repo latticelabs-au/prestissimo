@@ -379,12 +379,17 @@ pub struct PluginPlaces {
     pub state: PathBuf,
     /// The plugins' log ([`PluginLog`]).
     pub log: PathBuf,
+    /// The plugins' data folders' folder (`%APPDATA%\prestissimo\plugin-data`), where every plain
+    /// `secrets.json` is encrypted on a worker as the player starts. None: nothing is looked at.
+    pub data: Option<PathBuf>,
 }
 
 /// Starts the plugins in the plugins folder that are on, after the plugins the player has
 /// already, and tells Settings what was found. Only the player serving the control pipe runs
 /// them, so nothing loads a plugin twice for one user. That player first tidies the folder
-/// ([`prestissimo_pluginhost::market::tidy`]). A plugin's mode opens only while a window is
+/// ([`prestissimo_pluginhost::market::tidy`]), and has a worker encrypt every plugin's plain
+/// `secrets.json`, those of plugins turned off or removed included
+/// ([`prestissimo_pluginhost::encrypt_plain_secrets`]). A plugin's mode opens only while a window is
 /// attached, and a question asked with none is answered no at once. A folder's plugin with the id
 /// of one the player has already is skipped.
 ///
@@ -393,6 +398,11 @@ pub struct PluginPlaces {
 pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces) -> Result<Vec<String>, String> {
     // The audio output chosen applies to every player that plays, plugins or not.
     app.set_output_state(places.state.clone());
+    // No plugin's secret stays in plain text, whether it loads or not. On a worker of its own:
+    // the files and Windows' data protection are never waited on here.
+    if let Some(data) = places.data.clone() {
+        let _ = std::thread::Builder::new().name("plugin secrets".into()).spawn(move || prestissimo_pluginhost::encrypt_plain_secrets(&data));
+    }
     let Some(root) = places.folder.clone() else {
         app.set_plugin_status(Vec::new());
         return Err("Plugins are off: %LOCALAPPDATA% is not set to a full path.".into());

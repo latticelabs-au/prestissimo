@@ -182,6 +182,13 @@ pub fn write(path: &Path, secret: &[u8]) -> io::Result<()> {
     write_with(path, secret, &Dpapi)
 }
 
+/// Encrypts the file at `path` when it is a plain one from an earlier release, as [`read`] does,
+/// for a secret nothing else reads at a start (a plugin turned off, say). An encrypted file is
+/// left as it is after its first bytes are read: nothing is decrypted. No file is nothing to do.
+pub fn encrypt_if_plain(path: &Path) -> Result<(), Error> {
+    encrypt_if_plain_with(path, &Dpapi)
+}
+
 /// Whether the secret at `path` may have been seen by other accounts: it was kept in plain text
 /// that they could open (see [`read`]), and no new secret has been saved since.
 pub fn may_have_been_seen(path: &Path) -> bool {
@@ -233,6 +240,15 @@ fn read_with(path: &Path, cipher: &dyn Cipher) -> Result<Option<SecretBytes>, Er
     // Best effort: the secret is read either way, and a plain file left is tried again next time.
     let _ = encrypt_plain(path, bytes.as_bytes(), cipher);
     Ok(Some(bytes))
+}
+
+fn encrypt_if_plain_with(path: &Path, cipher: &dyn Cipher) -> Result<(), Error> {
+    match is_encrypted_file(path) {
+        Ok(true) => Ok(()),
+        Ok(false) => read_with(path, cipher).map(drop),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::Io(path.to_path_buf(), e)),
+    }
 }
 
 /// Rewrites the plain file at `path`, which held `plain` when it was read, encrypted and owner-only,
@@ -370,6 +386,19 @@ mod tests {
         }
     }
 
+    /// This account's encryption, which must never be asked to decrypt.
+    struct NeverDecrypts;
+
+    impl Cipher for NeverDecrypts {
+        fn encrypt(&self, secret: &[u8]) -> io::Result<Vec<u8>> {
+            ME.encrypt(secret)
+        }
+
+        fn decrypt(&self, _blob: &[u8]) -> io::Result<SecretBytes> {
+            panic!("nothing is decrypted here")
+        }
+    }
+
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -494,6 +523,23 @@ mod tests {
         assert!(remove(&path).unwrap());
         assert!(!remove(&path).unwrap(), "nothing there is not an error");
         assert!(dir.names().is_empty(), "{:?}", dir.names());
+    }
+
+    #[test]
+    fn only_a_plain_file_is_encrypted_ahead_and_nothing_is_decrypted_for_it() {
+        let dir = TempDir::new("ahead");
+        let path = dir.0.join("secrets.json");
+        // No file: nothing to do, and nothing is made.
+        encrypt_if_plain_with(&path, &NeverDecrypts).unwrap();
+        assert!(dir.names().is_empty());
+        plain_shared(&path, SECRET);
+        encrypt_if_plain_with(&path, &NeverDecrypts).unwrap();
+        assert!(is_encrypted_file(&path).unwrap() && may_have_been_seen(&path));
+        assert_eq!(read_with(&path, &ME).unwrap().unwrap().as_bytes(), SECRET);
+        // Encrypted already: left as it is, and never decrypted.
+        let before = fs::read(&path).unwrap();
+        encrypt_if_plain_with(&path, &NeverDecrypts).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     #[test]
