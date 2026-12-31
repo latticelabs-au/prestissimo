@@ -5,8 +5,8 @@
 //!
 //! The file is `queue.json` in `%LOCALAPPDATA%\prestissimo` ([`crate::state::queue_path`]): it
 //! belongs to this PC (it can be megabytes), unlike the settings, which roam. One JSON object,
-//! written whole and atomically (a temporary file, then a rename), so a crash leaves the file as
-//! it was:
+//! written whole and atomically (a temporary file, synced to the disk, then a rename), so a crash
+//! or a power loss leaves the file as it was:
 //!
 //! - `version`: 1. A file of another version is ignored, like a damaged one.
 //! - `songs`: the songs in play order, each with `id` (the catalogue id), `name`, `artist`,
@@ -181,7 +181,10 @@ pub fn save(path: &Path, snapshot: &Snapshot) -> std::io::Result<()> {
         let mut out = BufWriter::with_capacity(1 << 16, std::fs::File::create(&tmp)?);
         encode(&mut out, snapshot)?;
         out.flush()?;
-        drop(out);
+        // The data is on the disk before the rename is: a power loss or a hard reset never leaves
+        // an empty or cut file under the queue's name (the write is off the UI thread, so the wait
+        // costs nothing anyone sees).
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         std::fs::rename(&tmp, path)
     })();
     if result.is_err() {
