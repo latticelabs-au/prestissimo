@@ -9,6 +9,12 @@
 //! the player quits) and its loop ends. Before the player exits, its answer reaches the asker
 //! whole ([`App::hand_over_sent`]); a request that comes meanwhile is refused, saying why.
 //!
+//! A player that keeps Apple Music's queue in a file ([`crate::queue_file`]) says so in its answer
+//! (`queue_kept`) and writes the queue's last state to it as its loop ends, whole: the station, the
+//! shuffle order, repeat and the Autoplay songs, which the answer's queue does not carry. The asking
+//! player starts once this process has exited, so the file is complete by then, and leaves it as it
+//! is until its own queue changes ([`App::take_handed_over`]).
+//!
 //! The player hands over only to a player of another build. The asker says its build with the
 //! request. An asker with none (a window from before this change) is refused with
 //! [`HAS_A_WINDOW`], the words such a window already knows as a refusal; one of this player's own
@@ -143,7 +149,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         };
         // A plugin playing rather than Apple Music: named, so the window tells it to play on.
         let plugin = self.plugin_playing();
-        let answer = ControlResponse::HandedOver { songs, current, position, playing, volume: self.volume.percent(), plugin };
+        // The loop writes the queue's last state to its file as this pass ends, whole, before the
+        // player goes ([`crate::player`]): the asker is told so, and leaves that file as it is.
+        let queue_kept = self.keeps_queue_file;
+        let answer = ControlResponse::HandedOver { songs, current, position, playing, volume: self.volume.percent(), plugin, queue_kept };
         // Quiet at once: the engine shuts down, and every plugin hears Quit now.
         self.quit();
         for plugin in &mut self.plugins {
@@ -186,7 +195,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     pub fn take_handed_over(&mut self, handed: HandedOver) {
         self.hand_over_waiting = false;
         self.engine_events_held = false;
-        let HandedOver { songs, current, position, playing, volume, plugin, started } = handed;
+        let HandedOver { songs, current, position, playing, volume, plugin, queue_kept, started } = handed;
         if let Some(id) = plugin {
             self.play_on(&id);
         }
@@ -227,10 +236,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
         }
         self.queue_cursor.fit(self.queue.len(), self.rows);
-        // The queue file holds what the player that handed over kept, with what a hand-over does not
-        // carry (the station, the shuffle order, repeat and the Autoplay songs). It is left as it is
-        // until this queue changes, and not written over with the reduced one a second from now.
-        self.queue_kept = self.queue_stamp();
+        // A player that keeps its queue wrote it to the file as it handed over, with what a hand-over
+        // does not carry (the station, the shuffle order, repeat and the Autoplay songs): the file is
+        // left as it is until this queue changes, and not written over a second from now with the
+        // reduced queue handed over. From a player that keeps none (an older build) there is no such
+        // file, and the queue handed over is kept as a queue changed is, a second from now.
+        if queue_kept {
+            self.queue_kept = self.queue_stamp();
+        }
         // Held while this waited ([`App::hold_warm_up_for_hand_over`]): the songs that come next, and
         // the one under a window's cursor, go to the engine now. After the Play, so the engine has
         // played the song it built by then.

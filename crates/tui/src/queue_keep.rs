@@ -88,6 +88,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         (self.queue.rev(), station)
     }
 
+    /// This player keeps the queue in a file (the loop's keeper has a place for it, see
+    /// [`crate::player`]): a hand-over to another player says so.
+    pub fn set_keeps_queue_file(&mut self, keeps: bool) {
+        self.keeps_queue_file = keeps;
+    }
+
     /// Whether the queue is not what was last kept.
     pub fn queue_unkept(&self) -> bool {
         self.queue_stamp() != self.queue_kept
@@ -538,13 +544,16 @@ mod tests {
         assert_eq!(b.overlay_playing().map(|n| n.song.name), Some("Song 003".to_string()));
     }
 
+    /// What a player that took a queue over is handed: six songs, the third current, paused.
+    fn handed(queue_kept: bool) -> crate::control::HandedOver {
+        crate::control::HandedOver { songs: (0..6).map(info).collect(), current: Some(2), position: 0.0, playing: false, volume: 50, plugin: None, queue_kept, started: false }
+    }
+
     #[test]
-    fn a_player_that_took_a_queue_over_leaves_the_file_as_it_is_until_its_queue_changes() {
-        use crate::control::HandedOver;
+    fn a_player_that_took_a_queue_over_from_one_that_kept_it_leaves_the_file_as_it_is_until_its_queue_changes() {
         let mut b = app();
         b.hold_warm_up_for_hand_over();
-        let handed = HandedOver { songs: (0..6).map(info).collect(), current: Some(2), position: 0.0, playing: false, volume: 50, plugin: None, started: false };
-        b.take_handed_over(handed);
+        b.take_handed_over(handed(true));
         assert_eq!((b.queue().len(), cur(&b)), (6, "c2".to_string()));
         assert!(!b.queue_unkept(), "the file holds what the player it took over from kept, with the station and the modes: not written over with this reduced queue");
         assert!(b.take_queue_snapshot().is_none());
@@ -552,6 +561,34 @@ mod tests {
         assert!(b.queue_unkept(), "from its first change on, the queue is kept as any is");
         let snapshot = b.take_queue_snapshot().expect("the change is kept");
         assert_eq!(snapshot.queue.pos, b.queue().pos());
+    }
+
+    #[test]
+    fn a_player_that_took_a_queue_over_from_one_that_kept_none_keeps_the_queue_it_was_handed() {
+        // An older build keeps no queue file: there is nothing there to leave as it is.
+        let mut b = app();
+        b.hold_warm_up_for_hand_over();
+        b.take_handed_over(handed(false));
+        assert_eq!((b.queue().len(), cur(&b)), (6, "c2".to_string()));
+        assert!(b.queue_unkept(), "the queue it was handed is to be written, as any queue that changed is");
+        let snapshot = b.take_queue_snapshot().expect("the queue handed over is kept");
+        assert_eq!((snapshot.queue.entries.len(), snapshot.queue.pos), (6, b.queue().pos()));
+        assert!(b.take_queue_snapshot().is_none(), "handed over once");
+    }
+
+    #[test]
+    fn a_player_says_in_its_hand_over_whether_it_keeps_a_queue_file() {
+        for keeps in [true, false] {
+            let mut a = app();
+            a.set_headless();
+            a.set_build("a");
+            a.set_keeps_queue_file(keeps);
+            assert_eq!(a.handle_control(ControlRequest::Play { songs: (0..4).map(info).collect(), start: 1 }), ControlResponse::Ok);
+            match a.handle_control(ControlRequest::HandOver { build: Some("b".into()) }) {
+                ControlResponse::HandedOver { queue_kept, songs, .. } => assert_eq!((queue_kept, songs.len()), (keeps, 4)),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// A restored queue's player, on the song it was on and with the engine up.
@@ -586,6 +623,12 @@ mod tests {
     #[test]
     fn a_restored_song_stopped_while_it_loads_is_passed_over_silently_and_stays_paused() {
         let mut b = restored_on(3);
+        // Space starts it, and Space again stops the load. The engine's answer for the Play, that
+        // Apple will not serve the song, was on its way already.
+        key(&mut b, KeyCode::Char(' '));
+        key(&mut b, KeyCode::Char(' '));
+        assert_eq!(b.player().state, PlayState::Paused);
+        assert!(sent(&mut b).contains(&Command::Stop), "the load was stopped");
         b.on_engine_event(failing("c3"));
         assert_eq!(cur(&b), "c4");
         let p = b.player();
@@ -598,48 +641,6 @@ mod tests {
         // Space plays that one.
         key(&mut b, KeyCode::Char(' '));
         assert_eq!(sent(&mut b)[0], Command::Play { catalog_id: "c4".into(), position: None });
-    }
-
-    #[test]
-    fn at_most_three_restored_songs_in_a_row_are_passed_over_and_the_next_error_is_shown() {
-        let mut b = restored_on(3);
-        key(&mut b, KeyCode::Char(' '));
-        for (failed, then) in [("c3", "c4"), ("c4", "c5"), ("c5", "c6")] {
-            b.on_engine_event(failing(failed));
-            assert_eq!(cur(&b), then);
-            assert_eq!(b.player().state, PlayState::Loading);
-            assert!(no_error(&b));
-        }
-        // A network that is down fails every song alike: the fourth is not passed over.
-        b.on_engine_event(failing("c6"));
-        assert_eq!((cur(&b), b.player().state), ("c6".to_string(), PlayState::Stopped));
-        assert!(b.status().is_some_and(|s| s.starts_with("Playback error: ")), "{:?}", b.status());
-    }
-
-    #[test]
-    fn a_song_the_person_picked_is_never_passed_over() {
-        // After the person changes the restored queue, the songs they start are theirs.
-        let mut b = restored_on(3);
-        key(&mut b, KeyCode::Char(' '));
-        key(&mut b, KeyCode::Char('n'));
-        b.on_engine_event(failing("c4"));
-        assert_eq!((cur(&b), b.player().state), ("c4".to_string(), PlayState::Stopped));
-        assert!(b.status().is_some_and(|s| s.starts_with("Playback error: ")), "{:?}", b.status());
-        // Space starts it, and Space again stops the load. The engine's answer for the Play, that
-        // Apple will not serve the song, was on its way already.
-        key(&mut b, KeyCode::Char(' '));
-        key(&mut b, KeyCode::Char(' '));
-        assert_eq!(b.player().state, PlayState::Paused);
-        assert!(sent(&mut b).contains(&Command::Stop), "the load was stopped");
-        // A queue nobody restored has no skips at all.
-        let mut c = plain(3);
-        c.on_engine_event(failing("c3"));
-        assert_eq!((cur(&c), c.player().state), ("c3".to_string(), PlayState::Stopped));
-        assert!(c.status().is_some_and(|s| s.starts_with("Playback error: ")), "{:?}", c.status());
-        // Nor is an error that names no song.
-        let mut d = restored_on(3);
-        d.on_engine_event(Event::Error { catalog_id: None, message: "slow".into(), fatal: false });
-        assert_eq!(cur(&d), "c3");
     }
 
     #[test]
@@ -699,6 +700,42 @@ mod tests {
         ] {
             assert_eq!(apple_will_not_serve(message), serves, "{message}");
         }
+    }
+
+    #[test]
+    fn at_most_three_restored_songs_in_a_row_are_passed_over_and_the_next_error_is_shown() {
+        let mut b = restored_on(3);
+        key(&mut b, KeyCode::Char(' '));
+        for (failed, then) in [("c3", "c4"), ("c4", "c5"), ("c5", "c6")] {
+            b.on_engine_event(failing(failed));
+            assert_eq!(cur(&b), then);
+            assert_eq!(b.player().state, PlayState::Loading);
+            assert!(no_error(&b));
+        }
+        // A network that is down fails every song alike: the fourth is not passed over.
+        b.on_engine_event(failing("c6"));
+        assert_eq!((cur(&b), b.player().state), ("c6".to_string(), PlayState::Stopped));
+        assert!(b.status().is_some_and(|s| s.starts_with("Playback error: ")), "{:?}", b.status());
+    }
+
+    #[test]
+    fn a_song_the_person_picked_is_never_passed_over() {
+        // After the person changes the restored queue, the songs they start are theirs.
+        let mut b = restored_on(3);
+        key(&mut b, KeyCode::Char(' '));
+        key(&mut b, KeyCode::Char('n'));
+        b.on_engine_event(failing("c4"));
+        assert_eq!((cur(&b), b.player().state), ("c4".to_string(), PlayState::Stopped));
+        assert!(b.status().is_some_and(|s| s.starts_with("Playback error: ")), "{:?}", b.status());
+        // A queue nobody restored has no skips at all.
+        let mut c = plain(3);
+        c.on_engine_event(failing("c3"));
+        assert_eq!((cur(&c), c.player().state), ("c3".to_string(), PlayState::Stopped));
+        assert!(c.status().is_some_and(|s| s.starts_with("Playback error: ")), "{:?}", c.status());
+        // Nor is an error that names no song.
+        let mut d = restored_on(3);
+        d.on_engine_event(Event::Error { catalog_id: None, message: "slow".into(), fatal: false });
+        assert_eq!(cur(&d), "c3");
     }
 
     #[test]

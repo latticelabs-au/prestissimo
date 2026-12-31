@@ -509,6 +509,9 @@ pub struct App<C, E> {
     queue_idle: bool,
     /// The queue as it was when it was last kept ([`App::queue_stamp`]).
     queue_kept: QueueStamp,
+    /// This player keeps the queue in a file ([`App::set_keeps_queue_file`]): a hand-over says so,
+    /// as it writes the file's last state before it answers.
+    keeps_queue_file: bool,
     /// A restored queue's songs that the engine cannot play may be skipped until one of them plays
     /// ([`queue_keep`]): the queue's revision they are counted at, and how many more may be.
     restored_skips: (u64, u8),
@@ -648,6 +651,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             hand_over_waiting: false,
             queue_idle: false,
             queue_kept: (0, 0),
+            keeps_queue_file: false,
             restored_skips: (0, 0),
             engine_events_held: false,
             attach_pending: false,
@@ -4504,6 +4508,7 @@ mod tests {
             playing: false,
             volume: 50,
             plugin: None,
+            queue_kept: false,
             started: false,
         };
         a.take_handed_over(handed);

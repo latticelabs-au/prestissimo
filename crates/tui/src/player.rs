@@ -158,13 +158,17 @@ impl Keeper {
         }
     }
 
-    /// Hands over the queue as it is now, unless it is as it was when last handed over, or this
-    /// player handed over to another, which keeps what it took over.
+    /// Whether there is a file to keep the queue in.
+    fn keeps(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    /// Hands over the queue as it is now, unless it is as it was when last handed over. A player
+    /// that handed over to another hands over its last state too, whole (the station, the shuffle
+    /// order, repeat and the Autoplay songs a hand-over does not carry): the player that took over
+    /// leaves the file as it is until its own queue changes ([`App::take_handed_over`]).
     fn last<C: Catalog, E: EngineLink>(&mut self, app: &mut App<C, E>) {
         self.due = None;
-        if app.handed_over() {
-            return;
-        }
         let Some(writer) = self.writer.as_mut() else { return };
         if let Some(snapshot) = app.take_queue_snapshot() {
             writer.save(snapshot);
@@ -258,8 +262,9 @@ where
     if let (Some(path), false) = (parts.state_path.as_deref(), app.handed_over()) {
         let _ = state::save(path, &app.saved());
     }
-    // The queue goes the same way: its last state is handed to the thread that writes it now, which
-    // writes while the engine and the plugins shut down, and is waited for at the very end.
+    // The queue's last state is handed to the thread that writes it now, which writes while the
+    // engine and the plugins shut down, and is waited for at the very end. A player that handed over
+    // did so as its loop ended: this finds nothing more to write.
     keeper.last(&mut app);
     // Dropping the app drops the engine link, which shuts the engine down, and lets each plugin
     // finish within its limit. The goodbye is written meanwhile; this makes sure it is out.
@@ -279,6 +284,8 @@ where
 {
     let link = parts.link.clone();
     let state_path = parts.state_path.clone();
+    // A hand-over says whether this player keeps the queue in a file ([`Keeper::last`] writes it).
+    app.set_keeps_queue_file(keeper.keeps());
     let mut stats = LoopStats { frames: 0, wakes: 0, ticks: 0, saves: 0, exit: Exit::Quit };
     // What the state file holds, the state as last seen, and when to write it.
     let mut on_disk = app.saved();
@@ -326,6 +333,13 @@ where
             // The window is told, and ends on it. It is told too when another player took over:
             // this one is going, and the window (of this build) cannot pair with the new one.
             let handed = app.handed_over();
+            if handed {
+                // The queue's last state goes to the thread that writes it now, as the answer goes
+                // to the player that took over: the write runs while this player's plugins quit and
+                // is waited for before the process ends, which that player waits for before it starts
+                // (see [`crate::control::start_player`]).
+                keeper.last(app);
+            }
             link.bye(if handed { Bye::Replaced } else { Bye::Quit });
             stats.exit = if handed { Exit::HandedOver } else { Exit::Quit };
             return Ok(stats);
@@ -2153,26 +2167,44 @@ mod tests {
     }
 
     #[test]
-    fn a_player_that_handed_over_keeps_nothing_for_the_player_that_took_over_keeps_it() {
-        let dir = queue_dir("handed");
-        let path = dir.join("queue.json");
-        let (mut app, n) = app_with_inbox(10);
-        app.set_headless();
-        app.set_build("a");
-        assert_eq!(app.handle_control(ControlRequest::Play { songs: (0..10).map(info).collect(), start: 2 }), ControlResponse::Ok);
-        let link = WindowLink::new();
-        let mut term = terminal(120, 40);
-        let asker = std::thread::spawn(move || {
-            let (reply, answer) = mpsc::channel();
-            n.send(Update::HandOver { claim: crate::control::HandOverClaim::new(), build: Some("b".into()), reply });
-            assert!(matches!(answer.recv_timeout(Duration::from_secs(5)).expect("the loop answers"), ControlResponse::HandedOver { .. }));
-        });
-        let stats = drive(&mut app, &mut term, Parts { queue_path: Some(path.clone()), ..parts(&link) }, NEVER);
-        asker.join().unwrap();
-        let written = path.exists();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(stats.exit, Exit::HandedOver);
-        assert!(!written, "the player that took over writes what it took");
+    fn a_player_that_handed_over_writes_its_last_queue_whole_and_says_so() {
+        for keeps in [true, false] {
+            let dir = queue_dir(if keeps { "handed" } else { "handed-none" });
+            let path = dir.join("queue.json");
+            let (mut app, n) = app_with_inbox(10);
+            app.set_rows(10);
+            // The songs list, where `s` shuffles: the order a hand-over does not carry.
+            app.handle_key(KeyEvent::new(TermKey::Char('5'), KeyModifiers::NONE));
+            app.prepare();
+            assert_eq!(app.handle_control(ControlRequest::Play { songs: (0..10).map(info).collect(), start: 2 }), ControlResponse::Ok);
+            app.handle_key(KeyEvent::new(TermKey::Char('s'), KeyModifiers::NONE));
+            app.prepare();
+            assert!(app.queue().shuffle());
+            app.set_headless();
+            app.set_build("a");
+            let link = WindowLink::new();
+            let mut term = terminal(120, 40);
+            // Asked at once: the queue changed less than a second ago, and the write is not due.
+            let asker = std::thread::spawn(move || {
+                let (reply, answer) = mpsc::channel();
+                n.send(Update::HandOver { claim: crate::control::HandOverClaim::new(), build: Some("b".into()), reply });
+                answer.recv_timeout(Duration::from_secs(5)).expect("the loop answers")
+            });
+            let stats = drive(&mut app, &mut term, Parts { queue_path: keeps.then(|| path.clone()), ..parts(&link) }, NEVER);
+            let answer = asker.join().unwrap();
+            let file = queue_file::read(&path);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(stats.exit, Exit::HandedOver);
+            match answer {
+                ControlResponse::HandedOver { queue_kept, songs, .. } => assert_eq!((queue_kept, songs.len()), (keeps, 10), "the answer says whether the queue was written"),
+                other => panic!("{other:?}"),
+            }
+            match (keeps, file) {
+                (true, queue_file::Read::Restored(r)) => assert_eq!((r.queue.len(), r.queue.pos(), r.queue.shuffle()), (10, app.queue().pos(), true), "what the player that took over leaves as it is: the queue as it was, with its modes"),
+                (false, queue_file::Read::Missing) => {}
+                (keeps, file) => panic!("keeps {keeps}: {file:?}"),
+            }
+        }
     }
 
     #[test]

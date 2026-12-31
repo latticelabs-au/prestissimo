@@ -328,9 +328,10 @@ Four executables, all built into `target\release` and expected to sit in one fol
       snapshot, copied by a change only while a writer still holds them, so a 50,000-song queue costs
       a pointer) and hands it to `queue_file::Writer`, a thread of its own started with the first
       snapshot that coalesces to the newest and writes a temporary file, syncs it and renames it; as
-      the loop ends it hands over the last state once more (not when the player handed over: the
-      player that took over keeps what it was handed) and waits for the write after the engine and
-      plugins have shut down.
+      the loop ends it hands over the last state once more, a player that handed over too (the pass
+      that answers the hand-over ends its loop, and the write runs while its plugins quit), and waits
+      for the write after the engine and plugins have shut down. The player that took over starts
+      only once that process has exited, so the file holds the last state, whole, by then.
       - Restoring. `main.rs` starts `restore_in_background` (a thread that reads and checks the file,
         and logs one line to `headless.log` for a file it ignores) right after the pipe is served, and
         the result arrives as `Update::QueueRestored`, in the first frame if it is read by then. The
@@ -341,10 +342,14 @@ Four executables, all built into `target\release` and expected to sit in one fol
         does, and Space plays it from 0:00. It is applied only to a player with an empty queue that
         has not played and has no station waiting for its songs, and never in a player that took a
         queue over (`handed`) or in the demo (`queue_file::plan`, one tested decision).
-      - A player that took a queue over keeps its own from the first change on. Until then the file is
-        left as the player it took over from kept it (`take_handed_over` counts the handed queue as
-        kept), because a hand-over carries no station, shuffle order, repeat or Autoplay songs and a
-        write a second later would drop them.
+      - A player that took a queue over keeps its own from the first change on. The hand-over's answer
+        says whether the player that handed over keeps a queue file (`HandedOver::queue_kept`, false
+        from an older answer), and it has then written its last state, whole, before it exits. The
+        player that took over leaves that file as it is until its own queue changes (`take_handed_over`
+        counts the handed queue as kept only then), because a hand-over carries no station, shuffle
+        order, repeat or Autoplay songs and a write a second later would drop them. From a player
+        that keeps none (a build from before the queue was kept) the queue handed over is kept as any
+        changed queue is, a second later, as there is no file to leave.
       - Until a song of it plays (`queue_idle`), a restored queue asks for no Autoplay songs and no
         more of a station's, and the media overlay leaves it out (`App::overlay_playing`).
       - A song Apple took off the catalogue since is not known when the file is read. The engine
@@ -394,8 +399,9 @@ Four executables, all built into `target\release` and expected to sit in one fol
     build. `control::start_player` (it replaces `take_over`) is how a player starts: it serves the
     pipe, or asks the one that does to hand over. That player (`hand_over.rs`) answers
     `ControlRequest::HandOver` with its queue, place and volume (and the id of the plugin playing, if
-    one is), goes quiet, lets its plugins quit and exits (its window, if one is open, is told
-    `Bye::Replaced` and says so). The new player waits for that process to end, asleep on its handle,
+    one is, and whether it keeps a queue file, which it writes whole as it goes), goes quiet, lets
+    its plugins quit and exits (its window, if one is open, is told `Bye::Replaced` and says so).
+    The new player waits for that process to end, asleep on its handle,
     then serves the pipe, loads the plugins and plays on, and the plugin named hears `Event::PlayOn`
     after `Started`. A new player
     that finds its own build serving the pipe exits at once (`EXIT_SAME_BUILD`; the running player
