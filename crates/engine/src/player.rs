@@ -603,10 +603,13 @@ fn song_streamer(
 /// place in segment `k` of `segs` (each Some once downloaded): the segments from `k` that are
 /// downloaded, without a gap, go into its source at once (`k..until`), and its streamer fetches
 /// from `until` on. The download goes forward in order from where its track was built, so nothing
-/// after `until` is downloaded either.
+/// after `until` is downloaded either. When segment `k` itself is not downloaded the span is empty
+/// and the streamer starts at `k`; a `k` past the song is the song's end, so the span is always a
+/// range of `segs`.
 fn rebuild_span(segs: &[Option<Arc<Vec<u8>>>], k: usize) -> std::ops::Range<usize> {
+    let k = k.min(segs.len());
     let until = (k..segs.len()).find(|j| segs[*j].is_none()).unwrap_or(segs.len());
-    k..until.max(k)
+    k..until
 }
 
 impl Track {
@@ -1406,8 +1409,8 @@ pub fn load_seed(drm: &Drm) -> Option<Prepared> {
 #[cfg(test)]
 mod tests {
     use super::{
-        at_gap, fetch_until, is_no_license, is_no_output, plain_error, range_spans, read_ahead_rest, retry_pause, shifted, Download, Store, EPISODE_AHEAD, EPISODE_LOW,
-        RETRY_PAUSE_MAX, SEGMENTS_PER_FETCH, TRIES_BEFORE_STALL,
+        at_gap, fetch_until, is_no_license, is_no_output, plain_error, prepare, range_spans, read_ahead_rest, rebuild_span, retire, retry_pause, shifted, Download, Store, Track,
+        TrackEvent, EPISODE_AHEAD, EPISODE_LOW, RETRY_PAUSE_MAX, SEGMENTS_PER_FETCH, TRIES_BEFORE_STALL,
     };
     use std::cell::Cell;
     use std::sync::{Arc, Condvar, Mutex};
@@ -1671,5 +1674,145 @@ mod tests {
         assert!(!is_no_output("media engine error code 4 (HRESULT(0xC00D36FB))"));
         assert!(!is_no_output(r#"media engine error code 3 (HRESULT(0x8004B896))"#));
         assert!(!is_no_output("no audio track in the init segment"));
+    }
+
+    /// What a pipeline built again from what another downloaded is fed at once, for a place in
+    /// segment `k` ([`Track::rebuild`]): the segments from `k` on that are downloaded, up to the first
+    /// gap, and its streamer fetches from the end of that span. The download goes forward in order
+    /// from where its track was built, so nothing after the gap is downloaded either.
+    #[test]
+    fn a_move_feeds_what_is_downloaded_from_the_place_on_and_fetches_the_rest() {
+        let have = |n: usize, downloaded: &[usize]| -> Vec<Option<Arc<Vec<u8>>>> { (0..n).map(|i| downloaded.contains(&i).then(|| Arc::new(vec![i as u8]))).collect() };
+        // Everything downloaded: all of it from the place on, and nothing left to fetch.
+        let all = have(12, &(0..12).collect::<Vec<_>>());
+        assert_eq!(rebuild_span(&all, 0), 0..12);
+        assert_eq!(rebuild_span(&all, 5), 5..12);
+        // A gap after the place (the download got to segment 7): up to it, and the streamer fetches
+        // from there.
+        let to_seven = have(12, &(0..7).collect::<Vec<_>>());
+        assert_eq!(rebuild_span(&to_seven, 3), 3..7);
+        assert_eq!(rebuild_span(&to_seven, 6), 6..7);
+        // A track built at a place (from segment 4): what it has from the place on.
+        let from_four = have(12, &[4, 5, 6]);
+        assert_eq!(rebuild_span(&from_four, 5), 5..7);
+        // The place's own segment not downloaded: nothing fed, and the streamer starts there.
+        assert_eq!(rebuild_span(&to_seven, 7), 7..7);
+        assert_eq!(rebuild_span(&to_seven, 9), 9..9);
+        assert_eq!(rebuild_span(&from_four, 2), 2..2, "before where its track was built");
+        // The last segment: fed when it is downloaded (the feed ends after it), else fetched.
+        assert_eq!(rebuild_span(&all, 11), 11..12);
+        assert_eq!(rebuild_span(&to_seven, 11), 11..11);
+        // Past the song: its end, never a range past the segments.
+        assert_eq!(rebuild_span(&all, 12), 12..12);
+        assert_eq!(rebuild_span(&all, 40), 12..12);
+        assert_eq!(rebuild_span(&[], 0), 0..0);
+    }
+
+    /// How long a real song's move may take, from the call that builds it again on another output to
+    /// its pipeline playing there (see the case below). A move was a Play at the place, prepared
+    /// again: 2 to 3 s of silence measured (docs/speed.md). Built from what the pipeline holds, it is
+    /// one pipeline's build, well under the shortest of those.
+    const MOVE_BUDGET: Duration = Duration::from_millis(1000);
+
+    /// Polls `track` until it says it plays, failing on an error; how long after `since` it did, or
+    /// None when it did not within `limit` of `since`.
+    fn playing_after(track: &mut Track, since: Instant, limit: Duration) -> Option<Duration> {
+        while since.elapsed() < limit {
+            for e in track.poll() {
+                match e {
+                    TrackEvent::Playing { .. } => return Some(since.elapsed()),
+                    TrackEvent::Error(m) => panic!("the pipeline failed: {m}"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        None
+    }
+
+    /// Lets `track` play for `time`, failing should it fail or end meanwhile.
+    fn plays_on(track: &mut Track, time: Duration) {
+        let since = Instant::now();
+        while since.elapsed() < time {
+            for e in track.poll() {
+                match e {
+                    TrackEvent::Error(m) => panic!("the pipeline failed as it played: {m}"),
+                    TrackEvent::Ended => panic!("the song ended: name a longer one"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A real song moved to another output from what its pipeline holds (issue #6), through Windows'
+    /// PlayReady and Apple. It is prepared and built, and plays for a few seconds at volume 0. Then
+    /// it is built again at its place ([`Track::rebuild`]) on the output tracks are built on now (the
+    /// default), as the engine's loop does when the output moves, and the old pipeline is let go.
+    /// The new pipeline must play within [`MOVE_BUDGET`] of the call, from the place, with no licence
+    /// asked of Apple and the licences and serial carried over, and play on: it decrypts with the
+    /// carried licences, which a pipeline whose key the module did not hold could not. Then a renewal
+    /// through the carried renewer must ask for one licence, be kept by the new pipeline, and the
+    /// song play on. It prints times and counts only.
+    ///
+    /// Run by hand: it needs the sign-in (`PRESTISSIMO_USER_TOKEN`, or a saved one), the network and
+    /// an active audio output, and runs alone, as it counts the licences the process asks for.
+    /// `PRESTISSIMO_MOVE_SONG` names the catalogue song, one of a minute or more:
+    /// `.\build.ps1 test --release -p prestissimo-engine a_real_song_moves '--' --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore]
+    fn a_real_song_moves_to_another_output_from_what_its_pipeline_holds() {
+        use crate::drm::LICENCES_ASKED;
+        use std::sync::atomic::Ordering::Relaxed;
+        prestissimo_media::win::ensure_com();
+        assert!(crate::meter::output_available(), "no audio output is active: connect one and run it again");
+        let client = crate::apple::Client::new().expect("a sign-in: set PRESTISSIMO_USER_TOKEN, or sign in with `prestissimo setup`");
+        let drm = Arc::new(crate::drm::Drm::open().expect("Windows' PlayReady module"));
+        let id = std::env::var("PRESTISSIMO_MOVE_SONG").unwrap_or_else(|_| "1708274783".into());
+        let p = prepare(&client, &drm, &id, 0.0).expect("the song prepared");
+        let mut track = Track::start(Some(&client), &drm, p, 0.0, 0.0, true, None).expect("its pipeline built");
+        assert!(track.duration >= 60.0, "name a song of a minute or more in PRESTISSIMO_MOVE_SONG ({:.0} s)", track.duration);
+        let first = playing_after(&mut track, Instant::now(), Duration::from_secs(15)).expect("the song plays");
+        eprintln!("first audio {} ms after its pipeline was built", first.as_millis());
+        plays_on(&mut track, Duration::from_secs(6));
+        let (serial, licences, expires, asked) = (track.serial(), track.licences.len(), track.licence_expires(), LICENCES_ASKED.load(Relaxed));
+        let at = track.position();
+        assert!(at > 4.0, "it played on, to {at:.1} s");
+
+        // The move: built again at its place from what it holds, and the old pipeline let go.
+        let called = Instant::now();
+        let mut moved = track.rebuild(Some(&client), &drm, 0.0, at, true, None).expect("built again from what it holds");
+        let built = called.elapsed();
+        retire(track);
+        let playing = playing_after(&mut moved, called, Duration::from_secs(10)).expect("the moved song plays");
+        let heard_at = moved.position();
+        eprintln!(
+            "moved at {at:.2} s: built in {} ms, playing {} ms after the call (budget {} ms), from {heard_at:.2} s",
+            built.as_millis(),
+            playing.as_millis(),
+            MOVE_BUDGET.as_millis()
+        );
+        assert!(playing <= MOVE_BUDGET, "the move took {playing:?}, over its {MOVE_BUDGET:?} budget");
+        assert!((heard_at - at).abs() < 1.0, "it plays on from its place: {heard_at:.2} s for {at:.2} s");
+        assert_eq!(LICENCES_ASKED.load(Relaxed), asked, "no licence asked of Apple for the move");
+        assert_eq!((moved.serial(), moved.licences.len(), moved.licence_expires()), (serial, licences, expires), "the licences and the serial carried over");
+        // It decrypts on with the licences it carried.
+        plays_on(&mut moved, Duration::from_secs(5));
+        let later = moved.position();
+        assert!(later >= heard_at + 4.0, "it played on from {heard_at:.1} s, to {later:.1} s");
+
+        // A renewal through the carried renewer, kept by the new pipeline, which plays on.
+        let renew = moved.renewer().expect("the renewer carried over");
+        let fresh = renew().expect("the licence renewed");
+        assert_eq!(LICENCES_ASKED.load(Relaxed), asked + 1, "the renewal asked for one licence");
+        let before = moved.licence_expires();
+        moved.keep_licence(fresh);
+        assert!(moved.licence_expires() > before, "the new pipeline keeps the renewal's licence");
+        assert_eq!(moved.licences.len(), licences + 1);
+        plays_on(&mut moved, Duration::from_secs(3));
+        eprintln!("licences: {licences} carried, {} after the renewal; licence requests during the move: 0", moved.licences.len());
+        retire(moved);
+        // The retiring threads tear the pipelines down before the process goes.
+        std::thread::sleep(Duration::from_secs(1));
     }
 }

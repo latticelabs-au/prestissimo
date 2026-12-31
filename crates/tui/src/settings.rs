@@ -989,8 +989,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// The song's pipeline failed as it played and the app waits to hear whether it survived (see
     /// the engine's errors in `on_engine_event`): when that came as its output went or came back,
-    /// it plays again from its place, on the output there is now. The engine builds such a song
-    /// again by itself when it can, and says nothing; this is for the one it could not.
+    /// it plays again from its place, on the output there is now. The engine moves such a song to
+    /// the output there is by itself (built again from what it holds, or joined again at its place
+    /// when it cannot be), and the app only hears it load and play; this is for a failure that still
+    /// reached the app (no output at all as it failed, or a song the engine gave up on).
     fn recover_failed_song(&mut self) {
         let p = &self.player;
         if p.state == PlayState::Playing && p.hold == Hold::Held && p.report_due.is_some() && p.last_error.is_some() {
@@ -3623,6 +3625,40 @@ mod tests {
         app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 43.0, duration: 200.0, first_audio_ms: None });
         app.settings_outcome(Outcome::Outputs(Ok(headphones())));
         assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: Some("{b}".into()) }]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The chosen output pulled out mid-song: the list says so first (the engine is told the system
+    /// default, and Windows moves the song there), and then the song's pipeline fails for want of
+    /// that output after all, and the engine cannot build it again from what it held (a live
+    /// station, or a build that failed). The engine joins it again on the default at its place by
+    /// itself, and the app hears it load and play, with no error: it sends nothing of its own, no
+    /// failure waits, and playback is never said to have stopped. Before, the engine told the app of
+    /// the failure, and the list that followed said nothing new, so nothing played it again.
+    #[test]
+    fn a_song_the_engine_joins_again_after_the_list_said_its_output_went_plays_on_with_nothing_sent() {
+        let path = state_file("joined");
+        crate::state::save_output(&path, Some(&crate::output::Choice { id: "{b}".into(), name: "Headphones (USB)".into() })).unwrap();
+        let (mut app, _asked) = with_worker(Saved { view: View::Songs, ..Saved::default() });
+        app.set_output_state(path.clone());
+        app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+        key(&mut app, KeyCode::Enter);
+        let id = app.current_id().unwrap().to_owned();
+        app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 42.0, duration: 200.0, first_audio_ms: None });
+        app.engine_mut().take_sent();
+        app.settings_outcome(Outcome::Outputs(Ok(headphones()[..1].to_vec())));
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: None }]);
+        // The engine joins the song again on the default: it loads, and plays from its place.
+        app.on_engine_event(prestissimo_protocol::Event::Loading { catalog_id: id.clone() });
+        assert_eq!(app.player.state, PlayState::Loading);
+        app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 42.0, duration: 200.0, first_audio_ms: Some(900) });
+        assert!(app.engine_mut().take_sent().is_empty(), "the engine did it: nothing sent");
+        assert_eq!((app.player.state, app.player.hold, app.player.report_due, app.current_id()), (PlayState::Playing, Hold::Held, None, Some(id.as_str())));
+        // The list Windows' word brings next changes nothing, and the song plays on.
+        app.settings_outcome(Outcome::Outputs(Ok(headphones()[..1].to_vec())));
+        assert!(app.engine_mut().take_sent().is_empty());
+        app.on_tick(Instant::now() + crate::app::ERROR_GRACE * 2);
+        assert_eq!(app.player.state, PlayState::Playing, "playback was never said to have stopped");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

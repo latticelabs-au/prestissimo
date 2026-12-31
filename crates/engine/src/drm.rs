@@ -52,6 +52,11 @@ pub struct License {
 /// what a track renews its licence with.
 pub type Renew = Arc<dyn Fn() -> Result<License> + Send + Sync>;
 
+/// How many licences this process asked of Apple, for the checks run by hand that count them (a
+/// song moved to another output asks for none: crate::player's tests). Tests only.
+#[cfg(test)]
+pub(crate) static LICENCES_ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 // SAFETY: the session is a free-threaded Media Foundation object and every engine thread joins
 // the multithreaded apartment (`ensure_com`) before touching it: a live radio track's streamer
 // licenses the keys its stream moves on to and hands them to the track that keeps them.
@@ -100,6 +105,8 @@ impl Drm {
         };
         let challenge = soap_challenge(&message)?;
         let asked = Instant::now();
+        #[cfg(test)]
+        LICENCES_ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let lic = post(&challenge)?;
         // SAFETY: a plain call; the response lives across it.
         unsafe { session.Update(&lic) }.context("the module rejected Apple's license")?;

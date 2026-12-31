@@ -114,6 +114,14 @@ Ignored tests, run by hand only:
   network where the server also answers (at home).
 - PlayReady tests in `crates/media/src/win/playready.rs` and `crates/engine/src/drm.rs`, the WebView2
   sign-in window (`crates/tui/src/login.rs`), the media overlay (`crates/tui/src/media_keys.rs`).
+- `crates/engine/src/player.rs`: `a_real_song_moves_to_another_output_from_what_its_pipeline_holds`
+  (issue #6) plays a real song at volume 0, builds it again at its place from what its pipeline holds
+  (`Track::rebuild`), as a move to another output does, and checks the move plays within 1 s, from
+  the place, with no licence asked and the licences and serial carried over, then that a renewal
+  through the carried renewer is kept and it plays on. Needs the token, network and an active audio
+  output; `PRESTISSIMO_MOVE_SONG` names the song (a minute or more). It counts the licences the
+  process asks for, so run it alone:
+  `.\build.ps1 test --release -p prestissimo-engine a_real_song_moves '--' --ignored --nocapture --test-threads=1`.
 
 Other suites:
 - Installer: `powershell -NoProfile -ExecutionPolicy Bypass -File tests\install.tests.ps1`. It parses
@@ -468,15 +476,20 @@ Four executables, all built into `target\release` and expected to sit in one fol
   next song and the second song of a held set paused where their audio begins. A song that plays
   while the output it played on went, with the default to go to, is left alone: Windows moves it
   there by itself (measured: about 1 s of silence), and the player sends SetOutput and no Play.
-  Should its pipeline fail for want of that output anyway (`is_no_output`), the loop builds it again
-  from what it holds at its place on the output there is, before the app hears of a failure, once
-  until it plays again (`recovering`). A licensed warm-up on the old output is let go, so a Play
-  cannot adopt it there (that Play builds the song on the new output); the seed's warms on. A live
-  station cannot be built again from what it holds (its stream goes on from the live edge): it is
-  joined again, as a Play of it does. What is on that output already stays, so a burst of Windows'
-  words, or a SetOutput naming where the engine builds already, builds nothing. A moved pipeline
-  keeps the serial, so a renewal under way for the old one serves the new, and its licences are
-  renewed by the one rule below.
+  Should its pipeline fail for want of that output anyway (`is_no_output`), whichever came first of
+  the player's SetOutput and Windows' word, the loop moves it to the output there is before the app
+  hears of a failure (`machine::Rescue`): built again from what it holds at its place, once until it
+  plays again. A licensed warm-up on the old output is let go, so a Play cannot adopt it there (that
+  Play builds the song on the new output); the seed's warms on. A live station cannot be built
+  again from what it holds (its stream goes on from the live edge): it is joined again, as a Play of
+  it does (`machine::join_again`: prepared afresh at the place, paused for Resume when it was
+  paused, and Loading only for one that played). So is a song whose new pipeline cannot be built,
+  whether for a move or after its output went, and one that lost its output again before it played:
+  one preparation, as every move cost before, and a song never stays on the output it left nor
+  waits on the app. Only a failure of a song joined again goes to the app, so nothing loops. What is
+  on that output already stays, so a burst of Windows' words, or a SetOutput naming where the engine
+  builds already, builds nothing. A moved pipeline keeps the serial, so a renewal under way for the
+  old one serves the new, and its licences are renewed by the one rule below.
   Licences (issue #106): Apple's licences run out 15 minutes after they are taken, and Windows says
   nothing as one does (no renewal message; the key reads "usable" past its end, and the pipeline
   fails with `0x8004C009` as it decrypts on). A fresh licence for the same key, taken in a new
@@ -677,9 +690,11 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   the default plays, and one plugged back in takes the song and the book playing back then; no
   timer. For Apple Music the app sends the engine SetOutput and nothing more (`App::apply_output`):
   the engine moves what it holds itself, a paused song included (it stays `Hold::Held`, so Space is a
-  Resume), and never a Play that would prepare the song again. Only a song whose pipeline failed as
-  its output went, which the engine could not build again (the app waits on its error), plays again
-  from its place when the list says the output went or came back (`recover_failed_song`). Each list
+  Resume), and never a Play that would prepare the song again. The engine moves a song whose
+  pipeline failed as its output went by itself, joining it again when it cannot build it from what
+  it held, and the app only hears it load and play. A song whose failure still reaches the app (no
+  output at all as it failed, or one the engine gave up on) plays again from its place when the
+  list says the output went or came back (`recover_failed_song`). Each list
   Windows' word brings is a line in `headless.log`, by the output's name, when it differs from the
   line logged before (`output::ListingLog`: Windows says one change three or four times over), and
   so is each move of what plays to another output. The app drops the watch as it goes, which lets

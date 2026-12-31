@@ -152,13 +152,33 @@ its pipeline holds (its stream, the bytes it downloaded and its licences), so th
 pipeline's build and no preparation. The stand-in tests in `crates/engine/src/machine.rs` hold the
 count of preparations for a move at zero
 (`the_song_that_plays_goes_where_the_player_names_at_its_place_with_no_preparation`,
-`the_engine_moves_what_it_holds_when_the_chosen_output_goes_and_comes_back`).
+`the_engine_moves_what_it_holds_when_the_chosen_output_goes_and_comes_back`). A song that cannot be
+built from what its pipeline holds (a live station, or a build that fails) is joined again at its
+place, a Play there with one preparation, as every move cost before, so no move is slower than the
+Before figures.
+
+The move itself is checked against Windows and Apple by a case run by hand,
+`a_real_song_moves_to_another_output_from_what_its_pipeline_holds` in `crates/engine/src/player.rs`.
+It plays a song at volume 0 for a few seconds, builds it again at its place from what its pipeline
+holds (`Track::rebuild`) on the default output, and times the call to the new pipeline playing
+(budget 1 s). It also checks that the song plays on from its place, that no licence was asked of
+Apple, and that a renewal through the carried renewer is kept and the song plays on. It needs the
+sign-in, the network and an active audio output, and runs alone (it counts the licences the process
+asks for); `PRESTISSIMO_MOVE_SONG` names the song, one of a minute or more:
+
+```
+.\build.ps1 test --release -p prestissimo-engine a_real_song_moves '--' --ignored --nocapture --test-threads=1
+```
+
+It prints `moved at N s: built in N ms, playing N ms after the call (budget 1000 ms), from N s`.
+The rows below are measured as the paragraphs above say, on the real device check issue #6 waits on.
 
 | Figure | Before | After |
 |---|---|---|
 | Pulled out mid-song: the place lost | 4.3 s | to be measured (expected about 1 s, Windows' own move) |
 | Plugged back in: silence | 2.4 s | to be measured (a pipeline's build) |
 | Any other move of a song that plays | 2 to 3 s | to be measured (a pipeline's build) |
+| Building the song again from what it holds, to playing (the case above) | no such step: a move prepared the song again, 2 to 3 s | to be measured (budget 1 s) |
 
 ### In process, at 50,000 songs
 
