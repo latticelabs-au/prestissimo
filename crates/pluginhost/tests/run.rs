@@ -604,7 +604,7 @@ fn a_plugin_searching_the_library_gets_songs_without_the_ui_thread() {
     match recorder.acts.recv_timeout(Duration::from_secs(1)).expect("the UI was not asked to play") {
         ControlOp::Play { songs, start: 0 } => {
             assert_eq!(songs.len(), 100);
-            assert_eq!(songs[0], SongRef { id: Some("1500000000".into()), name: "Love Song 0".into(), artist: songs[0].artist.clone(), album: songs[0].album.clone(), length: 200.0 });
+            assert_eq!(songs[0], SongRef { id: Some("1500000000".into()), name: "Love Song 0".into(), artist: songs[0].artist.clone(), album: songs[0].album.clone(), length: 200.0, rating: None });
         }
         other => panic!("{other:?}"),
     }

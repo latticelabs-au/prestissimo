@@ -946,7 +946,7 @@ fn a_plugin_can_play_queue_and_pause_apple_music() {
         .iter()
         .filter(|s| s.catalog_id.is_some())
         .take(2)
-        .map(|s| SongRef { id: s.catalog_id.clone(), name: s.name.clone(), artist: s.artist.clone(), album: s.album.clone(), length: s.duration_ms as f64 / 1000.0 })
+        .map(|s| SongRef { id: s.catalog_id.clone(), name: s.name.clone(), artist: s.artist.clone(), album: s.album.clone(), length: s.duration_ms as f64 / 1000.0, rating: None })
         .collect();
     let first = two[0].id.clone().unwrap();
 

@@ -47,7 +47,7 @@ fn song_info(song: SongRef) -> SongInfo {
 
 /// A song from the control pipe as a plugin has it.
 fn song_ref(song: SongInfo) -> SongRef {
-    SongRef { id: song.catalog_id, name: song.name, artist: song.artist, album: song.album, length: song.duration_ms as f64 / 1000.0 }
+    SongRef { id: song.catalog_id, name: song.name, artist: song.artist, album: song.album, length: song.duration_ms as f64 / 1000.0, rating: None }
 }
 
 /// The DLL plugins' host, as the player keeps it: the services, and what the plugins that watch

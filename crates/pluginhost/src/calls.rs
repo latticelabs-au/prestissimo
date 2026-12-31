@@ -58,7 +58,7 @@ struct Sources {
 
 /// A song as acting on the player sees it.
 fn song_ref(song: &Song) -> SongRef {
-    SongRef { id: song.catalog_id.clone(), name: song.name.clone(), artist: song.artist.clone(), album: song.album.clone(), length: song.duration_ms as f64 / 1000.0 }
+    SongRef { id: song.catalog_id.clone(), name: song.name.clone(), artist: song.artist.clone(), album: song.album.clone(), length: song.duration_ms as f64 / 1000.0, rating: None }
 }
 
 /// Whether a song can be played: it has a catalogue id.

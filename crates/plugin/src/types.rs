@@ -694,6 +694,16 @@ pub enum PlaybackState {
     Stopped,
 }
 
+/// Apple's content rating of a song, when it has one: the queue marks an explicit song with an E.
+/// A song with no rating has none at all (see [`SongRef::rating`]).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum SongRating {
+    Explicit,
+    /// An edited version of something that has an explicit one.
+    Clean,
+}
+
 /// A song, as acting on the player sees it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct SongRef {
@@ -708,6 +718,12 @@ pub struct SongRef {
     /// Seconds.
     #[serde(default)]
     pub length: f64,
+    /// Apple's content rating, when the song has one: the songs Prestissimo gives a plugin carry
+    /// it, and a song a plugin queues keeps it (the queue marks an explicit one). Left out of what
+    /// is written when there is none, so a song with no rating is the same bytes as before the
+    /// field existed, and read as no rating when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<SongRating>,
 }
 
 /// Acting on Prestissimo's own player: the operations AI clients have.
