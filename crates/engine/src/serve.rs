@@ -100,6 +100,18 @@ impl Pipeline for Track {
         Track::serial(self)
     }
 
+    fn output(&self) -> Option<&str> {
+        Track::output(self)
+    }
+
+    fn output_went(&mut self) {
+        Track::output_went(self)
+    }
+
+    fn movable(&self) -> bool {
+        Track::movable(self)
+    }
+
     fn licence_expires(&self) -> Option<Instant> {
         Track::licence_expires(self)
     }
@@ -204,6 +216,11 @@ impl Media for Real {
         // The seed has its first bytes and no more to fetch: it never reaches Apple.
         let client = (song.catalog_id != SEED).then_some(&self.client);
         Track::start(client, &self.drm, song, volume, position, autoplay, Some(self.waker.clone()))
+    }
+
+    fn rebuild(&self, track: &mut Track, volume: f64, position: f64, autoplay: bool) -> Result<Track> {
+        let client = track.movable().then_some(&self.client);
+        track.rebuild(client, &self.drm, volume, position, autoplay, Some(self.waker.clone()))
     }
 
     fn retire(&self, track: Track) {

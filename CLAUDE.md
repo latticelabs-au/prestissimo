@@ -450,16 +450,33 @@ Four executables, all built into `target\release` and expected to sit in one fol
   another is there is built again on that one, once (`Outputs::build_failed`).
   The output chosen in Settings (`Command::SetOutput`, issue #6) is given to the media engine
   (`IMFMediaEngineAudioEndpointId`, in `protected_engine`) only while Windows has it active
-  (`meter::output_active`: `GetDevice` and `GetState`). The media engine takes an id that is not
-  (unplugged, a headset asleep, turned off) and fails later, as it makes its audio sink, so the loop
-  builds on the default output instead, and logs it (`Outputs::choose`, `Outputs::target`). It
+  (`meter::output_active`: `GetDevice` and `GetState`, checked against Windows by a test that runs
+  with the normal suite and looks at nothing on a PC with no output). The media engine takes an id
+  that is not (unplugged, a headset asleep, turned off) and fails later, as it makes its audio sink,
+  so the loop builds on the default output instead, and logs it (`Outputs::choose`,
+  `Outputs::target`). It
   looks as SetOutput names the output and again on Windows' word (`Outputs::look_at_chosen`), never
   on a Play, and nothing at all with no output chosen; without Windows' word it looks before each
-  build. When the builds move to another output (the chosen one back, or gone), what was built
-  ahead (the next song, the second song of a held set, a paused song, a licensed warm-up) is let go
-  and built again there, once (`let_go_of_builds_ahead`). The song that plays is the player's to
-  move (SetOutput and a Play at its place, on the same word), and a SetOutput naming where the
-  engine builds already changes nothing, so the two never build the same song twice.
+  build. What the engine holds follows the output songs are built on whenever that changes (the
+  player names another, or Windows says the chosen one went or came back; `follow_output`). Each
+  pipeline is built again there from what it holds (`Media::rebuild`, `player::Track::rebuild`): its
+  stream, the bytes it downloaded (fed from the segment of the place, the rest fetched from where
+  its download got to), its licences, renewer and serial. A key is the module's, not one
+  pipeline's, so the licences serve the new pipeline; no stream lookup, licence request or first
+  bytes, so the silence of a move is the build. The song that plays is built again at its place and
+  the old pipeline let go; a paused one paused at its place, so Space is still a warm resume; the
+  next song and the second song of a held set paused where their audio begins. A song that plays
+  while the output it played on went, with the default to go to, is left alone: Windows moves it
+  there by itself (measured: about 1 s of silence), and the player sends SetOutput and no Play.
+  Should its pipeline fail for want of that output anyway (`is_no_output`), the loop builds it again
+  from what it holds at its place on the output there is, before the app hears of a failure, once
+  until it plays again (`recovering`). A licensed warm-up on the old output is let go, so a Play
+  cannot adopt it there (that Play builds the song on the new output); the seed's warms on. A live
+  station cannot be built again from what it holds (its stream goes on from the live edge): it is
+  joined again, as a Play of it does. What is on that output already stays, so a burst of Windows'
+  words, or a SetOutput naming where the engine builds already, builds nothing. A moved pipeline
+  keeps the serial, so a renewal under way for the old one serves the new, and its licences are
+  renewed by the one rule below.
   Licences (issue #106): Apple's licences run out 15 minutes after they are taken, and Windows says
   nothing as one does (no renewal message; the key reads "usable" past its end, and the pipeline
   fails with `0x8004C009` as it decrypts on). A fresh licence for the same key, taken in a new
@@ -657,10 +674,16 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   jobs. It registers for Windows' word as the player starts (`prestissimo_bookplayer::watch_devices`)
   and lists the outputs at once on each burst of it, with a window attached or not, and the list
   reaches the app as `Outcome::Outputs`. So a chosen output that is unplugged mid-song is said and
-  the default plays, and one plugged back in takes the song (started again at its place) and the
-  book playing back then; no timer. Each list Windows' word brings, and each move of what plays to
-  another output, is a line in `headless.log`, by the output's name. The app drops the watch as it
-  goes, which lets go of Windows' word on its thread). The interface's module docs state the
+  the default plays, and one plugged back in takes the song and the book playing back then; no
+  timer. For Apple Music the app sends the engine SetOutput and nothing more (`App::apply_output`):
+  the engine moves what it holds itself, a paused song included (it stays `Hold::Held`, so Space is a
+  Resume), and never a Play that would prepare the song again. Only a song whose pipeline failed as
+  its output went, which the engine could not build again (the app waits on its error), plays again
+  from its place when the list says the output went or came back (`recover_failed_song`). Each list
+  Windows' word brings is a line in `headless.log`, by the output's name, when it differs from the
+  line logged before (`output::ListingLog`: Windows says one change three or four times over), and
+  so is each move of what plays to another output. The app drops the watch as it goes, which lets
+  go of Windows' word on its thread). The interface's module docs state the
   rules: the player has modes (Apple Music's, then one per plugin, `0` to the next), each its own
   content area between the player's top row and its play bar (Settings and the keys list open over
   it from every mode, and Ctrl+C asks first in every mode); switching modes never changes what is

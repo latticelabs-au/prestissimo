@@ -359,7 +359,8 @@ pub struct Player {
     /// While playing after an error or a resume: unless the engine reports the song by then, it
     /// has dropped it (checked by the tick).
     report_due: Option<Instant>,
-    /// The last error the engine reported about the current song.
+    /// The last error the engine reported about the current song, until it reports the song
+    /// playing again (it survived the error).
     last_error: Option<String>,
     /// The engine reported that no song can play (a fatal error): until the user plays
     /// something, nothing is sent by the app on its own (no warm-up, prefetch or restart), so a
@@ -2903,6 +2904,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 p.engine_alive = true;
                 p.hold = Hold::Held;
                 p.report_due = None;
+                p.last_error = None;
             }
             Event::Paused { catalog_id, position } => {
                 if !self.reports_for(&catalog_id) {
@@ -2933,6 +2935,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 p.at = Some(now);
                 p.no_output = false;
                 p.report_due = None;
+                p.last_error = None;
                 if p.hold == Hold::Lost {
                     // Taken for lost, but it is still playing (positions come only while it plays).
                     p.hold = Hold::Held;

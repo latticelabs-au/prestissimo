@@ -1179,6 +1179,7 @@ fn a_window_that_attaches_before_the_take_over_leaves_the_song_prepared_for_the_
 /// follows, as `main.rs` runs it (Settings' output read right after the app is built, then the folder's
 /// plugins, then what was handed over), sends the engine nothing between the take-over's Prefetch and
 /// the Play: no SetOutput, which would make the engine build the song again, and no Prefetch or Warm.
+/// A first list that comes after without the chosen output sends the default and no Play.
 #[test]
 fn a_new_build_prepares_the_song_on_the_output_chosen_and_plays_it_without_building_it_again() {
     let root = folder("prepares_on_the_output");
@@ -1220,6 +1221,18 @@ fn a_new_build_prepares_the_song_on_the_output_chosen_and_plays_it_without_build
         "nothing between the Prefetch and the Play builds the song again: {sent:?}"
     );
     assert!(app.engine().has_output(Some("{endpoint}")), "the output chosen stands");
+
+    // The chosen output was unplugged as the player started: the engine, told it first, built the
+    // song on the default by its own look, and the first list, which comes after the song is under
+    // way, does not have it. The engine is told the default and nothing more, never a Play that
+    // would prepare the song again (the second review's first finding).
+    let before = commands(&new).len();
+    let speakers = prestissimo_tui::output::OutputDevice { id: "{speakers}".into(), name: "Speakers".into(), default: true };
+    n.send(prestissimo_tui::Update::Settings(prestissimo_tui::settings::Outcome::Outputs(Ok(vec![speakers]))));
+    app.poll_inbox();
+    let after = commands(&new)[before..].to_vec();
+    assert_eq!(after.iter().filter(|c| matches!(c, Command::SetOutput { .. })).collect::<Vec<_>>(), [&Command::SetOutput { device: None }], "{after:?}");
+    assert!(after.iter().all(|c| !matches!(c, Command::Play { .. } | Command::Stop)), "the song is not started again: {after:?}");
     drop(app);
     serving.stop();
 

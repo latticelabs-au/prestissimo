@@ -446,6 +446,167 @@ pub struct Track {
     base: i64,
     /// Where its audio begins, in seconds (see [`Track::begins_at`]).
     begins_at: f64,
+    /// The output it was built for: the Windows id of the output tracks were built on then
+    /// ([`set_output`]), or None for the default (see [`Track::output`]).
+    output: Option<String>,
+}
+
+/// A protected media engine on `device` (a Windows id; None for the default output), its events to
+/// `etx`. The loop names an output only while Windows has it active (crate::machine's `Outputs`):
+/// the media engine takes an id that is not, and fails only later, as it makes its audio sink. A
+/// call that fails outright with an output named is tried once more on the default output.
+fn engine_on_output(drm: &Drm, etx: mpsc::Sender<(u32, usize, u32)>, extension: &IMFMediaEngineExtension, device: Option<&str>) -> Result<IMFMediaEngineEx> {
+    match playready::protected_engine(&drm.cdm, etx.clone(), Some(extension), None, device) {
+        Ok(engine) => Ok(engine),
+        Err(e) if device.is_some() => {
+            trace!("the media engine would not take the chosen output ({e}); the default output plays");
+            playready::protected_engine(&drm.cdm, etx, Some(extension), None, None).context("protected media engine")
+        }
+        Err(e) => Err(e).context("protected media engine"),
+    }
+}
+
+/// The media engine's events through a forwarder thread that also wakes the caller (`wake`):
+/// where the engine sends them, and where the track reads them.
+fn forward_events(wake: Option<Waker>) -> Result<(mpsc::Sender<(u32, usize, u32)>, mpsc::Receiver<(u32, usize, u32)>)> {
+    let (etx, engine_events) = mpsc::channel::<(u32, usize, u32)>();
+    let (ftx, events) = mpsc::channel();
+    std::thread::Builder::new().name("engine-events".into()).spawn(move || {
+        for e in engine_events {
+            if ftx.send(e).is_err() {
+                return;
+            }
+            if let Some(w) = &wake {
+                w();
+            }
+        }
+    })?;
+    Ok((etx, events))
+}
+
+/// Sets a media engine made for a track going: its volume, its source, its place (`position`
+/// seconds, when past 0:00), and playing with `autoplay`, else preloading paused.
+fn start_engine(engine: &IMFMediaEngineEx, volume: f64, position: f64, autoplay: bool) -> Result<()> {
+    // SAFETY: plain calls on the engine the caller just created.
+    unsafe {
+        engine.SetVolume(volume.clamp(0.0, 1.0))?;
+        engine.SetSource(&BSTR::from(protected_source::URL))?;
+        if position > 0.0 {
+            engine.SetCurrentTime(position)?;
+        }
+        if autoplay {
+            engine.Play()?;
+        } else {
+            engine.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC)?;
+        }
+    }
+    Ok(())
+}
+
+/// A song's streamer (not a live station's, see [`live_streamer`]): fetches its segments from
+/// segment `from` on, in order, [`SEGMENTS_PER_FETCH`] at a time, keeps their bytes in the store for
+/// far seeks, and feeds their samples while the feed is at that segment, until the song is all
+/// there or the track is torn down. `reader` has read the init segment and what was fed before.
+/// Without a client (the seed) there is nothing more to fetch.
+#[allow(clippy::too_many_arguments)]
+fn song_streamer(
+    client: Option<Client>,
+    feed: protected_source::Feed,
+    pl: MediaPlaylist,
+    dl: Arc<Download>,
+    mut reader: SampleReader,
+    track_id: u32,
+    base: i64,
+    from: usize,
+    stream_wake: Option<Waker>,
+) -> JoinHandle<Result<()>> {
+    let mut i = from;
+    // A radio episode (a file per segment): only so far ahead of playback.
+    let bounded = !pl.urls.is_empty();
+    std::thread::spawn(move || -> Result<()> {
+        // No client (a warm-up seed): nothing more to fetch.
+        let Some(client) = client.filter(|_| i < pl.segments.len()) else {
+            feed.end(0);
+            return Ok(());
+        };
+        while i < pl.segments.len() {
+            if !dl.is_open() {
+                return Ok(()); // the track is gone: nobody needs the rest
+            }
+            if bounded {
+                if let Some(rest) = read_ahead_rest(feed.queued_duration(0) as f64 / 10_000_000.0) {
+                    trace!("episode read-ahead full: resting {:.0} s", rest.as_secs_f64());
+                    if !dl.rest(rest) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            }
+            let last = (i + SEGMENTS_PER_FETCH).min(pl.segments.len()) - 1;
+            trace!("fetch segments {i}..={last} begins");
+            // Tries until it works or the track is torn down; a stall is only noted here
+            // (see TRIES_BEFORE_STALL), and the track reports it at the gap.
+            let fetched = fetch_until(
+                retry_pause,
+                TRIES_BEFORE_STALL,
+                |d| dl.pause(d),
+                |e| {
+                    let first = {
+                        let mut st = dl.lock();
+                        let first = st.stalled.is_none();
+                        st.stalled = Some(format!("downloading the song failed: {e:#}"));
+                        first
+                    };
+                    if first {
+                        eprintln!("downloading segments {i}..={last} keeps failing (trying on): {e:#}");
+                        if let Some(w) = &stream_wake {
+                            w();
+                        }
+                    }
+                },
+                || fetch_run(&client, &pl, i, last),
+            );
+            let Ok((bytes, spans)) = fetched else {
+                return Ok(()); // torn down while trying: nobody needs the rest
+            };
+            let outs = reader.push(&bytes); // the streamer's reader keeps its sequential state
+            let mut st = dl.lock();
+            st.stalled = None;
+            for (k, (from, len)) in spans.into_iter().enumerate() {
+                let to = (from + len).min(bytes.len());
+                st.segs[i + k] = Some(Arc::new(bytes[from.min(to)..to].to_vec()));
+            }
+            let mut n = 0;
+            if st.next_push == i {
+                for o in outs {
+                    if let Output::Sample(id, s) = o {
+                        if id == track_id {
+                            feed.push(0, shifted(s, base));
+                            n += 1;
+                        }
+                    }
+                }
+                st.next_push = last + 1;
+                if st.next_push == pl.segments.len() {
+                    feed.end(0);
+                }
+            }
+            drop(st);
+            trace!("fetch segments {i}..={last} done: {} KB, {n} samples pushed", bytes.len() / 1024);
+            i = last + 1;
+        }
+        Ok(())
+    })
+}
+
+/// Where a track built again from what another downloaded ([`Track::rebuild`]) feeds from, for a
+/// place in segment `k` of `segs` (each Some once downloaded): the segments from `k` that are
+/// downloaded, without a gap, go into its source at once (`k..until`), and its streamer fetches
+/// from `until` on. The download goes forward in order from where its track was built, so nothing
+/// after `until` is downloaded either.
+fn rebuild_span(segs: &[Option<Arc<Vec<u8>>>], k: usize) -> std::ops::Range<usize> {
+    let until = (k..segs.len()).find(|j| segs[*j].is_none()).unwrap_or(segs.len());
+    k..until.max(k)
 }
 
 impl Track {
@@ -506,48 +667,14 @@ impl Track {
             p.init.len() / 1024, p.first.len() / 1024, track.codec, track.sample_rate, track.channels
         );
 
-        // Engine events go through a forwarder that also wakes the caller.
-        let (etx, engine_events) = mpsc::channel::<(u32, usize, u32)>();
-        let (ftx, events) = mpsc::channel();
-        // The streamer wakes the caller too, when it gives up on the rest of the song.
+        // Engine events go through a forwarder that also wakes the caller. The streamer wakes the
+        // caller too, when it gives up on the rest of the song.
         let stream_wake = wake.clone();
-        std::thread::Builder::new().name("engine-events".into()).spawn(move || {
-            for e in engine_events {
-                if ftx.send(e).is_err() {
-                    return;
-                }
-                if let Some(w) = &wake {
-                    w();
-                }
-            }
-        })?;
+        let (etx, events) = forward_events(wake)?;
         let extension = protected_source::extension(source);
-        // The output chosen in Settings, which the loop names only while Windows has it active
-        // (crate::machine's `Outputs`): the media engine takes an id that is not, and fails only
-        // later, as it makes its audio sink. A call that fails outright with an output named is
-        // tried once more on the default output.
         let device = output();
-        let engine = match playready::protected_engine(&drm.cdm, etx.clone(), Some(&extension), None, device.as_deref()) {
-            Ok(engine) => engine,
-            Err(e) if device.is_some() => {
-                trace!("the media engine would not take the chosen output ({e}); the default output plays");
-                playready::protected_engine(&drm.cdm, etx, Some(&extension), None, None).context("protected media engine")?
-            }
-            Err(e) => return Err(e).context("protected media engine"),
-        };
-        // SAFETY: plain calls on the engine we just created.
-        unsafe {
-            engine.SetVolume(volume.clamp(0.0, 1.0))?;
-            engine.SetSource(&BSTR::from(protected_source::URL))?;
-            if position > 0.0 {
-                engine.SetCurrentTime(position)?;
-            }
-            if autoplay {
-                engine.Play()?;
-            } else {
-                engine.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC)?;
-            }
-        }
+        let engine = engine_on_output(drm, etx, &extension, device.as_deref())?;
+        start_engine(&engine, volume, position, autoplay)?;
         trace!("{} engine created ({}); queue: {}", p.catalog_id, if autoplay { "playing" } else { "preloading paused" }, feed.describe());
 
         // The rest of the file, from the segment after the first one we have. Bytes are kept per
@@ -581,84 +708,7 @@ impl Track {
                 }
             })
         } else {
-            let (client, feed, pl, dl) = (client.cloned(), feed.clone(), p.playlist.clone(), download.clone());
-            let (track_id, mut i) = (track.id, p.start_segment + 1);
-            // A radio episode (a file per segment): only so far ahead of playback.
-            let bounded = !pl.urls.is_empty();
-            std::thread::spawn(move || -> Result<()> {
-                // No client (a warm-up seed): nothing more to fetch.
-                let Some(client) = client.filter(|_| i < pl.segments.len()) else {
-                    feed.end(0);
-                    return Ok(());
-                };
-                while i < pl.segments.len() {
-                    if !dl.is_open() {
-                        return Ok(()); // the track is gone: nobody needs the rest
-                    }
-                    if bounded {
-                        if let Some(rest) = read_ahead_rest(feed.queued_duration(0) as f64 / 10_000_000.0) {
-                            trace!("episode read-ahead full: resting {:.0} s", rest.as_secs_f64());
-                            if !dl.rest(rest) {
-                                return Ok(());
-                            }
-                            continue;
-                        }
-                    }
-                    let last = (i + SEGMENTS_PER_FETCH).min(pl.segments.len()) - 1;
-                    trace!("fetch segments {i}..={last} begins");
-                    // Tries until it works or the track is torn down; a stall is only noted here
-                    // (see TRIES_BEFORE_STALL), and the track reports it at the gap.
-                    let fetched = fetch_until(
-                        retry_pause,
-                        TRIES_BEFORE_STALL,
-                        |d| dl.pause(d),
-                        |e| {
-                            let first = {
-                                let mut st = dl.lock();
-                                let first = st.stalled.is_none();
-                                st.stalled = Some(format!("downloading the song failed: {e:#}"));
-                                first
-                            };
-                            if first {
-                                eprintln!("downloading segments {i}..={last} keeps failing (trying on): {e:#}");
-                                if let Some(w) = &stream_wake {
-                                    w();
-                                }
-                            }
-                        },
-                        || fetch_run(&client, &pl, i, last),
-                    );
-                    let Ok((bytes, spans)) = fetched else {
-                        return Ok(()); // torn down while trying: nobody needs the rest
-                    };
-                    let outs = reader.push(&bytes); // the streamer's reader keeps its sequential state
-                    let mut st = dl.lock();
-                    st.stalled = None;
-                    for (k, (from, len)) in spans.into_iter().enumerate() {
-                        let to = (from + len).min(bytes.len());
-                        st.segs[i + k] = Some(Arc::new(bytes[from.min(to)..to].to_vec()));
-                    }
-                    let mut n = 0;
-                    if st.next_push == i {
-                        for o in outs {
-                            if let Output::Sample(id, s) = o {
-                                if id == track_id {
-                                    feed.push(0, shifted(s, base));
-                                    n += 1;
-                                }
-                            }
-                        }
-                        st.next_push = last + 1;
-                        if st.next_push == pl.segments.len() {
-                            feed.end(0);
-                        }
-                    }
-                    drop(st);
-                    trace!("fetch segments {i}..={last} done: {} KB, {n} samples pushed", bytes.len() / 1024);
-                    i = last + 1;
-                }
-                Ok(())
-            })
+            song_streamer(client.cloned(), feed.clone(), p.playlist.clone(), download.clone(), reader, track.id, base, p.start_segment + 1, stream_wake)
         };
 
         Ok(Track {
@@ -680,7 +730,135 @@ impl Track {
             live,
             base,
             begins_at: audio_begins_at(live, &p.playlist, p.start_segment),
+            output: device,
         })
+    }
+
+    /// This track's song built again in a new pipeline on the output tracks are built on now
+    /// ([`set_output`]), at `position` seconds, playing with `autoplay` and preloading paused
+    /// without: what moves a song to another output (issue #6). Nothing is asked of Apple, no stream
+    /// lookup, licence request or first bytes. The new pipeline is fed what this one downloaded,
+    /// from the segment of the place on (the samples that end before the place are left out, as a
+    /// far seek's refill does), and its streamer fetches the rest from where this download got to.
+    /// It keeps every segment this one has for far seeks, where its audio begins, and its sample
+    /// times. It takes this track's licences, renewer and serial: a key is the module's, not one
+    /// pipeline's, so a licence taken before a pipeline was built serves it (as a preparation's
+    /// serves the pipeline built from it), and the licence goes on being renewed by the one rule
+    /// (crate::machine). Not for a live station, whose stream goes on from the live edge (it is
+    /// joined again), nor the seed. On Err this track is as it was: it keeps its licences.
+    pub fn rebuild(&mut self, client: Option<&Client>, drm: &Drm, volume: f64, position: f64, autoplay: bool, wake: Option<Waker>) -> Result<Track> {
+        if self.live || self.renew.is_none() {
+            anyhow::bail!("{} cannot be built again from what it holds", self.catalog_id);
+        }
+        let started = Instant::now();
+        let position = position.clamp(0.0, self.duration.max(0.0));
+        let (init, segs) = {
+            let st = self.download.lock();
+            (st.init.clone(), st.segs.clone())
+        };
+        let mut reader = SampleReader::new();
+        let _ = reader.push(&init);
+        let track = reader
+            .tracks()
+            .iter()
+            .find(|t| !t.video)
+            .cloned()
+            .ok_or_else(|| anyhow!("no audio track in the init segment"))?;
+        let media_type = protected_source::media_type(&track)
+            .ok_or_else(|| anyhow!("unsupported codec {:?}", track.codec))??;
+        let trust = Arc::new(protected_source::Trust::new(drm.cdm.clone()));
+        let default_key_id = (self.playlist.key_id != [0; 16]).then_some(self.playlist.key_id);
+        let spec = protected_source::StreamSpec { media_type, protected: track.encryption.is_some(), default_key_id };
+        let (source, feed) = protected_source::create(vec![spec], trust).context("protected source")?;
+        // What is downloaded from the place on, without a gap, goes in now.
+        let span = rebuild_span(&segs, self.playlist.segment_at(position));
+        let cutoff = (position * 10_000_000.0) as i64;
+        let mut fed = 0;
+        for bytes in segs[span.clone()].iter().flatten() {
+            for o in reader.push(bytes) {
+                if let Output::Sample(id, s) = o {
+                    let s = shifted(s, self.base);
+                    if id == self.track_id && s.time + s.duration > cutoff {
+                        feed.push(0, s);
+                        fed += 1;
+                    }
+                }
+            }
+        }
+        if span.end == self.playlist.segments.len() {
+            feed.end(0);
+        }
+        let stream_wake = wake.clone();
+        let (etx, events) = forward_events(wake)?;
+        let extension = protected_source::extension(source);
+        let device = output();
+        let engine = engine_on_output(drm, etx, &extension, device.as_deref())?;
+        start_engine(&engine, volume, position, autoplay)?;
+        let download = Arc::new(Download {
+            store: Mutex::new(Store {
+                init,
+                segs,
+                next_push: span.end,
+                stalled: None,
+                closed: false,
+                live_until: None,
+                licenses: Vec::new(),
+                fatal: None,
+                nudges: 0,
+            }),
+            closed: Condvar::new(),
+        });
+        let streamer = song_streamer(client.cloned(), feed.clone(), self.playlist.clone(), download.clone(), reader, self.track_id, self.base, span.end, stream_wake);
+        eprintln!(
+            "{} built again at {position:.1} s on {}: {fed} samples from {} segments it had, in {} ms",
+            self.catalog_id,
+            if device.is_some() { "the output chosen" } else { "the default output" },
+            span.len(),
+            started.elapsed().as_millis()
+        );
+        Ok(Track {
+            catalog_id: self.catalog_id.clone(),
+            duration: self.duration,
+            engine,
+            events,
+            // Taken only now, when nothing more can fail: on Err this track keeps them.
+            licences: std::mem::take(&mut self.licences),
+            renew: self.renew.clone(),
+            serial: self.serial,
+            _feed: feed,
+            _streamer: streamer,
+            download,
+            playlist: self.playlist.clone(),
+            track_id: self.track_id,
+            // The song's first audio was heard already from this track, unless it never played.
+            started_audio: self.started_audio,
+            playing: autoplay,
+            waiting: false,
+            live: false,
+            base: self.base,
+            begins_at: self.begins_at,
+            output: device,
+        })
+    }
+
+    /// The output it plays on, as the engine's loop reads it: the one it was built for (its Windows
+    /// id; None for the default), and None once that one went while it played
+    /// ([`Track::output_went`]). One whose media engine would not take the output named, and plays
+    /// on the default for it, still counts as built for that output, so it is not built again for
+    /// it on every word of Windows.
+    pub fn output(&self) -> Option<&str> {
+        self.output.as_deref()
+    }
+
+    /// The output it played on went, and Windows moved it to the default output by itself.
+    pub fn output_went(&mut self) {
+        self.output = None;
+    }
+
+    /// Whether [`Track::rebuild`] can build it again from what it holds: not a live station, nor
+    /// the seed.
+    pub fn movable(&self) -> bool {
+        !self.live && self.renew.is_some()
     }
 
     /// Engine events since the last call, without blocking.

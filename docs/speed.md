@@ -130,6 +130,36 @@ engine's log has the wall-clock time and the engine's process id on every line, 
 plays nothing: the case checks that the engine exits again after its idle limit, with the song
 still paused at its place.
 
+### Moving the song to another output (issue #6)
+
+Measured on a Windows 11 virtual machine with two outputs (a USB audio device chosen in Settings and
+a built-in one) and the real player, with nothing but the player running. Which output carries the
+player's sound is read from Windows' audio sessions every second, and the song's place from the
+player every 10 s. The cases: the chosen output pulled out mid-song and plugged back in, a headset
+that sleeps and wakes, the output turned off and on in Sound settings, and another output picked in
+Settings while a song plays. A move's silence is the time no output carries the song; the place
+lost is how far the place moved on less the time that passed.
+
+Before, each move of Apple Music's song to or from the chosen output was the player's Play at the
+song's place, which the engine prepared again (stream lookup, licence and first bytes, about 0.7,
+1.4 and 0.8 s there). With the engine alone, the media engine moved a song whose chosen output went
+to the default output by itself, with about 1 s of silence, every time; with nothing chosen,
+following the default costs nothing heard.
+
+Now the player sends the output and no Play. A song whose output went is left to Windows' own move.
+Plugged back in, or another output picked, the engine builds the song again at its place from what
+its pipeline holds (its stream, the bytes it downloaded and its licences), so the silence is one
+pipeline's build and no preparation. The stand-in tests in `crates/engine/src/machine.rs` hold the
+count of preparations for a move at zero
+(`the_song_that_plays_goes_where_the_player_names_at_its_place_with_no_preparation`,
+`the_engine_moves_what_it_holds_when_the_chosen_output_goes_and_comes_back`).
+
+| Figure | Before | After |
+|---|---|---|
+| Pulled out mid-song: the place lost | 4.3 s | to be measured (expected about 1 s, Windows' own move) |
+| Plugged back in: silence | 2.4 s | to be measured (a pipeline's build) |
+| Any other move of a song that plays | 2 to 3 s | to be measured (a pipeline's build) |
+
 ### In process, at 50,000 songs
 
 These run the app on ratatui's test backend with a `FakeCatalog`, so they need no pipe and no

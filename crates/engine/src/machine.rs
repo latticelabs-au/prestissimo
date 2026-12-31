@@ -53,13 +53,26 @@
 //! makes its audio sink, so the song is built on the default output instead, and the log says so.
 //! Whether it is active is looked at as the player names it and again on Windows' word that the
 //! endpoints changed ([`Msg::Outputs`]), never on a Play: nothing is looked at with no output chosen,
-//! and a Play costs no more with one. When it comes back, what was built ahead on the default in its
-//! place (the next song, the second song of a held set, a paused song, a warm-up) is built again on
-//! it, once; when it goes, what was built ahead on it is built again on the default. The song that
-//! plays is the player's to move: it lists the outputs on the same word and sends SetOutput and a
-//! Play at the place, and that SetOutput, naming where the engine builds already, changes nothing
-//! more. Without Windows' word (the notifications could not be registered) the chosen output is
-//! looked at as each song is built.
+//! and a Play costs no more with one. Without Windows' word (the notifications could not be
+//! registered) it is looked at as each song is built.
+//!
+//! What the engine holds follows the output songs are built on, whenever that changes: the player
+//! names another (Settings, or the chosen output listed again or not), or Windows says the chosen
+//! one went or came back ([`follow_output`]). Each pipeline is built again there from what it holds
+//! ([`Media::rebuild`]): its stream, the bytes it downloaded, its licences and its serial, so there
+//! is no stream lookup, licence request or first bytes, and the silence of a move is the build. The
+//! song that plays is built again at its place and the old pipeline let go; a paused one is built
+//! again paused at its place, so Space is still a warm resume; the next song and the second song of
+//! a held set are built again paused where their audio begins. A song that plays while the output it
+//! played on went, with the default to go to, is left alone: Windows moves it there by itself, and
+//! the player tells the engine the default (SetOutput) and nothing more. Should its pipeline fail for
+//! want of that output anyway, it is built again from what it holds at its place, on the output
+//! there is, before the app hears of any failure. A licensed warm-up on the old output is let go, so
+//! that a Play of its song cannot adopt it there: that Play builds the song on the new one. A live
+//! station cannot be built again from what it holds (its stream goes on from the live edge): it is
+//! joined again there, as a Play of it does. What is on that output already stays as it is, so a
+//! burst of Windows' words, or a SetOutput naming the output songs are built on already, changes
+//! nothing.
 //!
 //! Licences (issue #106): Apple's run out 15 minutes after they are taken, and Windows says nothing
 //! as one does (no renewal message, the key stays "usable"): a pipeline whose licence ran out stops
@@ -74,7 +87,9 @@
 //! pipeline that plays, and on past its end, until one works, for one that does not, which decrypts
 //! nothing until it starts. A failure never stops playback, but a sign-in Apple refuses ends the
 //! engine, as it does from a preparation. The renewal's time is one of the loop's timers only while
-//! a pipeline holds a licence, and none is taken when the engine would idle out first.
+//! a pipeline holds a licence, and none is taken when the engine would idle out first. A pipeline
+//! built again on another output takes over the licences and the serial of the one it replaces, so
+//! their renewals go on by the same rule, a renewal under way included.
 //!
 //! The loop does nothing to Windows or Apple itself: it asks a [`Media`] (the real one in
 //! crate::serve builds protected pipelines and prepares songs over the network), and says what
@@ -370,8 +385,8 @@ fn keeps_build(catalog_id: &str, begins_at: f64, wanted: &[String], named: Optio
         || !wanted.iter().any(|id| id == catalog_id)
 }
 
-/// Whether a SetOutput for `asked` moves the engine to another output than `was`, the one it plays
-/// on: only then is what was built ahead built again on the new one. The player tells an engine
+/// Whether pointing the builds at `asked` moves them to another output than `was`, the one they went
+/// to: only then may what failed to build there be built on the new one. The player tells an engine
 /// the output it was told already (as a player that took over a song starts, say): that changes
 /// nothing, and the song built for the Play stays built.
 fn moves_output(was: Option<&str>, asked: Option<&str>) -> bool {
@@ -558,40 +573,37 @@ impl Outputs {
         self.chosen.clone().filter(|_| !self.chosen_away)
     }
 
-    /// Points the builds from now on at [`Outputs::target`]. Whether that moved them to another
-    /// output than the one they went to until now (see [`moves_output`]): then what was built ahead
-    /// is built again, and what failed to build on the other one may build here.
-    fn aim<M: Media>(&mut self, media: &M) -> bool {
+    /// Points the builds from now on at [`Outputs::target`]. When that moves them to another output
+    /// than the one they went to until now (see [`moves_output`]), what failed to build on the other
+    /// one may build here. What the loop holds follows ([`follow_output`]).
+    fn aim<M: Media>(&mut self, media: &M) {
         let target = self.target();
         let was = media.set_output(target.clone());
-        let moved = moves_output(was.as_deref(), target.as_deref());
-        if moved {
+        if moves_output(was.as_deref(), target.as_deref()) {
             self.unbuildable.clear();
             self.rebuilt.clear();
         }
-        moved
     }
 
     /// The player chose `device` (Command::SetOutput): it is looked at once, and songs are built on
-    /// it while Windows has it active, on the default output otherwise. Whether the builds moved to
-    /// another output ([`Outputs::aim`]).
-    fn choose<M: Media>(&mut self, media: &M, device: Option<String>) -> bool {
+    /// it while Windows has it active, on the default output otherwise ([`Outputs::aim`]).
+    fn choose<M: Media>(&mut self, media: &M, device: Option<String>) {
         self.chosen_away = device.as_deref().is_some_and(|id| !media.output_active(id));
         self.chosen = device;
         if self.chosen_away {
             eprintln!("the chosen audio output is not active (unplugged, asleep or turned off): songs are built on the default output until Windows says it is back");
         }
-        self.aim(media)
+        self.aim(media);
     }
 
-    /// Looks again at whether Windows has the chosen output active (it said the endpoints changed),
-    /// when one is chosen: nothing is asked with none. Whether the builds moved to another output:
-    /// the chosen one came back, or went.
-    fn look_at_chosen<M: Media>(&mut self, media: &M) -> bool {
-        let Some(id) = self.chosen.as_deref() else { return false };
+    /// Looks again at whether Windows has the chosen output active (it said the endpoints changed,
+    /// or a song lost its output), when one is chosen: nothing is asked with none. The builds go to
+    /// the default output when it went, and to it again when it came back ([`Outputs::aim`]).
+    fn look_at_chosen<M: Media>(&mut self, media: &M) {
+        let Some(id) = self.chosen.as_deref() else { return };
         let away = !media.output_active(id);
         if away == self.chosen_away {
-            return false;
+            return;
         }
         self.chosen_away = away;
         if away {
@@ -599,7 +611,7 @@ impl Outputs {
         } else {
             eprintln!("the chosen audio output is back: songs are built on it again");
         }
-        self.aim(media)
+        self.aim(media);
     }
 
     /// Before a song is built: without Windows' word on the endpoints, the chosen output is looked
@@ -650,8 +662,18 @@ pub(crate) trait Pipeline {
     /// A licence for its key ([`crate::drm::License`], or a test's stand-in).
     type Licence;
     /// A number of its own, never given to another pipeline of this engine: what a renewal's answer
-    /// ([`Msg::Renewed`]) names it by, whatever slot it has moved to meanwhile.
+    /// ([`Msg::Renewed`]) names it by, whatever slot it has moved to meanwhile. One built again on
+    /// another output ([`Media::rebuild`]) takes over the serial with the licences, and the one it
+    /// replaces is let go at once: a renewal under way for the old one serves the new.
     fn serial(&self) -> u64;
+    /// The output it plays on (its Windows id; None for the default): the one it was built on, and
+    /// None once that one went while it played ([`Pipeline::output_went`]).
+    fn output(&self) -> Option<&str>;
+    /// The output it played on went, and Windows moved it to the default output by itself.
+    fn output_went(&mut self);
+    /// Whether it can be built again on another output from what it holds ([`Media::rebuild`]): not
+    /// a live station, whose stream goes on from the live edge, nor the seed.
+    fn movable(&self) -> bool;
     /// When the newest licence it holds runs out; None when the loop has none to look after: the
     /// seed warm-up plays with no licence by design, and a live station's streamer renews the
     /// licences of its keys itself (crate::player).
@@ -697,13 +719,20 @@ pub(crate) trait Media {
     /// Builds a pipeline at `position` seconds, playing at once with `autoplay` and paused (preloaded)
     /// without.
     fn start(&self, song: Self::Song, volume: f64, position: f64, autoplay: bool) -> Result<Self::Track>;
+    /// Builds `track`'s song again in a new pipeline on the output pipelines are built on now
+    /// ([`Media::set_output`]), at `position` seconds, playing with `autoplay` and paused without, from
+    /// what the track holds (crate::player::Track::rebuild): its stream, the bytes it downloaded, its
+    /// licences and its serial. No preparation: what a move to another output costs is the build. The
+    /// caller lets the old pipeline go. On Err the track is as it was. Only for one that is
+    /// [`Pipeline::movable`].
+    fn rebuild(&self, track: &mut Self::Track, volume: f64, position: f64, autoplay: bool) -> Result<Self::Track>;
     /// Tears a pipeline down, off the loop's thread.
     fn retire(&self, track: Self::Track);
     /// Keeps a prepared song's encrypted bytes as the seed the next engine warms from.
     fn keep_as_seed(&self, song: &Self::Song);
-    /// Pipelines built from now on play on this output (its Windows id; None for the default).
-    /// Returns the one they played on until now. The loop names an output only while Windows has it
-    /// active ([`Outputs::target`]).
+    /// Pipelines built from now on (and built again, [`Media::rebuild`]) play on this output (its
+    /// Windows id; None for the default). Returns the one they played on until now. The loop names an
+    /// output only while Windows has it active ([`Outputs::target`]).
     fn set_output(&self, device: Option<String>) -> Option<String>;
     /// The seed to warm from (`seed`, no license: see crate::player::load_seed), when one is kept.
     fn seed(&self) -> Option<Self::Song>;
@@ -809,29 +838,80 @@ fn build_ahead<M: Media>(media: &M, prepared: &mut HashMap<String, M::Song>, id:
     }
 }
 
-/// What was built ahead plays on the output it was built for: when the builds move to another
-/// output ([`Outputs::aim`]), it is let go, and built again on the new one by the passes that follow
-/// (the next song, the second song of a held set, a paused song). So is a licensed warm-up, which a
-/// Play of its song would otherwise adopt on the old output; the seed's, silent and never adopted,
-/// warms on. A song this engine just started by itself plays on the old output: the player's Play
-/// of it from now on moves it, so it is built again on the new one, not taken for the player's
-/// word for that start. The song that plays is the player's to move (see the module docs).
-fn let_go_of_builds_ahead<M: Media>(
+/// Builds the pipeline in `slot` again on the output pipelines are built on now, from what it holds
+/// ([`Media::rebuild`]), at `position`, playing with `autoplay`; the old one is let go once the new
+/// one is built. On Err the slot keeps the old one.
+fn rebuild_in<M: Media>(media: &M, slot: &mut Option<M::Track>, volume: f64, position: f64, autoplay: bool) -> Result<()> {
+    let Some(t) = slot.as_mut() else { return Ok(()) };
+    let new = media.rebuild(t, volume, position, autoplay)?;
+    if let Some(old) = slot.replace(new) {
+        media.retire(old);
+    }
+    Ok(())
+}
+
+/// Puts what the loop holds on the output songs are built on now, `target` ([`Outputs::target`]),
+/// each pipeline built again from what it holds ([`Media::rebuild`]: no preparation, so what a move
+/// costs is the build). Called whenever the player names the output and whenever Windows says the
+/// endpoints changed; what is on `target` already is left as it is, so a burst of Windows' words, or
+/// the player naming the output songs are built on already, builds nothing.
+///
+/// - Built ahead (the next song, the second song of a held set, the paused song a held set names):
+///   built again there, paused where its audio begins. One that cannot be is let go, and is
+///   prepared and built again by the passes that follow.
+/// - The song that plays: built again there at its place, playing, and the old pipeline is let go
+///   as the new one starts. A paused one is built again paused at its place, so Resume starts it at
+///   once. Except a song that plays while the output it played on went, with the default to go to:
+///   Windows moves it there by itself (measured: about a second of silence, every time), so it is
+///   only marked as on the default ([`Pipeline::output_went`]). A song this engine just started by
+///   itself is moved too, so the player's late Play of it is still its word for that start.
+/// - A licensed warm-up is let go, so that a Play of its song cannot adopt it on the old output: that
+///   Play builds the song on the new one. The seed's, silent and never adopted, warms on.
+///
+/// Returns the song that plays and its place when it cannot be built again from what it holds (a
+/// live station, whose stream goes on from the live edge): the caller joins it again there, as a
+/// Play does.
+#[allow(clippy::too_many_arguments)]
+fn follow_output<M: Media>(
     media: &M,
+    target: Option<&str>,
+    volume: f64,
+    track: &mut Option<M::Track>,
     next: &mut Option<M::Track>,
     second: &mut Option<M::Track>,
     warm_track: &mut Option<M::Track>,
     warming: &mut Option<(String, Instant)>,
-    auto_advanced: &mut Option<(String, Instant)>,
-) {
-    for t in [next.take(), second.take()].into_iter().flatten() {
-        media.retire(t);
+) -> Option<(String, f64)> {
+    // The song heard first: its new pipeline starts on threads of its own while the rest is built.
+    let mut join_again = None;
+    if let Some(t) = track.as_mut().filter(|t| t.output() != target) {
+        let (playing, at) = (t.is_playing(), t.position());
+        if playing && target.is_none() && t.output().is_some_and(|id| !media.output_active(id)) {
+            eprintln!("{} plays on: the output it played on went, and Windows moves it to the default output", t.id());
+            t.output_went();
+        } else if !t.movable() {
+            join_again = Some((t.id().to_string(), at));
+        } else if let Err(e) = rebuild_in(media, track, volume, at, playing) {
+            // It plays on where it is: should its output have gone, it fails there, and is built
+            // again then (see the loop's pipeline events), or the app hears why.
+            eprintln!("moving the song to the output songs are built on now failed: {e:#}");
+        }
     }
-    if let Some(w) = warm_track.take_if(|w| w.id() != "seed") {
+    for slot in [next, second] {
+        let Some(t) = slot.as_ref().filter(|t| t.output() != target) else { continue };
+        let (at, movable) = (t.begins_at(), t.movable());
+        let moved = movable && rebuild_in(media, slot, volume, at, false).map_err(|e| eprintln!("building ahead again on the output songs are built on now failed: {e:#}")).is_ok();
+        if !moved {
+            if let Some(t) = slot.take() {
+                media.retire(t);
+            }
+        }
+    }
+    if let Some(w) = warm_track.take_if(|w| w.id() != "seed" && w.output() != target) {
         media.retire(w);
         *warming = None;
     }
-    *auto_advanced = None;
+    join_again
 }
 
 /// Asks for `catalog_id` to be prepared at `position` for the Play that waits for it, unless a
@@ -905,6 +985,15 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
     let mut warm_asked: Option<String> = None;
     // The renewals of the held pipelines' licences (see the module docs).
     let mut renewals = Renewals { margin: renew_margin, by_serial: HashMap::new() };
+    // The player named the output, or Windows said the endpoints changed: what the loop holds goes
+    // where songs are built now, after this pass's message (see [`follow_output`]).
+    let mut follow = false;
+    // The place of the song that plays as last read (its serial, and seconds): where it is built
+    // again should its pipeline fail, if the failed one cannot say.
+    let mut place: Option<(u64, f64)> = None;
+    // The serial of the song built again after its pipeline lost its output, until it plays: a
+    // second such failure before then goes to the app, so a build that keeps failing cannot loop.
+    let mut recovering: Option<u64> = None;
 
     loop {
         // Sleep until a message or the earliest timer (see Timers::at).
@@ -1152,13 +1241,11 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         }
                     }
                     Command::SetOutput { device } => {
-                        // Built on from now on while Windows has it active, on the default otherwise.
-                        // What was built ahead is built again on the new output (the song playing is
-                        // started again by the player); the output builds go to already changes
-                        // nothing (see [`moves_output`]).
-                        if outputs.choose(media, device) {
-                            let_go_of_builds_ahead(media, &mut next, &mut second, &mut warm_track, &mut warming, &mut auto_advanced);
-                        }
+                        // Built on from now on while Windows has it active, on the default otherwise,
+                        // and what the loop holds goes there below (see [`follow_output`]); the output
+                        // songs are built on already changes nothing.
+                        outputs.choose(media, device);
+                        follow = true;
                     }
                     Command::SetVolume { volume: v } => {
                         volume = v.clamp(0.0, 1.0);
@@ -1342,12 +1429,10 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 // Windows says the endpoints changed: what waits for an output is looked at again on
                 // this pass (a Play waiting for speakers too), never on a timer.
                 last_device_check = Instant::now() - DEVICE_RECHECK;
-                // The chosen output came back, or went: what was built ahead on the other one is
-                // built again where songs play now, once (a burst of words moves nothing more).
-                if outputs.look_at_chosen(media) {
-                    eprintln!("building ahead again on the output songs are built on now");
-                    let_go_of_builds_ahead(media, &mut next, &mut second, &mut warm_track, &mut warming, &mut auto_advanced);
-                }
+                // The chosen output came back, or went: what the loop holds goes where songs are
+                // built now, below, once (a burst of words moves nothing more).
+                outputs.look_at_chosen(media);
+                follow = true;
                 if outputs.changed(media.default_output()) {
                     eprintln!("an audio output arrived or became the default: preparing and building ahead again");
                     // The seed did not warm for want of an output (or failed for want of one): it
@@ -1367,6 +1452,26 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 }
             }
             Some(Msg::Wake) | None => {}
+        }
+
+        // What the loop holds goes to the output songs are built on now (see [`follow_output`]). A
+        // live station there is joined again, as a Play of it does. With no output at all nothing
+        // could be built: what is held stays as it is until Windows says one arrived, which follows
+        // again.
+        if std::mem::take(&mut follow) && !outputs.away {
+            let target = outputs.target();
+            if let Some((catalog_id, position)) = follow_output(media, target.as_deref(), volume, &mut track, &mut next, &mut second, &mut warm_track, &mut warming) {
+                eprintln!("{catalog_id} is joined again on the output songs are built on now");
+                if let Some(t) = track.take() {
+                    media.retire(t);
+                }
+                out.emit(Event::Loading { catalog_id: catalog_id.clone() });
+                play_asked = Instant::now();
+                prepare_to_play(media, &mut prepared, &mut inflight, &catalog_id, position);
+                pending = Some(Pending { catalog_id, position, reprepared: false, paused: false });
+                outputs.told = false;
+                last_device_check = Instant::now() - DEVICE_RECHECK;
+            }
         }
 
         // A sign-in Apple refused as the track licensed a key on a thread of its own (a live
@@ -1493,16 +1598,29 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
 
         // Pipeline events.
         let mut end: Option<TrackEnd> = None;
+        // The song's pipeline lost its output while Windows has another (why, and whether it
+        // played): it is built again below, at its place, before the app hears of any failure.
+        let mut lost: Option<(String, bool)> = None;
         if let Some(t) = track.as_mut() {
+            let was_playing = t.is_playing();
             for e in t.poll() {
+                if lost.is_some() {
+                    // What a failed pipeline says after its failure: it is replaced below.
+                    continue;
+                }
                 match e {
                     TrackEvent::Playing { first } => {
                         warm = true;
+                        if recovering == Some(t.serial()) {
+                            recovering = None;
+                        }
+                        let position = t.position();
+                        place = Some((t.serial(), position));
                         out.emit(Event::Playing {
-                        catalog_id: t.id().to_string(),
-                        position: t.position(),
-                        duration: t.duration(),
-                        first_audio_ms: first.then(|| play_asked.elapsed().as_millis() as u64),
+                            catalog_id: t.id().to_string(),
+                            position,
+                            duration: t.duration(),
+                            first_audio_ms: first.then(|| play_asked.elapsed().as_millis() as u64),
                         })
                     }
                     TrackEvent::Paused => {}
@@ -1512,9 +1630,44 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                     }
                     TrackEvent::Waiting => eprintln!("{}: waiting for data", t.id()),
                     TrackEvent::Error(m) => {
-                        out.emit(Event::Error { catalog_id: Some(t.id().to_string()), message: m, fatal: false });
-                        end = Some(TrackEnd::Failed);
+                        // Its output went as it played (Windows did not move it, or the move
+                        // failed), and there is another: built again there from what it holds,
+                        // once until it plays again (see `recovering`). Anything else is the app's.
+                        if end.is_none() && is_no_output(&m) && recovering != Some(t.serial()) && t.movable() && media.output_available() {
+                            lost = Some((m, was_playing));
+                        } else {
+                            out.emit(Event::Error { catalog_id: Some(t.id().to_string()), message: m, fatal: false });
+                            end = Some(TrackEnd::Failed);
+                        }
                     }
+                }
+            }
+        }
+        if let Some((why, was_playing)) = lost {
+            let mut failed = track.take().expect("its pipeline failed above");
+            let serial = failed.serial();
+            // The output that went may be the one chosen: songs go to the default then, and what
+            // was built ahead with them.
+            outputs.look_at_chosen(media);
+            let target = outputs.target();
+            let _ = follow_output(media, target.as_deref(), volume, &mut None, &mut next, &mut second, &mut warm_track, &mut warming);
+            // Its place: what the failed pipeline says, else what it said last.
+            let at = Some(failed.position())
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .or(place.filter(|(s, _)| *s == serial).map(|(_, p)| p))
+                .unwrap_or(0.0);
+            match media.rebuild(&mut failed, volume, at, was_playing) {
+                Ok(t) => {
+                    eprintln!("{} lost its output ({why}): built again at {at:.1} s on the output songs are built on now", t.id());
+                    media.retire(failed);
+                    recovering = Some(serial);
+                    track = Some(t);
+                }
+                Err(e) => {
+                    eprintln!("building {} again after it lost its output failed: {e:#}", failed.id());
+                    out.emit(Event::Error { catalog_id: Some(failed.id().to_string()), message: why, fatal: false });
+                    track = Some(failed);
+                    end = Some(TrackEnd::Failed);
                 }
             }
         }
@@ -1560,7 +1713,9 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         if let Some(t) = track.as_ref().filter(|t| t.is_playing()) {
             last_active = Instant::now();
             if Instant::now() >= next_position {
-                out.emit(Event::Position { catalog_id: t.id().to_string(), position: t.position(), duration: t.duration() });
+                let position = t.position();
+                place = Some((t.serial(), position));
+                out.emit(Event::Position { catalog_id: t.id().to_string(), position, duration: t.duration() });
                 next_position = Instant::now() + position_every;
             }
         }
@@ -2081,6 +2236,9 @@ mod tests {
     /// Every seek a pipeline was asked: the song, where its audio begins, and the place.
     type Sought = Rc<RefCell<Vec<(String, f64, f64)>>>;
 
+    /// Where a song's pipeline is now, by song, as a test moves it on ([`at_place`]).
+    type Clock = Rc<RefCell<HashMap<String, f64>>>;
+
     /// A pipeline the stand-in built.
     struct Built {
         id: String,
@@ -2095,6 +2253,12 @@ mod tests {
         /// When its newest licence runs out (None for the seed), and the licences renewals brought.
         expires: Option<Instant>,
         licences: Vec<Lic>,
+        /// The output it plays on ([`Pipeline::output`]).
+        output: Option<String>,
+        /// It can be built again from what it holds ([`Pipeline::movable`]).
+        movable: bool,
+        /// Where each song's pipeline is now, when a test says so (playback moving on).
+        clock: Clock,
     }
 
     impl Built {
@@ -2108,6 +2272,18 @@ mod tests {
 
         fn serial(&self) -> u64 {
             self.serial
+        }
+
+        fn output(&self) -> Option<&str> {
+            self.output.as_deref()
+        }
+
+        fn output_went(&mut self) {
+            self.output = None;
+        }
+
+        fn movable(&self) -> bool {
+            self.movable
         }
 
         fn licence_expires(&self) -> Option<Instant> {
@@ -2168,7 +2344,7 @@ mod tests {
         }
 
         fn position(&self) -> f64 {
-            self.position
+            self.clock.borrow().get(&self.id).copied().unwrap_or(self.position)
         }
 
         fn poll(&mut self) -> Vec<TrackEvent> {
@@ -2231,6 +2407,12 @@ mod tests {
         /// does ([`Pipeline::fatal`]).
         refused: Refused,
         sought: Sought,
+        /// Songs whose pipelines cannot be built again from what they hold, as a live station's.
+        immovable: RefCell<HashSet<String>>,
+        /// Every pipeline built again from another's ([`Media::rebuild`]): the song, the place,
+        /// whether it played at once, and the output.
+        moves: RefCell<Vec<(String, f64, bool, Option<String>)>>,
+        clock: Clock,
     }
 
     impl Stand {
@@ -2260,6 +2442,9 @@ mod tests {
                 let_gone: RefCell::default(),
                 refused: Refused::default(),
                 sought: Sought::default(),
+                immovable: RefCell::default(),
+                moves: RefCell::default(),
+                clock: Clock::default(),
             }
         }
 
@@ -2336,7 +2521,6 @@ mod tests {
             self.built_on.borrow_mut().push((song.id.clone(), self.on.borrow().clone()));
             let serial = self.serials.replace(self.serials.get() + 1);
             let mut t = Built {
-                id: song.id,
                 serial,
                 begins_at: song.begins_at,
                 position,
@@ -2347,10 +2531,52 @@ mod tests {
                 sought: self.sought.clone(),
                 expires: song.expires,
                 licences: Vec::new(),
+                output: self.on.borrow().clone(),
+                movable: song.id != "seed" && !self.immovable.borrow().contains(&song.id),
+                clock: self.clock.clone(),
+                id: song.id,
             };
             if autoplay && self.warms_quietly.get() && volume == 0.0 {
                 t.playing = true;
             } else if autoplay {
+                t.resume()?;
+            }
+            Ok(t)
+        }
+
+        fn rebuild(&self, track: &mut Built, _volume: f64, position: f64, autoplay: bool) -> Result<Built> {
+            assert!(track.movable, "{} cannot be built again from what it holds", track.id);
+            // As for any build: no output, or one that is not active, and the audio sink cannot be made.
+            if !self.output.get() || self.on.borrow().as_ref().is_some_and(|id| !self.active.borrow().contains(id)) {
+                anyhow::bail!("{NO_SINK}");
+            }
+            if let Some(why) = self.failing.borrow_mut().pop_front() {
+                if is_no_output(&why) {
+                    self.output.set(false);
+                }
+                anyhow::bail!("{why}");
+            }
+            let on = self.on.borrow().clone();
+            self.built.borrow_mut().push((track.id.clone(), position, autoplay));
+            self.built_on.borrow_mut().push((track.id.clone(), on.clone()));
+            self.moves.borrow_mut().push((track.id.clone(), position, autoplay, on.clone()));
+            let mut t = Built {
+                id: track.id.clone(),
+                serial: track.serial,
+                begins_at: track.begins_at,
+                position,
+                playing: false,
+                started: track.started,
+                events: self.said.clone(),
+                refused: self.refused.clone(),
+                sought: self.sought.clone(),
+                expires: track.expires,
+                licences: std::mem::take(&mut track.licences),
+                output: on,
+                movable: true,
+                clock: self.clock.clone(),
+            };
+            if autoplay {
                 t.resume()?;
             }
             Ok(t)
@@ -2685,10 +2911,11 @@ mod tests {
 
     /// The engine starts the next song by itself as a song ends, on the output it was built for. The
     /// player's Play of that song a moment later is its word for the same start, and the song plays
-    /// on. But when the output moved in between (the chosen output came back), that Play moves the
-    /// song: it is built again, at the Play's place, on the new output.
+    /// on. When the output moved in between (the chosen output came back), the engine moved the song
+    /// there itself, built again from what it holds with no preparation, and the late Play is still
+    /// the word for that start: nothing more is built.
     #[test]
-    fn a_play_of_the_song_the_engine_just_started_moves_it_when_the_output_moved_since() {
+    fn a_song_the_engine_just_started_moves_with_the_output_and_the_late_play_keeps_it() {
         for moved in [false, true] {
             let stand = Stand::new(true);
             let mut script = vec![play_at("c0", None)];
@@ -2712,12 +2939,17 @@ mod tests {
             let (heard, exit) = drive(&stand, script);
             let mut built = vec![("c0".to_string(), 0.0, true), ("c1".to_string(), 0.0, false)];
             if moved {
-                built.push(("c1".to_string(), 0.5, true));
+                built.push(("c1".to_string(), 0.0, true));
             }
             assert_eq!(*stand.built.borrow(), built, "moved: {moved}");
-            assert_eq!(heard.count(|e| matches!(e, Event::Loading { catalog_id } if catalog_id == "c1")), if moved { 2 } else { 1 }, "moved: {moved}");
+            assert_eq!(stand.moves.borrow().len(), usize::from(moved), "moved: {moved}");
+            assert_eq!(stand.preparations_of("c1"), 1, "never prepared again; moved: {moved}");
+            assert_eq!(heard.count(|e| matches!(e, Event::Loading { catalog_id } if catalog_id == "c1")), 1, "moved: {moved}");
             match exit {
-                Exit::Leave(tracks) => assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["c1"], "moved: {moved}"),
+                Exit::Leave(tracks) => {
+                    assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["c1"], "moved: {moved}");
+                    assert_eq!(tracks[0].output.as_deref(), moved.then_some("{usb}"), "moved: {moved}");
+                }
                 Exit::Fatal { .. } => panic!("no fatal error"),
             }
         }
@@ -2748,6 +2980,16 @@ mod tests {
     fn windows_says() -> Step {
         Step::Send(Msg::Outputs)
     }
+
+    /// The pipeline of `id` has played on to `place` seconds. No pass of its own.
+    fn at_place(id: &'static str, place: f64) -> Step {
+        Step::Act(Box::new(move |s| {
+            s.clock.borrow_mut().insert(id.to_string(), place);
+        }))
+    }
+
+    /// What a pipeline whose output went fails with, as the engine logs it.
+    const DEVICE_GONE: &str = "media engine error code 4 (Err(Error { code: HRESULT(0x88890004), message: \"The audio endpoint device has been unplugged\" }))";
 
     fn on(id: &str, output: Option<&str>) -> (String, Option<String>) {
         (id.to_string(), output.map(str::to_owned))
@@ -2811,7 +3053,8 @@ mod tests {
 
     /// Songs built ahead on the default while the chosen output was away (the held song and the one
     /// after it, as a new engine builds for a paused song) are built again on the chosen output once
-    /// Windows says it is back: once for a burst of words, and nothing more after it.
+    /// Windows says it is back, from what they hold (no preparation): once for a burst of words, and
+    /// nothing more after it.
     #[test]
     fn songs_built_ahead_on_the_default_go_to_the_chosen_output_once_it_is_back() {
         let stand = Stand::new(true);
@@ -2837,7 +3080,8 @@ mod tests {
         script.extend(passes(2));
         let (heard, _) = drive(&stand, script);
         assert_eq!(stand.built_on.borrow().len(), 4, "nothing more was built: {:?}", stand.built_on.borrow());
-        assert_eq!((stand.preparations_of("c0"), stand.preparations_of("c1")), (2, 2));
+        assert_eq!(*stand.moves.borrow(), [("c0".to_string(), 83.0, false, Some("{usb}".to_string())), ("c1".to_string(), 0.0, false, Some("{usb}".to_string()))]);
+        assert_eq!((stand.preparations_of("c0"), stand.preparations_of("c1")), (1, 1), "moved with no preparation");
         assert_eq!(played(&heard, "c0"), 1);
         assert_eq!(errors(&heard), 0);
     }
@@ -2859,12 +3103,14 @@ mod tests {
     }
 
     /// The chosen output pulled out while a song plays on it and the next is built ahead there. The
-    /// engine hears Windows and builds the next song again on the default; the player lists the
-    /// outputs and moves the song playing (SetOutput to the default, and a Play at its place), which
-    /// builds nothing else again, whichever of the two comes first. Plugged back in, the player names
-    /// it again (it told the engine the default meanwhile), and each song is built again on it, once.
+    /// player lists the outputs and tells the engine the default (SetOutput, and nothing more), and
+    /// the engine hears Windows too, whichever comes first: the song that plays is left to Windows,
+    /// which moves it to the default by itself, and the next song is built again on the default from
+    /// what it holds. Plugged back in, the player names it again (it told the engine the default
+    /// meanwhile): the song that plays is built again there at its place, 50 s in by then, and the
+    /// next song with it. Nothing is prepared again, and the app hears no Loading and no error.
     #[test]
-    fn the_engine_and_the_player_build_each_song_again_once_when_the_chosen_output_goes_and_comes_back() {
+    fn the_engine_moves_what_it_holds_when_the_chosen_output_goes_and_comes_back() {
         for engine_first in [true, false] {
             let stand = Stand::new(true);
             let mut script = vec![set_output(Some("{usb}")), prefetch(&["c0"]), dwell()];
@@ -2874,29 +3120,37 @@ mod tests {
             script.extend(passes(3));
             script.push(Step::Check(Box::new(|s, _| assert_eq!(*s.built_on.borrow(), [on("c0", Some("{usb}")), on("c1", Some("{usb}"))]))));
             for (change, output, place) in [(unplugged("{usb}"), None, 42.0), (plugged("{usb}"), Some("{usb}"), 50.0)] {
+                script.push(at_place("c0", place));
                 script.push(change);
-                let player = [set_output(output), play_at("c0", Some(place))];
                 if engine_first {
                     script.push(windows_says());
                     script.extend(passes(3));
-                    script.extend(player);
+                    script.push(set_output(output));
                 } else {
-                    script.extend(player);
+                    script.push(set_output(output));
                     script.extend(passes(3));
                     script.push(windows_says());
                 }
                 script.extend(passes(4));
             }
-            let (heard, _) = drive(&stand, script);
+            let (heard, exit) = drive(&stand, script);
             let built = stand.built_on.borrow().clone();
             let of = |song: &str| built.iter().filter(|(id, _)| id == song).cloned().collect::<Vec<_>>();
-            let each = |song: &str| vec![on(song, Some("{usb}")), on(song, None), on(song, Some("{usb}"))];
-            assert_eq!(of("c1"), each("c1"), "engine first: {engine_first}");
-            assert_eq!(of("c0"), each("c0"), "engine first: {engine_first}");
-            let places: Vec<f64> = stand.built.borrow().iter().filter(|(id, _, _)| id == "c0").map(|(_, at, _)| *at).collect();
-            assert_eq!(places, [0.0, 42.0, 50.0], "each move from its place");
-            assert_eq!(played(&heard, "c0"), 3);
+            assert_eq!(of("c0"), [on("c0", Some("{usb}")), on("c0", Some("{usb}"))], "left to Windows as it went, built again as it came back; engine first: {engine_first}");
+            assert_eq!(of("c1"), [on("c1", Some("{usb}")), on("c1", None), on("c1", Some("{usb}"))], "engine first: {engine_first}");
+            let moves = stand.moves.borrow().clone();
+            assert_eq!(
+                moves,
+                [("c1".to_string(), 0.0, false, None), ("c0".to_string(), 50.0, true, Some("{usb}".to_string())), ("c1".to_string(), 0.0, false, Some("{usb}".to_string()))],
+                "engine first: {engine_first}"
+            );
+            assert_eq!((stand.preparations_of("c0"), stand.preparations_of("c1")), (1, 1), "nothing prepared again");
+            assert_eq!(heard.count(|e| matches!(e, Event::Loading { .. })), 1, "only the Play's");
+            assert_eq!(played(&heard, "c0"), 2, "played, and played on where it moved to");
+            assert_eq!(heard.count(|e| matches!(e, Event::Playing { first_audio_ms: Some(_), .. })), 1, "the song's first audio once");
             assert_eq!(errors(&heard), 0);
+            let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+            assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.output.as_deref())).collect::<Vec<_>>(), [("c0", Some("{usb}")), ("c1", Some("{usb}"))]);
         }
     }
 
@@ -2943,6 +3197,226 @@ mod tests {
             assert_eq!(stand.preparations_of("a"), 1 + usize::from(moved), "moved: {moved}");
             assert!(played(&heard, "a") >= 1, "moved: {moved}");
         }
+    }
+
+    /// The player names another output while a song plays (Settings, or the chosen output listed
+    /// again): the engine builds the song again there from what it holds, at its place, playing, and
+    /// lets the old pipeline go. There is no preparation, so the silence of the move is the build;
+    /// the app hears no Loading, and the song's first audio is not told again. The system default
+    /// named while the chosen output is still there moves it back the same way, and naming the output
+    /// it plays on already moves nothing.
+    #[test]
+    fn the_song_that_plays_goes_where_the_player_names_at_its_place_with_no_preparation() {
+        let stand = Stand::new(true);
+        let mut script = vec![prefetch(&["c0"]), dwell()];
+        script.extend(passes(3));
+        script.push(play_at("c0", None));
+        script.extend(passes(2));
+        script.push(at_place("c0", 42.0));
+        script.push(set_output(Some("{usb}")));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(*s.moves.borrow(), [("c0".to_string(), 42.0, true, Some("{usb}".to_string()))]);
+            assert_eq!(played(heard, "c0"), 2, "playing again where it moved to");
+        })));
+        script.push(at_place("c0", 60.0));
+        script.push(set_output(None));
+        script.extend(passes(2));
+        script.push(set_output(None));
+        script.extend(passes(2));
+        let (heard, exit) = drive(&stand, script);
+        assert_eq!(
+            *stand.moves.borrow(),
+            [("c0".to_string(), 42.0, true, Some("{usb}".to_string())), ("c0".to_string(), 60.0, true, None)],
+            "moved there, and back, from its place each time; then nothing"
+        );
+        assert_eq!(stand.preparations_of("c0"), 1, "no preparation for a move");
+        assert_eq!(heard.count(|e| matches!(e, Event::Loading { .. })), 1, "only the Play's");
+        assert_eq!(heard.count(|e| matches!(e, Event::Playing { first_audio_ms: Some(_), .. })), 1, "the song's first audio once");
+        assert_eq!(errors(&heard), 0);
+        let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+        assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.serial, t.output.as_deref())).collect::<Vec<_>>(), [("c0", 1, None)], "one pipeline, the song's serial");
+    }
+
+    /// Every licence the engine holds is renewed in place before it runs out (issue #106), a moved
+    /// song's too: the pipeline built for the move takes over the licences and the serial of the one
+    /// it replaces, so a renewal under way as it moves is kept by the new pipeline, not let go, and
+    /// the next renewal comes by the same rule.
+    #[test]
+    fn a_moved_songs_licence_is_renewed_by_the_one_rule_a_renewal_under_way_included() {
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(700));
+        stand.renew_delivers.set(false);
+        let mut script = vec![play_at("a", None)];
+        script.extend(passes(2));
+        script.push(Step::Wait(ms(450)));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, _| assert_eq!(*s.renewals.borrow(), [("a".to_string(), 1)], "a renewal under way"))));
+        script.push(at_place("a", 5.0));
+        script.push(set_output(Some("{usb}")));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, _| assert_eq!(s.moves.borrow().len(), 1, "moved while its renewal was under way"))));
+        // The renewal's answer comes after the move: the new pipeline keeps the licence.
+        script.push(Step::Act(Box::new(|s| s.answer(1, None))));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, _| {
+            assert!(s.let_gone.borrow().is_empty(), "the fresh licence was kept, not let go");
+            let due = last_due(s).expect("the next renewal is one of the loop's timers");
+            assert!(due > Instant::now() + ms(200) && due <= Instant::now() + ms(400), "the margin before the new licence runs out");
+        })));
+        script.push(Step::Wait(ms(450)));
+        script.extend(passes(2));
+        let (heard, exit) = drive_from(&stand, renewing(&stand, ms(300)), script);
+        assert_eq!(*stand.renewals.borrow(), [("a".to_string(), 1), ("a".to_string(), 1)], "renewed again, for the same serial, after the move");
+        assert_eq!(stand.preparations_of("a"), 1);
+        assert_eq!(errors(&heard), 0);
+        let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+        assert_eq!((tracks[0].output.as_deref(), tracks[0].licences.len()), (Some("{usb}"), 1), "the moved pipeline holds the renewal's licence");
+    }
+
+    /// A paused song (the app holds it paused, with the engine's pipeline) whose output moves, either
+    /// way: it is built again paused at its place on the new output, from what it holds, so Space is
+    /// still a warm resume there. Before, the player let it go, and Space prepared it from nothing.
+    #[test]
+    fn a_paused_song_is_built_again_paused_at_its_place_on_the_new_output() {
+        for gone in [false, true] {
+            let stand = Stand::new(true);
+            let mut script = Vec::new();
+            if gone {
+                script.push(set_output(Some("{usb}")));
+            }
+            script.extend([prefetch(&["c0"]), dwell()]);
+            script.extend(passes(3));
+            script.push(play_at("c0", None));
+            script.extend(passes(2));
+            script.push(at_place("c0", 42.0));
+            script.push(cmd(Command::Pause));
+            script.extend(passes(1));
+            if gone {
+                // Pulled out: the player tells the engine the default.
+                script.extend([unplugged("{usb}"), set_output(None)]);
+            } else {
+                script.push(set_output(Some("{usb}")));
+            }
+            script.extend(passes(2));
+            script.push(Step::Check(Box::new(move |s, heard| {
+                let to = (!gone).then(|| "{usb}".to_string());
+                assert_eq!(*s.moves.borrow(), [("c0".to_string(), 42.0, false, to)], "gone: {gone}");
+                assert_eq!(played(heard, "c0"), 1, "still paused; gone: {gone}");
+            })));
+            script.push(cmd(Command::Resume));
+            script.extend(passes(2));
+            let (heard, exit) = drive(&stand, script);
+            assert_eq!(stand.preparations_of("c0"), 1, "nothing prepared for the move or the resume; gone: {gone}");
+            assert_eq!(played(&heard, "c0"), 2, "Resume started the pipeline built for the move; gone: {gone}");
+            assert_eq!(heard.count(|e| matches!(e, Event::Loading { .. })), 1, "gone: {gone}");
+            let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+            assert!(tracks[0].playing, "gone: {gone}");
+        }
+    }
+
+    /// A song plays on the chosen output, which goes. Windows moves the song to the default by itself
+    /// (the engine leaves it alone), but should its pipeline fail for want of that output after all,
+    /// the engine builds it again at its place on the output there is, from what it holds, before the
+    /// app hears of any failure: no preparation, no error, and it plays on.
+    #[test]
+    fn a_song_whose_pipeline_fails_after_its_output_went_is_built_again_at_its_place() {
+        let stand = Stand::new(true);
+        let mut script = vec![set_output(Some("{usb}")), prefetch(&["c0"]), dwell()];
+        script.extend(passes(3));
+        script.push(play_at("c0", None));
+        script.extend(passes(2));
+        script.push(at_place("c0", 42.0));
+        script.extend([unplugged("{usb}"), windows_says()]);
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, _| assert!(s.moves.borrow().is_empty(), "left to Windows"))));
+        script.push(Step::Act(Box::new(|s| s.track_says("c0", TrackEvent::Error(DEVICE_GONE.into())))));
+        script.extend(passes(3));
+        let (heard, exit) = drive(&stand, script);
+        assert_eq!(*stand.moves.borrow(), [("c0".to_string(), 42.0, true, None)], "built again at its place, on the default");
+        assert_eq!(stand.preparations_of("c0"), 1, "no preparation");
+        assert_eq!(errors(&heard), 0, "the app heard of no failure");
+        assert_eq!(played(&heard, "c0"), 2);
+        let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+        assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.playing)).collect::<Vec<_>>(), [("c0", true)]);
+    }
+
+    /// A song whose pipeline lost its output is built again once until it plays: a second such
+    /// failure before then (here, a paused song's), or a build that fails, goes to the app as every
+    /// failure does, so nothing can loop. With no output at all, nothing is built.
+    #[test]
+    fn a_song_that_lost_its_output_is_built_again_once_until_it_plays() {
+        for case in ["twice", "build fails", "no output"] {
+            let stand = Stand::new(true);
+            let mut script = vec![play_at("c0", None)];
+            script.extend(passes(3));
+            script.push(cmd(Command::Pause));
+            match case {
+                "build fails" => script.push(Step::Act(Box::new(|s| s.failing.borrow_mut().push_back("the protected path is busy".into())))),
+                "no output" => script.push(Step::Act(Box::new(|s| s.output.set(false)))),
+                _ => {}
+            }
+            script.push(Step::Act(Box::new(|s| s.track_says("c0", TrackEvent::Error(DEVICE_GONE.into())))));
+            script.extend(passes(2));
+            if case == "twice" {
+                script.push(Step::Check(Box::new(|s, heard| {
+                    assert_eq!(*s.moves.borrow(), [("c0".to_string(), 0.0, false, None)], "built again, paused");
+                    assert_eq!(errors(heard), 0);
+                })));
+                script.push(Step::Act(Box::new(|s| s.track_says("c0", TrackEvent::Error(DEVICE_GONE.into())))));
+                script.extend(passes(2));
+            }
+            let (heard, exit) = drive(&stand, script);
+            assert_eq!(errors(&heard), 1, "{case}");
+            assert_eq!(stand.moves.borrow().len(), usize::from(case == "twice"), "{case}");
+            assert_eq!(stand.preparations_of("c0"), 1, "{case}");
+            let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+            assert!(tracks.is_empty(), "the failed song was let go: {case}");
+        }
+    }
+
+    /// The chosen output goes and no other is there: nothing can be built anywhere, so what the
+    /// engine holds is not built again (each try would fail); the song that plays is left to fail
+    /// as Windows has nowhere to move it. Once Windows says an output arrived, the song built ahead
+    /// goes there, from what it holds.
+    #[test]
+    fn with_no_output_at_all_nothing_is_built_again_until_one_arrives() {
+        let stand = Stand::new(true);
+        let mut script = vec![set_output(Some("{usb}")), play_at("c0", None)];
+        script.extend(passes(2));
+        script.extend([prefetch(&["c1"]), dwell()]);
+        script.extend(passes(3));
+        script.push(Step::Check(Box::new(|s, _| assert_eq!(*s.built_on.borrow(), [on("c0", Some("{usb}")), on("c1", Some("{usb}"))]))));
+        script.push(unplugged("{usb}"));
+        script.push(Step::Act(Box::new(|s| s.output.set(false))));
+        script.push(windows_says());
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, _| assert!(s.moves.borrow().is_empty(), "nothing built with no output"))));
+        script.extend(output_arrives());
+        script.extend(passes(2));
+        let (_, exit) = drive(&stand, script);
+        assert_eq!(*stand.moves.borrow(), [("c1".to_string(), 0.0, false, None)], "the song built ahead went to the output that arrived");
+        let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+        assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.output.as_deref())).collect::<Vec<_>>(), [("c0", None), ("c1", None)]);
+    }
+
+    /// A live station cannot be built again from what it holds (its stream goes on from the live
+    /// edge): when the output songs are built on moves, it is joined again there, as a Play of it
+    /// does, and the app hears it load.
+    #[test]
+    fn a_live_station_is_joined_again_on_the_new_output() {
+        let stand = Stand::new(true);
+        stand.immovable.borrow_mut().insert("ra.1".into());
+        let mut script = vec![play_at("ra.1", None)];
+        script.extend(passes(2));
+        script.push(set_output(Some("{usb}")));
+        script.extend(passes(3));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(*stand.built_on.borrow(), [on("ra.1", None), on("ra.1", Some("{usb}"))]);
+        assert_eq!(stand.preparations_of("ra.1"), 2);
+        assert!(stand.moves.borrow().is_empty());
+        assert_eq!(heard.count(|e| matches!(e, Event::Loading { catalog_id } if catalog_id == "ra.1")), 2);
+        assert_eq!(played(&heard, "ra.1"), 2);
     }
 
     /// A new player that takes over names the song at its place and the song after it, and holds

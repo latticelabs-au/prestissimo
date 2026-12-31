@@ -957,19 +957,21 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.output = crate::output::Output::new(crate::state::load_output(&path));
         self.output_state = Some(path);
         // The system default is what every player starts on: nothing to tell any of them. An engine
-        // link told this output already has built nothing on another. One that was not may have a
-        // song built or playing on the default by now: it moves to the output, from its place, as
-        // when the output comes back.
-        if let Some(told) = self.output.device().map(|device| self.engine.has_output(Some(device))) {
-            self.apply_output(!told);
+        // link told this output already is told nothing; one that was not may have a song built or
+        // playing on the default by now, which the engine moves to the output itself.
+        if self.output.device().is_some() {
+            self.apply_output();
         }
         self.ask_outputs();
     }
 
     /// Plays every source on the output as chosen: the engine, and the player service (which moves
-    /// what plays at once, at the same place). With `restart`, the song Apple Music plays starts
-    /// again there too, from its place, so the change is heard now.
-    pub(crate) fn apply_output(&mut self, restart: bool) {
+    /// what plays at once, at the same place). The engine moves what it holds itself (the song that
+    /// plays, at its place, a paused one paused, so Space is still a warm resume, and what it built
+    /// ahead), from what each pipeline holds and with no new preparation, so nothing is sent but the
+    /// output (prestissimo-engine's `follow_output`). A song that plays while its output went is left
+    /// to Windows, which moves it to the default by itself: no restart for it either.
+    pub(crate) fn apply_output(&mut self) {
         let device = self.output.device().map(str::to_owned);
         // An engine link told this output already (a player that took a song over told it before
         // the song was prepared) is told nothing: the engine plays on it, and the song it built for
@@ -982,19 +984,19 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.background_status(why);
             }
         }
-        if restart {
-            match self.player.state {
-                PlayState::Playing | PlayState::Loading => {
-                    let at = self.player.shown;
-                    self.start_current((at > 0.0).then_some(at), true);
-                }
-                // Paused on the old output: let go of it, so that playing it again starts on
-                // the new one where it was.
-                PlayState::Paused if self.player.hold == Hold::Held => self.release_track(),
-                _ => {}
-            }
-        }
         self.dirty = true;
+    }
+
+    /// The song's pipeline failed as it played and the app waits to hear whether it survived (see
+    /// the engine's errors in `on_engine_event`): when that came as its output went or came back,
+    /// it plays again from its place, on the output there is now. The engine builds such a song
+    /// again by itself when it can, and says nothing; this is for the one it could not.
+    fn recover_failed_song(&mut self) {
+        let p = &self.player;
+        if p.state == PlayState::Playing && p.hold == Hold::Held && p.report_due.is_some() && p.last_error.is_some() {
+            let at = p.shown;
+            self.start_current((at > 0.0).then_some(at), false);
+        }
     }
 
     /// Asks for the active outputs: the settings worker hands this to the outputs' own thread
@@ -1056,13 +1058,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
             Listed::Gone(name) => {
                 let moves = self.what_moves();
-                self.apply_output(true);
+                self.apply_output();
+                self.recover_failed_song();
                 self.log(&format!("{name} is not listed: {moves} the system default output"));
                 self.background_status(format!("{name} is not available: Prestissimo plays on the system default output."));
             }
             Listed::Back(name) => {
                 let moves = self.what_moves();
-                self.apply_output(true);
+                self.apply_output();
+                self.recover_failed_song();
                 self.log(&format!("{name} is listed again: {moves} it"));
                 self.background_status(format!("{name} is available again: Prestissimo plays on it."));
             }
@@ -1072,13 +1076,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Choice `i` of the outputs (Enter on its row): everything plays on it from now on.
     fn choose_output(&mut self, i: usize) {
-        let was = self.output.device().map(str::to_owned);
         if !self.output.choose(i) {
             return;
         }
         self.save_output();
-        // Letting go of a missing output changes nothing heard: the song is not started again.
-        self.apply_output(self.output.device().map(str::to_owned) != was);
+        // The engine moves what it holds there itself. Letting go of a missing output changes
+        // nothing heard: the default plays already, and naming it to the engine moves nothing.
+        self.apply_output();
         self.status = Some(match self.output.device() {
             Some(_) => format!("Playing on {}", self.output.name()),
             None => "Playing on the system default output".to_owned(),
@@ -3256,8 +3260,9 @@ mod tests {
         assert_eq!(app.settings.rows.iter().filter(|r| matches!(r, Row::Item(Item::Output(_)))).count(), 3);
     }
 
-    /// The choice goes to the engine at once, is remembered, and the song playing starts again on
-    /// the new output from where it was.
+    /// The choice goes to the engine at once and is remembered. The engine moves the song playing
+    /// there itself, from where it was and with no new preparation: the app sends it nothing but the
+    /// output.
     #[test]
     fn choosing_an_output_applies_to_apple_music_at_once_and_is_remembered() {
         let path = state_file("choose");
@@ -3275,9 +3280,8 @@ mod tests {
         let at = app.settings.rows.iter().position(|r| *r == Row::Item(Item::Output(2))).unwrap();
         app.settings.cursor.selected = at;
         key(&mut app, KeyCode::Enter);
-        let sent = app.engine_mut().take_sent();
-        assert_eq!(sent[0], Command::SetOutput { device: Some("{b}".into()) });
-        assert_eq!(sent[1], Command::Play { catalog_id: id, position: Some(42.0) }, "again on the new output, from its place: {sent:?}");
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: Some("{b}".into()) }], "no Play: the engine moves the song itself");
+        assert_eq!((app.player.state, app.current_id()), (PlayState::Playing, Some(id.as_str())), "it plays on");
         assert_eq!(app.status(), Some("Playing on Headphones (USB)"));
         assert_eq!(app.settings_value(Item::Output(2)), ("In use".to_string(), Tone::Good));
         assert_eq!(app.settings_value(Item::Output(0)).0, "");
@@ -3286,7 +3290,7 @@ mod tests {
         // Back to the system default.
         app.settings.cursor.selected = app.settings.rows.iter().position(|r| *r == Row::Item(Item::Output(0))).unwrap();
         key(&mut app, KeyCode::Enter);
-        assert_eq!(app.engine_mut().take_sent()[0], Command::SetOutput { device: None });
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: None }]);
         assert_eq!(crate::state::load_output(&path), None);
         assert_eq!(app.status(), Some("Playing on the system default output"));
         // Choosing what is in use again does nothing.
@@ -3441,9 +3445,11 @@ mod tests {
 
     /// The chosen output pulled out mid-song and plugged back in, with no window attached, end to
     /// end from Windows' word (Windows and its lists stood in for): the outputs' thread lists them
-    /// on each word, the list reaches the app through the inbox, and the song moves to the system
-    /// default from its place, then back to the chosen output from where it is then: now, not at
-    /// the next song. Each move is a line for headless.log, by the output's name.
+    /// on each word and the list reaches the app through the inbox. Pulled out, the engine is told
+    /// the system default and nothing more: Windows moves the song there by itself, and the engine
+    /// builds what it had ahead there. Plugged back in, the engine is told the chosen output and
+    /// nothing more: it moves the song there itself, from where it is then (now, not at the next
+    /// song), with no new preparation. Each move is a line for headless.log, by the output's name.
     #[test]
     fn a_chosen_output_that_goes_and_comes_back_mid_song_takes_the_song_with_it() {
         type Word = Box<dyn Fn() + Send + Sync>;
@@ -3495,7 +3501,8 @@ mod tests {
         // Pulled out: the list Windows' word brings has no headphones.
         windows_says(&mut app, headphones()[..1].to_vec());
         assert_eq!(app.status(), Some("Headphones (USB) is not available: Prestissimo plays on the system default output."));
-        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: None }, Command::Play { catalog_id: id.clone(), position: Some(42.0) }]);
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: None }], "no Play: the song plays on");
+        assert_eq!(app.player.state, PlayState::Playing);
         assert_eq!(crate::state::load_output(&path).map(|c| c.id), Some("{b}".to_string()), "the choice is kept");
         assert_eq!(*logged.borrow(), ["Headphones (USB) is not listed: Apple Music's song moves to the system default output"]);
 
@@ -3504,11 +3511,8 @@ mod tests {
         app.engine_mut().take_sent();
         windows_says(&mut app, headphones());
         assert_eq!(app.status(), Some("Headphones (USB) is available again: Prestissimo plays on it."));
-        assert_eq!(
-            app.engine_mut().take_sent(),
-            [Command::SetOutput { device: Some("{b}".into()) }, Command::Play { catalog_id: id, position: Some(50.0) }],
-            "the song moves to the headphones from its place"
-        );
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: Some("{b}".into()) }], "the engine moves the song itself");
+        assert_eq!((app.player.state, app.current_id()), (PlayState::Playing, Some(id.as_str())));
         assert_eq!(app.settings_value(Item::Output(2)), ("In use".to_string(), Tone::Good));
         assert_eq!(logged.borrow().last().map(String::as_str), Some("Headphones (USB) is listed again: Apple Music's song moves to it"));
         // Windows' word that changes nothing for the choice moves nothing, and says nothing.
@@ -3520,8 +3524,9 @@ mod tests {
 
     /// A player whose engine link was not told the output as it started (any link but the one
     /// `main.rs` makes) may have a song playing on the default already when the choice is first
-    /// read: it moves to the choice from its place, as when the output comes back. A link told it
-    /// already (see [`an_engine_link_told_the_output_already_is_not_told_again`]) moves nothing.
+    /// read: the engine is told the choice, and moves the song there itself, from its place, as when
+    /// the output comes back. A link told it already (see
+    /// [`an_engine_link_told_the_output_already_is_not_told_again`]) is told nothing.
     #[test]
     fn a_song_playing_when_the_choice_is_first_read_moves_to_it() {
         let path = state_file("first-read");
@@ -3532,7 +3537,92 @@ mod tests {
         app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 42.0, duration: 200.0, first_audio_ms: None });
         app.engine_mut().take_sent();
         app.set_output_state(path.clone());
-        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: Some("{b}".into()) }, Command::Play { catalog_id: id, position: Some(42.0) }]);
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: Some("{b}".into()) }]);
+        assert_eq!((app.player.state, app.current_id()), (PlayState::Playing, Some(id.as_str())));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A song plays, or loads, as its output goes or comes back, and as the first list comes after
+    /// the player started with the chosen output already missing (the engine told the saved output
+    /// built the song on the default meanwhile, by its own look): the engine is told the output and
+    /// nothing more, never a Play that would prepare the song again. Before, each was a Play at its
+    /// place, and seconds of silence.
+    #[test]
+    fn a_song_that_plays_or_loads_is_never_started_again_for_its_output() {
+        for state in [PlayState::Playing, PlayState::Loading] {
+            let path = state_file("never-again");
+            crate::state::save_output(&path, Some(&crate::output::Choice { id: "{b}".into(), name: "Headphones (USB)".into() })).unwrap();
+            let (mut app, _asked) = with_worker(Saved { view: View::Songs, ..Saved::default() });
+            app.set_output_state(path.clone());
+            key(&mut app, KeyCode::Enter);
+            let id = app.current_id().unwrap().to_owned();
+            if state == PlayState::Playing {
+                app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 42.0, duration: 200.0, first_audio_ms: None });
+            }
+            assert_eq!(app.player.state, state);
+            app.engine_mut().take_sent();
+            // The first list: the chosen output is not there.
+            app.settings_outcome(Outcome::Outputs(Ok(headphones()[..1].to_vec())));
+            assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: None }], "{state:?}");
+            // Back.
+            app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+            assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: Some("{b}".into()) }], "{state:?}");
+            assert_eq!((app.player.state, app.current_id()), (state, Some(id.as_str())));
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// A song paused (the engine holds its pipeline) as its output goes or comes back stays held:
+    /// the engine builds it again paused at its place on the new output, so Space is a Resume, warm,
+    /// there. Before, the player let the engine's pipeline go, and Space prepared the song again.
+    #[test]
+    fn a_paused_song_stays_held_as_its_output_goes_and_comes_back_so_space_resumes() {
+        let path = state_file("paused");
+        crate::state::save_output(&path, Some(&crate::output::Choice { id: "{b}".into(), name: "Headphones (USB)".into() })).unwrap();
+        let (mut app, _asked) = with_worker(Saved { view: View::Songs, ..Saved::default() });
+        app.set_output_state(path.clone());
+        app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+        key(&mut app, KeyCode::Enter);
+        let id = app.current_id().unwrap().to_owned();
+        app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 42.0, duration: 200.0, first_audio_ms: None });
+        ch(&mut app, ' ');
+        app.on_engine_event(prestissimo_protocol::Event::Paused { catalog_id: id.clone(), position: 42.0 });
+        app.engine_mut().take_sent();
+        for (list, output) in [(headphones()[..1].to_vec(), None), (headphones(), Some("{b}".to_string()))] {
+            app.settings_outcome(Outcome::Outputs(Ok(list)));
+            assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: output.clone() }], "no Stop, no Play: {output:?}");
+            assert_eq!((app.player.state, app.player.hold), (PlayState::Paused, Hold::Held), "{output:?}");
+        }
+        ch(&mut app, ' ');
+        assert_eq!(app.engine_mut().take_sent(), [Command::Resume], "a warm resume");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The engine builds a song whose pipeline lost its output again by itself, and says nothing.
+    /// When it could not, the app hears the failure, and the list that follows says the chosen output
+    /// went (or came back): the song plays again from its place on the output there is, as it always
+    /// did. A list with no failure waiting plays nothing again.
+    #[test]
+    fn a_song_whose_pipeline_failed_as_its_output_went_plays_again_from_its_place() {
+        let path = state_file("failed");
+        crate::state::save_output(&path, Some(&crate::output::Choice { id: "{b}".into(), name: "Headphones (USB)".into() })).unwrap();
+        let (mut app, asked) = with_worker(Saved { view: View::Songs, ..Saved::default() });
+        app.set_output_state(path.clone());
+        app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+        key(&mut app, KeyCode::Enter);
+        let id = app.current_id().unwrap().to_owned();
+        app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 42.0, duration: 200.0, first_audio_ms: None });
+        app.engine_mut().take_sent();
+        asked.borrow_mut().clear();
+        app.outputs_asked = Some(Instant::now() - OUTPUTS_FRESH);
+        app.on_engine_event(prestissimo_protocol::Event::Error { catalog_id: Some(id.clone()), message: "The speakers or headphones were disconnected.".into(), fatal: false });
+        assert_eq!(*asked.borrow(), [Request::Outputs], "the outputs are looked at");
+        app.settings_outcome(Outcome::Outputs(Ok(headphones()[..1].to_vec())));
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: None }, Command::Play { catalog_id: id.clone(), position: Some(42.0) }]);
+        // It plays; the output comes back with no failure waiting: the engine moves it.
+        app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 43.0, duration: 200.0, first_audio_ms: None });
+        app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: Some("{b}".into()) }]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
