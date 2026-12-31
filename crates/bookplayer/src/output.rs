@@ -39,9 +39,33 @@ pub trait AudioOutput: Send {
     /// Drops what is queued. Called while stopped.
     fn reset(&mut self) -> Result<(), Error>;
 
-    /// Blocks until the output can take more frames, `wake` is set, or `timeout` passes. Must
-    /// return when `wake` is set: control calls (pause, seek, close) arrive that way.
+    /// Blocks until the output can take more frames, `wake` is set, `timeout` passes, or the
+    /// output has news to look at ([`AudioOutput::moved`], [`AudioOutput::outputs_changed`]).
+    /// Must return when `wake` is set: control calls (pause, seek, volume, close) arrive that way.
+    /// Also called with no stream open, while an output that was lost waits to be opened again.
     fn wait(&mut self, wake: &Wake, timeout: Duration);
+
+    /// What the output heard while it waited, looked at before each round of writing while a
+    /// stream is open and playing. Ok(true) when it moved to another device by itself: Windows'
+    /// default output moved under an output that follows it, and a stream there took the old
+    /// one's place, stopped and empty as after [`AudioOutput::open`] (what the old one held is
+    /// gone). The new stream is made while the old one plays on, so an output that cannot open the
+    /// new default stays where it is and says Ok(false). An error when its stream is lost (the
+    /// device went), as its next call would say; Ok(false) otherwise, and always for an output
+    /// that hears nothing. Asked every round, so it must cost next to nothing when there is no
+    /// news.
+    fn moved(&mut self) -> Result<bool, Error> {
+        Ok(false)
+    }
+
+    /// Whether Windows said the outputs changed since the latest open, or since this was last
+    /// asked (it is forgotten as it is asked). The player asks it after each wait while an output
+    /// that was lost waits to be opened again, and opens it again only on such word (and once
+    /// more as that wait runs out), never on a control call. False for an output that hears
+    /// nothing, which is then opened again only as the wait runs out.
+    fn outputs_changed(&mut self) -> bool {
+        false
+    }
 
     /// Releases the device. `open` may be called again afterwards.
     fn close(&mut self);
@@ -77,6 +101,12 @@ impl<T: AudioOutput + ?Sized> AudioOutput for Box<T> {
     }
     fn wait(&mut self, wake: &Wake, timeout: Duration) {
         (**self).wait(wake, timeout)
+    }
+    fn moved(&mut self) -> Result<bool, Error> {
+        (**self).moved()
+    }
+    fn outputs_changed(&mut self) -> bool {
+        (**self).outputs_changed()
     }
     fn close(&mut self) {
         (**self).close()

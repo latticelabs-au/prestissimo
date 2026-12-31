@@ -762,7 +762,20 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   Tests give the plugin a `Network` of their own (`tests/local_route.rs`).
 - `prestissimo-bookplayer` (`crates/bookplayer`): Media Foundation decoding, a Sonic port for
   pitch-kept speed, WASAPI output, under the player service; `examples/probe.rs` opens any path or
-  URL and times it.
+  URL and times it. An open `WasapiOutput` hears Windows say the outputs changed (the client
+  `watch_devices` registers, once from its first open until it closes), which wakes the render
+  thread's wait at once: a device that goes, which never signals its stream again, is fallen back
+  from then (`AudioOutput::moved`), not when the 2 s wait on the output runs out (`OUTPUT_WAIT`,
+  kept as the safety net). An open that fails then because no output was found, or the device
+  went as it was opened, is tried again on each word from Windows (`AudioOutput::outputs_changed`)
+  and once more as `OUTPUT_WAIT` runs out, and on nothing else: a control call wakes that wait and
+  opens nothing, and only the deadline ends it (`RenderThread::reopen`). Any other failure (another
+  app holds the output alone) stops the book at once. A pause during the wait pauses at once; the
+  resume opens the output, and `Event::OutputFellBack` then says where it landed. A book with no
+  output chosen follows Windows' default output as it changes, at the same place: the stream on the
+  new default is made while the old one plays on, so a default that cannot be opened leaves the book
+  playing where it was until Windows next names one. One on a chosen output never moves with the
+  default.
 - `templates/`: the content of two repos, authored and checked here and published by hand.
   `prestissimo-plugin/` is the template repo (`latticelabs-au/prestissimo-plugin`): README,
   AGENTS.md, GUIDE.md (a copy of `docs/plugins.md`), the example plugin "Recently played" with

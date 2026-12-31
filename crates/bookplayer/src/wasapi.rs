@@ -1,7 +1,9 @@
-//! [`WasapiOutput`]: the default render endpoint in shared mode, event driven, with Windows
-//! converting the sample rate and channel layout to the device's. [`devices`] lists the outputs, and
-//! [`watch_devices`] hears Windows say they changed.
+//! [`WasapiOutput`]: the chosen render endpoint, or Windows' default one, in shared mode, event
+//! driven, with Windows converting the sample rate and channel layout to the device's. [`devices`]
+//! lists the outputs, and [`watch_devices`] hears Windows say they changed.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use windows::core::{implement, w, PCWSTR};
@@ -19,11 +21,15 @@ use crate::win::{ensure_com, millis, Wake};
 use crate::Format;
 
 const E_NOTFOUND: u32 = 0x8007_0490;
+/// AUDCLNT_E_DEVICE_INVALIDATED: the device went (unplugged, disabled, removed).
+const DEVICE_INVALIDATED: u32 = 0x8889_0004;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 /// The buffer asked of Windows. Event driven, the render thread tops it up every device period
 /// (about 10 ms), so this is headroom against a late wake-up, and the most audio a pause or a
 /// volume change waits behind.
 const BUFFER: Duration = Duration::from_millis(100);
+/// The role whose default output a stream with no output chosen opens, and follows.
+const ROLE: ERole = eConsole;
 
 struct Stream {
     client: IAudioClient,
@@ -31,6 +37,13 @@ struct Stream {
     event: HANDLE,
     buffer_frames: u32,
     channels: usize,
+    /// The format it was opened in, which a stream on the next default takes on.
+    format: Format,
+    /// The endpoint it plays on: its state says whether it is still there.
+    device: IMMDevice,
+    /// For a stream that follows Windows' default output (no output chosen), the id of the default
+    /// it opened on. None on a chosen endpoint, which never moves with the default.
+    follows: Option<String>,
 }
 
 impl Drop for Stream {
@@ -43,13 +56,27 @@ impl Drop for Stream {
     }
 }
 
-/// The default audio output through WASAPI, shared mode, event driven
+/// The chosen audio output, or Windows' default one, through WASAPI, shared mode, event driven
 /// (`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`), opened in the track's own format with
 /// `AUTOCONVERTPCM | SRC_DEFAULT_QUALITY` so Windows converts it for the device.
 ///
 /// Creating one touches no device; the player's render thread opens it. While open it registers
 /// the render thread with the Multimedia Class Scheduler ("Audio") so playback keeps time under
 /// load.
+///
+/// While open it also hears Windows say the outputs changed (the client [`watch_devices`]
+/// registers, registered once at the first open and held until [`AudioOutput::close`], so a stream
+/// opened again costs no registration). Windows' word wakes the render thread's wait at once, so a
+/// device that goes (unplugged, disabled, removed), which never signals its stream again, is
+/// noticed then and not when the wait runs out, and the player falls back on the default output.
+/// An output with no endpoint chosen follows Windows' default output: when Windows makes another
+/// output the default, a stream there takes the old one's place and the book plays on at the same
+/// place ([`AudioOutput::moved`]). The new stream is made while the old one plays on, so a default
+/// that cannot be opened (another app holds it alone, it refuses the format) leaves the book
+/// playing where it was, and Windows' next word that the default changed tries again. An output on
+/// a chosen endpoint never moves with the default, nor does one playing on the default only because
+/// its chosen endpoint is missing (the player service moves it back when that endpoint is listed
+/// again).
 pub struct WasapiOutput {
     stream: Option<Stream>,
     mmcss: Option<HANDLE>,
@@ -57,6 +84,8 @@ pub struct WasapiOutput {
     device: Option<String>,
     /// The latest open landed on Windows' default output, not on the chosen endpoint.
     on_default: bool,
+    /// Windows' word that the outputs changed, from the first open until close.
+    listening: Option<Listening>,
 }
 
 // SAFETY: the WASAPI objects are created and used in the multithreaded apartment by the render
@@ -72,11 +101,94 @@ impl WasapiOutput {
     /// for None. An endpoint that is gone plays on the default output instead: the player says
     /// so (it finds out by listing the devices, never here).
     pub fn with_device(device: Option<String>) -> WasapiOutput {
-        WasapiOutput { stream: None, mmcss: None, device, on_default: true }
+        WasapiOutput { stream: None, mmcss: None, device, on_default: true, listening: None }
     }
 
     fn stream(&mut self) -> Result<&mut Stream, Error> {
         self.stream.as_mut().ok_or_else(|| Error::new(ErrorKind::Output, "The audio output is not open."))
+    }
+
+    /// Hears Windows' word that the outputs changed: registered at the first open and held until
+    /// close. What was heard before an open is settled by the open itself (it looks the device up
+    /// afresh), so it is forgotten here, before the look. Windows refusing the callback leaves the
+    /// player's own safety net (a wait on the output runs out); the next open asks again.
+    fn listen(&mut self, enumerator: &IMMDeviceEnumerator) {
+        match &self.listening {
+            Some(l) => l.heard.forget(),
+            None => self.listening = Listening::start(enumerator).ok(),
+        }
+    }
+
+    /// A stream for `format` on the chosen endpoint, or on Windows' default output, made while the
+    /// stream open (if any) is left as it is. Called on the render thread, with COM up.
+    fn build(&mut self, format: Format) -> Result<Stream, Error> {
+        let failed = |e: windows::core::Error| output_error(&e, "The audio output could not be opened.");
+        let channels = format.channels.max(1);
+        let block = channels as u32 * 4;
+        let wfx = WAVEFORMATEXTENSIBLE {
+            Format: WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_EXTENSIBLE,
+                nChannels: channels,
+                nSamplesPerSec: format.sample_rate,
+                nAvgBytesPerSec: format.sample_rate * block,
+                nBlockAlign: block as u16,
+                wBitsPerSample: 32,
+                cbSize: 22,
+            },
+            Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
+            dwChannelMask: channel_mask(channels),
+            SubFormat: MFAudioFormat_Float, // the same GUID as KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+        };
+        // SAFETY: COM calls on objects created here; the format struct outlives Initialize, which
+        // copies it. The id Windows allocates is copied out and freed ([`taken`]).
+        unsafe {
+            // The enumerator the output listens through, once it does: one fewer step when a lost
+            // stream opens again.
+            let enumerator: IMMDeviceEnumerator = match &self.listening {
+                Some(l) => l.watch.enumerator.clone(),
+                None => CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(failed)?,
+            };
+            // Before the device is looked up, so no change after the look goes unheard.
+            self.listen(&enumerator);
+            let chosen = self.device.as_deref().and_then(|id| {
+                let id: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
+                let device = enumerator.GetDevice(PCWSTR(id.as_ptr())).ok()?;
+                // One that was unplugged is still known to Windows, but is not active.
+                (device.GetState().ok()? == DEVICE_STATE_ACTIVE).then_some(device)
+            });
+            self.on_default = chosen.is_none();
+            let device = match chosen {
+                Some(device) => device,
+                None => enumerator.GetDefaultAudioEndpoint(eRender, ROLE).map_err(failed)?,
+            };
+            // Only a stream with no output chosen follows the default: the one it opened on is kept,
+            // to tell a default Windows names from the one it plays on.
+            let follows = if self.device.is_none() { device.GetId().ok().and_then(|id| taken(id)) } else { None };
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(failed)?;
+            let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            let hns = (BUFFER.as_nanos() / 100) as i64;
+            client
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, hns, 0, &wfx as *const _ as *const WAVEFORMATEX, None)
+                .map_err(failed)?;
+            let event = CreateEventW(None, false, false, None).map_err(failed)?;
+            let stream_ok = (|| -> windows::core::Result<(IAudioRenderClient, u32)> {
+                client.SetEventHandle(event)?;
+                let frames = client.GetBufferSize()?;
+                let render: IAudioRenderClient = client.GetService()?;
+                Ok((render, frames))
+            })();
+            match stream_ok {
+                Ok((render, buffer_frames)) => {
+                    Ok(Stream { client, render, event, buffer_frames, channels: channels as usize, format, device, follows })
+                }
+                Err(e) => {
+                    let _ = CloseHandle(event);
+                    Err(failed(e))
+                }
+            }
+        }
     }
 }
 
@@ -90,12 +202,48 @@ fn output_error(e: &windows::core::Error, what: &str) -> Error {
     let code = e.code().0 as u32;
     let (kind, message) = match code {
         E_NOTFOUND => (ErrorKind::NoOutput, "No audio output is available. Connect speakers or headphones, then press play."),
-        0x8889_0004 => (ErrorKind::Output, "The audio output was disconnected."),
+        DEVICE_INVALIDATED => (ErrorKind::Output, "The audio output was disconnected."),
         0x8889_000A => (ErrorKind::Output, "The audio output is in use by another app."),
         0x8889_0008 => (ErrorKind::Output, "The audio output does not accept this format."),
         _ => (ErrorKind::Output, what),
     };
     Error::new(kind, message).with_code(code as i32)
+}
+
+/// Whether an open that failed this way may work once Windows names another output or brings one
+/// back: none was found ([`ErrorKind::NoOutput`], as while Windows has yet to name the next default
+/// after one went), or the device went as it was opened. Another app holding the output alone, a
+/// format it refuses, or any other failure is not something a device change fixes. An output that
+/// is not WASAPI says it found none through [`ErrorKind::NoOutput`].
+pub(crate) fn device_change_may_fix(e: &Error) -> bool {
+    e.kind() == ErrorKind::NoOutput || e.code() == Some(DEVICE_INVALIDATED as i32)
+}
+
+/// The error a stream whose device went gives, as its next call would.
+fn lost_stream() -> Error {
+    output_error(&windows::core::HRESULT(DEVICE_INVALIDATED as i32).into(), "The audio output stopped working.")
+}
+
+/// Whether a stream is lost: its client fails, or its endpoint is no longer active.
+fn stream_lost(s: &Stream) -> bool {
+    // SAFETY: plain getters on the live client and its endpoint.
+    unsafe { s.client.GetCurrentPadding().is_err() || !s.device.GetState().is_ok_and(|state| state == DEVICE_STATE_ACTIVE) }
+}
+
+/// Puts a stream made on Windows' new default output (`built`) in place of the one that followed
+/// the old default, which played on while it was made. True when it took its place. One that could
+/// not be made leaves the old stream playing where it is (false), and Windows' next word that the
+/// default changed tries again; unless the old stream went meanwhile (`lost`), which is said as its
+/// loss.
+fn take_the_new<S>(stream: &mut Option<S>, built: Result<S, Error>, lost: impl FnOnce(&S) -> bool) -> Result<bool, Error> {
+    match built {
+        Ok(new) => {
+            *stream = Some(new);
+            Ok(true)
+        }
+        Err(_) if stream.as_ref().is_some_and(lost) => Err(lost_stream()),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The speaker positions for a channel count (the usual layouts; zero leaves it to Windows).
@@ -115,6 +263,8 @@ fn channel_mask(channels: u16) -> u32 {
 
 impl AudioOutput for WasapiOutput {
     fn open(&mut self, format: Format) -> Result<(), Error> {
+        // The old stream goes first: one that was lost never signals again, and must not be
+        // waited on while the output is opened again.
         self.stream = None;
         ensure_com();
         if self.mmcss.is_none() {
@@ -122,64 +272,8 @@ impl AudioOutput for WasapiOutput {
             // SAFETY: registers the calling (render) thread; reverted in close on the same thread.
             self.mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut index) }.ok();
         }
-        let failed = |e: windows::core::Error| output_error(&e, "The audio output could not be opened.");
-        let channels = format.channels.max(1);
-        let block = channels as u32 * 4;
-        let wfx = WAVEFORMATEXTENSIBLE {
-            Format: WAVEFORMATEX {
-                wFormatTag: WAVE_FORMAT_EXTENSIBLE,
-                nChannels: channels,
-                nSamplesPerSec: format.sample_rate,
-                nAvgBytesPerSec: format.sample_rate * block,
-                nBlockAlign: block as u16,
-                wBitsPerSample: 32,
-                cbSize: 22,
-            },
-            Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
-            dwChannelMask: channel_mask(channels),
-            SubFormat: MFAudioFormat_Float, // the same GUID as KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
-        };
-        // SAFETY: COM calls on objects created here; the format struct outlives Initialize, which
-        // copies it.
-        unsafe {
-            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(failed)?;
-            let chosen = self.device.as_deref().and_then(|id| {
-                let id: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
-                let device = enumerator.GetDevice(PCWSTR(id.as_ptr())).ok()?;
-                // One that was unplugged is still known to Windows, but is not active.
-                (device.GetState().ok()? == DEVICE_STATE_ACTIVE).then_some(device)
-            });
-            self.on_default = chosen.is_none();
-            let device = match chosen {
-                Some(device) => device,
-                None => enumerator.GetDefaultAudioEndpoint(eRender, eConsole).map_err(failed)?,
-            };
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(failed)?;
-            let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            let hns = (BUFFER.as_nanos() / 100) as i64;
-            client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, hns, 0, &wfx as *const _ as *const WAVEFORMATEX, None)
-                .map_err(failed)?;
-            let event = CreateEventW(None, false, false, None).map_err(failed)?;
-            let stream_ok = (|| -> windows::core::Result<(IAudioRenderClient, u32)> {
-                client.SetEventHandle(event)?;
-                let frames = client.GetBufferSize()?;
-                let render: IAudioRenderClient = client.GetService()?;
-                Ok((render, frames))
-            })();
-            match stream_ok {
-                Ok((render, buffer_frames)) => {
-                    self.stream = Some(Stream { client, render, event, buffer_frames, channels: channels as usize });
-                    Ok(())
-                }
-                Err(e) => {
-                    let _ = CloseHandle(event);
-                    Err(failed(e))
-                }
-            }
-        }
+        self.stream = Some(self.build(format)?);
+        Ok(())
     }
 
     fn writable(&mut self) -> Result<usize, Error> {
@@ -231,19 +325,54 @@ impl AudioOutput for WasapiOutput {
     }
 
     fn wait(&mut self, wake: &Wake, timeout: Duration) {
-        match &self.stream {
-            // SAFETY: both handles stay open for the wait.
-            Some(s) => unsafe {
-                WaitForMultipleObjects(&[wake.handle(), s.event], false, millis(Some(timeout)));
-            },
-            None => {
-                wake.wait(Some(timeout));
+        // The player's wake, the stream's event while one is open, and Windows' word while it is
+        // heard: a device that goes never signals its stream again, but Windows says it went.
+        let mut handles = [wake.handle(); 3];
+        let mut count = 1;
+        if let Some(s) = &self.stream {
+            handles[count] = s.event;
+            count += 1;
+        }
+        if let Some(l) = &self.listening {
+            handles[count] = l.heard.wake.handle();
+            count += 1;
+        }
+        // SAFETY: every handle stays open for the wait.
+        unsafe {
+            WaitForMultipleObjects(&handles[..count], false, millis(Some(timeout)));
+        }
+    }
+
+    fn moved(&mut self) -> Result<bool, Error> {
+        let (said, format) = {
+            let (Some(s), Some(l)) = (&self.stream, &self.listening) else { return Ok(false) };
+            let Some(news) = l.heard.take() else { return Ok(false) };
+            // SAFETY: plain getters on the enumerator for the default output, whose id is copied
+            // out and freed ([`taken`]).
+            let default_now = || unsafe {
+                l.watch.enumerator.GetDefaultAudioEndpoint(eRender, ROLE).and_then(|d| d.GetId()).ok().and_then(|id| taken(id))
+            };
+            (verdict(news, || stream_lost(s), s.follows.as_deref(), default_now), s.format)
+        };
+        match said {
+            Verdict::Stay => Ok(false),
+            Verdict::Lost => Err(lost_stream()),
+            Verdict::Follow => {
+                // Made while the old stream plays on, which it replaces only once it is there.
+                let built = self.build(format);
+                take_the_new(&mut self.stream, built, stream_lost)
             }
         }
     }
 
+    fn outputs_changed(&mut self) -> bool {
+        self.listening.as_ref().is_some_and(|l| l.heard.take().is_some())
+    }
+
     fn close(&mut self) {
         self.stream = None;
+        // Windows' word is let go with the stream: once this returns, nothing calls back.
+        self.listening = None;
         if let Some(h) = self.mmcss.take() {
             // SAFETY: reverting the registration made by open on this same thread.
             let _ = unsafe { AvRevertMmThreadCharacteristics(h) };
@@ -258,6 +387,102 @@ impl AudioOutput for WasapiOutput {
 impl Drop for WasapiOutput {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// Windows' word for one [`WasapiOutput`], from its first open until it closes.
+struct Listening {
+    /// Dropped first: unregistered before what it tells goes.
+    watch: DeviceWatch,
+    heard: Arc<Heard>,
+}
+
+impl Listening {
+    /// Registers with Windows through `enumerator`, the one the output opens its streams with.
+    fn start(enumerator: &IMMDeviceEnumerator) -> Result<Listening, Error> {
+        let heard = Arc::new(Heard::new()?);
+        let told = Arc::clone(&heard);
+        let watch = watch_with(enumerator.clone(), move |change| told.hear(change))?;
+        Ok(Listening { watch, heard })
+    }
+}
+
+/// What Windows said since the render thread last looked, and the event that wakes it.
+struct Heard {
+    wake: Wake,
+    /// A device's state changed, or one was removed: the stream may be lost.
+    device: AtomicBool,
+    /// Windows' default output (for [`ROLE`]) changed: a stream that follows it may move.
+    default: AtomicBool,
+}
+
+/// What was heard at one look.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct News {
+    device: bool,
+    default: bool,
+}
+
+impl Heard {
+    fn new() -> Result<Heard, Error> {
+        Ok(Heard { wake: Wake::new()?, device: AtomicBool::new(false), default: AtomicBool::new(false) })
+    }
+
+    /// One word from Windows, on Windows' thread (it returns at once and never waits): a device's
+    /// state changed or one went, or the default output for [`ROLE`] changed, each noted and
+    /// waking the render thread. A device added, or another role's default, is nothing to a
+    /// stream playing, and wakes nothing.
+    fn hear(&self, change: Change) {
+        let noted = match change {
+            Change::State | Change::Removed => &self.device,
+            Change::Default(role) if role == ROLE => &self.default,
+            Change::Added | Change::Default(_) => return,
+        };
+        noted.store(true, Ordering::Release);
+        self.wake.set();
+    }
+
+    /// What was heard since the last look, then forgotten; None when nothing was, which costs two
+    /// reads: it is asked before every round of writing.
+    fn take(&self) -> Option<News> {
+        if !self.device.load(Ordering::Acquire) && !self.default.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(News { device: self.device.swap(false, Ordering::AcqRel), default: self.default.swap(false, Ordering::AcqRel) })
+    }
+
+    fn forget(&self) {
+        self.device.store(false, Ordering::Release);
+        self.default.store(false, Ordering::Release);
+    }
+}
+
+/// What a stream does on Windows' word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Plays on: the change was not about it.
+    Stay,
+    /// Its device went: opened again, on the default output.
+    Lost,
+    /// Windows' default output is another one now, and the stream follows it: opened again there.
+    Follow,
+}
+
+/// What Windows' word means for a stream, asking Windows only what it must: whether the stream is
+/// lost (`lost`) only after a device changed, and the default output's id (`default_now`) only for
+/// a stream that follows the default (`follows`: the id of the default it opened on) after the
+/// default changed. The default named again being the one it plays on is no move, and no default
+/// at all is none either: a stream whose device went hears that as its own word.
+fn verdict(news: News, lost: impl FnOnce() -> bool, follows: Option<&str>, default_now: impl FnOnce() -> Option<String>) -> Verdict {
+    if news.device && lost() {
+        return Verdict::Lost;
+    }
+    match follows {
+        Some(on) if news.default => match default_now() {
+            Some(now) if now != on => Verdict::Follow,
+            _ => Verdict::Stay,
+        },
+        _ => Verdict::Stay,
     }
 }
 
@@ -358,48 +583,65 @@ impl std::fmt::Debug for DeviceWatch {
 /// Windows asks that of the callback. Registering asks Windows, so never on the UI thread.
 ///
 /// This is the one listener for Windows' endpoint notifications in Prestissimo: the engine uses it
-/// to hear an output arrive (and its chosen output come and go), and the player to list the outputs
-/// again.
+/// to hear an output arrive (and its chosen output come and go), the player to list the outputs
+/// again, and each open [`WasapiOutput`] (registering the same client) to notice at once that its
+/// device went or that the default it follows moved.
 pub fn watch_devices(changed: impl Fn() + Send + Sync + 'static) -> Result<DeviceWatch, Error> {
     ensure_com();
-    let failed = |e: windows::core::Error| output_error(&e, "Windows does not say when the audio outputs change.");
-    // SAFETY: COM activation of the device enumerator and registration of our own client, which
-    // the enumerator holds a reference to until it is unregistered (in Drop).
-    unsafe {
-        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(failed)?;
-        let client: IMMNotificationClient = Changes { changed: Box::new(changed) }.into();
-        enumerator.RegisterEndpointNotificationCallback(&client).map_err(failed)?;
-        Ok(DeviceWatch { enumerator, client })
-    }
+    // SAFETY: COM activation of the device enumerator.
+    let enumerator: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+        .map_err(|e| output_error(&e, "Windows does not say when the audio outputs change."))?;
+    watch_with(enumerator, move |_| changed())
+}
+
+/// [`watch_devices`] through an enumerator the caller has, saying which kind of change each is.
+fn watch_with(enumerator: IMMDeviceEnumerator, changed: impl Fn(Change) + Send + Sync + 'static) -> Result<DeviceWatch, Error> {
+    let client: IMMNotificationClient = Changes { changed: Box::new(changed) }.into();
+    // SAFETY: registration of our own client, which the enumerator holds a reference to until it
+    // is unregistered (in DeviceWatch's Drop).
+    unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }
+        .map_err(|e| output_error(&e, "Windows does not say when the audio outputs change."))?;
+    Ok(DeviceWatch { enumerator, client })
+}
+
+/// What Windows said of the endpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Added,
+    /// One's state changed: unplugged, disabled, plugged back in.
+    State,
+    Removed,
+    /// The default output for this role changed, or there is none any more.
+    Default(ERole),
 }
 
 /// The client Windows calls about endpoints: every change that may bring, take or move an output
-/// is passed on.
+/// is passed on, saying which.
 #[implement(IMMNotificationClient)]
 struct Changes {
-    changed: Box<dyn Fn() + Send + Sync>,
+    changed: Box<dyn Fn(Change) + Send + Sync>,
 }
 
 impl IMMNotificationClient_Impl for Changes_Impl {
     fn OnDeviceStateChanged(&self, _device: &PCWSTR, _state: DEVICE_STATE) -> windows::core::Result<()> {
-        (self.changed)();
+        (self.changed)(Change::State);
         Ok(())
     }
 
     fn OnDeviceAdded(&self, _device: &PCWSTR) -> windows::core::Result<()> {
-        (self.changed)();
+        (self.changed)(Change::Added);
         Ok(())
     }
 
     fn OnDeviceRemoved(&self, _device: &PCWSTR) -> windows::core::Result<()> {
-        (self.changed)();
+        (self.changed)(Change::Removed);
         Ok(())
     }
 
-    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, _role: ERole, _device: &PCWSTR) -> windows::core::Result<()> {
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _device: &PCWSTR) -> windows::core::Result<()> {
         // A null id too: there is no default output any more.
         if flow == eRender {
-            (self.changed)();
+            (self.changed)(Change::Default(role));
         }
         Ok(())
     }
@@ -412,40 +654,239 @@ impl IMMNotificationClient_Impl for Changes_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::time::Instant;
 
     /// What Windows says of an endpoint, straight to the client as Windows would call it: every
-    /// change that may bring, take or move an output is passed on, and nothing else (a property, a
-    /// microphone becoming the default recording device).
+    /// change that may bring, take or move an output is passed on, saying which, and nothing else (a
+    /// property, a microphone becoming the default recording device).
     #[test]
     fn every_change_that_may_bring_take_or_move_an_output_is_passed_on() {
-        let calls = Arc::new(AtomicUsize::new(0));
+        let calls: Arc<Mutex<Vec<Change>>> = Arc::default();
         let counted = Arc::clone(&calls);
         let client: IMMNotificationClient = Changes {
-            changed: Box::new(move || {
-                counted.fetch_add(1, Ordering::SeqCst);
-            }),
+            changed: Box::new(move |change| counted.lock().unwrap().push(change)),
         }
         .into();
-        let heard = |what: &str, before: usize, more: usize| assert_eq!(calls.load(Ordering::SeqCst), before + more, "{what}");
+        let heard = |what: &str, want: Option<Change>| {
+            let got = std::mem::take(&mut *calls.lock().unwrap());
+            assert_eq!(got, want.into_iter().collect::<Vec<_>>(), "{what}");
+        };
         // SAFETY: calls on our own client, with strings that outlive each call.
         unsafe {
             client.OnDeviceAdded(w!("{a}")).unwrap();
-            heard("added", 0, 1);
+            heard("added", Some(Change::Added));
             client.OnDeviceStateChanged(w!("{a}"), DEVICE_STATE_UNPLUGGED).unwrap();
-            heard("unplugged", 1, 1);
+            heard("unplugged", Some(Change::State));
             client.OnDeviceRemoved(w!("{a}")).unwrap();
-            heard("removed", 2, 1);
+            heard("removed", Some(Change::Removed));
             client.OnDefaultDeviceChanged(eRender, eConsole, w!("{b}")).unwrap();
-            heard("a new default output", 3, 1);
+            heard("a new default output", Some(Change::Default(eConsole)));
             client.OnDefaultDeviceChanged(eRender, eMultimedia, PCWSTR::null()).unwrap();
-            heard("no default output any more", 4, 1);
+            heard("no default output any more", Some(Change::Default(eMultimedia)));
             client.OnDefaultDeviceChanged(eCapture, eConsole, w!("{mic}")).unwrap();
-            heard("a microphone", 5, 0);
+            heard("a microphone", None);
             client.OnPropertyValueChanged(w!("{a}"), PROPERTYKEY::default()).unwrap();
-            heard("a property", 5, 0);
+            heard("a property", None);
         }
+    }
+
+    /// The words a stream hears, through the client Windows calls: a device's state changing or one
+    /// going, and the default output for the stream's role changing, each wake the render thread
+    /// and are there at its next look. A device added, another role's default or a property wake
+    /// nothing. Several words before a look are one look.
+    #[test]
+    fn a_stream_is_woken_by_a_device_going_and_by_the_default_moving_only() {
+        let heard = Arc::new(Heard::new().unwrap());
+        let told = Arc::clone(&heard);
+        let client: IMMNotificationClient = Changes { changed: Box::new(move |change| told.hear(change)) }.into();
+        let woken = || heard.wake.wait(Some(Duration::ZERO));
+        let device = Some(News { device: true, default: false });
+        let default = Some(News { device: false, default: true });
+        // SAFETY: calls on our own client, with strings that outlive each call.
+        unsafe {
+            client.OnDeviceStateChanged(w!("{usb}"), DEVICE_STATE_UNPLUGGED).unwrap();
+            assert!(woken(), "a device unplugged");
+            assert_eq!(heard.take(), device);
+            client.OnDeviceStateChanged(w!("{usb}"), DEVICE_STATE_DISABLED).unwrap();
+            assert!(woken(), "a device disabled");
+            assert_eq!(heard.take(), device);
+            client.OnDeviceRemoved(w!("{usb}")).unwrap();
+            assert!(woken(), "a device removed");
+            assert_eq!(heard.take(), device);
+            client.OnDefaultDeviceChanged(eRender, ROLE, w!("{speakers}")).unwrap();
+            assert!(woken(), "the default output moved");
+            assert_eq!(heard.take(), default);
+            client.OnDeviceAdded(w!("{usb}")).unwrap();
+            client.OnDefaultDeviceChanged(eRender, eCommunications, w!("{headset}")).unwrap();
+            client.OnDefaultDeviceChanged(eCapture, ROLE, w!("{mic}")).unwrap();
+            client.OnPropertyValueChanged(w!("{usb}"), PROPERTYKEY::default()).unwrap();
+            assert!(!woken(), "a device added, another role's default, a microphone or a property");
+            assert_eq!(heard.take(), None);
+            // Windows says one change several times: one look takes them all.
+            for _ in 0..3 {
+                client.OnDeviceStateChanged(w!("{usb}"), DEVICE_STATE_NOTPRESENT).unwrap();
+                client.OnDefaultDeviceChanged(eRender, ROLE, w!("{speakers}")).unwrap();
+            }
+            assert!(woken());
+            assert!(!woken(), "one wake for them all");
+            assert_eq!(heard.take(), Some(News { device: true, default: true }));
+            assert_eq!(heard.take(), None);
+            // What an open settles is forgotten.
+            client.OnDeviceRemoved(w!("{usb}")).unwrap();
+            heard.forget();
+            assert_eq!(heard.take(), None);
+        }
+    }
+
+    /// What a stream does on Windows' word, asking Windows only what it must.
+    #[test]
+    fn a_stream_moves_only_when_its_device_went_or_the_default_it_follows_is_another_one() {
+        let device = News { device: true, default: false };
+        let default = News { device: false, default: true };
+        let both = News { device: true, default: true };
+        let not_asked = || -> bool { panic!("the stream was looked at") };
+        let no_default = || -> Option<String> { panic!("the default output was asked for") };
+        let named = |id: &'static str| move || Some(id.to_owned());
+
+        // A device changed and the stream plays on: it stays, and a chosen one asks no default.
+        assert_eq!(verdict(device, || false, None, no_default), Verdict::Stay);
+        assert_eq!(verdict(device, || false, Some("{usb}"), no_default), Verdict::Stay);
+        // Its device went: it falls back, whichever it plays on.
+        assert_eq!(verdict(device, || true, None, no_default), Verdict::Lost);
+        assert_eq!(verdict(device, || true, Some("{usb}"), no_default), Verdict::Lost);
+        assert_eq!(verdict(both, || true, Some("{usb}"), no_default), Verdict::Lost);
+        // The default moved under a stream that follows it: it follows.
+        assert_eq!(verdict(default, not_asked, Some("{usb}"), named("{speakers}")), Verdict::Follow);
+        assert_eq!(verdict(both, || false, Some("{usb}"), named("{speakers}")), Verdict::Follow);
+        // The default named again is the one it plays on (back and forth before the look): no move.
+        assert_eq!(verdict(default, not_asked, Some("{usb}"), named("{usb}")), Verdict::Stay);
+        // No default any more: its own device's word says whether it went.
+        assert_eq!(verdict(default, not_asked, Some("{usb}"), || None), Verdict::Stay);
+        // A stream on a chosen device never moves with the default, and asks nothing.
+        assert_eq!(verdict(default, not_asked, None, no_default), Verdict::Stay);
+    }
+
+    /// A stream made on the new default takes the old one's place. One that could not be made (the
+    /// new default refused it) leaves the old stream playing where it is, unless that went
+    /// meanwhile: then it is lost, as its next call would say.
+    #[test]
+    fn a_default_that_cannot_be_opened_leaves_the_stream_where_it_was() {
+        let refused = || Err(output_error(&windows::core::HRESULT(0x8889_000Au32 as i32).into(), "x"));
+        let not_asked = |_: &&str| -> bool { panic!("the old stream was looked at") };
+
+        let mut stream = Some("old");
+        assert_eq!(take_the_new(&mut stream, Ok("new"), not_asked), Ok(true));
+        assert_eq!(stream, Some("new"));
+
+        let mut stream = Some("old");
+        assert_eq!(take_the_new(&mut stream, refused(), |_| false), Ok(false));
+        assert_eq!(stream, Some("old"), "the old stream was let go");
+
+        let mut stream = Some("old");
+        let lost = take_the_new(&mut stream, refused(), |_| true).unwrap_err();
+        assert_eq!((lost.kind(), lost.code()), (ErrorKind::Output, Some(DEVICE_INVALIDATED as i32)));
+        assert!(device_change_may_fix(&lost), "a lost stream is opened again as Windows names the next default");
+    }
+
+    /// Only an open that failed because no output was found, or because the device went as it was
+    /// opened, may work once Windows names another output: the others stop the book at once.
+    #[test]
+    fn only_an_output_that_went_or_is_not_named_yet_waits_for_windows() {
+        let failed = |code: u32| output_error(&windows::core::HRESULT(code as i32).into(), "The audio output could not be opened.");
+        assert!(device_change_may_fix(&failed(E_NOTFOUND)), "none found");
+        assert_eq!(failed(E_NOTFOUND).kind(), ErrorKind::NoOutput);
+        assert!(device_change_may_fix(&failed(DEVICE_INVALIDATED)), "the device went");
+        assert!(!device_change_may_fix(&failed(0x8889_000A)), "in use by another app");
+        assert!(!device_change_may_fix(&failed(0x8889_0008)), "a format it refuses");
+        assert!(!device_change_may_fix(&failed(0x8007_0005)), "access denied");
+        // An output that is not WASAPI says it found none by its kind, and has no code.
+        assert!(device_change_may_fix(&Error::new(ErrorKind::NoOutput, "none")));
+        assert!(!device_change_may_fix(&Error::new(ErrorKind::Output, "in use")));
+    }
+
+    /// Opening a stream registers for Windows' word, opening it again keeps that one registration,
+    /// and closing it unregisters: Windows lets go of the client (nothing holds what it told any
+    /// more). Skips where there is no audio output to open (a CI runner).
+    #[test]
+    fn opening_a_stream_registers_for_windows_word_and_closing_it_unregisters() {
+        let format = Format { sample_rate: 48_000, channels: 2 };
+        let mut out = WasapiOutput::new();
+        let started = Instant::now();
+        if let Err(e) = out.open(format) {
+            eprintln!("no audio output to open here ({}): nothing to check", e.message());
+            return;
+        }
+        let opened = started.elapsed();
+        let Some(listening) = &out.listening else {
+            eprintln!("Windows would not take the callback here: nothing to check");
+            out.close();
+            return;
+        };
+        let heard = Arc::downgrade(&listening.heard);
+        let started = Instant::now();
+        out.open(format).expect("opens again");
+        let reopened = started.elapsed();
+        assert!(Arc::ptr_eq(&heard.upgrade().unwrap(), &out.listening.as_ref().unwrap().heard), "one registration across opens");
+        // No word since the open: no move, and the stream plays on.
+        assert_eq!(out.moved(), Ok(false));
+        out.close();
+        assert!(out.listening.is_none());
+        assert!(heard.upgrade().is_none(), "Windows still holds the callback after close");
+        println!("open with its registration: {opened:?}; opened again: {reopened:?}");
+        // A closed output opened again registers again, and with no output chosen it follows the
+        // default it opened on.
+        if out.open(format).is_ok() {
+            assert!(out.listening.is_some());
+            assert!(out.stream.as_ref().unwrap().follows.is_some(), "it does not follow the default");
+        }
+        out.close();
+        // On a chosen device it never follows the default, even when that device is the default.
+        let Some(default) = devices().ok().and_then(|all| all.into_iter().find(|d| d.default)) else { return };
+        let mut chosen = WasapiOutput::with_device(Some(default.id));
+        if chosen.open(format).is_ok() {
+            assert!(!chosen.on_default());
+            assert!(chosen.stream.as_ref().unwrap().follows.is_none(), "a chosen device follows the default");
+        }
+        chosen.close();
+    }
+
+    /// Registering costs next to nothing, so it may come with an open. The first registration in a
+    /// process may set things up (the app has registered its own long before a book plays), so the
+    /// ones after it are timed. Skips where Windows will not take the callback.
+    #[test]
+    fn registering_for_windows_word_takes_under_a_few_milliseconds() {
+        ensure_com();
+        // SAFETY: COM activation of the device enumerator.
+        let enumerator: IMMDeviceEnumerator = match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("no device enumerator here ({e}): nothing to check");
+                return;
+            }
+        };
+        let started = Instant::now();
+        let first = match Listening::start(&enumerator) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("Windows would not take the callback here ({}): nothing to check", e.message());
+                return;
+            }
+        };
+        let first_took = started.elapsed();
+        let mut took: Vec<Duration> = (0..7)
+            .map(|_| {
+                let started = Instant::now();
+                let l = Listening::start(&enumerator).expect("registers again");
+                let took = started.elapsed();
+                drop(l);
+                took
+            })
+            .collect();
+        drop(first);
+        took.sort();
+        println!("registering: the first {first_took:?}, then {took:?}");
+        assert!(took[3] < Duration::from_millis(5), "registering took {:?} (median)", took[3]);
     }
 
     /// Registering with Windows and dropping the watch, which unregisters: both return at once. A

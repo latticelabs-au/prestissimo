@@ -1,13 +1,17 @@
 //! The whole player with a null output: track changes, pause, seek, speed, replaced sources,
-//! errors, and a 10-minute book at 3x against the clock.
+//! errors, outputs lost and moved, and a 10-minute book at 3x against the clock.
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{budget_lock, longest_quiet_run, sine, write_wav, Scratch};
 use prestissimo_bookplayer::{AudioOutput, Error, ErrorKind, Event, Format, NullOutput, Player, Track, Wake};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::WaitForMultipleObjects;
 
 const RATE: u32 = 44_100;
 
@@ -508,5 +512,504 @@ fn reopening_on_the_chosen_device_says_it_is_not_on_the_default() {
     let player = Player::start_with_output(tracks, 0.0, 1.0, 100, tx, Box::new(out)).unwrap();
     ev.wait_for(Duration::from_secs(5), |e| matches!(e, Event::OutputFellBack { .. }));
     assert!(ev.events().contains(&Event::OutputFellBack { on_default: false }), "{:?}", ev.events());
+    player.close();
+}
+
+/// What a test does to a [`Wired`] output's device, as Windows would to a WasapiOutput's.
+struct Wiring {
+    /// Windows' word, waited on beside the player's wake, as a WasapiOutput waits on it.
+    word: Wake,
+    /// The device went: it never signals again and every call on its stream fails, until the
+    /// output opens again (on another device).
+    pulled: AtomicBool,
+    /// The device goes at the end of its current period, with no word from Windows.
+    pulling: AtomicBool,
+    /// Windows has a default output to open in place of a device that went.
+    default_named: AtomicBool,
+    /// That default will not open: another app holds it alone.
+    default_refuses: AtomicBool,
+    /// Windows said a device changed, since the output last looked.
+    heard_device: AtomicBool,
+    /// Windows said the default output changed, since the output last looked ...
+    heard_default: AtomicBool,
+    /// ... and it really is another one now.
+    default_moved: AtomicBool,
+    opens: AtomicU32,
+    stops: AtomicU32,
+    resets: AtomicU32,
+}
+
+impl Wiring {
+    fn new() -> Arc<Wiring> {
+        Arc::new(Wiring {
+            word: Wake::new().unwrap(),
+            pulled: AtomicBool::new(false),
+            pulling: AtomicBool::new(false),
+            default_named: AtomicBool::new(true),
+            default_refuses: AtomicBool::new(false),
+            heard_device: AtomicBool::new(false),
+            heard_default: AtomicBool::new(false),
+            default_moved: AtomicBool::new(false),
+            opens: AtomicU32::new(0),
+            stops: AtomicU32::new(0),
+            resets: AtomicU32::new(0),
+        })
+    }
+
+    /// The device goes (surprise removal), and Windows says so.
+    fn pull(&self) {
+        self.pulled.store(true, Ordering::SeqCst);
+        self.device_changed();
+    }
+
+    /// The device goes with no word from Windows: its signal stops after the period it is in.
+    fn pull_quietly(&self) {
+        self.pulling.store(true, Ordering::SeqCst);
+    }
+
+    /// Windows says a device changed: this one, or any other.
+    fn device_changed(&self) {
+        self.heard_device.store(true, Ordering::SeqCst);
+        self.word.set();
+    }
+
+    /// Windows says the default output changed; `really`: another one is the default now.
+    fn default_changed(&self, really: bool) {
+        if really {
+            self.default_moved.store(true, Ordering::SeqCst);
+        }
+        self.heard_default.store(true, Ordering::SeqCst);
+        self.word.set();
+    }
+
+    fn opens(&self) -> u32 {
+        self.opens.load(Ordering::SeqCst)
+    }
+
+    /// Opens, stops and resets so far.
+    fn calls(&self) -> (u32, u32, u32) {
+        (self.opens(), self.stops.load(Ordering::SeqCst), self.resets.load(Ordering::SeqCst))
+    }
+}
+
+/// A paced silent output on a device the test pulls out or moves, through its [`Wiring`]. It
+/// signals once a device period (10 ms) while it plays, as a sound card does, and not at all once
+/// its device went. Its opens fail as a WasapiOutput's do: with no output found while Windows has
+/// named no default, and as in use when another app holds the default alone.
+struct Wired {
+    inner: NullOutput,
+    wiring: Arc<Wiring>,
+    running: bool,
+    /// The format of the latest open, which a stream on the next default takes on.
+    format: Option<Format>,
+}
+
+fn gone() -> Error {
+    Error::new(ErrorKind::Output, "The audio output was disconnected.")
+}
+
+fn none_found() -> Error {
+    Error::new(ErrorKind::NoOutput, "No audio output is available.")
+}
+
+fn in_use() -> Error {
+    Error::new(ErrorKind::Output, "The audio output is in use by another app.")
+}
+
+impl Wired {
+    fn check(&self) -> Result<(), Error> {
+        if self.wiring.pulled.load(Ordering::SeqCst) {
+            return Err(gone());
+        }
+        Ok(())
+    }
+}
+
+/// Waits on the player's wake and Windows' word; true when either was set.
+fn wait_either(wake: &Wake, word: &Wake, timeout: Duration) -> bool {
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    let handles = [HANDLE(wake.raw()), HANDLE(word.raw())];
+    let ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+    // SAFETY: both events outlive the wait.
+    unsafe { WaitForMultipleObjects(&handles, false, ms) != WAIT_TIMEOUT }
+}
+
+impl AudioOutput for Wired {
+    fn open(&mut self, format: Format) -> Result<(), Error> {
+        let w = &self.wiring;
+        w.opens.fetch_add(1, Ordering::SeqCst);
+        self.running = false;
+        // What was heard before an open is settled by it, as in a WasapiOutput.
+        w.heard_device.store(false, Ordering::SeqCst);
+        w.heard_default.store(false, Ordering::SeqCst);
+        w.default_moved.store(false, Ordering::SeqCst);
+        if w.pulled.load(Ordering::SeqCst) {
+            if !w.default_named.load(Ordering::SeqCst) {
+                return Err(none_found());
+            }
+            if w.default_refuses.load(Ordering::SeqCst) {
+                return Err(in_use());
+            }
+            // On another device now.
+            w.pulled.store(false, Ordering::SeqCst);
+        }
+        self.format = Some(format);
+        self.inner.open(format)
+    }
+    fn writable(&mut self) -> Result<usize, Error> {
+        self.check()?;
+        self.inner.writable()
+    }
+    fn queued(&mut self) -> Result<usize, Error> {
+        self.check()?;
+        self.inner.queued()
+    }
+    fn write(&mut self, samples: &[f32]) -> Result<(), Error> {
+        self.check()?;
+        self.inner.write(samples)
+    }
+    fn start(&mut self) -> Result<(), Error> {
+        self.check()?;
+        self.running = true;
+        self.inner.start()
+    }
+    fn stop(&mut self) -> Result<(), Error> {
+        self.wiring.stops.fetch_add(1, Ordering::SeqCst);
+        self.running = false;
+        self.inner.stop()
+    }
+    fn reset(&mut self) -> Result<(), Error> {
+        self.wiring.resets.fetch_add(1, Ordering::SeqCst);
+        self.inner.reset()
+    }
+    fn wait(&mut self, wake: &Wake, timeout: Duration) {
+        let w = &self.wiring;
+        let deadline = Instant::now() + timeout;
+        if self.running && !w.pulled.load(Ordering::SeqCst) {
+            if wait_either(wake, &w.word, timeout.min(Duration::from_millis(10))) {
+                return;
+            }
+            // The period passed: the device signals, unless it went meanwhile.
+            if w.pulling.swap(false, Ordering::SeqCst) {
+                w.pulled.store(true, Ordering::SeqCst);
+            }
+            if !w.pulled.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+        // Stopped, or the device went and never signals: only the wake, Windows' word or the
+        // time running out end the wait.
+        wait_either(wake, &w.word, deadline.saturating_duration_since(Instant::now()));
+    }
+    fn moved(&mut self) -> Result<bool, Error> {
+        let w = &self.wiring;
+        let device = w.heard_device.swap(false, Ordering::SeqCst);
+        let default = w.heard_default.swap(false, Ordering::SeqCst);
+        if device && w.pulled.load(Ordering::SeqCst) {
+            return Err(gone());
+        }
+        if default && w.default_moved.swap(false, Ordering::SeqCst) {
+            // A stream on the new default takes the old one's place: stopped and empty.
+            let format = self.format.expect("a stream is open");
+            self.open(format)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn outputs_changed(&mut self) -> bool {
+        let w = &self.wiring;
+        let device = w.heard_device.swap(false, Ordering::SeqCst);
+        w.heard_default.swap(false, Ordering::SeqCst) || device
+    }
+    fn close(&mut self) {
+        self.running = false;
+        self.inner.close()
+    }
+}
+
+/// Starts a book of `seconds` on a [`Wired`] output at real time, and waits until it has played
+/// a moment.
+fn wired(dir: &Scratch, seconds: f64) -> (Player, Events, Arc<Wiring>) {
+    let tracks = book(dir, &[(330.0, seconds)]);
+    let wiring = Wiring::new();
+    let out = Wired { inner: NullOutput::paced(1.0), wiring: Arc::clone(&wiring), running: false, format: None };
+    let (tx, rx) = channel();
+    let mut ev = Events::new(rx);
+    let player = Player::start_with_output(tracks, 0.0, 1.0, 100, tx, Box::new(out)).unwrap();
+    ev.wait_for(Duration::from_secs(5), |e| matches!(e, Event::Playing { .. }));
+    ev.drain_for(Duration::from_millis(300));
+    (player, ev, wiring)
+}
+
+/// Waits until the book is heard past `book_time`: it plays on.
+fn plays_past(ev: &mut Events, book_time: f64) {
+    ev.wait_for(Duration::from_secs(5), |e| matches!(e, Event::Position { book_time: t } if *t > book_time));
+}
+
+fn no_errors(ev: &Events) {
+    assert!(!ev.events().iter().any(|e| matches!(e, Event::Error { .. } | Event::Paused { .. })), "{:#?}", ev.events());
+}
+
+/// A device that goes never signals its stream again. Windows says it went, and that wakes the
+/// player: it falls back on the default output then, not when its wait on the output (2 s) runs
+/// out, and plays on.
+#[test]
+fn a_device_that_goes_is_fallen_back_from_as_windows_says_so() {
+    let _lock = budget_lock();
+    let dir = Scratch::new("pulled");
+    let (player, mut ev, wiring) = wired(&dir, 8.0);
+    let pulled = Instant::now();
+    wiring.pull();
+    ev.wait_for(Duration::from_secs(5), |e| *e == Event::OutputFellBack { on_default: true });
+    let took = pulled.elapsed();
+    println!("budget: a device that went, to playing on the default, in {took:?}");
+    assert!(took < Duration::from_millis(250), "fell back after {took:?}");
+    assert_eq!(wiring.opens(), 2, "opened once more");
+    plays_past(&mut ev, player.position() + 0.3);
+    no_errors(&ev);
+    player.close();
+}
+
+/// With no word from Windows, the wait on the output is still a safety net: the loss is noticed
+/// when it runs out.
+#[test]
+fn a_device_that_goes_with_no_word_is_noticed_when_the_wait_runs_out() {
+    let _lock = budget_lock();
+    let dir = Scratch::new("pulled-quietly");
+    let (player, mut ev, wiring) = wired(&dir, 8.0);
+    let pulled = Instant::now();
+    wiring.pull_quietly();
+    ev.wait_for(Duration::from_secs(6), |e| *e == Event::OutputFellBack { on_default: true });
+    let took = pulled.elapsed();
+    assert!(took > Duration::from_millis(1500) && took < Duration::from_secs(4), "fell back after {took:?}");
+    plays_past(&mut ev, player.position() + 0.3);
+    no_errors(&ev);
+    player.close();
+}
+
+/// Windows' word of a change that is not about the stream (another device, the default named
+/// again as the same one, said several times over) costs the player a look: it plays on with no
+/// reopen, no stop and nothing said.
+#[test]
+fn a_word_about_another_change_keeps_playing_with_no_reopen() {
+    let _lock = budget_lock();
+    let dir = Scratch::new("other-change");
+    let (player, mut ev, wiring) = wired(&dir, 8.0);
+    let before = wiring.calls();
+    let at = player.position();
+    for _ in 0..5 {
+        wiring.device_changed();
+        wiring.default_changed(false);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    plays_past(&mut ev, at + 0.5);
+    assert_eq!(wiring.calls(), before, "(opens, stops, resets) changed");
+    assert!(!ev.events().iter().any(|e| matches!(e, Event::OutputFellBack { .. })), "{:#?}", ev.events());
+    no_errors(&ev);
+    let pos = positions(&ev.events());
+    assert!(pos.windows(2).all(|w| w[1] >= w[0]), "{pos:?}");
+    player.close();
+}
+
+/// A book with no output chosen follows Windows' default: when Windows makes another output the
+/// default, the player opens again there at once, at the same place, says nothing (nothing
+/// failed) and plays on.
+#[test]
+fn a_default_that_moves_takes_the_book_along_at_once() {
+    let _lock = budget_lock();
+    let dir = Scratch::new("default-moved");
+    let (player, mut ev, wiring) = wired(&dir, 8.0);
+    assert_eq!(wiring.opens(), 1);
+    let at = player.position();
+    let moved = Instant::now();
+    wiring.default_changed(true);
+    while wiring.opens() < 2 {
+        assert!(moved.elapsed() < Duration::from_secs(2), "never opened again");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let took = moved.elapsed();
+    println!("budget: the default moved, to opening it, in {took:?}");
+    assert!(took < Duration::from_millis(100), "opened again after {took:?}");
+    plays_past(&mut ev, at + 0.5);
+    assert_eq!(wiring.opens(), 2, "opened once");
+    assert!((player.position() - at) < 2.0, "it skipped ahead: {at} to {}", player.position());
+    assert!(!ev.events().iter().any(|e| matches!(e, Event::OutputFellBack { .. })), "{:#?}", ev.events());
+    no_errors(&ev);
+    player.close();
+}
+
+/// A device that went may leave Windows a moment behind in naming the next default: the open
+/// that fails then is tried again on Windows' next word, and the book plays on, with no error.
+#[test]
+fn a_lost_output_opens_again_as_windows_names_the_next_default() {
+    let _lock = budget_lock();
+    let dir = Scratch::new("named-later");
+    let (player, mut ev, wiring) = wired(&dir, 8.0);
+    wiring.default_named.store(false, Ordering::SeqCst);
+    wiring.pull();
+    // The open failed, and nothing came of it yet: no fall back, and no error either.
+    let meanwhile = ev.drain_for(Duration::from_millis(200));
+    assert!(!meanwhile.iter().any(|e| matches!(e, Event::OutputFellBack { .. } | Event::Error { .. })), "{meanwhile:#?}");
+    assert!(wiring.opens() >= 2, "not tried at once");
+    let named = Instant::now();
+    wiring.default_named.store(true, Ordering::SeqCst);
+    wiring.default_changed(true);
+    ev.wait_for(Duration::from_secs(5), |e| *e == Event::OutputFellBack { on_default: true });
+    let took = named.elapsed();
+    assert!(took < Duration::from_millis(100), "opened {took:?} after Windows named the default");
+    plays_past(&mut ev, player.position() + 0.3);
+    no_errors(&ev);
+    player.close();
+}
+
+/// A lost output Windows names nothing for is tried until the wait runs out, then the book
+/// stops on the error, as before.
+#[test]
+fn a_lost_output_with_nothing_to_open_stops_the_book_when_the_wait_runs_out() {
+    let _lock = budget_lock();
+    let dir = Scratch::new("nothing-named");
+    let (player, mut ev, wiring) = wired(&dir, 8.0);
+    wiring.default_named.store(false, Ordering::SeqCst);
+    let pulled = Instant::now();
+    wiring.pull();
+    ev.wait_for(Duration::from_secs(6), |e| matches!(e, Event::Error { fatal: true, .. }));
+    let took = pulled.elapsed();
+    assert!(took > Duration::from_millis(1500) && took < Duration::from_secs(4), "stopped after {took:?}");
+    ev.wait_for(Duration::from_secs(1), |e| matches!(e, Event::Paused { .. }));
+    assert!(player.is_paused());
+    assert!(!ev.events().iter().any(|e| matches!(e, Event::OutputFellBack { .. })), "{:#?}", ev.events());
+    player.close();
+}
+
+/// Waits until the output was opened `n` times in all: a lost one is tried at once.
+fn opened(wiring: &Wiring, n: u32) {
+    let since = Instant::now();
+    while wiring.opens() < n {
+        assert!(since.elapsed() < Duration::from_millis(500), "opened {} times, not {n}", wiring.opens());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// While a lost output waits for Windows to name another, a control call wakes the player and
+/// opens nothing, and each word from Windows costs one open, whatever it was about. However many
+/// come, the book lands on the default once Windows names it within the wait, with no error.
+#[test]
+fn a_lost_output_waits_out_control_calls_and_words_and_lands_once_the_default_is_named() {
+    let _lock = budget_lock();
+    let dir = Scratch::new("calls-while-lost");
+    let (player, mut ev, wiring) = wired(&dir, 8.0);
+    wiring.default_named.store(false, Ordering::SeqCst);
+    let pulled = Instant::now();
+    wiring.pull();
+    // Opened again at once, which failed: Windows has named no default yet.
+    opened(&wiring, 2);
+    let tried = wiring.opens();
+    // Many control calls, each waking the player: none opens the output.
+    for i in 0..12 {
+        player.set_volume(if i % 2 == 0 { 80 } else { 90 });
+        player.set_speed(if i % 2 == 0 { 1.25 } else { 1.0 });
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(wiring.opens(), tried, "a control call opened the output");
+    // Words from Windows about other devices: a look each, and an open that fails. Words close
+    // together may be one look.
+    for _ in 0..4 {
+        wiring.device_changed();
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let looked = wiring.opens() - tried;
+    assert!((1..=4).contains(&looked), "{looked} opens for 4 words");
+    ev.drain_for(Duration::from_millis(10));
+    let said = ev.events();
+    assert!(!said.iter().any(|e| matches!(e, Event::OutputFellBack { .. } | Event::Error { .. } | Event::Paused { .. })), "{said:#?}");
+    // Windows names the default, well within the wait.
+    assert!(pulled.elapsed() < Duration::from_millis(1500), "the calls took {:?}: past the wait", pulled.elapsed());
+    let named = Instant::now();
+    wiring.default_named.store(true, Ordering::SeqCst);
+    wiring.default_changed(true);
+    ev.wait_for(Duration::from_secs(5), |e| *e == Event::OutputFellBack { on_default: true });
+    let took = named.elapsed();
+    assert!(took < Duration::from_millis(100), "opened {took:?} after Windows named the default");
+    plays_past(&mut ev, player.position() + 0.3);
+    no_errors(&ev);
+    assert_eq!((player.volume(), player.speed()), (90, 1.0));
+    player.close();
+}
+
+/// Windows may name the next default with no word the player hears: the open as the wait runs
+/// out finds it, and the book plays on with no error.
+#[test]
+fn a_default_named_with_no_word_is_found_as_the_wait_runs_out() {
+    let _lock = budget_lock();
+    let dir = Scratch::new("named-quietly");
+    let (player, mut ev, wiring) = wired(&dir, 8.0);
+    wiring.default_named.store(false, Ordering::SeqCst);
+    let pulled = Instant::now();
+    wiring.pull();
+    std::thread::sleep(Duration::from_millis(300));
+    wiring.default_named.store(true, Ordering::SeqCst);
+    let meanwhile = ev.drain_for(Duration::from_millis(900));
+    assert!(!meanwhile.iter().any(|e| matches!(e, Event::OutputFellBack { .. } | Event::Error { .. })), "{meanwhile:#?}");
+    ev.wait_for(Duration::from_secs(5), |e| *e == Event::OutputFellBack { on_default: true });
+    let took = pulled.elapsed();
+    assert!(took > Duration::from_millis(1500) && took < Duration::from_secs(4), "opened after {took:?}");
+    plays_past(&mut ev, player.position() + 0.3);
+    no_errors(&ev);
+    player.close();
+}
+
+/// A pause while a lost output waits for Windows pauses at once, not when the wait runs out, and
+/// says nothing of the output: no error comes, then or later. The resume opens it, says where it
+/// landed, and plays on.
+#[test]
+fn a_pause_while_a_lost_output_waits_pauses_at_once_and_the_resume_opens_it() {
+    let _lock = budget_lock();
+    let dir = Scratch::new("paused-while-lost");
+    let (player, mut ev, wiring) = wired(&dir, 8.0);
+    wiring.default_named.store(false, Ordering::SeqCst);
+    wiring.pull();
+    opened(&wiring, 2);
+    let paused = Instant::now();
+    player.pause();
+    ev.wait_for(Duration::from_secs(3), |e| matches!(e, Event::Paused { .. }));
+    let took = paused.elapsed();
+    println!("budget: a pause while the output is lost, to Paused, in {took:?}");
+    assert!(took < Duration::from_millis(250), "paused after {took:?}");
+    assert!(player.is_paused());
+    // It stays paused past the wait, and nothing is said: the output is the resume's to open.
+    let later = ev.drain_for(Duration::from_millis(2200));
+    assert!(later.is_empty(), "{later:#?}");
+    let opens = wiring.opens();
+    // Windows names a default meanwhile.
+    wiring.default_named.store(true, Ordering::SeqCst);
+    let resumed = Instant::now();
+    player.resume();
+    ev.wait_for(Duration::from_secs(2), |e| *e == Event::OutputFellBack { on_default: true });
+    ev.wait_for(Duration::from_secs(2), |e| matches!(e, Event::Playing { .. }));
+    let took = resumed.elapsed();
+    assert!(took < Duration::from_millis(250), "playing {took:?} after the resume");
+    assert_eq!(wiring.opens(), opens + 1, "opened once, on the resume");
+    plays_past(&mut ev, player.position() + 0.3);
+    assert!(!ev.events().iter().any(|e| matches!(e, Event::Error { .. })), "{:#?}", ev.events());
+    player.close();
+}
+
+/// An open no word from Windows can fix (another app holds the default alone) stops the book at
+/// once with the error, not when the wait runs out.
+#[test]
+fn a_lost_output_whose_default_another_app_holds_stops_the_book_at_once() {
+    let _lock = budget_lock();
+    let dir = Scratch::new("default-held");
+    let (player, mut ev, wiring) = wired(&dir, 8.0);
+    wiring.default_refuses.store(true, Ordering::SeqCst);
+    let pulled = Instant::now();
+    wiring.pull();
+    ev.wait_for(Duration::from_secs(3), |e| matches!(e, Event::Error { fatal: true, .. }));
+    let took = pulled.elapsed();
+    assert!(took < Duration::from_millis(250), "stopped after {took:?}");
+    ev.wait_for(Duration::from_secs(1), |e| matches!(e, Event::Paused { .. }));
+    assert!(player.is_paused());
+    assert_eq!(wiring.opens(), 2, "tried once, at once");
+    assert!(!ev.events().iter().any(|e| matches!(e, Event::OutputFellBack { .. })), "{:#?}", ev.events());
     player.close();
 }

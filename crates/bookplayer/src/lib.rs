@@ -33,7 +33,9 @@
 //! - [`Sonic`]: a Rust port of Bill Cox's Sonic speech speed change (Apache-2.0, see NOTICE.md).
 //! - [`AudioOutput`]: where the audio goes. [`WasapiOutput`] is the chosen device (or the default
 //!   one) in shared, event-driven mode, [`devices`] lists them and [`watch_devices`] hears Windows
-//!   say they changed; [`NullOutput`] has no device, for tests.
+//!   say they changed; [`NullOutput`] has no device, for tests. A [`WasapiOutput`] hears Windows too
+//!   while it is open, so a device that goes is fallen back from at once, and one with no device
+//!   chosen follows Windows' default output as it changes.
 //!
 //! Threads: every [`Player`] method returns at once except [`Player::close`] (and drop), which
 //! waits for the player's threads, at most about two seconds. [`Decoder`] methods block on the
@@ -120,6 +122,9 @@ pub enum Event {
     /// The output in use failed and playback went on after opening it again. Nothing stopped:
     /// this is news for whoever chose the output. `on_default` says where it landed: on the
     /// system default output (the chosen device was gone, as headphones were unplugged), or on
-    /// the chosen device again (the stream failed but the device is still there).
+    /// the chosen device again (the stream failed but the device is still there). An output with
+    /// no device chosen that moves with Windows' default output says nothing: nothing failed. A
+    /// pause that came while the output waited to be opened again pauses at once, and this comes
+    /// after the resume opens it.
     OutputFellBack { on_default: bool },
 }
