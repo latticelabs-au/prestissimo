@@ -2176,7 +2176,7 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_queue_read_on_its_own_thread_is_taken_in_and_the_engine_warms_with_its_song() {
+    fn a_kept_queue_read_on_its_own_thread_is_taken_in_without_holding_the_warm_up_back() {
         let dir = queue_dir("restore");
         let path = dir.join("queue.json");
         let mut q = crate::queue::Queue::default();
@@ -2184,9 +2184,11 @@ mod tests {
         q.jump(4);
         queue_file::save(&path, &queue_file::Snapshot { queue: q.parts(), station: None, live: Vec::new() }).unwrap();
         let (mut app, n) = app_with_inbox(10);
-        app.expect_queue_restore();
         app.enable_auto_warm();
-        assert!(app.engine().sent.iter().all(|c| !matches!(c, Command::Warm { .. })), "not warmed while the queue is being read");
+        let warms = |app: &TestApp| -> Vec<Command> { app.engine().sent.iter().filter(|c| matches!(c, Command::Warm { .. })).cloned().collect() };
+        assert_eq!(warms(&app), [Command::Warm { catalog_id: "c0".into() }], "warmed at once, before the queue has been read");
+        // The engine is up before the queue comes: the loop takes its events first.
+        app.engine_mut().events.push_back(Event::Ready { startup_ms: 900 });
         let link = WindowLink::attached_for_tests(200, 60);
         let mut term = terminal(200, 60);
         {
@@ -2200,8 +2202,9 @@ mod tests {
         drive(&mut app, &mut term, parts(&link), NEVER);
         quitter.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        let warms: Vec<Command> = app.engine().sent.iter().filter(|c| matches!(c, Command::Warm { .. })).cloned().collect();
-        assert_eq!(warms, [Command::Warm { catalog_id: "c4".into() }], "warmed with the queue's song, not the library's first");
+        assert_eq!(warms(&app), [Command::Warm { catalog_id: "c0".into() }], "no second warm-up for the queue's song");
+        let held: Vec<&Command> = app.engine().sent.iter().filter(|c| matches!(c, Command::Prefetch { catalog_ids, from: Some(f), held: true } if catalog_ids.first().map(String::as_str) == Some("c4") && *f == 0.0)).collect();
+        assert_eq!(held.len(), 1, "the engine is sent the queue's song to build, paused at its start: {:?}", app.engine().sent);
         assert_eq!((app.queue().len(), app.queue().pos()), (10, Some(4)));
         assert_eq!((app.player().state, app.player().position), (PlayState::Paused, 0.0));
         let buf = term.backend().buffer();
@@ -2216,7 +2219,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&path, b"{\"version\": 1, \"songs\": [").unwrap();
         let (mut app, n) = app_with_inbox(10);
-        app.expect_queue_restore();
         app.enable_auto_warm();
         let link = WindowLink::new();
         let mut term = terminal(200, 60);

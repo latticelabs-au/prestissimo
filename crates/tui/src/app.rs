@@ -504,9 +504,6 @@ pub struct App<C, E> {
     /// this app was built: what the engine says of it waits until the song is in the queue
     /// ([`App::hold_engine_events_for_started_play`]), or it would be taken for a stale report.
     engine_events_held: bool,
-    /// A kept queue is being read ([`App::expect_queue_restore`]): the engine is not warmed until it
-    /// has come.
-    queue_restoring: bool,
     /// The queue was restored and nothing has played since: it asks for nothing (no Autoplay songs,
     /// no more of a station's) and the media overlay leaves it out ([`queue_keep`]).
     queue_idle: bool,
@@ -646,7 +643,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             open_wanted: None,
             plugins_loaded: false,
             hand_over_waiting: false,
-            queue_restoring: false,
             queue_idle: false,
             queue_kept: (0, 0),
             engine_events_held: false,
@@ -744,10 +740,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Warms a stopped engine, at most once per [`WARM_RETRY`], unless it reported that no song
     /// can play. Not while a hand-over waits to be taken in (the song handed over is what to
-    /// warm with) or a kept queue is being read (its current song is), and never for the demo's
-    /// songs.
+    /// warm with), and never for the demo's songs. A kept queue that is being read does not hold
+    /// it: the warm-up starts at once, as it does with none kept ([`queue_keep`]).
     fn maybe_warm(&mut self) {
-        if !self.auto_warm || self.player.engine_alive || self.player.halted || self.plugin_open() || self.hand_over_waiting || self.queue_restoring || self.demo {
+        if !self.auto_warm || self.player.engine_alive || self.player.halted || self.plugin_open() || self.hand_over_waiting || self.demo {
             return;
         }
         if self.last_warm.is_some_and(|t| t.elapsed() < WARM_RETRY) {

@@ -279,10 +279,6 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     if window_started_it {
         app.expect_window();
     }
-    if restoring {
-        // The warm-up below, and a window's, wait for the queue's current song to warm with.
-        app.expect_queue_restore();
-    }
     // Started for a window that opens in a plugin's mode: Apple Music's sign-in and library sync
     // wait for its own mode. The plugin loads after the first frame ([`launch`]); should it not,
     // Apple Music's mode is what is on screen, and the sync is let go then.

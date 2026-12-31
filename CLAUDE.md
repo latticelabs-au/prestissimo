@@ -333,11 +333,11 @@ Four executables, all built into `target\release` and expected to sit in one fol
       shut down. It is restored as the player starts: `main.rs` starts `restore_in_background` (a
       thread that reads and checks the file, and logs one line to `headless.log` for a file it
       ignores) right after the pipe is served, and the result arrives as `Update::QueueRestored`, in
-      the first frame if it is read by then. Until it arrives (`App::expect_queue_restore`) the
-      engine is not warmed, so the warm-up is of the queue's song and not the library's first. The
-      queue comes back paused at the start of its current song with no track in the engine, as a
-      paused song after a take-over does, so the engine's Ready sends the held Prefetch (issue #101)
-      and Space plays it from 0:00. It is applied only to a player with an empty queue that has not
+      the first frame if it is read by then. The engine's warm-up never waits for it (it starts at
+      once, with the library's first song, as with no queue kept, so a big queue's parse delays
+      nothing). The queue comes back paused at the start of its current song with no track in the
+      engine, as a paused song after a take-over does, so the held Prefetch (issue #101) goes as the
+      restore arrives, or as the engine's Ready does, and Space plays it from 0:00. It is applied only to a player with an empty queue that has not
       played, and never in a player that took a queue over (`handed`) or in the demo. Until a song
       of it plays (`queue_idle`), it asks for no Autoplay songs and no more of a station's, and the
       media overlay leaves it out (`App::overlay_playing`). Budgets the tests hold: the snapshot of

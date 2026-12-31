@@ -12,15 +12,17 @@
 //! It is restored as the player starts, from a file read and checked on a thread of its own
 //! ([`crate::queue_file::restore_in_background`]). The first frame never waits for it: it arrives
 //! through the inbox, as one more update, and a read that is done by the first pass is in the first
-//! frame. Until it has come, the engine is not warmed ([`App::expect_queue_restore`]), so that the
-//! warm-up is of the song the queue is on and not of the library's first one.
+//! frame. The engine's warm-up does not wait for it: it starts at once, with the library's first
+//! song, as it does with no queue kept, so a big queue's parse never delays the engine (or an Enter
+//! in the first seconds). The queue's own song is built by the held Prefetch ([`App::send_prefetch`])
+//! that goes as the restore arrives, or as the engine's Ready does.
 //!
 //! What comes back is the queue as it was and nothing playing: the current song is paused at its
 //! start, with no track in the engine, exactly as a paused song after a take-over is
-//! ([`crate::app::hand_over`]). The engine is warmed with it, and as it answers it is sent the song
-//! to build paused at 0:00 and the songs after it, so Space (or Next) starts at once. The place
-//! the song had reached is never kept. A player that took a queue over from another player of
-//! another build has that queue, and restores none.
+//! ([`crate::app::hand_over`]). The engine is sent the song to build paused at 0:00 and the songs
+//! after it, so Space (or Next) starts at once. The place the song had reached is never kept. A
+//! player that took a queue over from another player of another build has that queue, and restores
+//! none.
 //!
 //! Until something plays, a restored queue asks for nothing (no Autoplay songs, no more of a
 //! station's songs: the network is not touched for a queue nobody started), and the media overlay
@@ -40,12 +42,6 @@ use std::hash::{Hash, Hasher};
 pub type QueueStamp = (u64, u64);
 
 impl<C: Catalog, E: EngineLink> App<C, E> {
-    /// A kept queue is being read ([`crate::queue_file::restore_in_background`]): the engine is
-    /// not warmed until it has come ([`App::queue_restored`]), whatever it holds.
-    pub fn expect_queue_restore(&mut self) {
-        self.queue_restoring = true;
-    }
-
     /// Changes whenever the queue or the station it plays from does, and is the same while they
     /// stay as they are. O(1): two integers.
     pub fn queue_stamp(&self) -> QueueStamp {
@@ -76,10 +72,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// What was kept of the queue has been read (None: nothing to restore). It becomes the queue,
     /// with nothing playing, only if nothing has taken the queue meanwhile: a song played, or songs
-    /// queued, or a queue handed over, before it arrived are what the person chose last.
-    /// Either way the engine is warmed now, with the current song if there is one.
+    /// queued, or a queue handed over, before it arrived are what the person chose last. The
+    /// engine was warmed already (see the module's words): it is sent the queue's songs to build
+    /// now if it is up, or as its Ready comes.
     pub(super) fn queue_restored(&mut self, restored: Option<Box<Restored>>) {
-        self.queue_restoring = false;
         let free = self.queue.is_empty() && self.player.state == PlayState::Stopped && !self.hand_over_waiting;
         if let Some(restored) = restored.filter(|r| free && !r.queue.is_empty()) {
             let Restored { queue, station, live } = *restored;
@@ -106,8 +102,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             self.queue_kept = self.queue_stamp();
             self.dirty = true;
         }
-        self.maybe_warm();
-        self.update_prefetch();
+        // Nothing is sent for an empty set, so an engine that just came up is not told a thing.
+        self.send_prefetch(false);
     }
 
     /// What the media overlay shows: [`App::now_playing`], except a restored queue that nothing
@@ -195,11 +191,12 @@ mod tests {
         queue_file::decode(&bytes).unwrap()
     }
 
-    /// A player that starts: the warm-up on, waiting for the queue that is being read.
+    /// A player that starts: the warm-up on, and the kept queue still being read. The engine is
+    /// warmed at once, with the library's first song: nothing waits for the queue.
     fn starting() -> TestApp {
         let mut b = app();
-        b.expect_queue_restore();
         b.enable_auto_warm();
+        assert_eq!(sent(&mut b), vec![Command::Warm { catalog_id: "c0".into() }], "warmed before any queue has come");
         b
     }
 
@@ -208,7 +205,6 @@ mod tests {
         let mut a = played(3);
         let restored = kept(&mut a);
         let mut b = starting();
-        assert!(sent(&mut b).is_empty(), "the engine is not warmed while the queue is being read");
         b.queue_restored(Some(Box::new(restored)));
         assert_eq!(ids(&b), ids(&a), "the songs, in the order they were to play");
         assert_eq!(cur(&b), "c3", "the song it was on");
@@ -216,9 +212,9 @@ mod tests {
         let p = b.player();
         assert_eq!((p.state, p.position, p.shown, p.duration, p.hold), (crate::app::PlayState::Paused, 0.0, 0.0, 200.0, Hold::Released), "paused at the start, not at 42 seconds");
         assert_eq!(b.queue_cursor.selected, b.queue().pos().unwrap(), "the queue view is on the current song");
-        // The engine is warmed with the current song, and as it comes up it is told to build the
-        // song at its start, and the two after it.
-        assert_eq!(sent(&mut b), vec![Command::Warm { catalog_id: "c3".into() }]);
+        // The engine was warmed already and is not warmed again; as it comes up it is told to build
+        // the song at its start, and the two after it.
+        assert!(sent(&mut b).is_empty(), "nothing more to the engine while it starts");
         b.on_engine_event(Event::Ready { startup_ms: 900 });
         let next = b.queue().upcoming_ids(2);
         assert_eq!(sent(&mut b), vec![Command::Prefetch { catalog_ids: vec!["c3".into(), next[0].clone(), next[1].clone()], from: Some(0.0), held: true }]);
@@ -262,13 +258,34 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_is_warmed_with_the_library_when_nothing_was_kept() {
+    fn the_warm_up_is_the_librarys_first_song_whether_or_not_a_queue_was_kept_and_never_waits_for_it() {
+        // Nothing kept: the engine was warmed as before, and the answer changes nothing.
         let mut b = starting();
-        assert!(sent(&mut b).is_empty());
         b.queue_restored(None);
-        assert_eq!(sent(&mut b), vec![Command::Warm { catalog_id: "c0".into() }], "as before: the first song of the library");
+        assert!(sent(&mut b).is_empty(), "no second warm-up, no prefetch of nothing");
+        b.on_engine_event(Event::Ready { startup_ms: 900 });
+        assert!(sent(&mut b).is_empty(), "an engine that just came up is sent nothing for an empty queue");
         assert!(b.queue().is_empty());
         assert_eq!(b.player().state, crate::app::PlayState::Stopped);
+        // A queue kept: still the library's first song for the warm-up (it was sent before the
+        // queue came, and `starting` checked that), and the queue's song is prefetched held.
+        let mut a = played(3);
+        let restored = kept(&mut a);
+        let mut c = starting();
+        c.queue_restored(Some(Box::new(restored)));
+        assert!(sent(&mut c).iter().all(|cmd| !matches!(cmd, Command::Warm { .. })), "the restore warms nothing");
+    }
+
+    #[test]
+    fn a_kept_queue_that_arrives_after_the_engine_is_up_is_prefetched_at_once() {
+        let mut a = played(3);
+        let restored = kept(&mut a);
+        let mut b = starting();
+        b.on_engine_event(Event::Ready { startup_ms: 900 });
+        assert!(sent(&mut b).is_empty());
+        b.queue_restored(Some(Box::new(restored)));
+        let next = b.queue().upcoming_ids(2);
+        assert_eq!(sent(&mut b), vec![Command::Prefetch { catalog_ids: vec!["c3".into(), next[0].clone(), next[1].clone()], from: Some(0.0), held: true }]);
     }
 
     #[test]
@@ -277,7 +294,7 @@ mod tests {
         let empty = Restored { queue: crate::queue::Queue::default(), station: None, live: vec![] };
         b.queue_restored(Some(Box::new(empty)));
         assert!(b.queue().is_empty());
-        assert_eq!(sent(&mut b), vec![Command::Warm { catalog_id: "c0".into() }]);
+        assert!(sent(&mut b).is_empty());
         assert!(!b.queue_unkept());
     }
 
@@ -397,16 +414,6 @@ mod tests {
         assert_eq!((now.song.name.as_str(), now.state.as_str(), now.position), ("Song 003", "paused", 0.0));
         key(&mut b, KeyCode::Char(' '));
         assert_eq!(b.overlay_playing().map(|n| n.song.name), Some("Song 003".to_string()));
-    }
-
-    #[test]
-    fn a_player_that_took_a_queue_over_restores_none() {
-        // main starts no read for it, so no restore ever arrives and the warm-up is the hand-over's.
-        let mut a = app();
-        a.hold_warm_up_for_hand_over();
-        a.enable_auto_warm();
-        assert!(sent(&mut a).is_empty());
-        assert!(!a.queue_restoring);
     }
 
     #[test]
