@@ -219,12 +219,12 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     // library opens and the app is built: it reaches the app through the inbox, in the first frame
     // if it is read by then, and holds nothing up. A player that took over from another keeps the
     // queue it was handed. The demo's songs are not Apple Music's: it keeps and restores nothing.
-    let queue_path = (!demo).then(prestissimo_tui::state::queue_path);
-    let restoring = handed.is_none() && queue_path.is_some();
-    if let (true, Some(path)) = (restoring, queue_path.clone()) {
+    let queue = prestissimo_tui::queue_file::plan(demo, handed.is_some(), prestissimo_tui::state::queue_path());
+    if let Some(path) = queue.restore {
         let n = notifier.clone();
         prestissimo_tui::queue_file::restore_in_background(path, log_headless, move |found| n.send(Update::QueueRestored(found.map(Box::new))));
     }
+    let queue_path = queue.keep;
     // The message window, with the media keys and the Windows media overlay: the player has no
     // terminal of its own, so the keyboard's play/pause and next keys are the only local control
     // when no window is open. SMTC comes up with the first song, not now: a prestissimo media
@@ -251,7 +251,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         if window_started_it {
             app.expect_window();
         }
-        return launch(app, Launch { state_path, queue_path: None, media_keys, link, notifier, handed, start_on: open });
+        return launch(app, Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on: open });
     }
 
     let lib_path = prestissimo_library::default_path();

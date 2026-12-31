@@ -68,6 +68,26 @@ pub struct Restored {
     pub live: Vec<String>,
 }
 
+/// What the player does about the queue file as it starts ([`plan`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// Where the queue is kept as it changes (the writer's file); None keeps nothing.
+    pub keep: Option<PathBuf>,
+    /// Where the last run's queue is read from, on a thread of its own; None reads nothing.
+    pub restore: Option<PathBuf>,
+}
+
+/// What a player does about `path`, the queue file. The demo's songs are not Apple Music's: it
+/// keeps and restores nothing. A player that took a queue over from another (`handed`) has that
+/// queue, so it reads none, but it keeps its own from the first change on. Any other player reads
+/// the file as it starts and keeps the queue as it changes.
+pub fn plan(demo: bool, handed: bool, path: PathBuf) -> Plan {
+    if demo {
+        return Plan { keep: None, restore: None };
+    }
+    Plan { keep: Some(path.clone()), restore: (!handed).then_some(path) }
+}
+
 /// What reading the file found.
 #[derive(Debug)]
 pub enum Read {
@@ -649,6 +669,16 @@ mod tests {
         let mut q = queue_of(20);
         q.set_shuffle(true, &mut rng);
         assert!(decode(&encoded(&snapshot(&q))).is_ok());
+    }
+
+    #[test]
+    fn a_plain_player_reads_and_keeps_the_queue_and_the_demo_and_a_handed_player_read_none() {
+        let path = PathBuf::from("queue.json");
+        let both = |keep: bool, restore: bool| Plan { keep: keep.then(|| path.clone()), restore: restore.then(|| path.clone()) };
+        assert_eq!(plan(false, false, path.clone()), both(true, true), "a plain player reads it as it starts and keeps it as it changes");
+        assert_eq!(plan(false, true, path.clone()), both(true, false), "one that took a queue over reads none: it has that queue, and keeps it from its first change");
+        assert_eq!(plan(true, false, path.clone()), both(false, false), "the demo's songs are not Apple Music's");
+        assert_eq!(plan(true, true, path.clone()), both(false, false));
     }
 
     #[test]
