@@ -24,6 +24,15 @@
 //! player that took a queue over from another player of another build has that queue, and restores
 //! none.
 //!
+//! A song of a restored queue that the engine cannot play (Apple took it off the catalogue after
+//! the queue was kept) is passed over, as a queue passes a song that cannot play: the error for the
+//! current song, while no song of the queue has played yet, moves the queue on to the next song
+//! ([`App::skip_unplayable_restored`]), which plays at once when the person had started the one that
+//! failed, and stays paused at its start when nobody had. Nothing is said on the status line for it.
+//! The engine's words do not say a song is gone (a network that is down fails every song alike), so
+//! at most [`RESTORED_SKIPS`] songs in a row are passed over: the next error is shown as any
+//! playback error is, and the queue is not walked to its end.
+//!
 //! Until something plays, a restored queue asks for nothing (no Autoplay songs, no more of a
 //! station's songs: the network is not touched for a queue nobody started), and the media overlay
 //! does not show it (a session with a paused song nobody played this run would be taken for the one
@@ -36,6 +45,11 @@ use crate::pages::StationPlay;
 use crate::queue_file::{Restored, Snapshot};
 use prestissimo_protocol::control::NowPlaying;
 use std::hash::{Hash, Hasher};
+
+/// How many songs of a restored queue, one after another, are passed over for the engine's error
+/// before it is shown as any other: a song taken off the catalogue is one, an album a few, and a
+/// network that is down is every song, which must not walk the queue to its end.
+const RESTORED_SKIPS: u8 = 3;
 
 /// What says whether the queue changed since it was kept: the queue's revision, and a number for
 /// the station playing (0 for none).
@@ -84,6 +98,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         if let Some(restored) = restored.filter(|r| free && !r.queue.is_empty()) {
             let Restored { queue, station, live } = *restored;
             self.queue.adopt(queue);
+            self.restored_skips = (self.queue.rev(), RESTORED_SKIPS);
             self.pages.live.extend(live);
             self.pages.station = station.map(StationPlay::kept);
             self.queue_idle = true;
@@ -108,6 +123,50 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
         // Nothing is sent for an empty set, so an engine that just came up is not told a thing.
         self.send_prefetch(false);
+    }
+
+    /// The engine could not play the queue's current song, and the queue is one restored from the
+    /// last run of which no song has played: it moves on to the next song, as a queue passes a song
+    /// that cannot play. The song the person had started (Space, Enter) goes on with the next one
+    /// at once; one nobody had (the engine only built it ahead) leaves the queue paused at the next
+    /// song's start. True when the error is dealt with and is not to be shown.
+    ///
+    /// It holds only for the queue as it was restored (any change the person makes ends it: the
+    /// next song they pick is theirs, and its error is shown), and for [`RESTORED_SKIPS`] songs.
+    pub(super) fn skip_unplayable_restored(&mut self) -> bool {
+        let (rev, left) = self.restored_skips;
+        if left == 0 || rev != self.queue.rev() {
+            return false;
+        }
+        let asked = match self.player.state {
+            PlayState::Loading => true,
+            PlayState::Paused => false,
+            _ => return false,
+        };
+        let Some(next) = self.queue.next_index(false).filter(|&i| Some(i) != self.queue.pos()) else {
+            // Nothing to move on to: a song nobody asked for is left alone, and one that was asked
+            // for says why it did not play, as any does.
+            return !asked;
+        };
+        self.queue.jump(next);
+        self.restored_skips = (self.queue.rev(), left - 1);
+        if asked {
+            self.start_current(None, true);
+        } else {
+            let duration = self.queue.current().map_or(0.0, |s| s.duration_ms as f64 / 1000.0);
+            let p = &mut self.player;
+            p.state = PlayState::Paused;
+            p.position = 0.0;
+            p.shown = 0.0;
+            p.duration = duration;
+            p.at = None;
+            p.hold = Hold::Released;
+        }
+        self.queue_cursor.selected = self.queue.pos().unwrap_or(0);
+        self.queue_cursor.fit(self.queue.len(), self.rows);
+        self.update_prefetch();
+        self.dirty = true;
+        true
     }
 
     /// What the media overlay shows: [`App::now_playing`], except a restored queue that nothing
@@ -193,6 +252,23 @@ mod tests {
         let mut bytes = Vec::new();
         queue_file::encode(&mut bytes, &snapshot).unwrap();
         queue_file::decode(&bytes).unwrap()
+    }
+
+    /// An app playing ten songs from `start`, in order, with no shuffle or repeat.
+    fn plain(start: usize) -> TestApp {
+        let mut a = app();
+        assert_eq!(a.handle_control(ControlRequest::Play { songs: (0..10).map(info).collect(), start }), ControlResponse::Ok);
+        a
+    }
+
+    /// The engine could not play the song.
+    fn failing(id: &str) -> Event {
+        Event::Error { catalog_id: Some(id.into()), message: "webPlayback HTTP 200: no assets (failureType 3, gone)".into(), fatal: false }
+    }
+
+    /// Nothing says a playback error on the status line.
+    fn no_error(app: &TestApp) -> bool {
+        app.status().is_none_or(|s| !s.contains("Playback error"))
     }
 
     /// A player that starts: the warm-up on, and the kept queue still being read. The engine is
@@ -455,6 +531,100 @@ mod tests {
         assert_eq!(snapshot.queue.pos, b.queue().pos());
     }
 
+    /// A restored queue's player, on the song it was on and with the engine up.
+    fn restored_on(start: usize) -> TestApp {
+        let mut b = starting();
+        b.queue_restored(Some(Box::new(kept(&mut plain(start)))));
+        b.on_engine_event(Event::Ready { startup_ms: 900 });
+        sent(&mut b);
+        b
+    }
+
+    #[test]
+    fn a_restored_song_the_engine_cannot_play_is_passed_over_for_the_next_one_with_no_error() {
+        let mut b = restored_on(3);
+        // Space plays the song that was current, and the engine cannot.
+        key(&mut b, KeyCode::Char(' '));
+        assert_eq!(sent(&mut b)[0], Command::Play { catalog_id: "c3".into(), position: None });
+        b.on_engine_event(failing("c3"));
+        assert_eq!(cur(&b), "c4", "on to the next song");
+        assert_eq!(b.player().state, PlayState::Loading, "which plays at once, as the person asked for a song to play");
+        assert_eq!(sent(&mut b)[0], Command::Play { catalog_id: "c4".into(), position: None });
+        assert!(no_error(&b), "nothing is said for a song nobody chose: {:?}", b.status());
+        assert!(b.queue_unkept(), "the new place is kept");
+        // It plays, and from then on the queue is the person's own: a failure is shown.
+        b.on_engine_event(Event::Playing { catalog_id: "c4".into(), position: 0.0, duration: 200.0, first_audio_ms: Some(80) });
+        key(&mut b, KeyCode::Char('n'));
+        b.on_engine_event(failing("c5"));
+        assert_eq!((cur(&b), b.player().state), ("c5".to_string(), PlayState::Stopped));
+        assert!(b.status().is_some_and(|s| s.starts_with("Playback error: ")), "{:?}", b.status());
+    }
+
+    #[test]
+    fn a_restored_song_the_engine_fails_to_build_ahead_is_passed_over_silently_and_stays_paused() {
+        let mut b = restored_on(3);
+        b.on_engine_event(failing("c3"));
+        assert_eq!(cur(&b), "c4");
+        let p = b.player();
+        assert_eq!((p.state, p.position, p.shown, p.duration, p.hold), (PlayState::Paused, 0.0, 0.0, 200.0, Hold::Released), "paused at the start of the next song, nothing played");
+        assert!(no_error(&b));
+        assert_eq!(b.queue_cursor.selected, b.queue().pos().unwrap(), "the queue view follows");
+        assert_eq!(sent(&mut b), vec![Command::Prefetch { catalog_ids: vec!["c4".into(), "c5".into(), "c6".into()], from: Some(0.0), held: true }], "the engine builds the new song, held at its start");
+        // Space plays that one.
+        key(&mut b, KeyCode::Char(' '));
+        assert_eq!(sent(&mut b)[0], Command::Play { catalog_id: "c4".into(), position: None });
+    }
+
+    #[test]
+    fn at_most_three_restored_songs_in_a_row_are_passed_over_and_the_next_error_is_shown() {
+        let mut b = restored_on(3);
+        key(&mut b, KeyCode::Char(' '));
+        for (failed, then) in [("c3", "c4"), ("c4", "c5"), ("c5", "c6")] {
+            b.on_engine_event(failing(failed));
+            assert_eq!(cur(&b), then);
+            assert_eq!(b.player().state, PlayState::Loading);
+            assert!(no_error(&b));
+        }
+        // A network that is down fails every song alike: the fourth is not passed over.
+        b.on_engine_event(failing("c6"));
+        assert_eq!((cur(&b), b.player().state), ("c6".to_string(), PlayState::Stopped));
+        assert!(b.status().is_some_and(|s| s.starts_with("Playback error: ")), "{:?}", b.status());
+    }
+
+    #[test]
+    fn a_song_the_person_picked_is_never_passed_over() {
+        // After the person changes the restored queue, the songs they start are theirs.
+        let mut b = restored_on(3);
+        key(&mut b, KeyCode::Char(' '));
+        key(&mut b, KeyCode::Char('n'));
+        b.on_engine_event(failing("c4"));
+        assert_eq!((cur(&b), b.player().state), ("c4".to_string(), PlayState::Stopped));
+        assert!(b.status().is_some_and(|s| s.starts_with("Playback error: ")), "{:?}", b.status());
+        // A queue nobody restored has no skips at all.
+        let mut c = plain(3);
+        c.on_engine_event(failing("c3"));
+        assert_eq!((cur(&c), c.player().state), ("c3".to_string(), PlayState::Stopped));
+        assert!(c.status().is_some_and(|s| s.starts_with("Playback error: ")), "{:?}", c.status());
+        // Nor is an error that names no song.
+        let mut d = restored_on(3);
+        d.on_engine_event(Event::Error { catalog_id: None, message: "slow".into(), fatal: false });
+        assert_eq!(cur(&d), "c3");
+    }
+
+    #[test]
+    fn a_restored_song_with_nothing_after_it_shows_its_error_only_when_it_was_asked_for() {
+        let mut b = restored_on(9);
+        // Built ahead and failed: nobody asked for it, nothing moves, nothing is said.
+        b.on_engine_event(failing("c9"));
+        assert_eq!((cur(&b), b.player().state), ("c9".to_string(), PlayState::Paused));
+        assert!(no_error(&b));
+        // Space asks for it, and there is nothing to move on to: it says why it did not play.
+        key(&mut b, KeyCode::Char(' '));
+        b.on_engine_event(failing("c9"));
+        assert_eq!((cur(&b), b.player().state), ("c9".to_string(), PlayState::Stopped));
+        assert!(b.status().is_some_and(|s| s.starts_with("Playback error: ")), "{:?}", b.status());
+    }
+
     #[test]
     fn the_snapshot_holds_what_is_kept() {
         let mut a = played(5);
@@ -501,13 +671,15 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_queue_with_an_unreadable_song_in_it_restores_the_playable_ones() {
+    fn a_kept_queue_with_a_row_that_has_no_id_restores_the_other_songs() {
+        // The writer never writes such a row (only songs with a catalogue id are queued): a file
+        // edited by hand, or damaged, may hold one.
         let mut a = played(3);
         let snapshot = a.take_queue_snapshot().unwrap();
         let mut bytes = Vec::new();
         queue_file::encode(&mut bytes, &snapshot).unwrap();
         let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        // The song after the current one in play order is no longer playable.
+        // The row after the current one in play order has no id.
         let at = a.queue().pos().unwrap() + 1;
         json["songs"][at]["id"] = "".into();
         let restored = queue_file::decode(json.to_string().as_bytes()).unwrap();

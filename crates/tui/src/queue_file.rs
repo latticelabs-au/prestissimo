@@ -27,8 +27,10 @@
 //! done on a thread started with the player, and the app takes the finished queue from its inbox
 //! ([`crate::inbox::Update::QueueRestored`]). A file that is missing, from another version,
 //! unreadable or that does not describe a queue is ignored (the last three with a line in
-//! `headless.log`); a song with no catalogue id is left out, as every queue leaves it out, and
-//! the current song becomes the next one that stays.
+//! `headless.log`); a row with no catalogue id (the writer never writes one, as only songs that
+//! have one are queued: a file edited by hand may) is left out, and the current song becomes the
+//! next one that stays. A song that Apple has taken off the catalogue since is not known here: the
+//! engine says so when it cannot play it ([`crate::app::App::skip_unplayable_restored`]).
 //!
 //! This module reads and writes files and knows nothing of the app.
 
@@ -285,8 +287,9 @@ pub fn decode(bytes: &[u8]) -> Result<Restored, String> {
         return Err("its Autoplay songs are not among its songs".into());
     }
     let repeat = if file.repeat.is_empty() { Repeat::Off } else { parse_repeat(&file.repeat).ok_or("its repeat is not one this build knows")? };
-    // A song with no catalogue id is left out, as every queue leaves it out. When the current song
-    // is one of them, the next song that stays is current (the last one, when none follows).
+    // A row with no catalogue id is left out (the writer writes none: only playable songs are
+    // queued). When the current song is one of them, the next song that stays is current (the last
+    // one, when none follows).
     let mut autoplay = file.autoplay.iter().copied().peekable();
     let mut entries: Vec<Entry> = Vec::with_capacity(n);
     let mut pos = None;
@@ -593,11 +596,12 @@ mod tests {
     }
 
     #[test]
-    fn a_song_with_no_catalogue_id_is_left_out_and_the_current_one_moves_on() {
+    fn a_row_with_no_catalogue_id_is_left_out_and_the_current_one_moves_on() {
+        // The writer writes no such row; a file edited by hand may hold one.
         let mut q = queue_of(6);
         q.jump(2);
         let mut json: serde_json::Value = serde_json::from_slice(&encoded(&snapshot(&q))).unwrap();
-        // Songs 2 (the current one) and 3 are no longer playable: the song after them is current.
+        // Rows 2 (the current song's) and 3 have no id: the song after them is current.
         for i in [2, 3] {
             json["songs"][i]["id"] = "".into();
         }

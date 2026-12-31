@@ -253,9 +253,11 @@ it from the beginning, never from where you stopped. Nothing plays by itself, an
 (or more of a station's) are asked for until a song of it plays. The queue is saved a second after
 it last changed, and once more as the player quits, so a crash or a shutdown keeps it too. It lives
 in `%LOCALAPPDATA%\prestissimo\queue.json` (on this PC only: it can be a few megabytes for a queue
-of 50,000 songs). A file Prestissimo cannot read is ignored, with a line in `headless.log`, and a
-song that has no catalogue id any more is left out, as every queue leaves it out. A plugin's place,
-such as Audiobooks' book and position, stays with the plugin.
+of 50,000 songs). A file Prestissimo cannot read is ignored, with a line in `headless.log`. A song
+that Apple has taken off the catalogue since is passed over: when it cannot play, the queue moves on
+to the next song and plays it, with no error for a song you did not choose (at most three in a row,
+so a network that is down does not walk the queue to its end). A plugin's place, such as
+Audiobooks' book and position, stays with the plugin.
 
 Settings › Playback has "Keep playing when the window closes", on by default. Off, closing the
 window quits Prestissimo, as closing it did before.

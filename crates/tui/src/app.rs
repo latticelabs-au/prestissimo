@@ -509,6 +509,9 @@ pub struct App<C, E> {
     queue_idle: bool,
     /// The queue as it was when it was last kept ([`App::queue_stamp`]).
     queue_kept: QueueStamp,
+    /// A restored queue's songs that the engine cannot play may be skipped until one of them plays
+    /// ([`queue_keep`]): the queue's revision they are counted at, and how many more may be.
+    restored_skips: (u64, u8),
     /// A window is on its way: one started this player and has not attached yet
     /// ([`App::expect_window`]), or one was answered `Ok` to its `Attach` and the connection's
     /// thread attaches the link a moment after ([`App::attach_pending`]).
@@ -645,6 +648,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             hand_over_waiting: false,
             queue_idle: false,
             queue_kept: (0, 0),
+            restored_skips: (0, 0),
             engine_events_held: false,
             attach_pending: false,
             demo: false,
@@ -2876,6 +2880,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 if !self.reports_for(&catalog_id) {
                     return;
                 }
+                // A song of a restored queue plays: the rest of it is the person's own now.
+                self.restored_skips.1 = 0;
                 let p = &mut self.player;
                 p.state = PlayState::Playing;
                 // Something plays: the lasting problem is resolved.
@@ -2998,6 +3004,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 self.ask_outputs_soon();
                 if catalog_id.as_deref().is_some_and(|id| !self.is_current(id)) {
                     // A failed prefetch: the song gets another chance when it plays.
+                    return;
+                }
+                // A song of the queue restored from the last run that the engine cannot play is
+                // passed over, with nothing said for a song nobody chose ([`queue_keep`]).
+                if catalog_id.is_some() && self.skip_unplayable_restored() {
                     return;
                 }
                 self.status = Some(format!("Playback error: {message}"));

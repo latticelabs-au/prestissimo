@@ -327,28 +327,36 @@ Four executables, all built into `target\release` and expected to sit in one fol
       takes `App::take_queue_snapshot` (the queue's entries are an `Arc<Vec<Entry>>` shared with the
       snapshot, copied by a change only while a writer still holds them, so a 50,000-song queue costs
       a pointer) and hands it to `queue_file::Writer`, a thread of its own started with the first
-      snapshot that coalesces to the newest and writes a temporary file, then renames; as the loop
-      ends it hands over the last state once more (not when the player handed over: the player that
-      took over keeps what it was handed) and waits for the write after the engine and plugins have
-      shut down. It is restored as the player starts: `main.rs` starts `restore_in_background` (a
-      thread that reads and checks the file, and logs one line to `headless.log` for a file it
-      ignores) right after the pipe is served, and the result arrives as `Update::QueueRestored`, in
-      the first frame if it is read by then. The engine's warm-up never waits for it (it starts at
-      once, with the library's first song, as with no queue kept, so a big queue's parse delays
-      nothing). The queue comes back paused at the start of its current song with no track in the
-      engine, as a paused song after a take-over does, so the held Prefetch (issue #101) goes as the
-      restore arrives, or as the engine's Ready does, and Space plays it from 0:00. It is applied
-      only to a player with an empty queue that has not played and has no station waiting for its
-      songs, and never in a player that took a queue over (`handed`) or in the demo
-      (`queue_file::plan`, one tested decision). A player that
-      took a queue over keeps its own from the first change on: until then the file is left as the
-      player it took over from kept it (`take_handed_over` counts the handed queue as kept), because
-      a hand-over carries no station, shuffle order, repeat or Autoplay songs and a write a second
-      later would drop them. Until a song of it plays (`queue_idle`), it asks for no Autoplay songs
-      and no more of a station's, and the
-      media overlay leaves it out (`App::overlay_playing`). Budgets the tests hold: the snapshot of
-      a 50,000-song queue within 16 ms (a pointer), the file of 50,000 songs read and checked within
-      500 ms (the hand-over's budget) and handed to the writer within 16 ms.
+      snapshot that coalesces to the newest and writes a temporary file, syncs it and renames it; as
+      the loop ends it hands over the last state once more (not when the player handed over: the
+      player that took over keeps what it was handed) and waits for the write after the engine and
+      plugins have shut down.
+      - Restoring. `main.rs` starts `restore_in_background` (a thread that reads and checks the file,
+        and logs one line to `headless.log` for a file it ignores) right after the pipe is served, and
+        the result arrives as `Update::QueueRestored`, in the first frame if it is read by then. The
+        engine's warm-up never waits for it (it starts at once, with the library's first song, as
+        with no queue kept, so a big queue's parse delays nothing). The queue comes back paused at the
+        start of its current song with no track in the engine, as a paused song after a take-over
+        does, so the held Prefetch (issue #101) goes as the restore arrives, or as the engine's Ready
+        does, and Space plays it from 0:00. It is applied only to a player with an empty queue that
+        has not played and has no station waiting for its songs, and never in a player that took a
+        queue over (`handed`) or in the demo (`queue_file::plan`, one tested decision).
+      - A player that took a queue over keeps its own from the first change on. Until then the file is
+        left as the player it took over from kept it (`take_handed_over` counts the handed queue as
+        kept), because a hand-over carries no station, shuffle order, repeat or Autoplay songs and a
+        write a second later would drop them.
+      - Until a song of it plays (`queue_idle`), a restored queue asks for no Autoplay songs and no
+        more of a station's, and the media overlay leaves it out (`App::overlay_playing`).
+      - A song Apple took off the catalogue since is not known when the file is read. The engine
+        reports it when it cannot play it, and `App::skip_unplayable_restored` moves the queue on
+        (the Play it was asked for goes on with the next song at once; one only built ahead leaves
+        the queue paused at the next song's start), with no error on the status line for a song nobody
+        chose. It holds only while no song of the queue has played and the person has not changed it
+        (the revision it was counted at), and for at most `RESTORED_SKIPS` (3) songs in a row: the
+        engine's words do not say a song is gone, and a network that is down fails every song alike.
+      - Budgets the tests hold: the snapshot of a 50,000-song queue within 16 ms (a pointer), the file
+        of 50,000 songs read and checked within 500 ms (the hand-over's budget) and handed to the
+        writer within 16 ms.
     - `tray.rs` is the icon by the clock. A left click opens a window (`launch::open_window_in_background`,
       as the Start menu entry does: Windows Terminal, or a console of its own). A right click shows
       Open, Play or Pause, Next, Previous and Quit, and the tooltip names what is heard. The mark

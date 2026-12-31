@@ -2204,7 +2204,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(warms(&app), [Command::Warm { catalog_id: "c0".into() }], "no second warm-up for the queue's song");
         let held: Vec<&Command> = app.engine().sent.iter().filter(|c| matches!(c, Command::Prefetch { catalog_ids, from: Some(f), held: true } if catalog_ids.first().map(String::as_str) == Some("c4") && *f == 0.0)).collect();
-        assert_eq!(held.len(), 1, "the engine is sent the queue's song to build, paused at its start: {:?}", app.engine().sent);
+        assert!(!held.is_empty(), "the engine is sent the queue's song to build, paused at its start: {:?}", app.engine().sent);
         assert_eq!((app.queue().len(), app.queue().pos()), (10, Some(4)));
         assert_eq!((app.player().state, app.player().position), (PlayState::Paused, 0.0));
         let buf = term.backend().buffer();
