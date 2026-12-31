@@ -106,7 +106,11 @@ fn playing() -> Playing {
 }
 
 fn song() -> SongRef {
-    SongRef { id: Some("1440".into()), name: "Song".into(), artist: "Artist".into(), album: "Album".into(), length: 180.0 }
+    SongRef { id: Some("1440".into()), name: "Song".into(), artist: "Artist".into(), album: "Album".into(), length: 180.0, rating: None }
+}
+
+fn rated(rating: SongRating) -> SongRef {
+    SongRef { rating: Some(rating), ..song() }
 }
 
 fn screens() -> Vec<Screen> {
@@ -205,8 +209,8 @@ fn every_type_round_trips_as_json() {
 
     round_trips(&[
         ControlOp::NowPlaying,
-        ControlOp::Play { songs: vec![song()], start: 0 },
-        ControlOp::Enqueue { songs: vec![song()], next: true },
+        ControlOp::Play { songs: vec![song(), rated(SongRating::Explicit)], start: 0 },
+        ControlOp::Enqueue { songs: vec![rated(SongRating::Clean)], next: true },
         ControlOp::Pause,
         ControlOp::Resume,
         ControlOp::TogglePause,
@@ -225,7 +229,7 @@ fn every_type_round_trips_as_json() {
         ControlAnswer::Ok,
         ControlAnswer::NowPlaying(Some(playing())),
         ControlAnswer::NowPlaying(None),
-        ControlAnswer::Songs { current: Some(0), songs: vec![song()] },
+        ControlAnswer::Songs { current: Some(0), songs: vec![song(), rated(SongRating::Explicit), rated(SongRating::Clean)] },
         ControlAnswer::Playlists(vec!["Road trip".into()]),
         ControlAnswer::Error("the player is busy".into()),
     ]);
@@ -287,6 +291,27 @@ fn every_type_round_trips_as_json() {
     round_trips(&[PlaybackState::Playing, PlaybackState::Paused, PlaybackState::Stopped]);
     round_trips(&[Tone::Normal, Tone::Muted, Tone::Dim, Tone::Accent, Tone::Warn, Tone::Bold]);
     round_trips(&[Search::Off, Search::Local, Search::Remote]);
+    round_trips(&[SongRating::Explicit, SongRating::Clean]);
+}
+
+/// A song's rating is optional within API version 1: a song with none is the bytes it was before
+/// the field existed, a rating is a tagged word like every other enum, and a song from a host or
+/// plugin that does not know the field reads as having none.
+#[test]
+fn a_song_carries_its_rating_only_when_it_has_one() {
+    let plain = r#"{"id":"1440","name":"Song","artist":"Artist","album":"Album","length":180.0}"#;
+    assert_eq!(serde_json::to_string(&song()).unwrap(), plain, "no rating: the bytes are what they were");
+    assert_eq!(serde_json::from_str::<SongRef>(plain).unwrap(), song(), "an older song has no rating");
+
+    for (rating, word) in [(SongRating::Explicit, "explicit"), (SongRating::Clean, "clean")] {
+        let line = serde_json::to_string(&rated(rating)).unwrap();
+        assert_eq!(line, format!(r#"{{"id":"1440","name":"Song","artist":"Artist","album":"Album","length":180.0,"rating":{{"kind":"{word}"}}}}"#));
+        assert_eq!(serde_json::from_str::<SongRef>(&line).unwrap(), rated(rating));
+    }
+
+    // A song with a field a newer API adds, and a null rating, still reads.
+    let newer: SongRef = serde_json::from_str(r#"{"name":"Song","rating":null,"lyrics":"never"}"#).unwrap();
+    assert_eq!(newer, SongRef { name: "Song".into(), ..SongRef::default() });
 }
 
 #[test]

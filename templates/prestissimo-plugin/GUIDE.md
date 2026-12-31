@@ -532,8 +532,13 @@ stopped. Nothing carries the Apple user token or lyrics.
 | `Playlists` | `Playlists(names)` |
 | `PlayPlaylist { name }` | `Ok`: picked by name as AI clients pick it, played from the top |
 
-Songs are `SongRef { id, name, artist, album, length }`, where `id` is the catalogue id (a song
-without one cannot be played). Anything that cannot be done is `ControlAnswer::Error(sentence)`.
+Songs are `SongRef { id, name, artist, album, length, rating }`, where `id` is the catalogue id (a
+song without one cannot be played). `rating` is Apple's content rating, `Some(SongRating::Explicit)`
+or `Some(SongRating::Clean)` (an edited version of something that has an explicit one), and `None`
+for a song with no rating. Songs from a search and from the queue carry their rating (a playlist
+you play by name keeps its songs' ratings in the queue), and a song you queue keeps the one you
+give it: the queue marks an explicit song with an `E`, as it does for every other source. Leave it
+`None` when you do not know. Anything that cannot be done is `ControlAnswer::Error(sentence)`.
 
 - Searches and playlists are answered on the calling thread: the library is read directly and
   the catalogue asked directly, so the player never waits for them. A query is trimmed and cut at
