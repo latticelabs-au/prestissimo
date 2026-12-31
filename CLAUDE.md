@@ -369,7 +369,8 @@ Four executables, all built into `target\release` and expected to sit in one fol
     prepared for, so a refusal comes as fast as ever. A song built at a place has no audio before
     it, so a seek before that place (Previous seeks to 0:00) prepares the song again at the place
     sought, as a Play there does, and a paused one is built there paused for Resume (`machine.rs`,
-    issue #81). `install.ps1` starts the new player after it
+    issue #81). A Pause that comes before such a song is built has it built paused too, and the
+    link's watchdog gives its build the time a Play's gets. `install.ps1` starts the new player after it
     replaces the programs, but only when a player from the install folder was running and the
     installer is not elevated. Otherwise the old player runs on beside the new programs until
     Prestissimo is opened (the window's player is then of the new build and takes over) or the old
