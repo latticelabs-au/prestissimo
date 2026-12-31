@@ -812,6 +812,7 @@ mod tests {
         let mut q = Queue::default();
         q.replace(songs(50_000), &mut rng);
         q.jump(25_000);
+        let _lock = crate::budget_lock();
         let t = std::time::Instant::now();
         let snap = q.parts();
         let taking = t.elapsed();

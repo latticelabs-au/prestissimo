@@ -773,6 +773,7 @@ mod tests {
     #[test]
     fn a_50k_queue_is_taken_for_saving_written_and_read_within_budget() {
         let q = big();
+        let _lock = crate::budget_lock();
         let t = Instant::now();
         let snap = snapshot(&q);
         let taking = t.elapsed();
@@ -798,6 +799,7 @@ mod tests {
         let dir = temp_dir("big");
         let path = dir.join("queue.json");
         let q = big();
+        let _lock = crate::budget_lock();
         let mut w = Writer::new(path.clone(), |_| {});
         let t = Instant::now();
         w.save(snapshot(&q));
