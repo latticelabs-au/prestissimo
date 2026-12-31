@@ -873,14 +873,20 @@ impl RenderThread {
             // Windows' word heard while waiting: a device that went is fallen back from now, and a
             // default that moved under an output following it is followed.
             if self.format.is_some() {
+                let was_on_default = self.out.on_default();
                 match self.out.moved() {
                     Ok(false) => {}
                     Ok(true) => {
-                        // The output moved to Windows' new default by itself: its stream is new,
-                        // stopped and empty. What was queued in the old one counts as heard, as
-                        // after a fall-back, and nothing is said: nothing failed, and an output
-                        // with no device chosen is on the default wherever that is.
+                        // The output moved to another device by itself: its stream is new, stopped
+                        // and empty. What was queued in the old one counts as heard, as after a
+                        // fall-back. An output with no device chosen that followed the default says
+                        // nothing: nothing failed, and it is on the default wherever that is. One
+                        // that left its chosen device for the default (its endpoint read as gone),
+                        // or came back to it, says where it landed, as after a fall-back.
                         self.running = false;
+                        if self.out.on_default() != was_on_default {
+                            self.emit(Event::OutputFellBack { on_default: self.out.on_default() });
+                        }
                         continue;
                     }
                     Err(e) => {
@@ -1260,14 +1266,15 @@ impl RenderThread {
     /// Opens the output again in the format it had. The rule:
     ///
     /// - It opens at once. A device that went may leave Windows a moment behind in naming the next
-    ///   default, so an open that fails because none was found, or because the device went as it
-    ///   was opened ([`device_change_may_fix`]), is tried again each time Windows says the outputs
-    ///   changed ([`AudioOutput::outputs_changed`]: the output's wait wakes on its word), and once
-    ///   more as [`OUTPUT_WAIT`] runs out (a word Windows did not give, or could not: it may have
-    ///   refused the callback). Only that deadline ends the tries; there is no count of them.
+    ///   default, so an open that fails because none was found, or because the device went (or was
+    ///   being reconfigured) as it was opened ([`device_change_may_fix`]), is tried again each time
+    ///   Windows says the outputs changed ([`AudioOutput::outputs_changed`]: the output's wait wakes
+    ///   on its word), and once more as [`OUTPUT_WAIT`] runs out (a word Windows did not give, or
+    ///   could not: it may have refused the callback). There is no count of tries: neither a word nor
+    ///   a control call uses anything up, and that deadline is the only limit on the tries.
     /// - Nothing else opens it again. A control call (volume, speed, a seek) wakes the wait too,
-    ///   which then goes on to the same deadline, so no number of calls uses anything up.
-    /// - A pause ends it at once ([`Reopened::Paused`]), and so does closing.
+    ///   which then goes on to the same deadline.
+    /// - A success ends the wait, and so do a pause ([`Reopened::Paused`]) and closing, at once.
     /// - An open that fails any other way (another app holds the output alone, it refuses the
     ///   format) ends it at once: no word from Windows fixes that, and waiting would only hold the
     ///   error back.

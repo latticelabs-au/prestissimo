@@ -766,11 +766,25 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   `watch_devices` registers, once from its first open until it closes), which wakes the render
   thread's wait at once: a device that goes, which never signals its stream again, is fallen back
   from then (`AudioOutput::moved`), not when the 2 s wait on the output runs out (`OUTPUT_WAIT`,
-  kept as the safety net). An open that fails then because no output was found, or the device
-  went as it was opened, is tried again on each word from Windows (`AudioOutput::outputs_changed`)
-  and once more as `OUTPUT_WAIT` runs out, and on nothing else: a control call wakes that wait and
-  opens nothing, and only the deadline ends it (`RenderThread::reopen`). Any other failure (another
-  app holds the output alone) stops the book at once. A pause during the wait pauses at once; the
+  kept as the safety net). What a word about the devices means for the stream that plays is
+  `after_device_word`, from what its own client answers and what its endpoint's state reads: it is
+  lost only when its client says the device went (`AUDCLNT_E_DEVICE_INVALIDATED`), or fails while
+  its endpoint reads as gone. A healthy stream on an active endpoint is never judged lost, nor one
+  whose endpoint's state cannot be read, nor one whose failure may pass while its endpoint is
+  active: Windows says several words as an endpoint comes up, and a stream judged lost on one of
+  them was opened again, which could wait out the whole `OUTPUT_WAIT` for a word that never came
+  (about 2 s of a book went unheard after it moved back to its chosen output in the VM). A stream
+  whose endpoint reads as gone while it still answers is in doubt: a stream is made where the output
+  opens now while it plays on, and takes its place only if it opened elsewhere (a device that went
+  is still left at once); the player says so when that takes it off its chosen device or back. An
+  open that fails then because no output was found, or the device went or was being reconfigured as
+  it was opened (`device_change_may_fix`: also `AUDCLNT_E_ENDPOINT_CREATE_FAILED` and
+  `AUDCLNT_E_RESOURCES_INVALIDATED`), is tried again on each word from Windows
+  (`AudioOutput::outputs_changed`) and once more as `OUTPUT_WAIT` runs out, and on nothing else: a
+  control call wakes that wait and opens nothing. There is no count of tries: neither a word nor a
+  control call uses anything up, and the deadline is the only limit on them (`RenderThread::reopen`).
+  A success ends the wait, and so do a pause and closing; any other failure (another app holds the
+  output alone) stops the book at once. A pause during the wait pauses at once; the
   resume opens the output, and `Event::OutputFellBack` then says where it landed. A book with no
   output chosen follows Windows' default output as it changes, at the same place: the stream on the
   new default is made while the old one plays on, so a default that cannot be opened leaves the book

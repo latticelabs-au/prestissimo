@@ -46,14 +46,17 @@ pub trait AudioOutput: Send {
     fn wait(&mut self, wake: &Wake, timeout: Duration);
 
     /// What the output heard while it waited, looked at before each round of writing while a
-    /// stream is open and playing. Ok(true) when it moved to another device by itself: Windows'
-    /// default output moved under an output that follows it, and a stream there took the old
-    /// one's place, stopped and empty as after [`AudioOutput::open`] (what the old one held is
-    /// gone). The new stream is made while the old one plays on, so an output that cannot open the
-    /// new default stays where it is and says Ok(false). An error when its stream is lost (the
-    /// device went), as its next call would say; Ok(false) otherwise, and always for an output
-    /// that hears nothing. Asked every round, so it must cost next to nothing when there is no
-    /// news.
+    /// stream is open and playing. Ok(true) when it moved to another device by itself, and a stream
+    /// there took the old one's place, stopped and empty as after [`AudioOutput::open`] (what the
+    /// old one held is gone): Windows' default output moved under an output that follows it, or the
+    /// endpoint of its stream read as gone while the stream still answered ([`AfterWord::InDoubt`])
+    /// and a stream opened elsewhere. The new stream is made while the old one plays on, so an
+    /// output that cannot open one elsewhere stays where it is and says Ok(false). When such a move
+    /// takes it to the default output from its chosen device, or back ([`AudioOutput::on_default`]
+    /// changed), the player says so ([`crate::Event::OutputFellBack`]). An error when its stream is
+    /// lost ([`after_device_word`]), as its next call would say; Ok(false) otherwise, and always for
+    /// an output that hears nothing. Asked every round, so it must cost next to nothing when there
+    /// is no news.
     fn moved(&mut self) -> Result<bool, Error> {
         Ok(false)
     }
@@ -74,6 +77,60 @@ pub trait AudioOutput: Send {
     /// chosen for this output. An output with no choice to make is always on it.
     fn on_default(&self) -> bool {
         true
+    }
+}
+
+/// What a playing stream's own client answered when an output that hears Windows asked it, after
+/// Windows said a device changed ([`after_device_word`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamAnswer {
+    /// It answers (WASAPI: its padding was read).
+    Answers,
+    /// It says its device went (WASAPI: `AUDCLNT_E_DEVICE_INVALIDATED`): it will never play again.
+    DeviceGone,
+    /// It failed another way, which may pass (as an endpoint comes up, say). If it does not, the
+    /// stream's next call meets it, and the player opens the output again then.
+    Failed,
+}
+
+/// What the state of a playing stream's endpoint reads after Windows' word ([`after_device_word`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndpointReads {
+    Active,
+    /// Unplugged, turned off, or not present.
+    NotActive,
+    /// Its state could not be read.
+    Unknown,
+}
+
+/// What Windows' word that a device changed means for a stream that plays ([`after_device_word`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterWord {
+    /// It plays on: the word was not about it, or what it said may pass.
+    PlaysOn,
+    /// Its device went: the output is opened again, on the default output when the device is gone.
+    Lost,
+    /// Its endpoint reads as gone while the stream still answers: Windows may have said so before
+    /// the stream was cut off, or the endpoint may read so for a moment as it comes up. Only a
+    /// stream that opens elsewhere replaces it, made while it plays on; one that opens on the same
+    /// endpoint, or none at all, leaves it playing.
+    InDoubt,
+}
+
+/// What Windows' word that a device changed means for a stream that plays, from what its own client
+/// answered (`stream`) and what its endpoint's state reads (`endpoint`). A stream is judged lost only
+/// when it says its device went, or when it fails while its endpoint reads as gone. A healthy stream
+/// on an active endpoint is never judged lost, nor one whose endpoint's state cannot be read, nor one
+/// whose failure may pass while its endpoint is active: Windows says several words as an endpoint
+/// comes up, and a stream judged lost on one of them was opened again, which could leave the book
+/// waiting up to the output's whole wait for a word that never came. A stream whose endpoint reads as
+/// gone while it still answers is in doubt (see [`AfterWord::InDoubt`]), so a device that went is
+/// still left at once.
+pub fn after_device_word(stream: StreamAnswer, endpoint: EndpointReads) -> AfterWord {
+    match (stream, endpoint) {
+        (StreamAnswer::DeviceGone, _) | (StreamAnswer::Failed, EndpointReads::NotActive) => AfterWord::Lost,
+        (StreamAnswer::Answers, EndpointReads::NotActive) => AfterWord::InDoubt,
+        _ => AfterWord::PlaysOn,
     }
 }
 

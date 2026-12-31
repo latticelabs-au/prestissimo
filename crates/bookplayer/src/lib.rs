@@ -35,7 +35,8 @@
 //!   one) in shared, event-driven mode, [`devices`] lists them and [`watch_devices`] hears Windows
 //!   say they changed; [`NullOutput`] has no device, for tests. A [`WasapiOutput`] hears Windows too
 //!   while it is open, so a device that goes is fallen back from at once, and one with no device
-//!   chosen follows Windows' default output as it changes.
+//!   chosen follows Windows' default output as it changes. What a word means for a stream that
+//!   plays is [`after_device_word`]: a healthy stream on an active endpoint is never judged lost.
 //!
 //! Threads: every [`Player`] method returns at once except [`Player::close`] (and drop), which
 //! waits for the player's threads, at most about two seconds. [`Decoder`] methods block on the
@@ -57,7 +58,7 @@ mod win;
 
 pub use decode::{Block, Decoder};
 pub use error::{Error, ErrorKind};
-pub use output::{AudioOutput, NullOutput, NullStats};
+pub use output::{after_device_word, AfterWord, AudioOutput, EndpointReads, NullOutput, NullStats, StreamAnswer};
 pub use player::{Player, MAX_SPEED, MIN_SPEED};
 pub use sonic::Sonic;
 pub use wasapi::{devices, watch_devices, Device, DeviceWatch, WasapiOutput};

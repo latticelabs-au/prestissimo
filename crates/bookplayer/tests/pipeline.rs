@@ -3,13 +3,13 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{budget_lock, longest_quiet_run, sine, write_wav, Scratch};
-use prestissimo_bookplayer::{AudioOutput, Error, ErrorKind, Event, Format, NullOutput, Player, Track, Wake};
+use prestissimo_bookplayer::{after_device_word, AfterWord, AudioOutput, EndpointReads, Error, ErrorKind, Event, Format, NullOutput, Player, StreamAnswer, Track, Wake};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Threading::WaitForMultipleObjects;
 
@@ -534,6 +534,16 @@ struct Wiring {
     heard_default: AtomicBool,
     /// ... and it really is another one now.
     default_moved: AtomicBool,
+    /// The stream's own client fails once, the next time it is asked after a word, in a way that may
+    /// pass (as an endpoint comes up).
+    passing_failure: AtomicBool,
+    /// What the state of the stream's endpoint reads (see [`Wiring::endpoint`]), while it is not
+    /// pulled.
+    endpoint: AtomicU8,
+    /// A stream made now opens on the same endpoint: it is there after all, whatever its state read.
+    endpoint_there: AtomicBool,
+    /// Streams made, while the old one played on, for a stream in doubt.
+    doubts: AtomicU32,
     opens: AtomicU32,
     stops: AtomicU32,
     resets: AtomicU32,
@@ -550,6 +560,10 @@ impl Wiring {
             heard_device: AtomicBool::new(false),
             heard_default: AtomicBool::new(false),
             default_moved: AtomicBool::new(false),
+            passing_failure: AtomicBool::new(false),
+            endpoint: AtomicU8::new(0),
+            endpoint_there: AtomicBool::new(true),
+            doubts: AtomicU32::new(0),
             opens: AtomicU32::new(0),
             stops: AtomicU32::new(0),
             resets: AtomicU32::new(0),
@@ -586,6 +600,25 @@ impl Wiring {
         self.opens.load(Ordering::SeqCst)
     }
 
+    /// What the state of the stream's endpoint reads now.
+    fn endpoint(&self) -> EndpointReads {
+        match self.endpoint.load(Ordering::SeqCst) {
+            0 => EndpointReads::Active,
+            1 => EndpointReads::NotActive,
+            _ => EndpointReads::Unknown,
+        }
+    }
+
+    /// The state of the stream's endpoint reads `reads` from now on.
+    fn endpoint_reads(&self, reads: EndpointReads) {
+        let n = match reads {
+            EndpointReads::Active => 0,
+            EndpointReads::NotActive => 1,
+            EndpointReads::Unknown => 2,
+        };
+        self.endpoint.store(n, Ordering::SeqCst);
+    }
+
     /// Opens, stops and resets so far.
     fn calls(&self) -> (u32, u32, u32) {
         (self.opens(), self.stops.load(Ordering::SeqCst), self.resets.load(Ordering::SeqCst))
@@ -595,13 +628,17 @@ impl Wiring {
 /// A paced silent output on a device the test pulls out or moves, through its [`Wiring`]. It
 /// signals once a device period (10 ms) while it plays, as a sound card does, and not at all once
 /// its device went. Its opens fail as a WasapiOutput's do: with no output found while Windows has
-/// named no default, and as in use when another app holds the default alone.
+/// named no default, and as in use when another app holds the default alone. On Windows' word that a
+/// device changed it judges its stream as a WasapiOutput does ([`after_device_word`]), from what its
+/// client answers and what its endpoint reads.
 struct Wired {
     inner: NullOutput,
     wiring: Arc<Wiring>,
     running: bool,
     /// The format of the latest open, which a stream on the next default takes on.
     format: Option<Format>,
+    /// It plays on Windows' default output, not on a device chosen for it.
+    on_default: bool,
 }
 
 fn gone() -> Error {
@@ -702,11 +739,35 @@ impl AudioOutput for Wired {
         wait_either(wake, &w.word, deadline.saturating_duration_since(Instant::now()));
     }
     fn moved(&mut self) -> Result<bool, Error> {
-        let w = &self.wiring;
+        let w = Arc::clone(&self.wiring);
         let device = w.heard_device.swap(false, Ordering::SeqCst);
         let default = w.heard_default.swap(false, Ordering::SeqCst);
-        if device && w.pulled.load(Ordering::SeqCst) {
-            return Err(gone());
+        if device {
+            let pulled = w.pulled.load(Ordering::SeqCst);
+            let stream = if pulled {
+                StreamAnswer::DeviceGone
+            } else if w.passing_failure.swap(false, Ordering::SeqCst) {
+                StreamAnswer::Failed
+            } else {
+                StreamAnswer::Answers
+            };
+            let endpoint = if pulled { EndpointReads::NotActive } else { w.endpoint() };
+            match after_device_word(stream, endpoint) {
+                AfterWord::Lost => return Err(gone()),
+                AfterWord::InDoubt => {
+                    // A stream is made where the output opens now, while this one plays on.
+                    w.doubts.fetch_add(1, Ordering::SeqCst);
+                    if !w.endpoint_there.load(Ordering::SeqCst) {
+                        // It opens elsewhere, on the default, and takes this one's place.
+                        let format = self.format.expect("a stream is open");
+                        self.open(format)?;
+                        self.on_default = true;
+                        return Ok(true);
+                    }
+                    // On the same endpoint: there after all, and this one plays on.
+                }
+                AfterWord::PlaysOn => {}
+            }
         }
         if default && w.default_moved.swap(false, Ordering::SeqCst) {
             // A stream on the new default takes the old one's place: stopped and empty.
@@ -725,14 +786,22 @@ impl AudioOutput for Wired {
         self.running = false;
         self.inner.close()
     }
+    fn on_default(&self) -> bool {
+        self.on_default
+    }
 }
 
-/// Starts a book of `seconds` on a [`Wired`] output at real time, and waits until it has played
-/// a moment.
+/// Starts a book of `seconds` on a [`Wired`] output on Windows' default output at real time, and
+/// waits until it has played a moment.
 fn wired(dir: &Scratch, seconds: f64) -> (Player, Events, Arc<Wiring>) {
+    wired_on(dir, seconds, true)
+}
+
+/// [`wired`] on the default output, or on a device chosen for it (`on_default` false).
+fn wired_on(dir: &Scratch, seconds: f64, on_default: bool) -> (Player, Events, Arc<Wiring>) {
     let tracks = book(dir, &[(330.0, seconds)]);
     let wiring = Wiring::new();
-    let out = Wired { inner: NullOutput::paced(1.0), wiring: Arc::clone(&wiring), running: false, format: None };
+    let out = Wired { inner: NullOutput::paced(1.0), wiring: Arc::clone(&wiring), running: false, format: None, on_default };
     let (tx, rx) = channel();
     let mut ev = Events::new(rx);
     let player = Player::start_with_output(tracks, 0.0, 1.0, 100, tx, Box::new(out)).unwrap();
@@ -1012,4 +1081,83 @@ fn a_lost_output_whose_default_another_app_holds_stops_the_book_at_once() {
     assert_eq!(wiring.opens(), 2, "tried once, at once");
     assert!(!ev.events().iter().any(|e| matches!(e, Event::OutputFellBack { .. })), "{:#?}", ev.events());
     player.close();
+}
+
+/// Windows says several words as an endpoint comes up (the chosen device back, or turned on again,
+/// as the book moves to it). A stream that plays there is never judged lost on one of them while its
+/// endpoint is active: its client failing once in a way that may pass, or its endpoint's state not
+/// read, leaves it playing, with no reopen, nothing said and no wait. Before, such a word had the
+/// stream opened again, and an open that met the endpoint still coming up waited up to the
+/// output's whole wait (2 s) for a word that never came: about 2 s of the book went unheard.
+#[test]
+fn a_word_as_the_endpoint_comes_up_never_judges_a_healthy_stream_lost() {
+    let _lock = budget_lock();
+    for case in ["a failure that may pass", "its endpoint not read", "both, said over"] {
+        let dir = Scratch::new("endpoint-comes-up");
+        let (player, mut ev, wiring) = wired_on(&dir, 8.0, false);
+        let before = wiring.calls();
+        let at = player.position();
+        let said = Instant::now();
+        match case {
+            "a failure that may pass" => {
+                wiring.passing_failure.store(true, Ordering::SeqCst);
+                wiring.device_changed();
+            }
+            "its endpoint not read" => {
+                wiring.endpoint_reads(EndpointReads::Unknown);
+                wiring.device_changed();
+            }
+            _ => {
+                wiring.endpoint_reads(EndpointReads::Unknown);
+                for _ in 0..3 {
+                    wiring.passing_failure.store(true, Ordering::SeqCst);
+                    wiring.device_changed();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        plays_past(&mut ev, at + 0.5);
+        let took = said.elapsed();
+        println!("budget: {case}: half a second of the book heard {took:?} after the word");
+        assert!(took < Duration::from_millis(1200), "{case}: it stalled ({took:?} to play half a second)");
+        assert_eq!(wiring.calls(), before, "{case}: (opens, stops, resets) changed");
+        assert!(!ev.events().iter().any(|e| matches!(e, Event::OutputFellBack { .. })), "{case}: {:#?}", ev.events());
+        no_errors(&ev);
+        let pos = positions(&ev.events());
+        assert!(pos.windows(2).all(|w| w[1] >= w[0]), "{case}: {pos:?}");
+        player.close();
+    }
+}
+
+/// A stream on a chosen device whose endpoint reads as gone while the stream still answers: a stream
+/// is made where the output opens now, while it plays on. Opened on the same endpoint (it is there
+/// after all), the old stream plays on, with nothing said. Opened elsewhere (the device went, and
+/// Windows said so before the stream was cut off), the book falls back on the default at once and
+/// says so, with no error.
+#[test]
+fn a_stream_whose_endpoint_reads_gone_while_it_answers_moves_only_to_one_that_opens_elsewhere() {
+    let _lock = budget_lock();
+    for there in [true, false] {
+        let dir = Scratch::new("endpoint-in-doubt");
+        let (player, mut ev, wiring) = wired_on(&dir, 8.0, false);
+        let opens = wiring.opens();
+        wiring.endpoint_there.store(there, Ordering::SeqCst);
+        wiring.endpoint_reads(EndpointReads::NotActive);
+        let said = Instant::now();
+        wiring.device_changed();
+        if there {
+            plays_past(&mut ev, player.position() + 0.5);
+            assert_eq!(wiring.opens(), opens, "the old stream plays on");
+            assert!(!ev.events().iter().any(|e| matches!(e, Event::OutputFellBack { .. })), "{:#?}", ev.events());
+        } else {
+            ev.wait_for(Duration::from_secs(3), |e| *e == Event::OutputFellBack { on_default: true });
+            let took = said.elapsed();
+            assert!(took < Duration::from_millis(250), "fell back after {took:?}");
+            assert_eq!(wiring.opens(), opens + 1, "opened once, on the default");
+            plays_past(&mut ev, player.position() + 0.3);
+        }
+        assert_eq!(wiring.doubts.load(Ordering::SeqCst), 1, "there: {there}");
+        no_errors(&ev);
+        player.close();
+    }
 }

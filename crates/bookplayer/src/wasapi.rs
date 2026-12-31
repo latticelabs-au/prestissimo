@@ -16,13 +16,20 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::error::{Error, ErrorKind};
-use crate::output::AudioOutput;
+use crate::output::{after_device_word, AfterWord, AudioOutput, EndpointReads, StreamAnswer};
 use crate::win::{ensure_com, millis, Wake};
 use crate::Format;
 
 const E_NOTFOUND: u32 = 0x8007_0490;
 /// AUDCLNT_E_DEVICE_INVALIDATED: the device went (unplugged, disabled, removed).
 const DEVICE_INVALIDATED: u32 = 0x8889_0004;
+/// AUDCLNT_E_ENDPOINT_CREATE_FAILED: Initialize could not make the stream because the endpoint "has
+/// been unplugged, or ... reconfigured, disabled, removed" (Microsoft's words), as a default Windows
+/// has not finished switching away from can fail.
+const ENDPOINT_CREATE_FAILED: u32 = 0x8889_000F;
+/// AUDCLNT_E_RESOURCES_INVALIDATED: the endpoint was reconfigured under the stream, which must be
+/// made again.
+const RESOURCES_INVALIDATED: u32 = 0x8889_0026;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 /// The buffer asked of Windows. Event driven, the render thread tops it up every device period
 /// (about 10 ms), so this is headroom against a late wake-up, and the most audio a pause or a
@@ -41,6 +48,9 @@ struct Stream {
     format: Format,
     /// The endpoint it plays on: its state says whether it is still there.
     device: IMMDevice,
+    /// That endpoint's id, to tell a stream made on it again from one made elsewhere (None when
+    /// Windows would not say).
+    id: Option<String>,
     /// For a stream that follows Windows' default output (no output chosen), the id of the default
     /// it opened on. None on a chosen endpoint, which never moves with the default.
     follows: Option<String>,
@@ -69,6 +79,10 @@ impl Drop for Stream {
 /// opened again costs no registration). Windows' word wakes the render thread's wait at once, so a
 /// device that goes (unplugged, disabled, removed), which never signals its stream again, is
 /// noticed then and not when the wait runs out, and the player falls back on the default output.
+/// What a word about the devices means for the stream is [`after_device_word`]: a healthy stream on
+/// an active endpoint is never judged lost, so the words Windows says as an endpoint comes up leave
+/// it playing. A stream whose endpoint reads as gone while it still answers is replaced only by a
+/// stream that opens elsewhere, made while it plays on.
 /// An output with no endpoint chosen follows Windows' default output: when Windows makes another
 /// output the default, a stream there takes the old one's place and the book plays on at the same
 /// place ([`AudioOutput::moved`]). The new stream is made while the old one plays on, so a default
@@ -163,7 +177,8 @@ impl WasapiOutput {
             };
             // Only a stream with no output chosen follows the default: the one it opened on is kept,
             // to tell a default Windows names from the one it plays on.
-            let follows = if self.device.is_none() { device.GetId().ok().and_then(|id| taken(id)) } else { None };
+            let id = device.GetId().ok().and_then(|id| taken(id));
+            let follows = if self.device.is_none() { id.clone() } else { None };
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(failed)?;
             let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
@@ -181,7 +196,7 @@ impl WasapiOutput {
             })();
             match stream_ok {
                 Ok((render, buffer_frames)) => {
-                    Ok(Stream { client, render, event, buffer_frames, channels: channels as usize, format, device, follows })
+                    Ok(Stream { client, render, event, buffer_frames, channels: channels as usize, format, device, id, follows })
                 }
                 Err(e) => {
                     let _ = CloseHandle(event);
@@ -212,11 +227,12 @@ fn output_error(e: &windows::core::Error, what: &str) -> Error {
 
 /// Whether an open that failed this way may work once Windows names another output or brings one
 /// back: none was found ([`ErrorKind::NoOutput`], as while Windows has yet to name the next default
-/// after one went), or the device went as it was opened. Another app holding the output alone, a
-/// format it refuses, or any other failure is not something a device change fixes. An output that
-/// is not WASAPI says it found none through [`ErrorKind::NoOutput`].
+/// after one went), the device went as it was opened, the endpoint could not make the stream
+/// because it went or is being reconfigured, or it was reconfigured under the stream. Another app
+/// holding the output alone, a format it refuses, or any other failure is not something a device
+/// change fixes. An output that is not WASAPI says it found none through [`ErrorKind::NoOutput`].
 pub(crate) fn device_change_may_fix(e: &Error) -> bool {
-    e.kind() == ErrorKind::NoOutput || e.code() == Some(DEVICE_INVALIDATED as i32)
+    e.kind() == ErrorKind::NoOutput || [DEVICE_INVALIDATED, ENDPOINT_CREATE_FAILED, RESOURCES_INVALIDATED].iter().any(|code| e.code() == Some(*code as i32))
 }
 
 /// The error a stream whose device went gives, as its next call would.
@@ -224,10 +240,53 @@ fn lost_stream() -> Error {
     output_error(&windows::core::HRESULT(DEVICE_INVALIDATED as i32).into(), "The audio output stopped working.")
 }
 
-/// Whether a stream is lost: its client fails, or its endpoint is no longer active.
-fn stream_lost(s: &Stream) -> bool {
+/// What Windows' word that a device changed means for a stream ([`after_device_word`]): what its
+/// client answers, and what its endpoint's state reads.
+fn look_at(s: &Stream) -> AfterWord {
     // SAFETY: plain getters on the live client and its endpoint.
-    unsafe { s.client.GetCurrentPadding().is_err() || !s.device.GetState().is_ok_and(|state| state == DEVICE_STATE_ACTIVE) }
+    let (padding, state) = unsafe { (s.client.GetCurrentPadding(), s.device.GetState()) };
+    let stream = match padding {
+        Ok(_) => StreamAnswer::Answers,
+        Err(e) if e.code().0 as u32 == DEVICE_INVALIDATED => StreamAnswer::DeviceGone,
+        Err(_) => StreamAnswer::Failed,
+    };
+    let endpoint = match state {
+        Ok(state) if state == DEVICE_STATE_ACTIVE => EndpointReads::Active,
+        Ok(_) => EndpointReads::NotActive,
+        Err(_) => EndpointReads::Unknown,
+    };
+    after_device_word(stream, endpoint)
+}
+
+/// Whether a stream is lost (see [`after_device_word`]).
+fn stream_lost(s: &Stream) -> bool {
+    look_at(s) == AfterWord::Lost
+}
+
+/// What becomes of a stream in doubt ([`AfterWord::InDoubt`]) once a stream was made, while it played
+/// on, where the output opens now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Doubt {
+    /// The stream made is let go and the old one plays on: it opened on the same endpoint (which is
+    /// there after all), or none could be made.
+    KeepOld,
+    /// The stream made elsewhere takes the old one's place.
+    TakeNew,
+    /// None could be made and the old one went meanwhile: lost, as its next call would say.
+    Lost,
+}
+
+/// [`Doubt`] for a stream on the endpoint `old` (its id), given the id of the endpoint the new stream
+/// opened on (`built`, Err when none could be made; None inside when Windows would not say), and
+/// whether the old one is lost by now (`lost`, asked only when none could be made). A stream on an
+/// endpoint whose id is not known is taken: it cannot be told from one elsewhere.
+fn settle_doubt(old: Option<&str>, built: Result<Option<&str>, ()>, lost: impl FnOnce() -> bool) -> Doubt {
+    match built {
+        Ok(Some(new)) if old == Some(new) => Doubt::KeepOld,
+        Ok(_) => Doubt::TakeNew,
+        Err(()) if lost() => Doubt::Lost,
+        Err(()) => Doubt::KeepOld,
+    }
 }
 
 /// Puts a stream made on Windows' new default output (`built`) in place of the one that followed
@@ -352,7 +411,7 @@ impl AudioOutput for WasapiOutput {
             let default_now = || unsafe {
                 l.watch.enumerator.GetDefaultAudioEndpoint(eRender, ROLE).and_then(|d| d.GetId()).ok().and_then(|id| taken(id))
             };
-            (verdict(news, || stream_lost(s), s.follows.as_deref(), default_now), s.format)
+            (verdict(news, || look_at(s), s.follows.as_deref(), default_now), s.format)
         };
         match said {
             Verdict::Stay => Ok(false),
@@ -361,6 +420,26 @@ impl AudioOutput for WasapiOutput {
                 // Made while the old stream plays on, which it replaces only once it is there.
                 let built = self.build(format);
                 take_the_new(&mut self.stream, built, stream_lost)
+            }
+            Verdict::Doubt => {
+                // Made while the old stream plays on, where the output opens now: on its chosen
+                // device when that is active, else on the default. Where it lands is kept only if
+                // the new stream takes the old one's place.
+                let was_on_default = self.on_default;
+                let built = self.build(format);
+                let old = self.stream.as_ref().and_then(|s| s.id.clone());
+                let settled = settle_doubt(old.as_deref(), built.as_ref().map(|s| s.id.as_deref()).map_err(|_| ()), || self.stream.as_ref().is_some_and(stream_lost));
+                match (settled, built) {
+                    (Doubt::TakeNew, Ok(new)) => {
+                        self.stream = Some(new);
+                        Ok(true)
+                    }
+                    (Doubt::Lost, _) => Err(lost_stream()),
+                    _ => {
+                        self.on_default = was_on_default;
+                        Ok(false)
+                    }
+                }
             }
         }
     }
@@ -466,16 +545,24 @@ enum Verdict {
     Lost,
     /// Windows' default output is another one now, and the stream follows it: opened again there.
     Follow,
+    /// Its endpoint reads as gone while it still answers ([`AfterWord::InDoubt`]): a stream is made
+    /// where the output opens now while it plays on, and takes its place only if that is elsewhere.
+    Doubt,
 }
 
-/// What Windows' word means for a stream, asking Windows only what it must: whether the stream is
-/// lost (`lost`) only after a device changed, and the default output's id (`default_now`) only for
-/// a stream that follows the default (`follows`: the id of the default it opened on) after the
-/// default changed. The default named again being the one it plays on is no move, and no default
-/// at all is none either: a stream whose device went hears that as its own word.
-fn verdict(news: News, lost: impl FnOnce() -> bool, follows: Option<&str>, default_now: impl FnOnce() -> Option<String>) -> Verdict {
-    if news.device && lost() {
-        return Verdict::Lost;
+/// What Windows' word means for a stream, asking Windows only what it must: how the stream looks
+/// (`look`, see [`after_device_word`]) only after a device changed, and the default output's id
+/// (`default_now`) only for a stream that follows the default (`follows`: the id of the default it
+/// opened on) after the default changed. The default named again being the one it plays on is no
+/// move, and no default at all is none either: a stream whose device went hears that as its own
+/// word.
+fn verdict(news: News, look: impl FnOnce() -> AfterWord, follows: Option<&str>, default_now: impl FnOnce() -> Option<String>) -> Verdict {
+    if news.device {
+        match look() {
+            AfterWord::Lost => return Verdict::Lost,
+            AfterWord::InDoubt => return Verdict::Doubt,
+            AfterWord::PlaysOn => {}
+        }
     }
     match follows {
         Some(on) if news.default => match default_now() {
@@ -745,20 +832,24 @@ mod tests {
         let device = News { device: true, default: false };
         let default = News { device: false, default: true };
         let both = News { device: true, default: true };
-        let not_asked = || -> bool { panic!("the stream was looked at") };
+        let not_asked = || -> AfterWord { panic!("the stream was looked at") };
         let no_default = || -> Option<String> { panic!("the default output was asked for") };
         let named = |id: &'static str| move || Some(id.to_owned());
+        let (plays_on, lost, in_doubt) = (|| AfterWord::PlaysOn, || AfterWord::Lost, || AfterWord::InDoubt);
 
         // A device changed and the stream plays on: it stays, and a chosen one asks no default.
-        assert_eq!(verdict(device, || false, None, no_default), Verdict::Stay);
-        assert_eq!(verdict(device, || false, Some("{usb}"), no_default), Verdict::Stay);
+        assert_eq!(verdict(device, plays_on, None, no_default), Verdict::Stay);
+        assert_eq!(verdict(device, plays_on, Some("{usb}"), no_default), Verdict::Stay);
         // Its device went: it falls back, whichever it plays on.
-        assert_eq!(verdict(device, || true, None, no_default), Verdict::Lost);
-        assert_eq!(verdict(device, || true, Some("{usb}"), no_default), Verdict::Lost);
-        assert_eq!(verdict(both, || true, Some("{usb}"), no_default), Verdict::Lost);
+        assert_eq!(verdict(device, lost, None, no_default), Verdict::Lost);
+        assert_eq!(verdict(device, lost, Some("{usb}"), no_default), Verdict::Lost);
+        assert_eq!(verdict(both, lost, Some("{usb}"), no_default), Verdict::Lost);
+        // Its endpoint reads as gone while it still answers: in doubt, whichever it plays on.
+        assert_eq!(verdict(device, in_doubt, None, no_default), Verdict::Doubt);
+        assert_eq!(verdict(both, in_doubt, Some("{usb}"), no_default), Verdict::Doubt);
         // The default moved under a stream that follows it: it follows.
         assert_eq!(verdict(default, not_asked, Some("{usb}"), named("{speakers}")), Verdict::Follow);
-        assert_eq!(verdict(both, || false, Some("{usb}"), named("{speakers}")), Verdict::Follow);
+        assert_eq!(verdict(both, plays_on, Some("{usb}"), named("{speakers}")), Verdict::Follow);
         // The default named again is the one it plays on (back and forth before the look): no move.
         assert_eq!(verdict(default, not_asked, Some("{usb}"), named("{usb}")), Verdict::Stay);
         // No default any more: its own device's word says whether it went.
@@ -789,20 +880,55 @@ mod tests {
         assert!(device_change_may_fix(&lost), "a lost stream is opened again as Windows names the next default");
     }
 
-    /// Only an open that failed because no output was found, or because the device went as it was
-    /// opened, may work once Windows names another output: the others stop the book at once.
+    /// Only an open that failed because no output was found, or because the device went (or was
+    /// being reconfigured) as it was opened, may work once Windows names another output: the others
+    /// stop the book at once.
     #[test]
     fn only_an_output_that_went_or_is_not_named_yet_waits_for_windows() {
         let failed = |code: u32| output_error(&windows::core::HRESULT(code as i32).into(), "The audio output could not be opened.");
         assert!(device_change_may_fix(&failed(E_NOTFOUND)), "none found");
         assert_eq!(failed(E_NOTFOUND).kind(), ErrorKind::NoOutput);
         assert!(device_change_may_fix(&failed(DEVICE_INVALIDATED)), "the device went");
+        assert!(device_change_may_fix(&failed(ENDPOINT_CREATE_FAILED)), "the endpoint went or is reconfigured as it is opened (0x8889000F)");
+        assert!(device_change_may_fix(&failed(RESOURCES_INVALIDATED)), "the endpoint was reconfigured (0x88890026)");
         assert!(!device_change_may_fix(&failed(0x8889_000A)), "in use by another app");
         assert!(!device_change_may_fix(&failed(0x8889_0008)), "a format it refuses");
         assert!(!device_change_may_fix(&failed(0x8007_0005)), "access denied");
         // An output that is not WASAPI says it found none by its kind, and has no code.
         assert!(device_change_may_fix(&Error::new(ErrorKind::NoOutput, "none")));
         assert!(!device_change_may_fix(&Error::new(ErrorKind::Output, "in use")));
+    }
+
+    /// What Windows' word that a device changed means for a stream that plays: lost only when it says
+    /// its device went, or fails while its endpoint reads as gone; in doubt when its endpoint reads as
+    /// gone while it still answers; and a healthy stream on an active endpoint plays on, as does one
+    /// whose failure may pass on an active endpoint, or whose endpoint's state cannot be read.
+    #[test]
+    fn a_healthy_stream_on_an_active_endpoint_is_never_judged_lost() {
+        use EndpointReads::{Active, NotActive, Unknown};
+        use StreamAnswer::{Answers, DeviceGone, Failed};
+        assert_eq!(after_device_word(Answers, Active), AfterWord::PlaysOn, "healthy, on an active endpoint");
+        assert_eq!(after_device_word(Answers, Unknown), AfterWord::PlaysOn, "healthy, its endpoint not read");
+        assert_eq!(after_device_word(Failed, Active), AfterWord::PlaysOn, "a failure that may pass, as an endpoint comes up");
+        assert_eq!(after_device_word(Failed, Unknown), AfterWord::PlaysOn);
+        assert_eq!(after_device_word(DeviceGone, Active), AfterWord::Lost, "its device went");
+        assert_eq!(after_device_word(DeviceGone, NotActive), AfterWord::Lost);
+        assert_eq!(after_device_word(DeviceGone, Unknown), AfterWord::Lost);
+        assert_eq!(after_device_word(Failed, NotActive), AfterWord::Lost, "it fails and its endpoint is gone");
+        assert_eq!(after_device_word(Answers, NotActive), AfterWord::InDoubt, "Windows said so before the stream was cut off, or the endpoint reads so for a moment");
+    }
+
+    /// A stream in doubt is replaced only by one that opened elsewhere: one on the same endpoint (it
+    /// is there after all) or none at all leaves it playing, unless it went meanwhile.
+    #[test]
+    fn a_stream_in_doubt_is_replaced_only_by_one_that_opened_elsewhere() {
+        let not_asked = || -> bool { panic!("the old stream was looked at") };
+        assert_eq!(settle_doubt(Some("{usb}"), Ok(Some("{speakers}")), not_asked), Doubt::TakeNew, "the device went: the default");
+        assert_eq!(settle_doubt(Some("{usb}"), Ok(Some("{usb}")), not_asked), Doubt::KeepOld, "the same endpoint, there after all");
+        assert_eq!(settle_doubt(Some("{usb}"), Ok(None), not_asked), Doubt::TakeNew, "an endpoint that cannot be told apart");
+        assert_eq!(settle_doubt(None, Ok(Some("{speakers}")), not_asked), Doubt::TakeNew);
+        assert_eq!(settle_doubt(Some("{usb}"), Err(()), || false), Doubt::KeepOld, "nothing opens: it plays on");
+        assert_eq!(settle_doubt(Some("{usb}"), Err(()), || true), Doubt::Lost, "nothing opens, and it went meanwhile");
     }
 
     /// Opening a stream registers for Windows' word, opening it again keeps that one registration,
