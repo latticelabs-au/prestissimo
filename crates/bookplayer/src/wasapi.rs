@@ -21,6 +21,8 @@ use crate::win::{ensure_com, millis, Wake};
 use crate::Format;
 
 const E_NOTFOUND: u32 = 0x8007_0490;
+/// AUDCLNT_E_DEVICE_INVALIDATED: the device went (unplugged, disabled, removed).
+const DEVICE_INVALIDATED: u32 = 0x8889_0004;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 /// The buffer asked of Windows. Event driven, the render thread tops it up every device period
 /// (about 10 ms), so this is headroom against a late wake-up, and the most audio a pause or a
@@ -35,6 +37,8 @@ struct Stream {
     event: HANDLE,
     buffer_frames: u32,
     channels: usize,
+    /// The format it was opened in, which a stream on the next default takes on.
+    format: Format,
     /// The endpoint it plays on: its state says whether it is still there.
     device: IMMDevice,
     /// For a stream that follows Windows' default output (no output chosen), the id of the default
@@ -52,7 +56,7 @@ impl Drop for Stream {
     }
 }
 
-/// The default audio output through WASAPI, shared mode, event driven
+/// The chosen audio output, or Windows' default one, through WASAPI, shared mode, event driven
 /// (`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`), opened in the track's own format with
 /// `AUTOCONVERTPCM | SRC_DEFAULT_QUALITY` so Windows converts it for the device.
 ///
@@ -66,10 +70,13 @@ impl Drop for Stream {
 /// device that goes (unplugged, disabled, removed), which never signals its stream again, is
 /// noticed then and not when the wait runs out, and the player falls back on the default output.
 /// An output with no endpoint chosen follows Windows' default output: when Windows makes another
-/// output the default, the player opens it again there, at the same place
-/// ([`AudioOutput::moved`]). An output on a chosen endpoint never moves with the default, nor does
-/// one playing on the default only because its chosen endpoint is missing (the player service moves
-/// it back when that endpoint is listed again).
+/// output the default, a stream there takes the old one's place and the book plays on at the same
+/// place ([`AudioOutput::moved`]). The new stream is made while the old one plays on, so a default
+/// that cannot be opened (another app holds it alone, it refuses the format) leaves the book
+/// playing where it was, and Windows' next word that the default changed tries again. An output on
+/// a chosen endpoint never moves with the default, nor does one playing on the default only because
+/// its chosen endpoint is missing (the player service moves it back when that endpoint is listed
+/// again).
 pub struct WasapiOutput {
     stream: Option<Stream>,
     mmcss: Option<HANDLE>,
@@ -111,50 +118,10 @@ impl WasapiOutput {
             None => self.listening = Listening::start(enumerator).ok(),
         }
     }
-}
 
-impl Default for WasapiOutput {
-    fn default() -> Self {
-        WasapiOutput::new()
-    }
-}
-
-fn output_error(e: &windows::core::Error, what: &str) -> Error {
-    let code = e.code().0 as u32;
-    let (kind, message) = match code {
-        E_NOTFOUND => (ErrorKind::NoOutput, "No audio output is available. Connect speakers or headphones, then press play."),
-        0x8889_0004 => (ErrorKind::Output, "The audio output was disconnected."),
-        0x8889_000A => (ErrorKind::Output, "The audio output is in use by another app."),
-        0x8889_0008 => (ErrorKind::Output, "The audio output does not accept this format."),
-        _ => (ErrorKind::Output, what),
-    };
-    Error::new(kind, message).with_code(code as i32)
-}
-
-/// The speaker positions for a channel count (the usual layouts; zero leaves it to Windows).
-fn channel_mask(channels: u16) -> u32 {
-    match channels {
-        1 => 0x4,
-        2 => 0x3,
-        3 => 0x7,
-        4 => 0x33,
-        5 => 0x37,
-        6 => 0x3F,
-        7 => 0x13F,
-        8 => 0x63F,
-        _ => 0,
-    }
-}
-
-impl AudioOutput for WasapiOutput {
-    fn open(&mut self, format: Format) -> Result<(), Error> {
-        self.stream = None;
-        ensure_com();
-        if self.mmcss.is_none() {
-            let mut index = 0u32;
-            // SAFETY: registers the calling (render) thread; reverted in close on the same thread.
-            self.mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut index) }.ok();
-        }
+    /// A stream for `format` on the chosen endpoint, or on Windows' default output, made while the
+    /// stream open (if any) is left as it is. Called on the render thread, with COM up.
+    fn build(&mut self, format: Format) -> Result<Stream, Error> {
         let failed = |e: windows::core::Error| output_error(&e, "The audio output could not be opened.");
         let channels = format.channels.max(1);
         let block = channels as u32 * 4;
@@ -214,8 +181,7 @@ impl AudioOutput for WasapiOutput {
             })();
             match stream_ok {
                 Ok((render, buffer_frames)) => {
-                    self.stream = Some(Stream { client, render, event, buffer_frames, channels: channels as usize, device, follows });
-                    Ok(())
+                    Ok(Stream { client, render, event, buffer_frames, channels: channels as usize, format, device, follows })
                 }
                 Err(e) => {
                     let _ = CloseHandle(event);
@@ -223,6 +189,91 @@ impl AudioOutput for WasapiOutput {
                 }
             }
         }
+    }
+}
+
+impl Default for WasapiOutput {
+    fn default() -> Self {
+        WasapiOutput::new()
+    }
+}
+
+fn output_error(e: &windows::core::Error, what: &str) -> Error {
+    let code = e.code().0 as u32;
+    let (kind, message) = match code {
+        E_NOTFOUND => (ErrorKind::NoOutput, "No audio output is available. Connect speakers or headphones, then press play."),
+        DEVICE_INVALIDATED => (ErrorKind::Output, "The audio output was disconnected."),
+        0x8889_000A => (ErrorKind::Output, "The audio output is in use by another app."),
+        0x8889_0008 => (ErrorKind::Output, "The audio output does not accept this format."),
+        _ => (ErrorKind::Output, what),
+    };
+    Error::new(kind, message).with_code(code as i32)
+}
+
+/// Whether an open that failed this way may work once Windows names another output or brings one
+/// back: none was found ([`ErrorKind::NoOutput`], as while Windows has yet to name the next default
+/// after one went), or the device went as it was opened. Another app holding the output alone, a
+/// format it refuses, or any other failure is not something a device change fixes. An output that
+/// is not WASAPI says it found none through [`ErrorKind::NoOutput`].
+pub(crate) fn device_change_may_fix(e: &Error) -> bool {
+    e.kind() == ErrorKind::NoOutput || e.code() == Some(DEVICE_INVALIDATED as i32)
+}
+
+/// The error a stream whose device went gives, as its next call would.
+fn lost_stream() -> Error {
+    output_error(&windows::core::HRESULT(DEVICE_INVALIDATED as i32).into(), "The audio output stopped working.")
+}
+
+/// Whether a stream is lost: its client fails, or its endpoint is no longer active.
+fn stream_lost(s: &Stream) -> bool {
+    // SAFETY: plain getters on the live client and its endpoint.
+    unsafe { s.client.GetCurrentPadding().is_err() || !s.device.GetState().is_ok_and(|state| state == DEVICE_STATE_ACTIVE) }
+}
+
+/// Puts a stream made on Windows' new default output (`built`) in place of the one that followed
+/// the old default, which played on while it was made. True when it took its place. One that could
+/// not be made leaves the old stream playing where it is (false), and Windows' next word that the
+/// default changed tries again; unless the old stream went meanwhile (`lost`), which is said as its
+/// loss.
+fn take_the_new<S>(stream: &mut Option<S>, built: Result<S, Error>, lost: impl FnOnce(&S) -> bool) -> Result<bool, Error> {
+    match built {
+        Ok(new) => {
+            *stream = Some(new);
+            Ok(true)
+        }
+        Err(_) if stream.as_ref().is_some_and(lost) => Err(lost_stream()),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The speaker positions for a channel count (the usual layouts; zero leaves it to Windows).
+fn channel_mask(channels: u16) -> u32 {
+    match channels {
+        1 => 0x4,
+        2 => 0x3,
+        3 => 0x7,
+        4 => 0x33,
+        5 => 0x37,
+        6 => 0x3F,
+        7 => 0x13F,
+        8 => 0x63F,
+        _ => 0,
+    }
+}
+
+impl AudioOutput for WasapiOutput {
+    fn open(&mut self, format: Format) -> Result<(), Error> {
+        // The old stream goes first: one that was lost never signals again, and must not be
+        // waited on while the output is opened again.
+        self.stream = None;
+        ensure_com();
+        if self.mmcss.is_none() {
+            let mut index = 0u32;
+            // SAFETY: registers the calling (render) thread; reverted in close on the same thread.
+            self.mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut index) }.ok();
+        }
+        self.stream = Some(self.build(format)?);
+        Ok(())
     }
 
     fn writable(&mut self) -> Result<usize, Error> {
@@ -293,19 +344,29 @@ impl AudioOutput for WasapiOutput {
     }
 
     fn moved(&mut self) -> Result<bool, Error> {
-        let (Some(s), Some(l)) = (&self.stream, &self.listening) else { return Ok(false) };
-        let Some(news) = l.heard.take() else { return Ok(false) };
-        // SAFETY: plain getters on the live client and its endpoint, and on the enumerator for the
-        // default output, whose id is copied out and freed ([`taken`]).
-        let lost = || unsafe { s.client.GetCurrentPadding().is_err() || !s.device.GetState().is_ok_and(|state| state == DEVICE_STATE_ACTIVE) };
-        let default_now = || unsafe {
-            l.watch.enumerator.GetDefaultAudioEndpoint(eRender, ROLE).and_then(|d| d.GetId()).ok().and_then(|id| taken(id))
+        let (said, format) = {
+            let (Some(s), Some(l)) = (&self.stream, &self.listening) else { return Ok(false) };
+            let Some(news) = l.heard.take() else { return Ok(false) };
+            // SAFETY: plain getters on the enumerator for the default output, whose id is copied
+            // out and freed ([`taken`]).
+            let default_now = || unsafe {
+                l.watch.enumerator.GetDefaultAudioEndpoint(eRender, ROLE).and_then(|d| d.GetId()).ok().and_then(|id| taken(id))
+            };
+            (verdict(news, || stream_lost(s), s.follows.as_deref(), default_now), s.format)
         };
-        match verdict(news, lost, s.follows.as_deref(), default_now) {
+        match said {
             Verdict::Stay => Ok(false),
-            Verdict::Follow => Ok(true),
-            Verdict::Lost => Err(output_error(&AUDCLNT_E_DEVICE_INVALIDATED.into(), "The audio output stopped working.")),
+            Verdict::Lost => Err(lost_stream()),
+            Verdict::Follow => {
+                // Made while the old stream plays on, which it replaces only once it is there.
+                let built = self.build(format);
+                take_the_new(&mut self.stream, built, stream_lost)
+            }
         }
+    }
+
+    fn outputs_changed(&mut self) -> bool {
+        self.listening.as_ref().is_some_and(|l| l.heard.take().is_some())
     }
 
     fn close(&mut self) {
@@ -704,6 +765,44 @@ mod tests {
         assert_eq!(verdict(default, not_asked, Some("{usb}"), || None), Verdict::Stay);
         // A stream on a chosen device never moves with the default, and asks nothing.
         assert_eq!(verdict(default, not_asked, None, no_default), Verdict::Stay);
+    }
+
+    /// A stream made on the new default takes the old one's place. One that could not be made (the
+    /// new default refused it) leaves the old stream playing where it is, unless that went
+    /// meanwhile: then it is lost, as its next call would say.
+    #[test]
+    fn a_default_that_cannot_be_opened_leaves_the_stream_where_it_was() {
+        let refused = || Err(output_error(&windows::core::HRESULT(0x8889_000Au32 as i32).into(), "x"));
+        let not_asked = |_: &&str| -> bool { panic!("the old stream was looked at") };
+
+        let mut stream = Some("old");
+        assert_eq!(take_the_new(&mut stream, Ok("new"), not_asked), Ok(true));
+        assert_eq!(stream, Some("new"));
+
+        let mut stream = Some("old");
+        assert_eq!(take_the_new(&mut stream, refused(), |_| false), Ok(false));
+        assert_eq!(stream, Some("old"), "the old stream was let go");
+
+        let mut stream = Some("old");
+        let lost = take_the_new(&mut stream, refused(), |_| true).unwrap_err();
+        assert_eq!((lost.kind(), lost.code()), (ErrorKind::Output, Some(DEVICE_INVALIDATED as i32)));
+        assert!(device_change_may_fix(&lost), "a lost stream is opened again as Windows names the next default");
+    }
+
+    /// Only an open that failed because no output was found, or because the device went as it was
+    /// opened, may work once Windows names another output: the others stop the book at once.
+    #[test]
+    fn only_an_output_that_went_or_is_not_named_yet_waits_for_windows() {
+        let failed = |code: u32| output_error(&windows::core::HRESULT(code as i32).into(), "The audio output could not be opened.");
+        assert!(device_change_may_fix(&failed(E_NOTFOUND)), "none found");
+        assert_eq!(failed(E_NOTFOUND).kind(), ErrorKind::NoOutput);
+        assert!(device_change_may_fix(&failed(DEVICE_INVALIDATED)), "the device went");
+        assert!(!device_change_may_fix(&failed(0x8889_000A)), "in use by another app");
+        assert!(!device_change_may_fix(&failed(0x8889_0008)), "a format it refuses");
+        assert!(!device_change_may_fix(&failed(0x8007_0005)), "access denied");
+        // An output that is not WASAPI says it found none by its kind, and has no code.
+        assert!(device_change_may_fix(&Error::new(ErrorKind::NoOutput, "none")));
+        assert!(!device_change_may_fix(&Error::new(ErrorKind::Output, "in use")));
     }
 
     /// Opening a stream registers for Windows' word, opening it again keeps that one registration,

@@ -19,7 +19,7 @@ use crate::decode::Decoder;
 use crate::error::{is_url, Error, ErrorKind};
 use crate::output::AudioOutput;
 use crate::sonic::Sonic;
-use crate::wasapi::WasapiOutput;
+use crate::wasapi::{device_change_may_fix, WasapiOutput};
 use crate::win::{ensure_com, Wake};
 use crate::{Event, Format, Track};
 
@@ -42,11 +42,9 @@ const POSITION_EVERY: Duration = Duration::from_millis(250);
 const DECODE_EXIT_WAIT: Duration = Duration::from_secs(2);
 /// A safety net for waits on the output while playing: a device that stops signalling with no word
 /// from Windows (which wakes the wait at once, see [`AudioOutput::moved`]) is noticed within this
-/// time. Also the longest a lost output waits for Windows to name another before the book stops.
+/// time. Also the longest a lost output waits for Windows to name another before the book stops
+/// (see [`RenderThread::reopen`]).
 const OUTPUT_WAIT: Duration = Duration::from_secs(2);
-/// The most opens a lost output is given within [`OUTPUT_WAIT`]: one at once, then one on each
-/// word from Windows (it may say one change several times before it names the next default).
-const REOPEN_TRIES: u32 = 8;
 /// The most frames the render thread moves per write.
 const SCRATCH_FRAMES: usize = 4096;
 
@@ -757,6 +755,15 @@ enum Pop {
     Stale,
 }
 
+/// What came of opening a lost output again ([`RenderThread::reopen`]).
+enum Reopened {
+    Open,
+    /// A pause came first: the output is left not open, for the resume to open it.
+    Paused,
+    /// It could not be opened, or the player is closing.
+    Failed,
+}
+
 struct Control {
     closing: bool,
     paused: bool,
@@ -787,6 +794,10 @@ struct RenderThread {
     running: bool,
     playing_reported: bool,
     paused_reported: bool,
+    /// An output that was lost and is not open again yet, because a pause came while it waited
+    /// for Windows to name another: the error that lost it, said only if the resume cannot open
+    /// it either. What was decoded stays, in the format it had.
+    lost: Option<Error>,
     heard: f64,
     last_position: Option<Instant>,
     position_due: bool,
@@ -813,6 +824,7 @@ impl RenderThread {
             running: false,
             playing_reported: false,
             paused_reported: false,
+            lost: None,
             heard: start,
             last_position: None,
             position_due: false,
@@ -853,13 +865,22 @@ impl RenderThread {
                 continue;
             }
             self.paused_reported = false;
+            // A lost output a pause came to before it opened again: the resume opens it now.
+            if let Some(e) = self.lost.take() {
+                self.output_failed(e);
+                continue;
+            }
             // Windows' word heard while waiting: a device that went is fallen back from now, and a
             // default that moved under an output following it is followed.
             if self.format.is_some() {
                 match self.out.moved() {
                     Ok(false) => {}
                     Ok(true) => {
-                        self.follow();
+                        // The output moved to Windows' new default by itself: its stream is new,
+                        // stopped and empty. What was queued in the old one counts as heard, as
+                        // after a fall-back, and nothing is said: nothing failed, and an output
+                        // with no device chosen is on the default wherever that is.
+                        self.running = false;
                         continue;
                     }
                     Err(e) => {
@@ -1195,27 +1216,25 @@ impl RenderThread {
         }
     }
 
-    /// The output should play on another device now (Windows' default output moved under an
-    /// output that follows it): opened again at once, at the same place. What was queued in the
-    /// old stream counts as heard, as after a fall-back, and nothing is said: nothing failed, and
-    /// an output with no device chosen is on the default wherever that is. An open that fails is
-    /// taken as a lost output.
-    fn follow(&mut self) {
-        self.running = false;
-        let Some(format) = self.format else { return };
-        if let Err(e) = self.out.open(format) {
-            self.output_failed(e);
-        }
-    }
-
     /// The output failed: open it again, on the default device when its own went (headphones
-    /// unplugged, say), else report it and pause. Resuming tries the device again.
+    /// unplugged, say), else report it and pause. Resuming tries the device again. A pause that
+    /// comes while it waits to open again pauses at once, saying nothing of the output: the
+    /// resume opens it, then says where it landed or why it could not.
     fn output_failed(&mut self, e: Error) {
         self.running = false;
-        if e.kind() != ErrorKind::NoOutput && self.reopen() {
-            // What was queued in the old stream is gone; count it as heard.
-            self.emit(Event::OutputFellBack { on_default: self.out.on_default() });
-            return;
+        if e.kind() != ErrorKind::NoOutput {
+            match self.reopen() {
+                Reopened::Open => {
+                    // What was queued in the old stream is gone; count it as heard.
+                    self.emit(Event::OutputFellBack { on_default: self.out.on_default() });
+                    return;
+                }
+                Reopened::Paused => {
+                    self.lost = Some(e);
+                    return;
+                }
+                Reopened::Failed => {}
+            }
         }
         // Keep what was decoded: the chunk on hand stays held and opens the output on resume.
         self.out.close();
@@ -1238,27 +1257,45 @@ impl RenderThread {
         }
     }
 
-    /// Opens the output again in the format it had, at once. A device that went may leave Windows
-    /// a moment behind in naming the next default, so an open that fails is tried again as Windows
-    /// says more (the output's wait wakes on its word, as on a control call), up to
-    /// [`REOPEN_TRIES`] opens and once more as [`OUTPUT_WAIT`] runs out, before the book stops on
-    /// it. True once it is open.
-    fn reopen(&mut self) -> bool {
-        let Some(format) = self.format else { return false };
+    /// Opens the output again in the format it had. The rule:
+    ///
+    /// - It opens at once. A device that went may leave Windows a moment behind in naming the next
+    ///   default, so an open that fails because none was found, or because the device went as it
+    ///   was opened ([`device_change_may_fix`]), is tried again each time Windows says the outputs
+    ///   changed ([`AudioOutput::outputs_changed`]: the output's wait wakes on its word), and once
+    ///   more as [`OUTPUT_WAIT`] runs out (a word Windows did not give, or could not: it may have
+    ///   refused the callback). Only that deadline ends the tries; there is no count of them.
+    /// - Nothing else opens it again. A control call (volume, speed, a seek) wakes the wait too,
+    ///   which then goes on to the same deadline, so no number of calls uses anything up.
+    /// - A pause ends it at once ([`Reopened::Paused`]), and so does closing.
+    /// - An open that fails any other way (another app holds the output alone, it refuses the
+    ///   format) ends it at once: no word from Windows fixes that, and waiting would only hold the
+    ///   error back.
+    fn reopen(&mut self) -> Reopened {
+        let Some(format) = self.format else { return Reopened::Failed };
         let deadline = Instant::now() + OUTPUT_WAIT;
-        let mut tries = 0;
         loop {
-            if self.out.open(format).is_ok() {
-                return true;
+            match self.out.open(format) {
+                Ok(()) => return Reopened::Open,
+                Err(e) if !device_change_may_fix(&e) => return Reopened::Failed,
+                Err(_) => {}
             }
-            tries += 1;
-            let left = deadline.saturating_duration_since(Instant::now());
-            if tries == REOPEN_TRIES || left.is_zero() {
-                return false;
-            }
-            self.out.wait(&self.shared.wake, left);
-            if self.control().closing {
-                return false;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return if self.out.open(format).is_ok() { Reopened::Open } else { Reopened::Failed };
+                }
+                self.out.wait(&self.shared.wake, left);
+                let ctl = self.control();
+                if ctl.closing {
+                    return Reopened::Failed;
+                }
+                if ctl.paused {
+                    return Reopened::Paused;
+                }
+                if self.out.outputs_changed() {
+                    break;
+                }
             }
         }
     }

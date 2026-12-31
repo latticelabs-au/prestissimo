@@ -123,6 +123,8 @@ pub enum Event {
     /// this is news for whoever chose the output. `on_default` says where it landed: on the
     /// system default output (the chosen device was gone, as headphones were unplugged), or on
     /// the chosen device again (the stream failed but the device is still there). An output with
-    /// no device chosen that moves with Windows' default output says nothing: nothing failed.
+    /// no device chosen that moves with Windows' default output says nothing: nothing failed. A
+    /// pause that came while the output waited to be opened again pauses at once, and this comes
+    /// after the resume opens it.
     OutputFellBack { on_default: bool },
 }
