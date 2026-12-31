@@ -24,8 +24,9 @@
 //! A hung engine (alive, but silent while it owes an answer) is killed by a watchdog thread per
 //! process (see [`Watch`]): the `Exiting` the link then makes up says [`HUNG`], and the app's
 //! restart-once logic takes it from there. What it owes: a first word after its start-up
-//! ([`START_LIMIT`]), some answer to a Play ([`ANSWER_LIMIT`]), the start of a Play's song
-//! ([`PLAY_LIMIT`]), positions while it plays ([`POSITION_LIMIT`]), and its end once it announced
+//! ([`START_LIMIT`]), some answer to a Play ([`ANSWER_LIMIT`]), the start of a Play's song, or of
+//! a song it says it loads with no Play, as for a seek that prepares the song again ([`PLAY_LIMIT`]),
+//! positions while it plays ([`POSITION_LIMIT`]), and its end once it announced
 //! its exit ([`EXIT_LIMIT`]). The watchdog sleeps without a deadline while nothing is due, so an
 //! idle engine costs no wake-ups.
 
@@ -214,7 +215,8 @@ pub const START_LIMIT: Duration = Duration::from_secs(180);
 /// A Play's song starts (Playing), fails (Error), or waits for speakers (NoOutputDevice) within
 /// this, Loading aside: preparing it takes at most about 110 s (stream lookup 30 s, playlist 30 s,
 /// license request 15 s, license 30 s, key 5 s, each bounded), plus the pipeline's start.
-/// Counted from the engine's first word for a Play that started it.
+/// Counted from the engine's first word for a Play that started it. A song the engine says it loads
+/// with no Play (a seek before where it was built prepares it again) gets the same, from its Loading.
 pub const PLAY_LIMIT: Duration = Duration::from_secs(150);
 /// An engine whose last report was that it plays sends a Position four times a second: none for
 /// this long means a hung engine.
@@ -271,8 +273,9 @@ struct WatchState {
     /// A Play (or a Warm that started the engine) went out and no event has come since: some
     /// event is due by then.
     answer_due: Option<Instant>,
-    /// A Play went out and its song has neither started, failed nor found no speakers: that is
-    /// due by then (the song's id alongside).
+    /// A Play went out (or the engine said it loads a song with no Play due: a Seek or a Resume that
+    /// prepares it again, or its own start of the next song) and the song has neither started,
+    /// failed, been paused nor found no speakers: that is due by then (the song's id alongside).
     play_due: Option<(Instant, String)>,
     /// The engine last reported that it plays: its next Position is due by then.
     position_due: Option<Instant>,
@@ -405,8 +408,17 @@ impl Watch {
                     s.play_due = None;
                     s.exit_due = Some(now + exit);
                 }
-                // Loading answers a Play at once, before any of the work: the song is still due.
-                Event::Ready { .. } | Event::Loading { .. } => s.position_due = None,
+                // Loading answers a Play at once, before any of the work: the song is still due. With
+                // no Play due, the engine builds a song with no Play: a Seek or a Resume that prepares
+                // it again, or its own start of the next song. That song's start is due as a Play's
+                // is, so a build that hangs is caught there too.
+                Event::Loading { catalog_id } => {
+                    s.position_due = None;
+                    if s.play_due.is_none() {
+                        s.play_due = Some((now + play, catalog_id.clone()));
+                    }
+                }
+                Event::Ready { .. } => s.position_due = None,
             }
         });
     }
@@ -1707,6 +1719,54 @@ mod tests {
         assert_eq!(fresh.deadlines(), (Some(at(1000)), None));
     }
 
+    /// A Loading with no Play due is a song the engine builds with no Play: a seek before where the
+    /// playing song was built prepares it again, as does the Resume of a paused one, and the engine
+    /// starts the next song by itself as one ends. Its start is due a play limit on, as a Play's is,
+    /// and the same events end the wait. A Loading while a song is due changes that deadline in
+    /// nothing.
+    #[test]
+    fn a_song_the_engine_loads_with_no_play_is_due_as_a_plays_song_is() {
+        let ms = Duration::from_millis;
+        let limits = Limits { answer: ms(100), start: ms(1000), play: ms(300), position: ms(10_000), exit: ms(500) };
+        let watch = Watch::new(limits);
+        let t0 = Instant::now();
+        let at = |n: u64| t0 + ms(n);
+        watch.heard(&Event::Ready { startup_ms: 1 }, t0);
+        for (answer, what) in [
+            (Event::Playing { catalog_id: "7".into(), position: 0.0, duration: 200.0, first_audio_ms: Some(5) }, "it plays"),
+            (Event::Paused { catalog_id: "7".into(), position: 0.0 }, "it is paused before it is built"),
+            (Event::Error { catalog_id: Some("7".into()), message: "license HTTP 500".into(), fatal: false }, "it failed"),
+            (Event::NoOutputDevice, "it waits for speakers, however long"),
+            (Event::Exiting { reason: "shutdown".into() }, "the engine is leaving"),
+        ] {
+            watch.heard(&Event::Playing { catalog_id: "7".into(), position: 83.0, duration: 200.0, first_audio_ms: None }, at(1000));
+            assert_eq!(watch.deadlines(), (None, None));
+            // Previous: a seek to 0:00, before where the song was built.
+            watch.sent(&Command::Seek { position: 0.0 }, at(1001));
+            watch.heard(&Event::Loading { catalog_id: "7".into() }, at(1002));
+            assert_eq!(watch.deadlines(), (None, Some(at(1302))), "its start is due ({what})");
+            watch.heard(&Event::Prefetched { catalog_id: "8".into() }, at(1100));
+            watch.heard(&Event::Loading { catalog_id: "7".into() }, at(1200));
+            assert_eq!(watch.deadlines(), (None, Some(at(1302))), "a second Loading moves nothing ({what})");
+            watch.heard(&answer, at(1250));
+            assert_eq!(watch.deadlines().1, None, "{what}");
+        }
+        // The user stops the load: nothing is due.
+        watch.heard(&Event::Loading { catalog_id: "7".into() }, at(2000));
+        watch.sent(&Command::Stop, at(2001));
+        assert_eq!(watch.deadlines(), (None, None));
+        // The Resume of a song paused before it was built loads it again: due from that Loading.
+        watch.sent(&Command::Resume, at(3000));
+        watch.heard(&Event::Loading { catalog_id: "7".into() }, at(3001));
+        assert_eq!(watch.deadlines(), (None, Some(at(3301))));
+        // A Play's song keeps its own deadline through a Loading about it, and about another song.
+        watch.sent(&play("8"), at(4000));
+        assert_eq!(watch.deadlines(), (Some(at(4100)), Some(at(4300))));
+        watch.heard(&Event::Loading { catalog_id: "8".into() }, at(4001));
+        watch.heard(&Event::Loading { catalog_id: "9".into() }, at(4002));
+        assert_eq!(watch.deadlines(), (None, Some(at(4300))));
+    }
+
     #[test]
     fn an_engine_that_announced_its_exit_is_killed_only_if_it_does_not_end() {
         let limits = Limits { exit: Duration::from_millis(200), ..Limits::all(Duration::from_secs(60)) };
@@ -1855,6 +1915,22 @@ mod tests {
                 if let Ok(Command::Play { catalog_id, .. }) = commands.recv() {
                     say(Event::Ready { startup_ms: 1 });
                     say(Event::Loading { catalog_id });
+                }
+                for _ in commands {}
+            }
+            // Plays the first song asked for, and on a Seek says it loads that song again (a seek
+            // before where it was built), then falls silent while staying alive: that build hangs.
+            "hangs-after-seek" => {
+                if let Ok(Command::Play { catalog_id, .. }) = commands.recv() {
+                    say(Event::Ready { startup_ms: 1 });
+                    say(Event::Loading { catalog_id: catalog_id.clone() });
+                    say(playing(&catalog_id));
+                    for c in &commands {
+                        if let Command::Seek { .. } = c {
+                            say(Event::Loading { catalog_id });
+                            break;
+                        }
+                    }
                 }
                 for _ in commands {}
             }
@@ -2090,6 +2166,28 @@ mod tests {
         let pid = child_pid(&e);
         drop(e);
         assert!(ended_within(pid, Duration::from_secs(5)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_song_a_seek_prepares_again_that_never_starts_is_killed() {
+        // A seek before where the song was built: the engine says it loads the song again, with no
+        // Play, and then nothing: that build hung. Killed a play limit after that Loading, as a
+        // Play's would be.
+        let play_limit = Duration::from_millis(500);
+        let mut e = stand_in("hangs-after-seek", Limits { play: play_limit, ..Limits::all(Duration::from_secs(30)) });
+        let wakes = channel_waker(&mut e);
+        e.send(play("7")).unwrap();
+        let pid = child_pid(&e);
+        events_until(&mut e, &wakes, Duration::from_secs(30), |ev| matches!(ev, Event::Playing { .. }));
+        e.send(Command::Seek { position: 0.0 }).unwrap();
+        let got = events_until(&mut e, &wakes, Duration::from_secs(30), |ev| matches!(ev, Event::Exiting { .. }));
+        let events: Vec<&Event> = got.iter().map(|(ev, _)| ev).collect();
+        assert_eq!(events, vec![&Event::Loading { catalog_id: "7".into() }, &Event::Exiting { reason: HUNG.into() }]);
+        let silence = got[1].1 - got[0].1;
+        assert!(silence + Duration::from_millis(100) >= play_limit, "killed {silence:?} after Loading");
+        assert!(silence < play_limit + Duration::from_secs(2), "killed only {silence:?} after Loading");
+        assert!(ended_within(pid, Duration::from_secs(5)), "the hung engine {pid} is still running");
     }
 
     #[cfg(windows)]

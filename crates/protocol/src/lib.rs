@@ -32,8 +32,17 @@ pub fn needs_sign_in(message: &str) -> bool {
 pub enum Command {
     /// Play a catalogue song from `position` seconds (0 if absent), replacing what is playing.
     Play { catalog_id: String, position: Option<f64> },
+    /// Answered by Paused. A song not built yet (its Play, or a Seek or Resume that prepares it again,
+    /// is still under way) is built paused at its place, with no sound, and Resume plays it.
     Pause,
+    /// Plays the paused song on. One not built yet (paused before it was built, or a paused song a
+    /// Seek prepares again) is answered like a Play: Loading, then Playing once it is built (or
+    /// NoOutputDevice while it waits for an output). One already built paused that way plays at once.
     Resume,
+    /// Moves to `position` seconds in the song. A song built at a place (a take-over's, or a Play's at
+    /// a place) has no audio before it, so a seek before that place prepares the song again there.
+    /// For a playing song that is answered like a Play (Loading, then Playing); a paused one is built
+    /// there paused with nothing said, and Resume plays it.
     Seek { position: f64 },
     /// 0.0..=1.0
     SetVolume { volume: f64 },
@@ -83,10 +92,15 @@ pub enum Command {
 pub enum Event {
     /// The engine is up; `startup_ms` covers client and PlayReady module start.
     Ready { startup_ms: u64 },
+    /// A song is on its way to playing: the answer to a Play, and to a Seek or Resume that prepares
+    /// the song again (see them). The engine also says it as it starts the next song by itself at the
+    /// end of one.
     Loading { catalog_id: String },
-    /// Playback started (or resumed). `first_audio_ms` is set on a fresh start: ms from the
-    /// Play command to the first audio.
+    /// Playback started (or resumed). `first_audio_ms` is set on a fresh start: ms to the first audio
+    /// from what started the pipeline, that is the Play, a Seek that prepared a playing song again,
+    /// the Resume of a song built paused or not built yet, or the engine's own start of the next song.
     Playing { catalog_id: String, position: f64, duration: f64, first_audio_ms: Option<u64> },
+    /// The answer to a Pause, at the place the song is paused at.
     Paused { catalog_id: String, position: f64 },
     /// Sent about four times a second while playing.
     Position { catalog_id: String, position: f64, duration: f64 },
@@ -94,10 +108,11 @@ pub enum Event {
     Prefetched { catalog_id: String },
     /// No speakers or headphones are active, and a Play waits for one: playback starts when one
     /// arrives, and its Playing ends the wait. Sent once for each Play that waits, and never while
-    /// none does (a warm-up or a prefetch that finds no output only stops preparing ahead). The wait
-    /// also ends when the Play fails (its Error), when the app sends Stop (the engine says nothing
-    /// then) and when the engine exits, and the app takes its warning down for each. Another Play
-    /// takes the place of the one that waits, and is told again if it waits too.
+    /// none does (a warm-up or a prefetch that finds no output only stops preparing ahead). A Seek or
+    /// Resume answered like a Play (see them) waits as a Play does. The wait also ends when the Play
+    /// fails (its Error), when the song is paused (its Paused), when the app sends Stop (the engine
+    /// says nothing then) and when the engine exits, and the app takes its warning down for each.
+    /// Another Play takes the place of the one that waits, and is told again if it waits too.
     NoOutputDevice,
     /// Something failed: about the song `catalog_id`, or the engine itself when None.
     Error {
