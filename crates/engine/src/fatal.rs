@@ -178,10 +178,11 @@ pub fn forget_dev_token(file: &Path, since: std::time::SystemTime, overridden: b
 }
 
 /// Whether a user token is set up where prestissimo-apple looks for one: `env` (`PRESTISSIMO_USER_TOKEN`) not
-/// blank, or a token `file` that is not empty. Only the file's size is looked at, never what it
-/// holds.
+/// blank, or a token saved in `file` that this Windows account can decrypt. A token encrypted by
+/// another account or on another PC is none: the app then opens Apple's sign-in, which saves a new
+/// one. Asked only after the client failed to start, never on the way to a song.
 pub fn user_token_present(env: Option<&str>, file: &Path) -> bool {
-    env.is_some_and(|t| !t.trim().is_empty()) || std::fs::metadata(file).is_ok_and(|m| m.len() > 0)
+    env.is_some_and(|t| !t.trim().is_empty()) || matches!(crate::apple::saved_user_token(file), Ok(Some(_)))
 }
 
 /// Windows' PlayReady module did not start: the verdict, with a reason told by the Windows error
@@ -384,6 +385,18 @@ mod tests {
         assert!(!user_token_present(None, &file));
         std::fs::write(&file, "stand-in").unwrap();
         assert!(user_token_present(None, &file));
+        // Saved encrypted, as `prestissimo setup` saves it.
+        prestissimo_secrets::write(&file, b"stand-in").unwrap();
+        assert!(user_token_present(None, &file));
+        // Encrypted by another account (a master key this account does not have): no token here,
+        // unless the variable gives one.
+        let mut blob = std::fs::read(&file).unwrap();
+        for b in &mut blob[24..40] {
+            *b ^= 0x5a;
+        }
+        std::fs::write(&file, &blob).unwrap();
+        assert!(!user_token_present(None, &file));
+        assert!(user_token_present(Some("stand-in"), &file));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -23,3 +23,7 @@ features = [
     "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
     "Win32_UI_Shell_PropertiesSystem", "Win32_System_Variant", "Win32_System_Threading",
 ]
+
+[dev-dependencies]
+# A token saved encrypted, as `prestissimo setup` saves it, for the token check's test.
+prestissimo-secrets = { path = "../secrets" }

@@ -5,7 +5,8 @@
 //! in and the token is picked up by itself (see [`crate::login`]). `prestissimo setup --paste`, and the
 //! fallback when that window cannot open, asks for the token instead, with echo off. Either way
 //! it is checked with one cheap Apple request and saved to `%APPDATA%\prestissimo\user-token.txt`:
-//! written atomically, and readable only by the current user from the moment the file exists.
+//! encrypted to the Windows account (prestissimo-secrets), written atomically, and openable only by
+//! the current user from the moment the file exists.
 //! The token is never echoed, printed or logged, not even in part; only the number of characters
 //! received is shown while it is pasted.
 //!
@@ -72,14 +73,14 @@ prestissimo plays music with your own Apple Music subscription, so it needs your
 the sign-in cookie music.apple.com keeps after you sign in. To copy it, sign in at\r\n\
 https://music.apple.com, open the browser's developer tools (F12), go to Application (Chrome,\r\n\
 Edge) or Storage (Firefox, Safari), then Cookies, https://music.apple.com, and copy the Value\r\n\
-of media-user-token. Treat it like a password: prestissimo keeps it where only your Windows account\r\n\
-can read it.\r\n";
+of media-user-token. Treat it like a password: prestissimo keeps it encrypted, so only your Windows\r\n\
+account can read it.\r\n";
 
 const WINDOW_INTRO: &str = "\
 prestissimo plays music with your own Apple Music subscription, so it needs you to sign in. A window
 opens with Apple's own sign-in for music.apple.com: sign in there (click Sign In if the page does
 not ask by itself). prestissimo then picks up the sign-in token by itself, checks it with Apple Music
-and keeps it where only your Windows account can read it. Esc or closing the window cancels.
+and keeps it encrypted, so only your Windows account can read it. Esc or closing the window cancels.
 ";
 
 const NEXT_STEPS: &str = "
@@ -168,7 +169,7 @@ pub fn token_path() -> Result<PathBuf> {
     if std::env::var_os("APPDATA").is_none_or(|v| v.is_empty()) {
         bail!("APPDATA is not set, so there is nowhere to save the token");
     }
-    Ok(prestissimo_apple::config_dir().join("user-token.txt"))
+    Ok(prestissimo_apple::user_token_path())
 }
 
 fn env_token() -> Option<Secret> {
@@ -267,7 +268,7 @@ pub(crate) fn finish_window_setup(
                 Some(storefront) => writeln!(out, "Apple Music accepts the token (storefront: {storefront}).")?,
                 None => writeln!(out, "Signed in.")?,
             }
-            writeln!(out, "Saved to {} (only your Windows account can read it).", path.display())?;
+            writeln!(out, "Saved to {} (encrypted, so only your Windows account can read it).", path.display())?;
             out.flush()?;
             Ok(true)
         }
@@ -282,7 +283,7 @@ pub(crate) fn finish_window_setup(
                 return Ok(false);
             }
             save_token(path, token.as_str())?;
-            write!(out, "Saved to {} (only your Windows account can read it).\r\n", path.display())?;
+            write!(out, "Saved to {} (encrypted, so only your Windows account can read it).\r\n", path.display())?;
             out.flush()?;
             Ok(true)
         }
@@ -759,7 +760,7 @@ pub(crate) fn interactive_setup(
             }
         }
         save_token(path, token)?;
-        write!(out, "Saved to {} (only your Windows account can read it).\r\n", path.display())?;
+        write!(out, "Saved to {} (encrypted, so only your Windows account can read it).\r\n", path.display())?;
         out.flush()?;
         return Ok(true);
     }
@@ -782,7 +783,7 @@ pub(crate) fn setup_from_reader(input: &mut dyn Read, out: &mut dyn Write, check
         }
     }
     save_token(path, token)?;
-    writeln!(out, "Saved to {} (only your Windows account can read it).", path.display())?;
+    writeln!(out, "Saved to {} (encrypted, so only your Windows account can read it).", path.display())?;
     Ok(())
 }
 
@@ -795,19 +796,29 @@ pub(crate) fn check_token(env: Option<Secret>, path: &Path, out: &mut dyn Write,
             t
         }
         None => {
-            let text = match fs::read(path) {
-                Ok(bytes) => Secret::from(String::from_utf8(bytes).map_err(|_| anyhow!("{} is not text. Run `prestissimo setup`.", path.display()))?),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => bail!("No Apple Music token is set up. Run `prestissimo setup`."),
-                Err(e) => return Err(anyhow!(e).context(format!("reading {}", path.display()))),
+            // A plain token from an earlier release is encrypted as it is read here.
+            let text = match prestissimo_secrets::read(path) {
+                Ok(Some(secret)) => {
+                    Secret::from(secret.into_string().ok_or_else(|| anyhow!("{} is not text. Run `prestissimo setup`.", path.display()))?)
+                }
+                Ok(None) => bail!("No Apple Music token is set up. Run `prestissimo setup`."),
+                Err(e) if e.is_not_this_account() => bail!("{e}. Run `prestissimo setup` to sign in again."),
+                Err(e) => return Err(anyhow::Error::new(e)),
             };
             writeln!(out, "Token: saved in {}", path.display())?;
-            match private::is_owner_only(path) {
-                Ok(true) => writeln!(out, "Only your Windows account can read it.")?,
-                Ok(false) => writeln!(
+            let encrypted = prestissimo_secrets::is_encrypted_file(path).unwrap_or(false);
+            match (encrypted, private::is_owner_only(path)) {
+                (true, Ok(true)) => writeln!(out, "It is encrypted, so only your Windows account can read it.")?,
+                (true, Ok(false)) => writeln!(
                     out,
-                    "Other accounts on this PC may be able to read it: run `prestissimo setup` to save it again so only you can."
+                    "It is encrypted for your Windows account, but other accounts on this PC can open the file: run `prestissimo setup` to save it again."
                 )?,
-                Err(_) => {}
+                (false, Ok(true)) => writeln!(out, "It is not encrypted yet: run `prestissimo setup` to save it again, encrypted.")?,
+                (false, Ok(false)) => writeln!(
+                    out,
+                    "Other accounts on this PC may be able to read it: run `prestissimo setup` to save it again, encrypted, so only you can."
+                )?,
+                (_, Err(_)) => {}
             }
             text
         }
@@ -835,23 +846,10 @@ pub(crate) fn check_token(env: Option<Secret>, path: &Path, out: &mut dyn Write,
     }
 }
 
-/// Saves the token: a new file that only the current user can open (from its creation on), its
-/// bytes flushed to disk, then renamed over the old one.
+/// Saves the token encrypted to the Windows account: a new file that only the current user can
+/// open (from its creation on), its bytes flushed to disk, then renamed over the old one.
 pub(crate) fn save_token(path: &Path, token: &str) -> Result<()> {
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).ok_or_else(|| anyhow!("{} has no folder", path.display()))?;
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let tmp = temp_sibling(path);
-    let written = (|| -> io::Result<()> {
-        let mut f = private::create_new(&tmp)?;
-        f.write_all(token.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written.with_context(|| format!("saving the token to {}", path.display()))
+    prestissimo_secrets::write(path, token.as_bytes()).with_context(|| format!("saving the token to {}", path.display()))
 }
 
 fn open_apple_music() -> Result<()> {
@@ -891,235 +889,8 @@ pub(crate) fn open_url(url: &str) -> Result<()> {
     }
 }
 
-/// Files only the current user can open.
-#[cfg(windows)]
-pub(crate) mod private {
-    use std::ffi::{c_void, OsStr};
-    use std::fs::File;
-    use std::io;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::FromRawHandle;
-    use std::path::Path;
-
-    type Handle = *mut c_void;
-
-    #[repr(C)]
-    struct SecurityAttributes {
-        length: u32,
-        descriptor: *mut c_void,
-        inherit: i32,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateFileW(
-            name: *const u16,
-            access: u32,
-            share: u32,
-            security: *const SecurityAttributes,
-            disposition: u32,
-            flags: u32,
-            template: Handle,
-        ) -> Handle;
-        fn GetCurrentProcess() -> Handle;
-        fn CloseHandle(handle: Handle) -> i32;
-        fn LocalFree(memory: *mut c_void) -> *mut c_void;
-    }
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
-        fn GetTokenInformation(token: Handle, class: u32, info: *mut c_void, length: u32, returned: *mut u32) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut c_void, text: *mut *mut u16) -> i32;
-        fn ConvertStringSidToSidW(text: *const u16, sid: *mut *mut c_void) -> i32;
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            text: *const u16,
-            revision: u32,
-            descriptor: *mut *mut c_void,
-            size: *mut u32,
-        ) -> i32;
-        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor: *mut c_void,
-            revision: u32,
-            info: u32,
-            text: *mut *mut u16,
-            length: *mut u32,
-        ) -> i32;
-        fn GetFileSecurityW(name: *const u16, info: u32, descriptor: *mut c_void, length: u32, needed: *mut u32) -> i32;
-    }
-
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const CREATE_NEW: u32 = 1;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER: u32 = 1;
-    const SDDL_REVISION_1: u32 = 1;
-    const DACL_SECURITY_INFORMATION: u32 = 0x4;
-
-    fn wide(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(Some(0)).collect()
-    }
-
-    /// Copies a LocalAlloc'd, NUL-terminated UTF-16 string and frees it.
-    ///
-    /// # Safety
-    /// `p` is such a string, owned by the caller.
-    unsafe fn take_wide(p: *mut u16) -> String {
-        let mut n = 0;
-        while *p.add(n) != 0 {
-            n += 1;
-        }
-        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-        LocalFree(p.cast());
-        s
-    }
-
-    /// The current user's SID as text (S-1-5-21-...).
-    pub fn user_sid() -> io::Result<String> {
-        // SAFETY: out pointers to locals; the token handle and the SID string are released here.
-        unsafe {
-            let mut token: Handle = std::ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut needed = 0u32;
-            GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed);
-            // u64 cells: TOKEN_USER holds pointers and must be aligned for them.
-            let mut buf = vec![0u64; (needed as usize).div_ceil(8).max(4)];
-            let ok = GetTokenInformation(token, TOKEN_USER, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut needed);
-            let err = io::Error::last_os_error();
-            CloseHandle(token);
-            if ok == 0 {
-                return Err(err);
-            }
-            // TOKEN_USER starts with SID_AND_ATTRIBUTES, whose first field is the SID pointer.
-            let sid = *(buf.as_ptr() as *const *mut c_void);
-            let mut text: *mut u16 = std::ptr::null_mut();
-            if ConvertSidToStringSidW(sid, &mut text) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(take_wide(text))
-        }
-    }
-
-    /// The access list of prestissimo's token file: the current user, full control, and nobody else;
-    /// nothing inherited from the folder (P).
-    pub fn owner_only_sddl() -> io::Result<String> {
-        Ok(format!("D:P(A;;FA;;;{})", user_sid()?))
-    }
-
-    /// Creates a new file (an error if it exists) that only the current user can open, from the
-    /// moment it exists.
-    pub fn create_new(path: &Path) -> io::Result<File> {
-        let sddl = wide(OsStr::new(&owner_only_sddl()?));
-        let name = wide(path.as_os_str());
-        // SAFETY: NUL-terminated strings and a descriptor that outlive the calls; the descriptor
-        // is freed here and the handle is owned by the returned File.
-        unsafe {
-            let mut sd: *mut c_void = std::ptr::null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let sa = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32, descriptor: sd, inherit: 0 };
-            let h = CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut());
-            let err = io::Error::last_os_error();
-            LocalFree(sd);
-            if h as isize == -1 {
-                return Err(err);
-            }
-            Ok(File::from_raw_handle(h))
-        }
-    }
-
-    /// A file's access list as SDDL, for example `D:P(A;;FA;;;S-1-5-21-...)`.
-    pub fn dacl_sddl(path: &Path) -> io::Result<String> {
-        let name = wide(path.as_os_str());
-        // SAFETY: out pointers to locals and a buffer of the size asked for; the string is freed.
-        unsafe {
-            let mut needed = 0u32;
-            GetFileSecurityW(name.as_ptr(), DACL_SECURITY_INFORMATION, std::ptr::null_mut(), 0, &mut needed);
-            if needed == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
-            if GetFileSecurityW(name.as_ptr(), DACL_SECURITY_INFORMATION, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut needed) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut text: *mut u16 = std::ptr::null_mut();
-            if ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                buf.as_mut_ptr().cast(),
-                SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
-                &mut text,
-                std::ptr::null_mut(),
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(take_wide(text))
-        }
-    }
-
-    /// A SID written in SDDL, as S-1-... text or as an alias such as `SY` or `LA` (the built-in
-    /// Administrator), in S-1-... form.
-    pub fn canonical_sid(text: &str) -> io::Result<String> {
-        let name = wide(OsStr::new(text));
-        // SAFETY: a NUL-terminated string and out pointers to locals; both allocations are freed.
-        unsafe {
-            let mut sid: *mut c_void = std::ptr::null_mut();
-            if ConvertStringSidToSidW(name.as_ptr(), &mut sid) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut out: *mut u16 = std::ptr::null_mut();
-            let ok = ConvertSidToStringSidW(sid, &mut out);
-            let err = io::Error::last_os_error();
-            LocalFree(sid);
-            if ok == 0 {
-                return Err(err);
-            }
-            Ok(take_wide(out))
-        }
-    }
-
-    /// Whether an SDDL trustee (a SID or an alias) is the account `me` (S-1-... text).
-    pub fn is_sid(trustee: &str, me: &str) -> bool {
-        trustee == me || canonical_sid(trustee).is_ok_and(|s| s == me)
-    }
-
-    /// Whether only the current user can open the file.
-    pub fn is_owner_only(path: &Path) -> io::Result<bool> {
-        let me = user_sid()?;
-        Ok(super::owner_only(&dacl_sddl(path)?, &|trustee| is_sid(trustee, &me)))
-    }
-}
-
-/// Files only the current user can open.
-#[cfg(unix)]
-pub(crate) mod private {
-    use std::fs::{File, OpenOptions};
-    use std::io;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::path::Path;
-
-    pub fn create_new(path: &Path) -> io::Result<File> {
-        OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
-    }
-
-    pub fn is_owner_only(path: &Path) -> io::Result<bool> {
-        Ok(std::fs::metadata(path)?.permissions().mode() & 0o077 == 0)
-    }
-}
-
-/// Whether an SDDL access list (`D:` part) lets exactly one account do everything, with nothing
-/// inherited, and `is_me` says that account is the current user. Windows writes some accounts as
-/// an alias instead of a SID (`LA` for the built-in Administrator), so `is_me` gets the trustee
-/// as written.
-pub(crate) fn owner_only(sddl: &str, is_me: &dyn Fn(&str) -> bool) -> bool {
-    let Some(rest) = sddl.strip_prefix("D:") else { return false };
-    let (flags, aces) = rest.split_at(rest.find('(').unwrap_or(rest.len()));
-    let Some(trustee) = aces.strip_prefix("(A;;FA;;;").and_then(|a| a.strip_suffix(')')) else { return false };
-    flags.contains('P') && !trustee.is_empty() && !trustee.contains(['(', ')', ';']) && is_me(trustee)
-}
+/// Files only the current user can open (prestissimo-secrets' rule, which every secret file follows).
+pub(crate) use prestissimo_secrets::owner_only as private;
 
 // ---------------------------------------------------------------------------------------------
 // Files: atomic replacement and backups
@@ -3572,6 +3343,7 @@ mod json_text {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prestissimo_secrets::owner_only::owner_only;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::rc::Rc;
@@ -3622,6 +3394,12 @@ mod tests {
                 ALPHABET[(x >> 58) as usize] as char
             })
             .collect()
+    }
+
+    /// The token saved at `path`: the file is encrypted to this Windows account, and decrypts to it.
+    fn saved_token(path: &Path) -> String {
+        assert!(prestissimo_secrets::is_encrypted_file(path).unwrap(), "{} is saved encrypted", path.display());
+        prestissimo_secrets::read(path).unwrap().expect("a saved token").into_string().unwrap()
     }
 
     /// No 12-character slice of the token appears in the output.
@@ -3969,7 +3747,7 @@ mod tests {
         assert!(saved);
         assert_eq!(opened, 0, "the paste did not open the browser");
         assert_eq!(*apple.asked.borrow(), vec![token.clone()], "the hidden input started empty");
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
         assert!(out.contains("That was a paste, so it was ignored"), "{out}");
         assert_no_leak(&out, &token);
 
@@ -4004,7 +3782,7 @@ mod tests {
             .enter();
         let (saved, out, _) = run_flow(script, None, &path, false);
         assert!(saved, "{out}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
     }
 
     #[test]
@@ -4016,7 +3794,7 @@ mod tests {
         let (saved, out, opened) = run_flow(Script::default().typed("n").typed(&token).enter(), Some(&apple), &path, true);
         assert!(saved);
         assert_eq!(opened, 0);
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
         assert_eq!(*apple.asked.borrow(), vec![token.clone()]);
         assert!(out.contains("media-user-token") && out.contains("storefront: au") && out.contains("Saved to"), "{out}");
         assert_no_leak(&out, &token);
@@ -4041,7 +3819,7 @@ mod tests {
         assert_eq!(opened, 1);
         assert_eq!(apple.asked.borrow().len(), 2, "the short input never reached Apple");
         assert!(out.contains("spaces") && out.contains("HTTP 401") && out.contains("wrong or has expired"), "{out}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), good);
+        assert_eq!(saved_token(&path), good);
         assert_no_leak(&out, &refused);
         assert_no_leak(&out, &good);
     }
@@ -4066,7 +3844,7 @@ mod tests {
         let apple = FakeApple::new(vec![Err(anyhow!("network down"))]);
         let (saved, _, _) = run_flow(Script::default().typed(&token).enter().typed("y"), Some(&apple), &path, false);
         assert!(saved);
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
         assert!(dir.names() == ["user-token.txt"], "{:?}", dir.names());
     }
 
@@ -4127,7 +3905,7 @@ mod tests {
         assert!(out.find(why.as_str()) < out.find("Paste the token"), "the reason comes first: {out}");
         assert!(out.contains("developer tools"), "the paste flow explains where the token is: {out}");
         assert_eq!(*apple.asked.borrow(), vec![token.clone()]);
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
         assert_no_leak(&out, &token);
     }
 
@@ -4146,7 +3924,7 @@ mod tests {
         assert_no_leak(&out, &token);
         let (saved, out, _) = after_window(unchecked(), Some(Script::default().typed("y")), None, &path);
         assert!(saved, "{out}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
         assert_no_leak(&out, &token);
         #[cfg(windows)]
         assert!(private::is_owner_only(&path).unwrap());
@@ -4171,7 +3949,7 @@ mod tests {
         let check = |t: &str| apple.check(t);
         let mut out = Vec::new();
         setup_from_reader(&mut format!("{token}\r\n").as_bytes(), &mut out, Some(&check), &path).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
         let out = String::from_utf8(out).unwrap();
         assert_no_leak(&out, &token);
 
@@ -4208,8 +3986,7 @@ mod tests {
         check_token(None, &path, &mut out, &|t| apple.check(t)).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("saved in") && out.contains("storefront: au"), "{out}");
-        #[cfg(windows)]
-        assert!(out.contains("Only your Windows account"), "{out}");
+        assert!(out.contains("It is encrypted, so only your Windows account can read it."), "{out}");
         assert_no_leak(&out, &token);
 
         let apple = FakeApple::new(vec![Ok(TokenStatus::Refused { status: 401 })]);
@@ -4231,6 +4008,52 @@ mod tests {
         assert!(e.to_string().contains("too short"), "{e}");
     }
 
+    #[test]
+    fn check_encrypts_a_plain_token_from_an_earlier_release_and_refuses_another_accounts() {
+        let dir = TempDir::new("check-plain");
+        let path = dir.join("user-token.txt");
+        let token = fake_token(450, 40);
+        // As an earlier release saved it: plain, in a file only this account can open.
+        let mut f = private::create_new(&path).unwrap();
+        f.write_all(token.as_bytes()).unwrap();
+        drop(f);
+        let apple = FakeApple::new(vec![valid()]);
+        let mut out = Vec::new();
+        check_token(None, &path, &mut out, &|t| apple.check(t)).unwrap();
+        assert_eq!(*apple.asked.borrow(), vec![token.clone()], "the same token: no new sign-in");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("It is encrypted, so only your Windows account can read it."), "{out}");
+        assert_eq!(saved_token(&path), token, "and it is encrypted now");
+        assert_eq!(dir.names(), ["user-token.txt"]);
+        assert_no_leak(&out, &token);
+
+        // Plain, in a file other accounts can open: read, said, and left for `prestissimo setup`.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, &token).unwrap();
+        let apple = FakeApple::new(vec![valid()]);
+        let mut out = Vec::new();
+        check_token(None, &path, &mut out, &|t| apple.check(t)).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("Other accounts on this PC may be able to read it"), "{out}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+
+        // Encrypted by another account (a master key this account does not have): refused, in
+        // words, before Apple is asked.
+        save_token(&path, &token).unwrap();
+        let mut blob = fs::read(&path).unwrap();
+        for b in &mut blob[24..40] {
+            *b ^= 0x5a;
+        }
+        fs::write(&path, &blob).unwrap();
+        let never = |_: &str| -> Result<TokenStatus> { panic!("Apple must not be asked") };
+        let e = check_token(None, &path, &mut Vec::new(), &never).unwrap_err();
+        let said = e.to_string();
+        assert!(said.contains("was encrypted by another Windows account or on another PC") && said.contains("prestissimo setup"), "{said}");
+        // PRESTISSIMO_USER_TOKEN still wins over it.
+        let apple = FakeApple::new(vec![valid()]);
+        check_token(Some(Secret::from(token.clone())), &path, &mut Vec::new(), &|t| apple.check(t)).unwrap();
+    }
+
     // -- saving the token ----------------------------------------------------------------------
 
     #[test]
@@ -4239,9 +4062,9 @@ mod tests {
         let path = dir.join("user-token.txt");
         let (a, b) = (fake_token(400, 12), fake_token(420, 13));
         save_token(&path, &a).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), a);
+        assert_eq!(saved_token(&path), a);
         save_token(&path, &b).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), b);
+        assert_eq!(saved_token(&path), b);
         assert_eq!(dir.names(), ["user-token.txt"]);
         // A failed save (the target is a folder) leaves no temp file behind.
         let blocked = dir.join("blocked");

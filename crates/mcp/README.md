@@ -156,13 +156,14 @@ all (docs/setup.md). `prestissimo-relay.exe` is the PC end, built from this crat
 
 The catalogue tools (`search_catalog`, `recently_played`, `play` when your library has no match,
 `play` by `catalog_id`) and playback itself need your Apple Music user token, the same one `prestissimo`
-uses: the `media-user-token` cookie from music.apple.com, saved as the only line of
+uses: the `media-user-token` cookie from music.apple.com, which `prestissimo setup` saves, encrypted to the
+Windows account, in
 
 ```
 %APPDATA%\prestissimo\user-token.txt
 ```
 
-(or in the `PRESTISSIMO_USER_TOKEN` environment variable). prestissimo-mcp never prints, logs or returns it.
+(or in the `PRESTISSIMO_USER_TOKEN` environment variable, which wins). prestissimo-mcp never prints, logs or returns it.
 
 ## Environment
 

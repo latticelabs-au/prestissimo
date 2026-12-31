@@ -259,7 +259,7 @@ pub fn serve() -> Result<()> {
             },
             || {
                 let env = std::env::var("PRESTISSIMO_USER_TOKEN").ok();
-                user_token_present(env.as_deref(), &crate::apple::config_dir().join("user-token.txt"))
+                user_token_present(env.as_deref(), &crate::apple::user_token_path())
             },
         )
     });

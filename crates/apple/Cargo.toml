@@ -6,6 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The saved user token, encrypted to the Windows account.
+prestissimo-secrets = { path = "../secrets" }
 anyhow = "1"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }

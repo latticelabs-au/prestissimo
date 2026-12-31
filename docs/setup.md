@@ -45,8 +45,11 @@ music.apple.com's own sign-in. Sign in there with your Apple Account, as on the 
 codes work as usual). If the page shows Apple Music rather than the sign-in, click **Sign In**.
 Once you are signed in, prestissimo picks up your `media-user-token` (the cookie music.apple.com keeps
 after you sign in) by itself, checks it with Apple Music, saves it to
-`%APPDATA%\prestissimo\user-token.txt`, a file only your Windows account can read, and closes the
-window. Esc, closing the window, or Ctrl+C in the terminal cancels without saving anything.
+`%APPDATA%\prestissimo\user-token.txt`, and closes the window. The file is encrypted to your Windows
+account with Windows' own data protection (DPAPI) and only your account can open it, so a copy of it
+is of no use to another account or on another PC. A token saved in plain text by an earlier
+version is encrypted the first time prestissimo reads it, with no new sign-in. Esc, closing the
+window, or Ctrl+C in the terminal cancels without saving anything.
 
 About the window:
 
@@ -88,6 +91,11 @@ prestissimo setup --no-check                           # save without asking App
 
 If Apple Music cannot be reached to check the token, `prestissimo setup` asks whether to save it anyway.
 The `PRESTISSIMO_USER_TOKEN` environment variable, when set, is used instead of the file.
+`prestissimo setup --check` also says whether the saved token is encrypted and only your account can
+open it.
+
+A token saved by another Windows account, or on another PC (a copied `%APPDATA%` folder, say),
+cannot be read here: prestissimo says so, and the next sign-in replaces it.
 
 ### Sign out
 
