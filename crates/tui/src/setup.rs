@@ -181,9 +181,8 @@ fn env_token() -> Option<Secret> {
 /// error. A token in `PRESTISSIMO_USER_TOKEN` cannot be deleted from here: a second line says the
 /// player still uses it.
 pub(crate) fn sign_out(token: &Path, profile: &Path, env_set: bool, out: &mut dyn Write) -> Result<()> {
-    let had_token = match fs::remove_file(token) {
-        Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+    let had_token = match prestissimo_secrets::remove(token) {
+        Ok(had) => had,
         Err(e) => bail!("Could not delete the saved token {}: {e}", token.display()),
     };
     match fs::remove_dir_all(profile) {
@@ -214,10 +213,15 @@ mod sign_out_tests {
         let (token, profile) = (dir.join("user-token.txt"), dir.join("login-webview"));
         std::fs::create_dir_all(profile.join("Default")).unwrap();
         std::fs::write(profile.join("Default").join("Cookies"), "made-up cookie jar").unwrap();
+        // A plain token other accounts could open, encrypted as it is read and noted as maybe seen.
         std::fs::write(&token, "made-up-token").unwrap();
+        prestissimo_secrets::read(&token).unwrap();
+        assert!(prestissimo_secrets::may_have_been_seen(&token));
         let mut out = Vec::new();
         sign_out(&token, &profile, false, &mut out).unwrap();
         assert!(!token.exists() && !profile.exists(), "both are gone");
+        assert!(!prestissimo_secrets::may_have_been_seen(&token), "and the note with the token");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing is left");
         let said = String::from_utf8(out).unwrap();
         assert_eq!(said.lines().count(), 1, "{said}");
         assert!(said.starts_with("Signed out of Apple Music"), "{said}");
@@ -796,7 +800,8 @@ pub(crate) fn check_token(env: Option<Secret>, path: &Path, out: &mut dyn Write,
             t
         }
         None => {
-            // A plain token from an earlier release is encrypted as it is read here.
+            // A plain token from an earlier release is encrypted as it is read here, whoever
+            // could open it.
             let text = match prestissimo_secrets::read(path) {
                 Ok(Some(secret)) => {
                     Secret::from(secret.into_string().ok_or_else(|| anyhow!("{} is not text. Run `prestissimo setup`.", path.display()))?)
@@ -808,6 +813,11 @@ pub(crate) fn check_token(env: Option<Secret>, path: &Path, out: &mut dyn Write,
             writeln!(out, "Token: saved in {}", path.display())?;
             let encrypted = prestissimo_secrets::is_encrypted_file(path).unwrap_or(false);
             match (encrypted, private::is_owner_only(path)) {
+                (true, Ok(true)) if prestissimo_secrets::may_have_been_seen(path) => writeln!(
+                    out,
+                    "It is encrypted now, so only your Windows account can read it, but it was kept in plain text that other accounts on \
+                     this PC could open, so it may have been seen: run `prestissimo setup` to sign in again and replace it."
+                )?,
                 (true, Ok(true)) => writeln!(out, "It is encrypted, so only your Windows account can read it.")?,
                 (true, Ok(false)) => writeln!(
                     out,
@@ -1665,18 +1675,19 @@ impl RelayFile {
     }
 }
 
-/// relay.json (or relay-setup.json), decrypted, if there is one, and whether only the user could
-/// read it. That is told before the file is read: a plain file from an earlier release is
-/// encrypted as it is read only when nobody else could open it, so secrets others may have seen
-/// are still told apart (and replaced by `prestissimo connect claude-web`).
+/// relay.json (or relay-setup.json), decrypted, if there is one, and whether its secrets are the
+/// user's alone: only the user can open the file, and nobody else could while it was plain text.
+/// A plain file from an earlier release is encrypted as it is read, whoever could open it; one
+/// others could open is noted as maybe seen first (prestissimo-secrets), so its secrets are still
+/// told apart, and replaced by `prestissimo connect claude-web`.
 pub(crate) fn read_relay_file(path: &Path) -> Result<Option<(RelayFile, bool)>> {
-    let private = private::is_owner_only(path).unwrap_or(false);
     let text = match prestissimo_secrets::read(path) {
         Ok(Some(secret)) => secret.into_string().ok_or_else(|| anyhow!("{} is not a relay config", path.display()))?,
         Ok(None) => return Ok(None),
         Err(e) if e.is_not_this_account() => bail!("{e}"),
         Err(e) => return Err(anyhow::Error::new(e)),
     };
+    let private = !prestissimo_secrets::may_have_been_seen(path) && private::is_owner_only(path).unwrap_or(false);
     let file = RelayFile::parse(&text).ok_or_else(|| anyhow!("{} is not a relay config", path.display()))?;
     Ok(Some((file, private)))
 }
@@ -1949,7 +1960,7 @@ pub(crate) fn connect_claude_web(places: &WebPlaces, programs: &dyn Programs, ru
     let file = RelayFile { url, ..draft };
     save_secret(&places.relay_json, file.to_json().as_bytes())?;
     // relay.json remembers the Worker from now on.
-    let _ = fs::remove_file(places.unfinished());
+    let _ = prestissimo_secrets::remove(&places.unfinished());
     run_key.set(RUN_VALUE, &format!("\"{}\"", path_text(&places.relay_exe)?))?;
     // A running prestissimo-relay sees the new relay.json by itself and links again.
     if !programs.relay_running() {
@@ -2047,7 +2058,8 @@ pub(crate) fn show_code(places: &WebPlaces, out: &mut dyn Write) -> Result<()> {
     if !private {
         writeln!(
             out,
-            "Other accounts on this PC can read {}, so prestissimo-relay will not use it: run `prestissimo connect claude-web` to save it again.",
+            "Other accounts on this PC can open {}, or could while it was plain text, so prestissimo-relay will not use it: run \
+             `prestissimo connect claude-web` to make new secrets.",
             places.relay_json.display()
         )?;
     }
@@ -2079,7 +2091,8 @@ pub(crate) fn new_code_web(places: &WebPlaces, programs: &dyn Programs, out: &mu
     };
     if !private {
         bail!(
-            "Other accounts on this PC can read {}: run `prestissimo connect claude-web`, which makes a new relay secret and approval code.",
+            "Other accounts on this PC can open {}, or could while it was plain text: run `prestissimo connect claude-web`, which makes a \
+             new relay secret and approval code.",
             places.relay_json.display()
         );
     }
@@ -2150,10 +2163,8 @@ pub(crate) fn remove_web(places: &WebPlaces, programs: &dyn Programs, run_key: &
         Ok(Some((f, _))) if is_worker_name(&f.worker) => Some(f.worker),
         _ => None,
     };
-    match fs::remove_file(places.unfinished()) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(anyhow!(e).context(format!("removing {}", places.unfinished().display()))),
+    if let Err(e) = prestissimo_secrets::remove(&places.unfinished()) {
+        return Err(anyhow!(e).context(format!("removing {}", places.unfinished().display())));
     }
     if file.is_some() && places.relay_exe.is_file() {
         match revoke_all(places, programs) {
@@ -2164,9 +2175,9 @@ pub(crate) fn remove_web(places: &WebPlaces, programs: &dyn Programs, run_key: &
     if run_key.remove(RUN_VALUE)? {
         writeln!(out, "prestissimo-relay no longer starts when you sign in to Windows.")?;
     }
-    match fs::remove_file(&places.relay_json) {
-        Ok(()) => writeln!(out, "Removed {}.", places.relay_json.display())?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    match prestissimo_secrets::remove(&places.relay_json) {
+        Ok(true) => writeln!(out, "Removed {}.", places.relay_json.display())?,
+        Ok(false) => {}
         Err(e) => return Err(anyhow!(e).context(format!("removing {}", places.relay_json.display()))),
     }
     if programs.relay_running() {
@@ -4019,15 +4030,26 @@ mod tests {
         assert_eq!(dir.names(), ["user-token.txt"]);
         assert_no_leak(&out, &token);
 
-        // Plain, in a file other accounts can open: read, said, and left for `prestissimo setup`.
+        // Plain, in a file other accounts can open: encrypted too, and said to be maybe seen.
         fs::remove_file(&path).unwrap();
         fs::write(&path, &token).unwrap();
         let apple = FakeApple::new(vec![valid()]);
         let mut out = Vec::new();
         check_token(None, &path, &mut out, &|t| apple.check(t)).unwrap();
+        assert_eq!(*apple.asked.borrow(), vec![token.clone()], "the same token: no new sign-in");
         let out = String::from_utf8(out).unwrap();
-        assert!(out.contains("Other accounts on this PC may be able to read it"), "{out}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert!(out.contains("It is encrypted now") && out.contains("it may have been seen: run `prestissimo setup`"), "{out}");
+        assert_eq!(saved_token(&path), token, "and it is encrypted now");
+        assert_no_leak(&out, &token);
+        // Said again at the next check, until a sign-in saves a new token.
+        let mut out = Vec::new();
+        check_token(None, &path, &mut out, &|t| FakeApple::new(vec![valid()]).check(t)).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("it may have been seen"));
+        save_token(&path, &token).unwrap();
+        let mut out = Vec::new();
+        check_token(None, &path, &mut out, &|t| FakeApple::new(vec![valid()]).check(t)).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("It is encrypted, so only your Windows account can read it."));
+        assert_eq!(dir.names(), ["user-token.txt"]);
 
         // Encrypted by another account (a master key this account does not have): refused, in
         // words, before Apple is asked.
@@ -5075,6 +5097,14 @@ mod web_tests {
         fs::create_dir_all(places.relay_json.parent().unwrap()).unwrap();
         // A plain file takes its folder's access list: not owner-only.
         fs::write(&places.relay_json, old.to_json()).unwrap();
+        // The first read (prestissimo-relay's at sign-in, or this one) encrypts it, and notes
+        // that its secrets may have been seen, so they are still told apart once it is encrypted.
+        let mut shown = Vec::new();
+        show_code(&places, &mut shown).unwrap();
+        let shown = text(shown);
+        assert!(shown.contains("Other accounts on this PC can open") && shown.contains("could while it was plain text"), "{shown}");
+        assert_eq!(relay_file(&places.relay_json), old, "encrypted, with the secrets it had");
+        assert!(private::is_owner_only(&places.relay_json).unwrap() && prestissimo_secrets::may_have_been_seen(&places.relay_json));
         // A prestissimo update brought a newer lock file.
         let lock = fs::File::options().write(true).open(places.worker_dir.as_ref().unwrap().join("package-lock.json")).unwrap();
         lock.set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
@@ -5086,6 +5116,8 @@ mod web_tests {
         assert_ne!(new.relay_secret, old.relay_secret);
         assert_ne!(new.approval_code, old.approval_code);
         assert!(private::is_owner_only(&places.relay_json).unwrap());
+        assert!(!prestissimo_secrets::may_have_been_seen(&places.relay_json), "new secrets have been seen by nobody");
+        assert_eq!(fs::read_dir(places.relay_json.parent().unwrap()).unwrap().count(), 1, "relay.json alone: {:?}", places.relay_json.parent());
         assert_eq!(programs.lines()[0], "npm.cmd ci --no-audit --no-fund");
     }
 

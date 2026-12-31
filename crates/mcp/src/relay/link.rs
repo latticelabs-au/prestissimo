@@ -151,8 +151,8 @@ enum LinkEnd {
 
 /// Keeps the link up until relay.json is removed. `changes` gets a message whenever relay.json
 /// may have changed (None: no watch; relay.json is then read before each attempt only). An Err
-/// is a relay.json other accounts can open, or one this account cannot decrypt: the relay
-/// refuses to run with it.
+/// is a relay.json other accounts can open (or could while it was plain text), or one this
+/// account cannot decrypt: the relay refuses to run with it.
 pub async fn run_link(
     config_path: &Path,
     server: &AmServer,

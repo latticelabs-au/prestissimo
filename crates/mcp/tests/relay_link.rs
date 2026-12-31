@@ -2,8 +2,9 @@
 //! (docs/remote-mcp.md): the link and its bearer secret, rpc envelopes and their replies,
 //! notifications, malformed frames, the keepalive, a 1,000-envelope burst, dropped and replaced
 //! links, a Worker gone silent, a new relay.json, a removed one, one that cannot be read yet, one
-//! others can read, a plain one from an earlier release (encrypted as it is read), one another
-//! account encrypted, a refused secret, and the built prestissimo-relay's admin commands.
+//! others can read (encrypted as it is read, and refused until new secrets are saved), a plain one
+//! from an earlier release (encrypted as it is read), one another account encrypted, a refused
+//! secret, and the built prestissimo-relay's admin commands.
 
 mod common;
 
@@ -437,6 +438,28 @@ async fn a_relay_json_other_accounts_can_read_is_refused() {
     worker.no_link_within(Duration::from_millis(300)).await;
     let log = std::fs::read_to_string(temp.log()).unwrap();
     assert!(log.contains("other accounts") && !log.contains(SECRET), "{log}");
+    // Its secret is in plain text no more: encrypted, only this account can open it, and noted
+    // as maybe seen.
+    let on_disk = std::fs::read(temp.relay_json()).unwrap();
+    assert!(prestissimo_secrets::is_encrypted(&on_disk) && !on_disk.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
+    assert!(sys::is_owner_only(&temp.relay_json()).unwrap());
+    assert!(prestissimo_secrets::may_have_been_seen(&temp.relay_json()));
+
+    // Refused again at the next start, encrypted or not: its secrets may have been seen.
+    let e = ended(start_relay(&temp, fast()), Duration::from_secs(5)).await.expect_err("still refused");
+    let said = format!("{e:#}");
+    assert!(said.contains("was kept in plain text that other accounts") && said.contains("prestissimo connect claude-web"), "{said}");
+    worker.no_link_within(Duration::from_millis(300)).await;
+
+    // `prestissimo connect claude-web` saves new secrets: the relay links again.
+    prestissimo_secrets::write(&temp.relay_json(), relay_json_text(worker.addr, SECRET).as_bytes()).unwrap();
+    assert!(!prestissimo_secrets::may_have_been_seen(&temp.relay_json()));
+    let relay = start_relay(&temp, fast());
+    let mut link = worker.next_link().await;
+    link.rpc("e1", request(1, "ping", json!({}))).await;
+    assert_eq!(link.next_reply().await["id"], "e1");
+    std::fs::remove_file(temp.relay_json()).unwrap();
+    assert!(matches!(ended(relay, Duration::from_secs(5)).await, Ok(prestissimo_mcp::relay::link::Ended::Removed)));
 
     // No relay.json at all: nothing to do, and a clean end.
     let empty = Temp::new("none");

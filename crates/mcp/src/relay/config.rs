@@ -2,7 +2,9 @@
 //! PC link. `prestissimo connect claude-web` writes it (encrypted to the Windows account, openable only
 //! by the user, replaced atomically: prestissimo-secrets); prestissimo-relay reads it through the same
 //! helper, and refuses one that other accounts can open or that this account cannot decrypt. A
-//! plain relay.json from an earlier release that only the user can open is encrypted as it is read.
+//! plain relay.json from an earlier release is encrypted as it is read, whoever could open it; one
+//! other accounts could open is noted first as maybe seen, and refused from then on, until
+//! `prestissimo connect claude-web` saves new secrets.
 //!
 //! Decrypted, it holds:
 //!
@@ -158,6 +160,24 @@ impl std::fmt::Display for NotPrivate {
 
 impl std::error::Error for NotPrivate {}
 
+/// The error for a relay.json that was kept in plain text other accounts could open: its secrets
+/// may have been seen, so they are not used even now that it is encrypted.
+#[derive(Debug)]
+pub struct Seen(pub PathBuf);
+
+impl std::fmt::Display for Seen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} was kept in plain text that other accounts on this PC could open, so its secrets are not used. Run `prestissimo connect \
+             claude-web` to make new ones.",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for Seen {}
+
 /// The error for a relay.json another Windows account, or this account on another PC, encrypted.
 #[derive(Debug)]
 pub struct NotThisAccount(pub prestissimo_secrets::Error);
@@ -171,9 +191,10 @@ impl std::fmt::Display for NotThisAccount {
 impl std::error::Error for NotThisAccount {}
 
 /// Whether `e` is a relay.json prestissimo-relay must never use, however long it waits: one other
-/// accounts can open ([`NotPrivate`]), or one this account cannot decrypt ([`NotThisAccount`]).
+/// accounts can open ([`NotPrivate`]) or could while it was plain ([`Seen`]), or one this account
+/// cannot decrypt ([`NotThisAccount`]).
 pub fn is_refused(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<NotPrivate>().is_some() || e.downcast_ref::<NotThisAccount>().is_some()
+    e.downcast_ref::<NotPrivate>().is_some() || e.downcast_ref::<Seen>().is_some() || e.downcast_ref::<NotThisAccount>().is_some()
 }
 
 /// `%APPDATA%\prestissimo\relay.json`.
@@ -182,9 +203,10 @@ pub fn default_path() -> Result<PathBuf> {
     Ok(PathBuf::from(appdata).join("prestissimo").join(FILE_NAME))
 }
 
-/// Reads relay.json: Ok(None) when there is none. A file other accounts can open is refused
-/// (whoever reads the secret can stand in for this PC), as are one this account cannot decrypt and
-/// one that is not a relay config.
+/// Reads relay.json: Ok(None) when there is none. A file other accounts can open, or could while it
+/// was plain, is refused (whoever read the secret can stand in for this PC), as are one this
+/// account cannot decrypt and one that is not a relay config. Reading it encrypts a plain one
+/// first, whoever could open it, so it is never left in plain text.
 pub fn load(path: &Path) -> Result<Option<RelayConfig>> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -194,12 +216,6 @@ pub fn load(path: &Path) -> Result<Option<RelayConfig>> {
     if !meta.is_file() || meta.len() > MAX_FILE {
         bail!("{} is not a relay config", path.display());
     }
-    match sys::is_owner_only(path) {
-        Ok(true) => {}
-        Ok(false) => return Err(NotPrivate(path.to_path_buf()).into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(anyhow!(e).context(format!("checking who can read {}", path.display()))),
-    }
     let text = match prestissimo_secrets::read(path) {
         Ok(Some(secret)) => secret.into_string().ok_or_else(|| anyhow!("{} is not a relay config", path.display()))?,
         // Removed since the check: as good as never there.
@@ -207,6 +223,16 @@ pub fn load(path: &Path) -> Result<Option<RelayConfig>> {
         Err(e) if e.is_not_this_account() => return Err(NotThisAccount(e).into()),
         Err(e) => return Err(anyhow::Error::new(e)),
     };
+    if prestissimo_secrets::may_have_been_seen(path) {
+        return Err(Seen(path.to_path_buf()).into());
+    }
+    // A plain file that could not be encrypted yet is still the one read.
+    match sys::is_owner_only(path) {
+        Ok(true) => {}
+        Ok(false) => return Err(NotPrivate(path.to_path_buf()).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow!(e).context(format!("checking who can read {}", path.display()))),
+    }
     RelayConfig::parse(&text).with_context(|| format!("in {}", path.display())).map(Some)
 }
 

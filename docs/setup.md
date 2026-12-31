@@ -48,8 +48,8 @@ after you sign in) by itself, checks it with Apple Music, saves it to
 `%APPDATA%\prestissimo\user-token.txt`, and closes the window. The file is encrypted to your Windows
 account with Windows' own data protection (DPAPI) and only your account can open it, so a copy of it
 is of no use to another account or on another PC. A token saved in plain text by an earlier
-version is encrypted the first time prestissimo reads it, with no new sign-in. Esc, closing the
-window, or Ctrl+C in the terminal cancels without saving anything.
+version (or by hand) is encrypted the first time prestissimo reads it, with no new sign-in. Esc,
+closing the window, or Ctrl+C in the terminal cancels without saving anything.
 
 About the window:
 
@@ -92,7 +92,10 @@ prestissimo setup --no-check                           # save without asking App
 If Apple Music cannot be reached to check the token, `prestissimo setup` asks whether to save it anyway.
 The `PRESTISSIMO_USER_TOKEN` environment variable, when set, is used instead of the file.
 `prestissimo setup --check` also says whether the saved token is encrypted and only your account can
-open it.
+open it. If the plain file it was in before could be opened by other accounts on this PC (a file
+saved by hand or restored from a backup takes its folder's access list), it says the token may
+have been seen: sign in again with `prestissimo setup` to replace it. Until then a note,
+`user-token.txt.exposed`, sits beside the file.
 
 A token saved by another Windows account, or on another PC (a copied `%APPDATA%` folder, say),
 cannot be read here: prestissimo says so, and the next sign-in replaces it.
@@ -323,6 +326,11 @@ before uninstalling, and remove the connector in claude.ai.
   down. `prestissimo connect claude-web` repairs a broken setup.
 - **prestissimo-relay's log says relay.json "can be read by other accounts"**: prestissimo-relay refuses such a file.
   Run `prestissimo connect claude-web` to write it again, readable only by you.
+- **prestissimo-relay's log says relay.json "was kept in plain text that other accounts on this PC could open"**:
+  an earlier version left it in plain text where others could read it. prestissimo encrypted it,
+  but its secrets may have been seen, so prestissimo-relay does not use them. Run
+  `prestissimo connect claude-web`, which makes new ones (the note `relay.json.exposed` beside it
+  then goes).
 - **prestissimo-relay's log says relay.json "was encrypted by another Windows account or on another PC"**:
   it came from another account or PC, and this one cannot read it. Run `prestissimo connect claude-web`
   to set the relay up again with new secrets.

@@ -8,10 +8,18 @@
 //! user's account can open from the moment it exists ([`owner_only`]), flushed, then renamed over
 //! the old one, so it is never left half written.
 //!
-//! A plain file from an earlier release (the secret as it is) is still read. When only the user's
-//! account can open it, it is rewritten encrypted as it is read, so nobody has to sign in again.
-//! One that other accounts can open is read but left as it is, since its secret may have been seen
-//! already: the program that reads it says so where it can, and saving a new secret replaces it.
+//! A plain file from an earlier release (the secret as it is) is still read, and rewritten
+//! encrypted as it is read, whoever could open it, so nobody has to sign in again and no secret
+//! stays in plain text. When other accounts could open that plain file, its secret may have been
+//! seen already: that is written down first, in a note beside it (`<name>.exposed`), which
+//! [`may_have_been_seen`] reads, so the program that uses the secret can act on it (prestissimo-relay
+//! refuses such a relay.json until `prestissimo connect claude-web` makes new secrets). Saving a new
+//! secret removes the note.
+//!
+//! A plain file is replaced only while it still holds what was read, checked just before the
+//! rename: a secret saved meanwhile by this program is never replaced (its writes take turns), and
+//! one saved by another program is replaced only if it lands in the instant between that check and
+//! the rename.
 //!
 //! The file is DPAPI's own blob with nothing added, so PowerShell reads one with
 //! `[System.Security.Cryptography.ProtectedData]::Unprotect($bytes, $entropy, 'CurrentUser')`, where
@@ -29,6 +37,7 @@ use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 /// The 20 bytes every DPAPI blob starts with: version 1, then the provider's GUID
 /// {df9d8cd0-1501-11d1-8c7a-00c04fc297eb}. A plain token or JSON file never starts with them.
@@ -155,8 +164,9 @@ impl Cipher for Dpapi {
 }
 
 /// The secret in the file at `path`, decrypted; None when there is no file. A plain file from an
-/// earlier release is read as it is, and rewritten encrypted when only this account can open it
-/// (should that fail, it is tried again at the next read). A file this account cannot decrypt is
+/// earlier release is read as it is, and rewritten encrypted, whoever could open it (should that
+/// fail, it is tried again at the next read); when other accounts could open it, the note
+/// [`may_have_been_seen`] reads is written first. A file this account cannot decrypt is
 /// [`Error::NotThisAccount`].
 pub fn read(path: &Path) -> Result<Option<SecretBytes>, Error> {
     read_with(path, &Dpapi)
@@ -164,9 +174,28 @@ pub fn read(path: &Path) -> Result<Option<SecretBytes>, Error> {
 
 /// Saves `secret` at `path`, encrypted to the current user, in a file only this account can
 /// open: a new file beside it (from its creation on), flushed, then renamed over the old one. The
-/// folder is made when it is missing.
+/// folder is made when it is missing. A new secret has been seen by nobody: the note beside an
+/// earlier one that may have been is removed.
 pub fn write(path: &Path, secret: &[u8]) -> io::Result<()> {
     write_with(path, secret, &Dpapi)
+}
+
+/// Whether the secret at `path` may have been seen by other accounts: it was kept in plain text
+/// that they could open (see [`read`]), and no new secret has been saved since.
+pub fn may_have_been_seen(path: &Path) -> bool {
+    fs::symlink_metadata(seen_note(path)).is_ok()
+}
+
+/// Deletes the secret file at `path` and the note beside it, if any. Whether there was a file.
+pub fn remove(path: &Path) -> io::Result<bool> {
+    let _turn = turn();
+    let had = match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    forget_seen(path)?;
+    Ok(had)
 }
 
 /// Whether the file at `path` is encrypted (rather than a plain file from an earlier release).
@@ -190,16 +219,71 @@ fn read_with(path: &Path, cipher: &dyn Cipher) -> Result<Option<SecretBytes>, Er
             Err(_) => Err(Error::NotThisAccount(path.to_path_buf())),
         };
     }
-    if owner_only::is_owner_only(path).unwrap_or(false) {
-        // Best effort: the secret is read either way.
-        let _ = cipher.encrypt(bytes.as_bytes()).and_then(|blob| replace(path, &blob, Some(bytes.as_bytes())));
-    }
+    // Best effort: the secret is read either way, and a plain file left is tried again next time.
+    let _ = encrypt_plain(path, bytes.as_bytes(), cipher);
     Ok(Some(bytes))
+}
+
+/// Rewrites the plain file at `path`, which held `plain` when it was read, encrypted and owner-only,
+/// whoever could open it. When others could, the note that its secret may have been seen goes
+/// beside it first; when only this account could, a note left from before is removed afterwards.
+/// Nothing is replaced if the file changed since it was read.
+fn encrypt_plain(path: &Path, plain: &[u8], cipher: &dyn Cipher) -> io::Result<()> {
+    let shared = !owner_only::is_owner_only(path).unwrap_or(false);
+    let blob = cipher.encrypt(plain)?;
+    let _turn = turn();
+    replace(path, &blob, || {
+        if SecretBytes(fs::read(path)?).as_bytes() != plain {
+            return Err(io::Error::other(format!("{} changed while it was being encrypted", path.display())));
+        }
+        if shared {
+            note_seen(path)?;
+        }
+        Ok(())
+    })?;
+    if !shared {
+        forget_seen(path)?;
+    }
+    Ok(())
 }
 
 fn write_with(path: &Path, secret: &[u8], cipher: &dyn Cipher) -> io::Result<()> {
     let blob = cipher.encrypt(secret)?;
-    replace(path, &blob, None)
+    let _turn = turn();
+    replace(path, &blob, || Ok(()))?;
+    forget_seen(path)
+}
+
+/// This program's changes to secret files, one at a time: a plain file encrypted on one thread
+/// never replaces a secret another thread saved meanwhile.
+fn turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The note beside `path` that says its secret may have been seen: `<name>.exposed`.
+fn seen_note(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".exposed");
+    path.with_file_name(name)
+}
+
+fn note_seen(path: &Path) -> io::Result<()> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    fs::write(
+        seen_note(path),
+        format!(
+            "{name} was kept in plain text that other accounts on this PC could open, so its secret may have been seen. \
+             Prestissimo has encrypted it. Saving a new one removes this note.\r\n"
+        ),
+    )
+}
+
+fn forget_seen(path: &Path) -> io::Result<()> {
+    match fs::remove_file(seen_note(path)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// A not-yet-existing name next to `path` for a file that is about to replace it.
@@ -209,10 +293,9 @@ fn temp_sibling(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.{}-{}.prestissimo-tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
 
-/// Puts `bytes` at `path`: a new owner-only file beside it, flushed, renamed over it. With
-/// `only_if`, only while `path` still holds exactly those bytes, so a plain file rewritten
-/// encrypted never replaces a secret another program saved in the meantime.
-fn replace(path: &Path, bytes: &[u8], only_if: Option<&[u8]>) -> io::Result<()> {
+/// Puts `bytes` at `path`: a new owner-only file beside it, flushed, then renamed over it once
+/// `ready` agrees, just before the rename (an Err from it leaves `path` as it was).
+fn replace(path: &Path, bytes: &[u8], ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -224,11 +307,7 @@ fn replace(path: &Path, bytes: &[u8], only_if: Option<&[u8]>) -> io::Result<()> 
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        if let Some(before) = only_if {
-            if SecretBytes(fs::read(path)?).as_bytes() != before {
-                return Err(io::Error::other(format!("{} changed while it was being encrypted", path.display())));
-            }
-        }
+        ready()?;
         fs::rename(&tmp, path)
     })();
     if written.is_err() {
@@ -257,13 +336,15 @@ mod tests {
         fn decrypt(&self, blob: &[u8]) -> io::Result<SecretBytes> {
             match blob.strip_prefix(&HEADER) {
                 Some([account, rest @ ..]) if *account == self.account => Ok(SecretBytes(rest.iter().map(|b| b ^ 0xa5).collect())),
-                _ => Err(io::Error::other("not this account's key")),
+                // As DPAPI answers for a master key this account does not hold.
+                _ => Err(io::Error::from_raw_os_error(NTE_BAD_KEY_STATE)),
             }
         }
     }
 
     const ME: StandIn = StandIn { account: 1 };
     const SOMEONE_ELSE: StandIn = StandIn { account: 2 };
+    const NTE_BAD_KEY_STATE: i32 = 0x8009_000B_u32 as i32;
 
     struct TempDir(PathBuf);
 
@@ -296,6 +377,15 @@ mod tests {
     fn plain_owner_only(path: &Path, bytes: &[u8]) {
         let mut f = owner_only::create_new(path).unwrap();
         f.write_all(bytes).unwrap();
+    }
+
+    /// A plain file other accounts can open: one saved by hand, or restored from a backup, takes
+    /// its folder's access list.
+    fn plain_shared(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        assert!(!owner_only::is_owner_only(path).unwrap());
     }
 
     #[test]
@@ -332,18 +422,54 @@ mod tests {
         assert!(owner_only::is_owner_only(&path).unwrap(), "and still only this account can open it");
         assert_eq!(read_with(&path, &ME).unwrap().unwrap().as_bytes(), SECRET);
         assert_eq!(dir.names(), ["user-token.txt"], "nothing left beside it");
+        assert!(!may_have_been_seen(&path), "nobody else could have seen it");
     }
 
     #[test]
-    fn a_plain_file_other_accounts_can_open_is_read_and_left_as_it_is() {
+    fn a_plain_file_other_accounts_can_open_is_encrypted_too_and_noted_as_maybe_seen() {
         let dir = TempDir::new("shared");
         let path = dir.0.join("relay.json");
-        fs::write(&path, SECRET).unwrap();
-        #[cfg(unix)]
-        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
-        assert!(!owner_only::is_owner_only(&path).unwrap());
+        plain_shared(&path, SECRET);
+        assert!(!may_have_been_seen(&path));
+        // Read as it was, and in plain text no more after this one read.
         assert_eq!(read_with(&path, &ME).unwrap().unwrap().as_bytes(), SECRET);
-        assert_eq!(fs::read(&path).unwrap(), SECRET, "its secret may have been seen: a new one replaces it, not this");
+        let on_disk = fs::read(&path).unwrap();
+        assert!(is_encrypted(&on_disk) && !holds(&on_disk, SECRET), "rewritten encrypted");
+        assert!(owner_only::is_owner_only(&path).unwrap(), "and only this account can open it now");
+        // Its secret may have been seen before that: the note beside it says so, without it.
+        assert!(may_have_been_seen(&path));
+        assert_eq!(dir.names(), ["relay.json", "relay.json.exposed"]);
+        let note = fs::read(dir.0.join("relay.json.exposed")).unwrap();
+        assert!(note.starts_with(b"relay.json was kept in plain text that other accounts") && !holds(&note, SECRET));
+        // Read again: the same secret, still noted.
+        assert_eq!(read_with(&path, &ME).unwrap().unwrap().as_bytes(), SECRET);
+        assert!(may_have_been_seen(&path));
+        // A new secret has been seen by nobody.
+        write_with(&path, b"a-new-made-up-secret", &ME).unwrap();
+        assert!(!may_have_been_seen(&path));
+        assert_eq!(dir.names(), ["relay.json"]);
+    }
+
+    #[test]
+    fn a_note_left_from_before_goes_when_a_plain_file_only_this_account_could_open_is_encrypted() {
+        let dir = TempDir::new("stale-note");
+        let path = dir.0.join("user-token.txt");
+        plain_shared(&path, b"an-earlier-made-up-secret");
+        read_with(&path, &ME).unwrap();
+        assert!(may_have_been_seen(&path));
+        // An earlier release saved a new token since, plain and owner-only.
+        fs::remove_file(&path).unwrap();
+        plain_owner_only(&path, SECRET);
+        assert_eq!(read_with(&path, &ME).unwrap().unwrap().as_bytes(), SECRET);
+        assert!(is_encrypted_file(&path).unwrap() && !may_have_been_seen(&path));
+        assert_eq!(dir.names(), ["user-token.txt"]);
+        // Removing a secret removes its note too.
+        plain_shared(&dir.0.join("relay.json"), SECRET);
+        read_with(&dir.0.join("relay.json"), &ME).unwrap();
+        assert!(remove(&dir.0.join("relay.json")).unwrap());
+        assert!(remove(&path).unwrap());
+        assert!(!remove(&path).unwrap(), "nothing there is not an error");
+        assert!(dir.names().is_empty(), "{:?}", dir.names());
     }
 
     #[test]
@@ -378,10 +504,37 @@ mod tests {
         let path = dir.0.join("user-token.txt");
         // The plain token was read; then a sign-in saved a new one before the rewrite.
         write_with(&path, b"the-new-sign-in", &ME).unwrap();
-        let blob = ME.encrypt(SECRET).unwrap();
-        assert!(replace(&path, &blob, Some(SECRET)).is_err());
+        assert!(encrypt_plain(&path, SECRET, &ME).is_err());
         assert_eq!(read_with(&path, &ME).unwrap().unwrap().as_bytes(), b"the-new-sign-in");
         assert_eq!(dir.names(), ["user-token.txt"]);
+        // Nor is a plain file that changed since it was read replaced, or noted as maybe seen.
+        plain_shared(&dir.0.join("relay.json"), b"changed-since");
+        assert!(encrypt_plain(&dir.0.join("relay.json"), SECRET, &ME).is_err());
+        assert_eq!(fs::read(dir.0.join("relay.json")).unwrap(), b"changed-since");
+        assert!(!may_have_been_seen(&dir.0.join("relay.json")));
+        assert_eq!(dir.names(), ["relay.json", "user-token.txt"]);
+    }
+
+    #[test]
+    fn plain_files_encrypted_on_many_threads_while_secrets_are_saved_keep_every_saved_secret() {
+        let dir = TempDir::new("threads");
+        for round in 0..50 {
+            let path = dir.0.join(format!("secrets-{round}.json"));
+            plain_shared(&path, SECRET);
+            let saved = format!("saved-in-round-{round}");
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        let _ = read_with(&path, &ME);
+                    });
+                }
+                s.spawn(|| write_with(&path, saved.as_bytes(), &ME).unwrap());
+            });
+            // Whichever came first, a secret saved is never replaced by the old one, and a
+            // secret saved is noted as seen by nobody.
+            assert_eq!(read_with(&path, &ME).unwrap().unwrap().as_bytes(), saved.as_bytes(), "round {round}");
+            assert!(!may_have_been_seen(&path), "round {round}");
+        }
     }
 
     #[test]
@@ -421,6 +574,24 @@ mod tests {
             assert!(!holds(&fs::read(&path).unwrap(), SECRET));
             assert!(owner_only::is_owner_only(&path).unwrap());
             assert_eq!(read(&path).unwrap().unwrap().as_bytes(), SECRET);
+            assert_eq!(dir.names(), ["user-token.txt"]);
+            assert!(!may_have_been_seen(&path));
+        }
+
+        #[test]
+        fn a_plain_file_with_its_folders_access_list_is_encrypted_as_it_is_read_and_noted() {
+            // Saved by hand, or restored from a backup: the temporary folder's access list, which
+            // other accounts are on.
+            let dir = TempDir::new("dpapi-shared");
+            let path = dir.0.join("user-token.txt");
+            plain_shared(&path, SECRET);
+            assert_eq!(read(&path).unwrap().unwrap().as_bytes(), SECRET);
+            assert!(is_encrypted_file(&path).unwrap() && !holds(&fs::read(&path).unwrap(), SECRET));
+            assert!(owner_only::is_owner_only(&path).unwrap());
+            assert!(may_have_been_seen(&path));
+            assert_eq!(read(&path).unwrap().unwrap().as_bytes(), SECRET);
+            write(&path, SECRET).unwrap();
+            assert!(!may_have_been_seen(&path));
             assert_eq!(dir.names(), ["user-token.txt"]);
         }
 

@@ -426,9 +426,9 @@ fn user_token_from(env: Option<String>, file: &Path) -> Result<Option<String>> {
 }
 
 /// The user token saved in `file`, decrypted and trimmed; None when there is none. A plain file
-/// from an earlier release is read too, and encrypted as it is read (prestissimo-secrets). The
-/// error for a token this Windows account cannot decrypt says to sign in again, and never holds
-/// the token.
+/// from an earlier release is read too, and encrypted as it is read, whoever could open it
+/// (prestissimo-secrets). The error for a token this Windows account cannot decrypt says to sign
+/// in again, and never holds the token.
 pub fn saved_user_token(file: &Path) -> Result<Option<String>> {
     let secret = match prestissimo_secrets::read(file) {
         Ok(Some(secret)) => secret,
@@ -579,7 +579,7 @@ pub(crate) fn token_status(status: u16, body: &str) -> Result<TokenStatus> {
 #[cfg(test)]
 mod saved_token_tests {
     use super::{saved_user_token, user_token_from};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const TOKEN: &str = "made-up-user-token-0123456789";
 
@@ -590,14 +590,41 @@ mod saved_token_tests {
         dir
     }
 
+    /// A token encrypted, but not for this account: on Windows a real blob that names a master key
+    /// this account does not have, as another account's or another PC's does (16 bytes from byte
+    /// 24); elsewhere DPAPI's header and bytes nothing here opens.
+    fn someone_elses_token(file: &Path) -> Vec<u8> {
+        #[cfg(windows)]
+        let blob = {
+            let mut blob = prestissimo_secrets::encrypt(TOKEN.as_bytes()).unwrap();
+            for b in &mut blob[24..40] {
+                *b ^= 0x5a;
+            }
+            blob
+        };
+        #[cfg(not(windows))]
+        let blob = {
+            let mut blob = prestissimo_secrets::HEADER.to_vec();
+            blob.extend(std::iter::repeat_n(0x5a, 200));
+            blob
+        };
+        std::fs::write(file, &blob).unwrap();
+        blob
+    }
+
     #[test]
     fn a_saved_token_is_read_trimmed_and_none_is_no_token() {
         let dir = folder("saved");
         let file = dir.join("user-token.txt");
         assert_eq!(saved_user_token(&file).unwrap(), None);
-        // A plain file from an earlier release (on Windows it is encrypted as it is read).
-        std::fs::write(&file, format!("{TOKEN}\r\n")).unwrap();
+        // A plain file from an earlier release, owner-only as `prestissimo setup` saved it.
+        let mut f = prestissimo_secrets::owner_only::create_new(&file).unwrap();
+        std::io::Write::write_all(&mut f, format!("{TOKEN}\r\n").as_bytes()).unwrap();
+        drop(f);
         assert_eq!(saved_user_token(&file).unwrap().as_deref(), Some(TOKEN));
+        // On Windows it is encrypted as it is read, and nobody else could have seen it.
+        #[cfg(windows)]
+        assert!(prestissimo_secrets::is_encrypted_file(&file).unwrap() && !prestissimo_secrets::may_have_been_seen(&file));
         assert_eq!(saved_user_token(&file).unwrap().as_deref(), Some(TOKEN), "and again");
         std::fs::write(&file, "  \n").unwrap();
         assert_eq!(saved_user_token(&file).unwrap(), None, "a blank file is no token");
@@ -605,20 +632,41 @@ mod saved_token_tests {
     }
 
     #[test]
+    fn a_plain_token_other_accounts_could_open_is_encrypted_after_one_read() {
+        // Saved by hand, as an earlier version's error told people to, or restored from a backup:
+        // the folder's access list, which other accounts are on.
+        let dir = folder("shared");
+        let file = dir.join("user-token.txt");
+        std::fs::write(&file, format!("{TOKEN}\n")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        assert!(!prestissimo_secrets::owner_only::is_owner_only(&file).unwrap());
+        assert_eq!(saved_user_token(&file).unwrap().as_deref(), Some(TOKEN));
+        #[cfg(windows)]
+        {
+            let on_disk = std::fs::read(&file).unwrap();
+            assert!(prestissimo_secrets::is_encrypted(&on_disk), "no longer in plain text");
+            assert!(!on_disk.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()));
+            assert!(prestissimo_secrets::owner_only::is_owner_only(&file).unwrap());
+            // Others could have read it before: `prestissimo setup --check` says so.
+            assert!(prestissimo_secrets::may_have_been_seen(&file));
+        }
+        assert_eq!(saved_user_token(&file).unwrap().as_deref(), Some(TOKEN), "the same token next time");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_token_this_account_cannot_decrypt_is_refused_with_a_plain_message() {
         let dir = folder("other-account");
         let file = dir.join("user-token.txt");
-        // Encrypted, but not by this account: DPAPI's header, then bytes no key here opens.
-        let mut blob = prestissimo_secrets::HEADER.to_vec();
-        blob.extend(std::iter::repeat_n(0x5a, 200));
-        std::fs::write(&file, &blob).unwrap();
+        someone_elses_token(&file);
         let e = saved_user_token(&file).unwrap_err();
         let said = format!("{e:#}");
         assert!(said.starts_with("the saved Apple Music user token cannot be used:"), "{said}");
         assert!(said.contains(&file.display().to_string()), "{said}");
+        assert!(!said.contains(TOKEN) && !said.contains("ZZZZ"), "the file's bytes are never shown: {said}");
         #[cfg(windows)]
         assert!(said.contains("another Windows account or on another PC") && said.contains("prestissimo setup"), "{said}");
-        assert!(!said.contains("ZZZZ"), "the file's bytes are never shown: {said}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -626,9 +674,7 @@ mod saved_token_tests {
     fn prestissimo_user_token_wins_over_the_saved_file() {
         let dir = folder("override");
         let file = dir.join("user-token.txt");
-        let mut blob = prestissimo_secrets::HEADER.to_vec();
-        blob.extend(std::iter::repeat_n(0x5a, 200));
-        std::fs::write(&file, &blob).unwrap();
+        someone_elses_token(&file);
         // Even a saved token that cannot be read is never looked at.
         assert_eq!(user_token_from(Some(format!(" {TOKEN}\n")), &file).unwrap().as_deref(), Some(TOKEN));
         assert!(user_token_from(Some("  ".into()), &file).is_err(), "a blank variable is not set");

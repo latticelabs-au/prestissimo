@@ -480,12 +480,17 @@ Library crates:
   another PC, written through a new owner-only file renamed over the old one (`owner_only.rs`,
   the one owner-only rule and its Win32 calls, which `setup.rs`, the relay's `sys.rs` and the
   plugin host's `private_file.rs` re-export). `read` decrypts; a plain file from an earlier
-  release is read as it is and rewritten encrypted when only the user can open it (one others can
-  open is left, since its secret may have been seen), and never over a secret saved meanwhile.
-  A file this account cannot decrypt is `Error::NotThisAccount`, told in a plain sentence: the
-  token's readers then count no token (the app opens the sign-in), prestissimo-relay stops, and
-  the plugin host moves `secrets.json` aside to `.bad`. Off Windows nothing is encrypted (its own
-  tests use a stand-in cipher).
+  release is read as it is and rewritten encrypted, whoever could open it. When others could, a
+  note beside it (`<name>.exposed`, `may_have_been_seen`) is written first, since its secret may
+  have been seen: prestissimo-relay refuses such a relay.json until `prestissimo connect claude-web`
+  saves new secrets, and `prestissimo setup --check` says the token may have been seen. `write`
+  removes the note, as `remove` does with the file. The plain file is replaced only while it still
+  holds what was read, checked just before the rename; one program's changes take turns (a lock),
+  so a secret saved meanwhile in the same program is never replaced. A file this account cannot
+  decrypt is `Error::NotThisAccount`, told in a plain sentence: the token's readers then count no
+  token (the app opens the sign-in), prestissimo-relay stops, and the plugin host moves
+  `secrets.json` aside to `.bad`. Off Windows nothing is encrypted (its own tests use a stand-in
+  cipher).
 - `prestissimo-media`: fMP4 and CENC parsing plus Windows PlayReady and a protected Media Foundation
   source. Vendored from snowlark under MPL-2.0; the four files listed in `crates/media/NOTICE.md`
   stay as vendored, bar the changes that file lists. The rest of the repo is AGPL-3.0-only with the plugin exception
@@ -660,11 +665,13 @@ User data: `%APPDATA%\prestissimo\` holds `user-token.txt` (encrypted to the use
 and openable only by it; `PRESTISSIMO_USER_TOKEN` overrides it), `relay.json` (encrypted the same
 way), and `plugin-data\<id>\` for each plugin (`settings.json`, the encrypted, owner-only
 `secrets.json`, and `downloads\`: Audiobooks' downloaded books, one folder per book). Plain secret
-files from earlier releases are encrypted as they are first read (prestissimo-secrets). The old compiled-in Audiobooks' `audiobookshelf.json` and `audiobooks.json`
-there are carried over once by the plugin and removed. `%LOCALAPPDATA%\prestissimo\` holds
-`library.db`, `headless.log`, `relay.log`, `plugins.log`, `plugin-index.json` (the plugin list,
-kept a day) and `plugins\` (the plugins, with `.incoming\` for downloads under way); its old
-`audiobooks\` folder is no longer read.
+files from earlier releases are encrypted as they are first read, whoever could open them; one
+other accounts could open gets a `<name>.exposed` note beside it until a new secret is saved
+(prestissimo-secrets). The old compiled-in Audiobooks' `audiobookshelf.json` and
+`audiobooks.json` there are carried over once by the plugin and removed.
+`%LOCALAPPDATA%\prestissimo\` holds `library.db`, `headless.log`, `relay.log`, `plugins.log`,
+`plugin-index.json` (the plugin list, kept a day) and `plugins\` (the plugins, with `.incoming\`
+for downloads under way); its old `audiobooks\` folder is no longer read.
 
 ## Conventions
 
