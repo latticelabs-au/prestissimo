@@ -87,7 +87,10 @@
 //!   holding the place, and built again playing as Windows names another. It plays, for the app and
 //!   for the idle exit, until then. A Pause ends that hold and gives the song its volume back, and
 //!   should Windows name no output at all, the hold ends too: the song stays paused at its place,
-//!   and the app hears it paused there.
+//!   and the app hears it paused there. So does a song whose output went when Windows' first word
+//!   names no output at all, so the order Windows speaks in changes nothing. A song paused on an
+//!   output that went, before Windows names another, is never started there: Space puts it back in
+//!   the hold, and the app hears it load (and that it waits for an output, with none).
 //! - A paused one is built again paused at its place, so Space is still a warm resume; the next song
 //!   and the second song of a held set are built again paused where their audio begins.
 //!
@@ -182,7 +185,8 @@ const HANDOFF_EARLY: f64 = 0.010;
 /// for data) cannot make the loop spin.
 const HANDOFF_RECHECK: Duration = Duration::from_millis(10);
 /// A hand-off that has not started this long after the old pipeline should have reached its place
-/// (it stalled, waiting for data) is given up, and the song is built again at its place instead.
+/// (it stalled) is given up, and the song is built again at its place instead. One whose old
+/// pipeline says it waits for data short of that place is given up at once.
 const HANDOFF_GRACE: Duration = Duration::from_secs(1);
 
 /// What the control loop waits for besides messages. Each is set only while it can change
@@ -893,9 +897,10 @@ enum Rescue {
 /// both share its serial, so its renewals go on by the one rule. A hand-off is let go when its song no
 /// longer plays (a Pause, a Stop, another song, its end), on a seek, when the song moves elsewhere, and
 /// when it has not started [`HANDOFF_GRACE`] after the old pipeline should have reached its place (it
-/// stalled): the song is then built again at its place, as any move without one. So is one whose
-/// pipeline fails as it preloads (the loop reads it on each pass until it starts), or will not start,
-/// while the old one plays on.
+/// stalled): the song is then built again at its place, as any move without one. One that says it
+/// waits for data short of the place is given up at once, rather than after that grace of silence,
+/// and the song built again at the place it reached. So is one whose pipeline fails as it preloads
+/// (the loop reads it on each pass until it starts), or will not start, while the old one plays on.
 struct Handoff<T> {
     track: T,
     /// The place it was built at, where it starts.
@@ -1016,6 +1021,9 @@ fn rebuild_in<M: Media>(media: &M, slot: &mut Option<M::Track>, volume: f64, pos
 ///   playing: the engine does not idle out under it, a Resume leaves it held, and a seek that prepares
 ///   it again has it play. A Pause ends the hold, with its volume back, and so does Windows' word that
 ///   no output is left at all ([`run`]): the song is paused at its place then, and the app hears it.
+///   Paused so, on an output that went (`stranded`), a Resume puts it back in the hold. It is
+///   stranded no longer once that output is back, or once Windows names another (it moves there,
+///   paused, below).
 /// - Built ahead (the next song, the second song of a held set, the paused song a held set names):
 ///   built again there, paused where its audio begins. One that cannot be is let go, and is
 ///   prepared and built again by the passes that follow.
@@ -1037,6 +1045,7 @@ fn follow_output<M: Media>(
     plain: &mut Option<u64>,
     rescue: &mut Option<Rescue>,
     holding: &mut Option<u64>,
+    stranded: &mut Option<u64>,
     next: &mut Option<M::Track>,
     second: &mut Option<M::Track>,
     warm_track: &mut Option<M::Track>,
@@ -1050,22 +1059,27 @@ fn follow_output<M: Media>(
     if let Some(h) = handoff.take_if(lost_under) {
         media.retire(h.track);
     }
-    // The song plays on the output songs go to, and that went: Windows names no other default yet.
+    // A song paused on an output that went moves to the output songs go to now, below.
+    if track.as_ref().is_some_and(|t| t.output() != songs) {
+        *stranded = None;
+    }
+    // The song is on the output songs go to, and that went: Windows names no other default yet.
     if let Some(t) = track.as_mut().filter(|t| t.movable() && t.output().is_some() && t.output() == songs) {
         let serial = t.serial();
-        if t.is_playing() || *holding == Some(serial) {
-            let gone = t.output().is_some_and(|o| !media.output_active(o));
-            if gone && *holding != Some(serial) {
-                eprintln!("the output {} plays on went, and Windows names no other yet: holding it at {:.1} s until it does", t.id(), t.position());
-                let _ = t.set_volume(0.0);
-                let _ = t.pause();
-                *holding = Some(serial);
-            } else if !gone && *holding == Some(serial) {
-                eprintln!("the output {} played on is back: it plays on", t.id());
-                let _ = t.set_volume(volume);
-                let _ = t.resume();
-                *holding = None;
-            }
+        let gone = t.output().is_some_and(|o| !media.output_active(o));
+        if !t.is_playing() && *holding != Some(serial) {
+            // Paused there: never started there while it is gone (see [`hold_again`]).
+            *stranded = gone.then_some(serial);
+        } else if gone && *holding != Some(serial) {
+            eprintln!("the output {} plays on went, and Windows names no other yet: holding it at {:.1} s until it does", t.id(), t.position());
+            let _ = t.set_volume(0.0);
+            let _ = t.pause();
+            *holding = Some(serial);
+        } else if !gone && *holding == Some(serial) {
+            eprintln!("the output {} played on is back: it plays on", t.id());
+            let _ = t.set_volume(volume);
+            let _ = t.resume();
+            *holding = None;
         }
     }
     // The song heard first: its new pipeline starts on threads of its own while the rest is built.
@@ -1186,6 +1200,22 @@ fn join_again<M: Media>(media: &M, out: &impl Say, prepared: &mut HashMap<String
     Pending { catalog_id, position, reprepared: false, paused }
 }
 
+/// The person plays again a song paused on an output that went, before Windows names another
+/// (`stranded`, see [`follow_output`]). Started there, Windows' late move of its pipeline could be
+/// heard and jump its clock on, so it goes back in the hold instead (`holding`), silent and paused:
+/// it is built again playing at its place as Windows names an output, or plays on should its own
+/// come back. The app hears it load, and, with no output at all, that it waits for one.
+fn hold_again<T: Pipeline>(t: &mut T, holding: &mut Option<u64>, outputs: &mut Outputs, out: &impl Say) {
+    eprintln!("{} is paused on an output that went: held at {:.1} s until Windows names an output to play it on", t.id(), t.position());
+    *holding = Some(t.serial());
+    let _ = t.set_volume(0.0);
+    out.emit(Event::Loading { catalog_id: t.id().to_string() });
+    outputs.told = false;
+    if outputs.away {
+        outputs.play_waits(out);
+    }
+}
+
 /// Asks for `catalog_id` to be prepared at `position` for the Play that waits for it, unless a
 /// preparation of it is under way, or done and of use: one past its time is not used (its licence
 /// may lapse), nor one that begins after the place (see [`serves`]). One under way that begins after
@@ -1278,6 +1308,10 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
     // The serial of the song held paused while its output went and Windows named no other default
     // yet: it plays, and is built again playing as Windows names one (see [`follow_output`]).
     let mut holding: Option<u64> = None;
+    // The serial of the song paused on an output that went, before Windows names another to build it
+    // on (a Pause ended its hold, or Windows named no output at all): a Resume puts it back in the
+    // hold, never starts it there (see [`hold_again`]).
+    let mut stranded: Option<u64> = None;
 
     loop {
         // Sleep until a message or the earliest timer (see Timers::at).
@@ -1416,9 +1450,13 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             // The TUI's auto-advance for the track we already started: keep it,
                             // playing (a Pause in between is undone by this Play, which would
                             // otherwise get no answer at all). One held while its output went plays,
-                            // for the app, and stays held (see Command::Resume).
+                            // for the app, and stays held (see Command::Resume), and one paused on an
+                            // output that went goes back in the hold.
                             auto_advanced = None;
-                            if let Some(t) = track.as_mut().filter(|t| !t.is_playing() && holding != Some(t.serial())) {
+                            if let Some(t) = track.as_mut().filter(|t| stranded == Some(t.serial())) {
+                                stranded = None;
+                                hold_again(t, &mut holding, &mut outputs, out);
+                            } else if let Some(t) = track.as_mut().filter(|t| !t.is_playing() && holding != Some(t.serial())) {
                                 if let Err(e) = t.resume() {
                                     out.emit(Event::Error { catalog_id: Some(t.id().to_string()), message: format!("resume: {e:#}"), fatal: false });
                                 }
@@ -1469,7 +1507,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         // A song held while its output went is the person's to pause: it is built
                         // again paused as Windows names another default, or stays where it is should
                         // its output come back first. Either way it has its volume back (the hold
-                        // silenced it), so its Resume is heard; paused, nothing is heard meanwhile.
+                        // silenced it), so its Resume is heard once it is there; paused, nothing is
+                        // heard meanwhile. Until then it sits on an output that went (`stranded`).
                         let held = holding.take();
                         if let Some(t) = track.as_mut() {
                             match t.pause() {
@@ -1478,6 +1517,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             }
                             if held == Some(t.serial()) {
                                 let _ = t.set_volume(volume);
+                                stranded = Some(t.serial());
                             }
                         } else if let Some(q) = pending.as_mut() {
                             // A song not built yet (a Play's, or one a seek prepares again, below) is
@@ -1491,7 +1531,12 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         // A song held while its output went plays, for the app, and stays held:
                         // started there, silenced, Windows' late move of it could jump it on. It is
                         // built again playing as Windows names another default (see [`follow_output`]).
-                        if let Some(t) = track.as_mut().filter(|t| holding != Some(t.serial())) {
+                        // One paused on an output that went goes back in the hold, for the same reason.
+                        if let Some(t) = track.as_mut().filter(|t| stranded == Some(t.serial())) {
+                            stranded = None;
+                            hold_again(t, &mut holding, &mut outputs, out);
+                            play_asked = Instant::now();
+                        } else if let Some(t) = track.as_mut().filter(|t| holding != Some(t.serial())) {
                             // A track built paused (for a Pause or a seek before it was built) first
                             // plays now: its first audio is timed from here.
                             if built_paused.take() == Some(t.serial()) {
@@ -1757,15 +1802,27 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 // paused there, as from a Pause (nothing plays without the person). The output that
                 // arrives has it built again there paused (or it stays, should it be the one that
                 // went), so Space resumes it at once, and with nothing playing the engine may idle out
-                // as under any paused song, its idle time counted from here.
-                if outputs.away {
-                    if let Some(t) = track.as_mut().filter(|t| holding == Some(t.serial())) {
-                        holding = None;
-                        let _ = t.set_volume(volume);
-                        let position = t.position();
-                        eprintln!("no audio output is left: {} stays paused at {position:.1} s until the person plays it", t.id());
-                        out.emit(Event::Paused { catalog_id: t.id().to_string(), position });
-                        last_active = Instant::now();
+                // as under any paused song, its idle time counted from here. A song whose output went
+                // as Windows' first word names no output at all (it came before any hold) ends the
+                // same way, paused at the place its pipeline holds, so the order Windows speaks in
+                // changes nothing. Either way it sits on an output that went (`stranded`), and Space
+                // puts it back in the hold (see [`hold_again`]), as it does a song paused there
+                // before. One held so while the app has been told it waits for an output stays held:
+                // it plays as soon as one arrives.
+                if outputs.away && !outputs.told {
+                    if let Some(t) = track.as_mut().filter(|t| holding == Some(t.serial()) || (t.movable() && t.output().is_some_and(|o| !media.output_active(o)))) {
+                        let held = holding.take_if(|s| *s == t.serial()).is_some();
+                        stranded = Some(t.serial());
+                        if held || t.is_playing() {
+                            let position = t.position();
+                            if !held {
+                                let _ = t.pause();
+                            }
+                            let _ = t.set_volume(volume);
+                            eprintln!("no audio output is left: {} stays paused at {position:.1} s until the person plays it", t.id());
+                            out.emit(Event::Paused { catalog_id: t.id().to_string(), position });
+                            last_active = Instant::now();
+                        }
                     }
                 }
                 if arrived {
@@ -1863,6 +1920,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 &mut plain,
                 &mut rescue,
                 &mut holding,
+                &mut stranded,
                 &mut next,
                 &mut second,
                 &mut warm_track,
@@ -2040,7 +2098,19 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         out.emit(Event::Ended { catalog_id: t.id().to_string() });
                         end.get_or_insert(TrackEnd::Ended);
                     }
-                    TrackEvent::Waiting => eprintln!("{}: waiting for data", t.id()),
+                    TrackEvent::Waiting => {
+                        eprintln!("{}: waiting for data", t.id());
+                        // It stalled short of the place a hand-off under way starts at (see
+                        // [`Handoff`]): what it plays meanwhile is silence, so the hand-off is given
+                        // up now, on the next pass (its timer is due at once), rather than after
+                        // HANDOFF_GRACE more of it, and the song is built again at the place it
+                        // reached on the output songs go to. Started instead, the hand-off would skip
+                        // the song from that place to its own, which it holds no audio before.
+                        if let Some(h) = handoff.as_mut().filter(|h| h.track.serial() == t.serial() && !h.reached(t)) {
+                            eprintln!("{} stalled at {:.1} s, short of {:.1} s where it moves to another output: building it again there now", t.id(), t.position(), h.at);
+                            h.give_up = Instant::now();
+                        }
+                    }
                     TrackEvent::Error(m) => {
                         // Its output went as it played (before Windows said so, or a move of it
                         // failed), and there is another: it goes there below, unless it was joined
@@ -2063,6 +2133,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
             let mut failed = track.take().expect("its pipeline failed above");
             let serial = failed.serial();
             holding = None;
+            stranded = None;
             // A hand-off for it is let go with it: the song is built again at the place it holds.
             if let Some(h) = handoff.take() {
                 media.retire(h.track);
@@ -2079,6 +2150,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 songs.as_deref(),
                 stations.as_deref(),
                 volume,
+                &mut None,
                 &mut None,
                 &mut None,
                 &mut None,
@@ -3482,32 +3554,39 @@ mod tests {
     /// goes while Windows still names it the default, so the song is held silent at its place. The
     /// player's late Play of that song is its word for the start the engine made: it leaves the song
     /// held rather than start it silent where Windows' late move could jump it on, and the song is
-    /// built again playing at its place as Windows names another default.
+    /// built again playing at its place as Windows names another default. So it does when the song
+    /// was paused in between, on the output that went: it goes back in the hold.
     #[test]
     fn the_late_play_of_a_song_the_engine_started_leaves_it_held() {
-        let stand = Stand::new(true);
-        let mut script = vec![play_at("c0", None)];
-        script.extend(passes(2));
-        script.extend([prefetch(&["c1"]), dwell()]);
-        script.extend(passes(3));
-        script.push(Step::Act(Box::new(|s| s.track_says("c0", TrackEvent::Ended))));
-        script.extend(passes(2));
-        script.extend([at_place("c1", 0.3), output_goes(SPEAKERS), windows_says()]);
-        script.extend(passes(1));
-        script.push(play_at("c1", Some(0.5)));
-        script.extend(passes(1));
-        script.push(Step::Check(Box::new(|s, heard| {
-            assert_eq!(played(heard, "c1"), 1, "not started again where it is");
-            assert_eq!(last_volume(s, "c1"), Some(0.0), "still silent");
-        })));
-        script.extend(default_becomes("{headphones}"));
-        script.extend(passes(2));
-        let (heard, exit) = drive(&stand, script);
-        assert_eq!(*stand.moves.borrow(), [("c1".to_string(), 0.3, true, Some("{headphones}".to_string()))]);
-        assert_eq!(*stand.from_playing.borrow(), [false], "held paused until then");
-        assert_eq!((stand.preparations_of("c1"), errors(&heard), played(&heard, "c1")), (1, 0, 2));
-        let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
-        assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.output.as_deref(), t.playing)).collect::<Vec<_>>(), [("c1", Some("{headphones}"), true)]);
+        for paused in [false, true] {
+            let stand = Stand::new(true);
+            let mut script = vec![play_at("c0", None)];
+            script.extend(passes(2));
+            script.extend([prefetch(&["c1"]), dwell()]);
+            script.extend(passes(3));
+            script.push(Step::Act(Box::new(|s| s.track_says("c0", TrackEvent::Ended))));
+            script.extend(passes(2));
+            script.extend([at_place("c1", 0.3), output_goes(SPEAKERS), windows_says()]);
+            script.extend(passes(1));
+            if paused {
+                script.push(cmd(Command::Pause));
+                script.extend(passes(1));
+            }
+            script.push(play_at("c1", Some(0.5)));
+            script.extend(passes(1));
+            script.push(Step::Check(Box::new(move |s, heard| {
+                assert_eq!(played(heard, "c1"), 1, "not started again where it is: paused {paused}");
+                assert_eq!(last_volume(s, "c1"), Some(0.0), "still silent: paused {paused}");
+            })));
+            script.extend(default_becomes("{headphones}"));
+            script.extend(passes(2));
+            let (heard, exit) = drive(&stand, script);
+            assert_eq!(*stand.moves.borrow(), [("c1".to_string(), 0.3, true, Some("{headphones}".to_string()))], "paused {paused}");
+            assert_eq!(*stand.from_playing.borrow(), [false], "held paused until then: paused {paused}");
+            assert_eq!((stand.preparations_of("c1"), errors(&heard), played(&heard, "c1")), (1, 0, 2), "paused {paused}");
+            let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+            assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.output.as_deref(), t.playing)).collect::<Vec<_>>(), [("c1", Some("{headphones}"), true)], "paused {paused}");
+        }
     }
 
     // ---- the output chosen in Settings (issue #6) ----
@@ -3905,6 +3984,47 @@ mod tests {
                 "pause" => assert_eq!(left, [(Some("{usb}"), false, true)], "{case}"),
                 _ => assert_eq!(left, [(Some("{usb}"), true, true)], "{case}"),
             }
+        }
+    }
+
+    /// The old pipeline of a hand-off says it waits for data short of the hand-off's place (as when
+    /// the output it was just moved to was plugged out and back in fast): what it plays is silence.
+    /// The hand-off is given up on the next pass, not after [`HANDOFF_GRACE`] more of that silence, and
+    /// the song is built again playing at the place the old one reached, so nothing is skipped. A
+    /// word that it waits once it reached the place changes nothing: the hand-off starts.
+    #[test]
+    fn a_hand_off_whose_old_pipeline_stalls_short_of_its_place_moves_the_song_there_at_once() {
+        for reached in [false, true] {
+            let stand = Stand::new(true);
+            let started = Instant::now();
+            let mut script = vec![play_at("c0", None)];
+            script.extend(passes(2));
+            script.push(at_place("c0", 42.0));
+            script.push(set_output(Some("{usb}")));
+            script.extend(passes(1));
+            script.push(Step::Check(Box::new(move |s, _| assert_eq!(s.moves.borrow().len(), 1, "built ahead: reached {reached}"))));
+            script.push(at_place("c0", if reached { 43.0 } else { 42.5 }));
+            script.push(Step::Act(Box::new(|s| s.track_says("c0", TrackEvent::Waiting))));
+            script.extend(passes(2));
+            script.push(Step::Check(Box::new(move |s, heard| {
+                let to = Some("{usb}".to_string());
+                let mut moves = vec![("c0".to_string(), 43.0, false, to.clone())];
+                if !reached {
+                    moves.push(("c0".to_string(), 42.5, true, to));
+                }
+                assert_eq!(*s.moves.borrow(), moves, "reached {reached}");
+                assert!(started.elapsed() < HANDOFF_GRACE, "at once, not after the grace");
+                assert_eq!(played(heard, "c0"), 2, "reached {reached}");
+            })));
+            let (heard, exit) = drive(&stand, script);
+            assert_eq!(stand.preparations_of("c0"), 1, "reached {reached}");
+            assert_eq!((errors(&heard), heard.count(|e| matches!(e, Event::Loading { .. }))), (0, 1), "reached {reached}");
+            let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+            assert_eq!(
+                tracks.iter().map(|t| (t.output.as_deref(), t.playing, t.expires.is_some())).collect::<Vec<_>>(),
+                [(Some("{usb}"), true, true)],
+                "it plays on the output named, with a licence: reached {reached}"
+            );
         }
     }
 
@@ -4383,6 +4503,138 @@ mod tests {
         assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.playing)).collect::<Vec<_>>(), [("c0", true)]);
     }
 
+    /// The only output goes while a song plays on it, and Windows speaks in either order: its first
+    /// word still names that output the default (the song is held silent at its place) and its next
+    /// names no output at all, or its first word names no output at all. Either way the song ends
+    /// paused at the place its pipeline holds, with its volume back and the app told, and nothing is
+    /// built. Space then plays it on the output that came back (the same one, by its id): pressed
+    /// once it is back, the song plays on there at once; pressed while there is none, it is held
+    /// silent, the app hears it load and that it waits for an output (once, whatever Windows says
+    /// meanwhile), and it plays as the output comes back. Nothing is prepared or built again.
+    #[test]
+    fn a_song_whose_only_output_goes_ends_paused_at_its_place_whichever_order_windows_speaks_in() {
+        for held_first in [true, false] {
+            for space_while_none in [false, true] {
+                let case = format!("held first: {held_first}, Space while there is none: {space_while_none}");
+                let stand = Stand::new(true);
+                let mut script = vec![cmd(Command::SetVolume { volume: 0.6 }), play_at("c0", None)];
+                script.extend(passes(2));
+                script.extend([at_place("c0", 42.0), output_goes(SPEAKERS)]);
+                if held_first {
+                    script.push(windows_says());
+                    script.extend(passes(1));
+                }
+                // No output at all now.
+                script.push(Step::Act(Box::new(|s| s.output.set(false))));
+                script.push(windows_says());
+                script.extend(passes(1));
+                let c = case.clone();
+                script.push(Step::Check(Box::new(move |s, heard| {
+                    assert_eq!(heard.count(|e| matches!(e, Event::Paused { catalog_id, position } if catalog_id == "c0" && *position == 42.0)), 1, "paused at its place: {c}");
+                    assert_eq!(last_volume(s, "c0"), Some(0.6), "its volume back: {c}");
+                    assert_eq!(played(heard, "c0"), 1, "{c}");
+                })));
+                if space_while_none {
+                    script.push(cmd(Command::Resume));
+                    script.extend(passes(1));
+                    script.push(windows_says());
+                    script.extend(passes(1));
+                    let c = case.clone();
+                    script.push(Step::Check(Box::new(move |s, heard| {
+                        assert_eq!(played(heard, "c0"), 1, "not started on the output that went: {c}");
+                        assert_eq!(last_volume(s, "c0"), Some(0.0), "held silent: {c}");
+                        assert_eq!(no_output_told(heard), 1, "{c}");
+                        assert_eq!(heard.count(|e| matches!(e, Event::Paused { .. })), 1, "still held through Windows' word: {c}");
+                    })));
+                }
+                // The output comes back, with its id.
+                script.push(Step::Act(Box::new(|s| {
+                    s.output.set(true);
+                    s.gone.borrow_mut().remove(SPEAKERS);
+                })));
+                script.push(windows_says());
+                script.extend(passes(1));
+                if !space_while_none {
+                    script.push(cmd(Command::Resume));
+                }
+                script.extend(passes(2));
+                let c = case.clone();
+                script.push(Step::Check(Box::new(move |s, _| assert_eq!(last_volume(s, "c0"), Some(0.6), "it plays at the volume set: {c}"))));
+                let (heard, exit) = drive(&stand, script);
+                assert!(stand.moves.borrow().is_empty(), "nothing built again: {case}");
+                assert_eq!(stand.preparations_of("c0"), 1, "{case}");
+                assert_eq!(errors(&heard), 0, "{case}");
+                assert_eq!(heard.count(|e| matches!(e, Event::Loading { .. })), 1 + usize::from(space_while_none), "{case}");
+                assert_eq!(no_output_told(&heard), usize::from(space_while_none), "{case}");
+                assert_eq!(heard.count(|e| matches!(e, Event::Paused { .. })), 1, "{case}");
+                assert_eq!(played(&heard, "c0"), 2, "played, and resumed: {case}");
+                let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+                assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.output.as_deref(), t.playing)).collect::<Vec<_>>(), [("c0", Some(SPEAKERS), true)], "{case}");
+            }
+        }
+    }
+
+    /// A song held silent while its output went (Windows' first word still names it the default) is
+    /// paused and then resumed before Windows' next word; or the song was paused before its output
+    /// went, and is resumed then. Its pipeline sits on the output that went, so it is never started
+    /// there, where Windows' late move of it could be heard and jump its clock on: it goes back in the
+    /// hold, silent, and the app hears it load. As Windows names another default it is built again
+    /// playing at its place; should its output come back first, it plays on there. Either way at the
+    /// volume set.
+    #[test]
+    fn a_song_paused_on_an_output_that_went_is_never_started_there() {
+        for paused_first in [false, true] {
+            for back in [false, true] {
+                let case = format!("paused before its output went: {paused_first}, its output back: {back}");
+                let stand = Stand::new(true);
+                let mut script = vec![cmd(Command::SetVolume { volume: 0.6 }), play_at("c0", None)];
+                script.extend(passes(2));
+                script.push(at_place("c0", 42.0));
+                if paused_first {
+                    script.push(cmd(Command::Pause));
+                    script.extend(passes(1));
+                }
+                script.extend([output_goes(SPEAKERS), windows_says()]);
+                script.extend(passes(1));
+                if !paused_first {
+                    script.push(cmd(Command::Pause));
+                    script.extend(passes(1));
+                }
+                script.push(cmd(Command::Resume));
+                script.extend(passes(1));
+                let c = case.clone();
+                script.push(Step::Check(Box::new(move |s, heard| {
+                    assert_eq!(played(heard, "c0"), 1, "the pipeline on the output that went was not started: {c}");
+                    assert_eq!(last_volume(s, "c0"), Some(0.0), "held silent: {c}");
+                    assert_eq!(heard.count(|e| matches!(e, Event::Loading { .. })), 2, "the Play's, and the Resume's: {c}");
+                    assert!(s.moves.borrow().is_empty(), "{c}");
+                })));
+                if back {
+                    script.extend([output_back(SPEAKERS), windows_says()]);
+                } else {
+                    script.extend(default_becomes("{headphones}"));
+                }
+                script.extend(passes(2));
+                let c = case.clone();
+                script.push(Step::Check(Box::new(move |s, _| assert_eq!(last_volume(s, "c0"), Some(0.6), "it plays at the volume set: {c}"))));
+                let (heard, exit) = drive(&stand, script);
+                let to = if back { SPEAKERS } else { "{headphones}" };
+                if back {
+                    assert!(stand.moves.borrow().is_empty(), "it plays on where it was: {case}");
+                } else {
+                    assert_eq!(*stand.moves.borrow(), [("c0".to_string(), 42.0, true, Some(to.to_string()))], "built again playing at its place: {case}");
+                    assert_eq!(*stand.from_playing.borrow(), [false], "{case}");
+                }
+                assert_eq!(stand.preparations_of("c0"), 1, "{case}");
+                assert_eq!((errors(&heard), no_output_told(&heard)), (0, 0), "{case}");
+                assert_eq!(heard.count(|e| matches!(e, Event::Paused { catalog_id, position } if catalog_id == "c0" && *position == 42.0)), 1, "{case}");
+                assert_eq!(played(&heard, "c0"), 2, "{case}");
+                let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+                assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.output.as_deref(), t.playing)).collect::<Vec<_>>(), [("c0", Some(to), true)], "{case}");
+            }
+        }
+    }
+
     /// With no output chosen, songs are built on the default output named by its id, and a default
     /// Windows names while the old one is still there (headphones plugged in and made the default)
     /// moves the song that plays once, handed over at a second past its place, and the song built
@@ -4569,9 +4821,11 @@ mod tests {
     }
 
     /// The chosen output goes and no other is there: nothing can be built anywhere, so what the
-    /// engine holds is not built again (each try would fail). Once Windows says an output arrived,
-    /// the song that played goes there at the place its pipeline held, and the song built ahead with
-    /// it, from what they hold.
+    /// engine holds is not built again (each try would fail). The song that played is paused at the
+    /// place its pipeline holds, and the app hears it, as when Windows' words come the other way
+    /// round (`a_song_whose_only_output_goes_ends_paused_at_its_place_whichever_order_windows_speaks_in`).
+    /// Once Windows says an output arrived, the song goes there paused at that place, and the song
+    /// built ahead with it, from what they hold, and Space plays it there.
     #[test]
     fn with_no_output_at_all_nothing_is_built_again_until_one_arrives() {
         let stand = Stand::new(true);
@@ -4585,14 +4839,20 @@ mod tests {
         script.push(Step::Act(Box::new(|s| s.output.set(false))));
         script.push(windows_says());
         script.extend(passes(2));
-        script.push(Step::Check(Box::new(|s, _| assert!(s.moves.borrow().is_empty(), "nothing built with no output"))));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert!(s.moves.borrow().is_empty(), "nothing built with no output");
+            assert_eq!(heard.count(|e| matches!(e, Event::Paused { catalog_id, position } if catalog_id == "c0" && *position == 42.0)), 1, "paused at its place");
+        })));
         script.extend(output_arrives());
         script.extend(passes(2));
-        let (_, exit) = drive(&stand, script);
+        script.push(cmd(Command::Resume));
+        script.extend(passes(2));
+        let (heard, exit) = drive(&stand, script);
         let to = Some(SPEAKERS.to_string());
-        assert_eq!(*stand.moves.borrow(), [("c0".to_string(), 42.0, true, to.clone()), ("c1".to_string(), 0.0, false, to)], "they went to the output that arrived");
+        assert_eq!(*stand.moves.borrow(), [("c0".to_string(), 42.0, false, to.clone()), ("c1".to_string(), 0.0, false, to)], "they went to the output that arrived");
+        assert_eq!((errors(&heard), no_output_told(&heard), played(&heard, "c0")), (0, 0, 2));
         let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
-        assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.output.as_deref())).collect::<Vec<_>>(), [("c0", Some(SPEAKERS)), ("c1", Some(SPEAKERS))]);
+        assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.output.as_deref(), t.playing)).collect::<Vec<_>>(), [("c0", Some(SPEAKERS), true), ("c1", Some(SPEAKERS), false)]);
     }
 
     /// A live station cannot be built again from what it holds (its stream goes on from the live

@@ -487,15 +487,16 @@ Four executables, all built into `target\release` and expected to sit in one fol
     chosen one back, another default with the old one plugged in), is handed over
     (`machine::Handoff`): built there paused `HANDOFF_LEAD` (1 s) ahead of its place while it plays
     on, started as the old pipeline reaches that place (a one-shot timer, `Handoff::due`), and the
-    old one let go at once. The silence is meant to be the start of a pipeline built paused, as
-    Next's, with nothing skipped or heard twice (the stand-in tests hold the place exact; what is
-    heard on Windows is not measured yet, so `docs/speed.md` gives no figure for it); building it
-    again at its place instead cost about 0.4 s of silence and 0.1 s heard twice (a build of 112 ms,
-    playing 548 ms after the call). The old one keeps the licences until the hand-off
+    old one let go at once. The silence is the start of a pipeline built paused, as Next's, with
+    nothing skipped or heard twice (measured in a Windows 11 VM: built ahead in 104 ms, playing
+    27 ms after its start, from 15.70 s with the old pipeline at 15.69 s); building it again at its
+    place instead cost about 0.4 s of silence and 0.1 s heard twice (a build of 112 ms, playing
+    548 ms after the call). The old one keeps the licences until the hand-off
     (`Pipeline::take_licences_from`), and both share the serial, so renewals go on by the one rule.
     A hand-off is let go when its song no longer plays there (Pause, Stop, another song, its end),
     on a seek, when the song moves elsewhere or its old output goes, when the old one has not
-    reached its place `HANDOFF_GRACE` (1 s) late (it stalled), and when its own pipeline fails as
+    reached its place `HANDOFF_GRACE` (1 s) late (it stalled), at once when the old one says it
+    waits for data short of the place (`TrackEvent::Waiting`), and when its own pipeline fails as
     it preloads (the loop reads it on each pass until it starts) or will not start; the song is
     then built again at its place while the old one plays. Near its end (`HANDOFF_TAIL`) it is
     built again at its place.
@@ -503,15 +504,20 @@ Four executables, all built into `target\release` and expected to sit in one fol
     default, as Windows names another): at Windows' word the loop reads the place its pipeline
     holds (the media engine holds its clock while the device is gone), silences and pauses that
     pipeline, so Windows' late move of it can neither be heard nor move it on, builds the song again
-    there at once and lets the old one go, so nothing is meant to be skipped (not measured on
-    Windows yet); before, the loop left it to Windows' move, which skipped 1.8 to 10 s of it in the
-    VM runs. Should Windows' first word still name the
-    output that went the default, the song is silenced and paused there (`holding`), with nothing
-    said to the app, and built again playing as Windows names another; back first, it plays on.
+    there at once and lets the old one go, so nothing is skipped (measured: builds of 89 to
+    233 ms); before, the loop left it to Windows' move, which skipped 1.8 to 10 s of it in the VM
+    runs. Should Windows' first word still name the output that went the default, the song is
+    silenced and paused there (`holding`), with nothing said to the app, and built again playing
+    as Windows names another; back first, it plays on.
     While held it counts as playing (no idle exit under it, a Resume leaves it held, a seek that
     prepares it again has it play). A Pause ends the hold and gives it its volume back; Windows
     naming no output at all ends it too: the song stays paused at its place, the app hears it paused
-    (`Event::Paused`), and the output that arrives has it built again there paused, for Space.
+    (`Event::Paused`), and the output that arrives has it built again there paused, for Space. A
+    song that plays when Windows' first word names no output at all ends the same way, whichever
+    order Windows speaks in. A song paused on an output that went, before Windows names another
+    (`stranded`), is never started there: a Resume (or the player's late Play) puts it back in the
+    hold, and the app hears it load, and that it waits for an output when there is none
+    (`machine::hold_again`).
   - A paused one is built again paused at its place, so Space is still a warm resume; the next song
     and the second song of a held set paused where their audio begins.
   Should a song's pipeline fail for want of its output before Windows says so (`is_no_output`), the
