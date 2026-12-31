@@ -8,7 +8,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use prestissimo_plugin::serde_json::json;
-use prestissimo_plugin::{Body, ControlAnswer, ControlOp, HostAnswer, HostCall, Line, PlaybackState, Screen, SongRef, Span, Tone};
+use prestissimo_plugin::{Body, ControlAnswer, ControlOp, HostAnswer, HostCall, Line, PlaybackState, Screen, SongRating, SongRef, Span, Tone};
 use prestissimo_pluginhost::{AudioOutput, Bridge, Found, NullOutput, Services};
 use prestissimo_protocol::{Command, Event as EngineEvent};
 use prestissimo_tui::app::settings::Item;
@@ -972,6 +972,40 @@ fn a_plugin_can_play_queue_and_pause_apple_music() {
     }
     // What cannot be done says why.
     assert!(matches!(act(&mut p, ControlOp::Volume(101)), ControlAnswer::Error(_)));
+}
+
+/// A song a plugin queues keeps its rating across the DLL's JSON boundary: the queue marks the
+/// explicit one with an E (a clean edit and a song with no rating have none), and the queue the
+/// plugin reads has each rating back.
+#[test]
+fn an_explicit_song_a_plugin_queues_is_marked_in_the_queue() {
+    let folder = Folder::new("explicit_queue");
+    folder.plugin("fixture", true);
+    let mut p = player(&folder.plugins(), &[]);
+    p.key(KeyCode::Char('0'));
+    p.until_shown("A act", Duration::from_secs(2));
+    let song = |i: usize, rating| SongRef { id: Some(format!("q{i}")), name: format!("Queued Tune {i}"), artist: "Someone".into(), album: "Something".into(), length: 180.0, rating };
+    let three = vec![song(0, Some(SongRating::Explicit)), song(1, None), song(2, Some(SongRating::Clean))];
+    assert_eq!(act(&mut p, ControlOp::Play { songs: three, start: 0 }), ControlAnswer::Ok);
+
+    // The plugin reads the queue back with each rating, and a song with none has none.
+    match act(&mut p, ControlOp::Queue { limit: 10 }) {
+        ControlAnswer::Songs { current: Some(0), songs } => {
+            let heard: Vec<_> = songs.iter().take(3).map(|s| s.rating).collect();
+            assert_eq!(heard, [Some(SongRating::Explicit), None, Some(SongRating::Clean)]);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // Apple Music's queue draws the E after the explicit song's title, and after no other.
+    p.key(KeyCode::Char('0'));
+    p.key(KeyCode::Char('9'));
+    let screen = p.screen();
+    let row_of = |name: &str| screen.iter().find(|l| l.contains(name)).unwrap_or_else(|| panic!("{name} is in the queue:\n{}", screen.join("\n"))).clone();
+    for (i, marked) in [(0, true), (1, false), (2, false)] {
+        let name = format!("Queued Tune {i}");
+        assert_eq!(row_of(&name).contains(&format!("{name} E")), marked, "{}", row_of(&name));
+    }
 }
 
 #[test]

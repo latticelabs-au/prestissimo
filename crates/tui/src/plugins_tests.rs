@@ -646,6 +646,49 @@ fn a_plugin_asking_for_the_whole_of_a_huge_queue_gets_the_cap_within_a_frame() {
     assert!(worst < Duration::from_millis(16), "{worst:?}");
 }
 
+/// A song a plugin queues carries the rating the plugin gave it: the queue marks an explicit song
+/// with an E (a clean edit and a song with no rating have none), and the queue a plugin reads
+/// gives the ratings back.
+#[test]
+fn a_song_a_plugin_queues_keeps_its_rating_and_the_queue_marks_the_explicit_ones() {
+    let (mut app, _seen) = player();
+    let song = |i: usize, rating| SongRef { id: Some(format!("q{i}")), name: format!("Queued Tune {i}"), artist: "Someone".into(), album: "Something".into(), length: 180.0, rating };
+    let act = |app: &mut Player, op: ControlOp| {
+        let (reply, answer) = std::sync::mpsc::channel();
+        app.dll_plugin_update(Update::PluginAct { plugin: 0, op, reply });
+        answer.try_recv().expect("the plugin was not answered")
+    };
+
+    // Three songs played, then one explicit song queued at the end.
+    let three = vec![song(0, Some(SongRating::Explicit)), song(1, None), song(2, Some(SongRating::Clean))];
+    assert_eq!(act(&mut app, ControlOp::Play { songs: three, start: 0 }), ControlAnswer::Ok);
+    assert_eq!(act(&mut app, ControlOp::Enqueue { songs: vec![song(3, Some(SongRating::Explicit))], next: false }), ControlAnswer::Ok);
+    let ratings: Vec<_> = app.queue().entries().iter().take(4).map(|e| e.song.rating).collect();
+    let (explicit, clean, none) = (prestissimo_apple::ContentRating::Explicit, prestissimo_apple::ContentRating::Clean, prestissimo_apple::ContentRating::None);
+    assert_eq!(ratings, [explicit, none, clean, explicit]);
+
+    // The queue draws an E after the explicit songs' titles, and only after theirs.
+    key(&mut app, KeyCode::Char('9'));
+    let drawn = rows(&app, 160, 20);
+    let row_of = |name: &str| drawn.iter().find(|r| r.contains(name)).unwrap_or_else(|| panic!("{name} is in the queue:\n{}", drawn.join("\n"))).clone();
+    for (i, marked) in [(0, true), (1, false), (2, false), (3, true)] {
+        let name = format!("Queued Tune {i}");
+        assert_eq!(row_of(&name).contains(&format!("{name} E")), marked, "{}", row_of(&name));
+    }
+
+    // A plugin reading the queue hears each rating back, and a song with none has none.
+    match act(&mut app, ControlOp::Queue { limit: 10 }) {
+        ControlAnswer::Songs { current: Some(0), songs } => {
+            let heard: Vec<_> = songs.iter().take(4).map(|s| (s.name.as_str(), s.rating)).collect();
+            assert_eq!(
+                heard,
+                [("Queued Tune 0", Some(SongRating::Explicit)), ("Queued Tune 1", None), ("Queued Tune 2", Some(SongRating::Clean)), ("Queued Tune 3", Some(SongRating::Explicit))]
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 // ---- what every mode shares: one bar, one status line, one key map, one volume ----
 
 /// The screen as rows.

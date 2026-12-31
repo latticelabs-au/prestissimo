@@ -32,22 +32,31 @@ use crate::inbox::{MediaKey, Notifier, Update};
 use crate::plugins_dll::Payload;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::inproc::{Command, Mailbox, NowPlaying, Plugin, Reply};
-use prestissimo_plugin::{ControlAnswer, ControlOp, Event, PlaybackState, Playing, SongRef};
+use prestissimo_plugin::{ControlAnswer, ControlOp, Event, PlaybackState, Playing, SongRating, SongRef};
 use prestissimo_pluginhost::{changed, now_ms, Services, APPLE_MUSIC};
-use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo, QUEUE_MAX};
+use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo, SongRating as WireRating, QUEUE_MAX};
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// A plugin's song as the control pipe has it.
+/// A plugin's song as the control pipe has it, with the rating the plugin gave it, so the queue
+/// marks an explicit song a plugin plays.
 fn song_info(song: SongRef) -> SongInfo {
-    SongInfo { catalog_id: song.id, name: song.name, artist: song.artist, album: song.album, duration_ms: (song.length.max(0.0) * 1000.0).min(u32::MAX as f64) as u32, rating: None }
+    let rating = song.rating.map(|rating| match rating {
+        SongRating::Explicit => WireRating::Explicit,
+        SongRating::Clean => WireRating::Clean,
+    });
+    SongInfo { catalog_id: song.id, name: song.name, artist: song.artist, album: song.album, duration_ms: (song.length.max(0.0) * 1000.0).min(u32::MAX as f64) as u32, rating }
 }
 
-/// A song from the control pipe as a plugin has it.
+/// A song from the control pipe as a plugin has it, with its rating.
 fn song_ref(song: SongInfo) -> SongRef {
-    SongRef { id: song.catalog_id, name: song.name, artist: song.artist, album: song.album, length: song.duration_ms as f64 / 1000.0, rating: None }
+    let rating = song.rating.map(|rating| match rating {
+        WireRating::Explicit => SongRating::Explicit,
+        WireRating::Clean => SongRating::Clean,
+    });
+    SongRef { id: song.catalog_id, name: song.name, artist: song.artist, album: song.album, length: song.duration_ms as f64 / 1000.0, rating }
 }
 
 /// The DLL plugins' host, as the player keeps it: the services, and what the plugins that watch
