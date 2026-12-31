@@ -499,7 +499,10 @@ Four executables, all built into `target\release` and expected to sit in one fol
     holds (the media engine holds its clock while the device is gone), silences and pauses that
     pipeline, so Windows' late move of it can neither be heard nor move it on, builds the song again
     there at once and lets the old one go. Nothing is skipped; before, the loop left it to Windows'
-    move, which skipped 1.8 to 10 s of it in the VM runs.
+    move, which skipped 1.8 to 10 s of it in the VM runs. Should Windows' first word still name the
+    output that went the default, the song is silenced and paused there (`holding`), with nothing
+    said to the app, and built again playing as Windows names another; back first, it plays on. So
+    on each of Windows' words the output the song that plays is on is looked at once (`GetState`).
   - A paused one is built again paused at its place, so Space is still a warm resume; the next song
     and the second song of a held set paused where their audio begins.
   Should a song's pipeline fail for want of its output before Windows says so (`is_no_output`), the
