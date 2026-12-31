@@ -822,6 +822,8 @@ mod tests {
             calls: Mutex<Vec<Call>>,
             /// Refuses adds and changes, as a shell with no taskbar does.
             refuse: AtomicBool,
+            /// Refuses balloons only, and takes everything else.
+            refuse_balloons: AtomicBool,
             light: AtomicBool,
             /// Answers the next change of the icon with a right click sent to the window from
             /// inside the call, as the shell may while Explorer is waited on.
@@ -864,12 +866,16 @@ mod tests {
                     info_title: text(&data.szInfoTitle),
                     info_flags: data.dwInfoFlags.0,
                 };
+                // Decided before the call is counted: a test that sees the call and then changes what
+                // the shell takes changes the next call's answer, never this one's.
+                let balloon = data.uFlags.0 & NIF_INFO.0 != 0;
+                let takes = !(self.refuse.load(Ordering::Relaxed) || (balloon && self.refuse_balloons.load(Ordering::Relaxed)));
                 self.calls.lock().unwrap().push(call);
                 if message == NIM_MODIFY && self.click_in_next_change.swap(false, Ordering::Relaxed) {
                     // SAFETY: a synchronous send, from the window's own thread, to its window.
                     unsafe { SendMessageW(data.hWnd, data.uCallbackMessage, None, Some(LPARAM(WM_RBUTTONUP as isize))) };
                 }
-                !self.refuse.load(Ordering::Relaxed)
+                takes
             }
 
             fn choose(&self, _hwnd: HWND, playing: bool, at: POINT) -> Option<TrayAction> {
@@ -1214,6 +1220,144 @@ mod tests {
             assert_eq!(balloons(&hook)[1].info, MISSING_DLL);
             assert!(!keys.notify(MISSING_DLL, false), "said now");
             drop(keys);
+        }
+
+        /// Words wait in the order they were asked, and a look at what waits stops at a balloon the
+        /// shell refuses: the words behind it wait with it, untried, and the messages of words asked
+        /// before that look find nothing to do, so the shell is asked for one balloon per look. New
+        /// words bring one more look, from the front, which stops there again. The icon added again
+        /// says all that waits, in the order it was asked.
+        #[test]
+        fn words_behind_a_refused_balloon_wait_until_the_icon_comes_back_or_new_words_are_asked() {
+            use crate::media_keys::start_in_shared;
+            use prestissimo_protocol::failure::{CRASHED, MISSING_DLL};
+            const STOPPED: &str = "The engine stopped (engine process ended): press space to resume";
+            let hook = Arc::new(Hook::default());
+            hook.refuse_balloons.store(true, Ordering::Relaxed);
+            // Asked from another thread once the window is published, before its thread looks at what
+            // was asked before it existed: each request posts its message, and that look comes first.
+            let shared = Shared::for_test(hook.clone()).on_published(|shared| {
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        shared.add_tray();
+                        shared.notify(MISSING_DLL, false);
+                        shared.notify(CRASHED, false);
+                    });
+                })
+            });
+            let (n, inbox) = inbox();
+            let keys = start_in_shared(n.clone(), status_report(n), Arc::new(shared)).expect("the message window starts");
+            let hwnd = HWND(keys.window().expect("the window exists once start returns") as *mut core::ffi::c_void);
+            // That look adds the icon, tries the first words, is refused, and stops: the second words
+            // are not tried, and neither message tries anything again.
+            wait_until("word that it shows", || updates(&inbox) == ["TrayShown(true)"]);
+            wait_until("the refused balloon", || balloons(&hook).len() == 1);
+
+            // New words: one more look, which tries the first words again and stops there again.
+            assert!(keys.notify(STOPPED, false), "new words");
+            wait_until("the first words tried again", || balloons(&hook).len() == 2);
+            let tried: Vec<String> = balloons(&hook).into_iter().map(|c| c.info).collect();
+            assert_eq!(tried, [MISSING_DLL, MISSING_DLL], "only the first words, once per look");
+            assert!(!keys.notify(CRASHED, false), "the second words still wait");
+
+            // Explorer restarts, and the shell takes balloons: the icon comes back and says all that
+            // waits, in order.
+            hook.refuse_balloons.store(false, Ordering::Relaxed);
+            // SAFETY: posts to our own window.
+            unsafe { PostMessageW(Some(hwnd), taskbar_created(), WPARAM(0), LPARAM(0)) }.expect("posted");
+            wait_until("all that waits", || balloons(&hook).len() == 5);
+            for said in [MISSING_DLL, CRASHED, STOPPED] {
+                assert!(!keys.notify(said, false), "said now: {said}");
+            }
+            drop(keys);
+            let said: Vec<String> = balloons(&hook).into_iter().map(|c| c.info).collect();
+            assert_eq!(said, [MISSING_DLL, MISSING_DLL, MISSING_DLL, CRASHED, STOPPED], "nothing tried twice in one look");
+        }
+
+        /// Asks for the icon and a balloon from another thread at each moment of the window's start,
+        /// many times: before the window exists, just after it is published and before its thread
+        /// looks at what was asked before it existed (a request made then is seen both by that look
+        /// and as the message it posted), while it starts, and once it is up. Each request is taken
+        /// once, so the shell is asked exactly what one request needs: one add (and its change, when
+        /// the add is refused), and one balloon once the icon shows, whether the shell takes it or not.
+        #[test]
+        fn a_request_made_as_the_window_starts_is_taken_once() {
+            use crate::media_keys::start_in_shared;
+            use prestissimo_protocol::failure::MISSING_DLL;
+
+            /// When the requests are made.
+            #[derive(Clone, Copy, Debug)]
+            enum When {
+                BeforeTheWindow,
+                AsItIsPublished,
+                WhileItStarts,
+                OnceItIsUp,
+            }
+            /// What the shell takes.
+            #[derive(Clone, Copy, Debug)]
+            enum Takes {
+                Nothing,
+                AllButBalloons,
+                Everything,
+            }
+            fn ask(shared: &Shared) {
+                shared.add_tray();
+                shared.notify(MISSING_DLL, false);
+            }
+
+            for round in 0..20 {
+                for when in [When::BeforeTheWindow, When::AsItIsPublished, When::WhileItStarts, When::OnceItIsUp] {
+                    for takes in [Takes::Nothing, Takes::AllButBalloons, Takes::Everything] {
+                        let hook = Arc::new(Hook::default());
+                        hook.refuse.store(matches!(takes, Takes::Nothing), Ordering::Relaxed);
+                        hook.refuse_balloons.store(matches!(takes, Takes::AllButBalloons), Ordering::Relaxed);
+                        let mut shared = Shared::for_test(hook.clone());
+                        if let When::AsItIsPublished = when {
+                            // Asked from another thread while the window's thread waits for it.
+                            shared = shared.on_published(|shared| {
+                                std::thread::scope(|s| {
+                                    s.spawn(|| ask(shared));
+                                })
+                            });
+                        }
+                        let shared = Arc::new(shared);
+                        if let When::BeforeTheWindow = when {
+                            ask(&shared);
+                        }
+                        let racer = matches!(when, When::WhileItStarts).then(|| {
+                            let shared = shared.clone();
+                            std::thread::spawn(move || {
+                                let deadline = Instant::now() + Duration::from_secs(5);
+                                while !shared.has_window() {
+                                    assert!(Instant::now() < deadline, "gave up waiting for the window");
+                                    std::thread::yield_now();
+                                }
+                                ask(&shared);
+                            })
+                        });
+                        let (n, inbox) = inbox();
+                        let keys = start_in_shared(n.clone(), status_report(n), shared.clone()).expect("the message window starts");
+                        if let Some(racer) = racer {
+                            racer.join().expect("the requests were made");
+                        }
+                        if let When::OnceItIsUp = when {
+                            ask(&shared);
+                        }
+                        // Every request was posted before the thread is told to end, and is handled
+                        // before it ends.
+                        drop(keys);
+                        let (calls, said, heard): (&[u32], usize, &[&str]) = match takes {
+                            // No icon: the add and its change, once, and no balloon without an icon.
+                            Takes::Nothing => (&[NIM_ADD.0, NIM_MODIFY.0], 0, &[]),
+                            Takes::AllButBalloons | Takes::Everything => (&[NIM_ADD.0, NIM_SETVERSION.0, NIM_MODIFY.0, NIM_DELETE.0], 1, &["TrayShown(true)"]),
+                        };
+                        let context = format!("round {round}, asked {when:?}, the shell takes {takes:?}");
+                        assert_eq!(hook.messages(), calls, "{context}");
+                        assert_eq!(balloons(&hook).len(), said, "{context}");
+                        assert_eq!(updates(&inbox), heard, "{context}");
+                    }
+                }
+            }
         }
 
         /// An icon that does not show says nothing: there is no balloon without it.
