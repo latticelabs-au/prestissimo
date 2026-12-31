@@ -39,9 +39,21 @@ pub trait AudioOutput: Send {
     /// Drops what is queued. Called while stopped.
     fn reset(&mut self) -> Result<(), Error>;
 
-    /// Blocks until the output can take more frames, `wake` is set, or `timeout` passes. Must
-    /// return when `wake` is set: control calls (pause, seek, close) arrive that way.
+    /// Blocks until the output can take more frames, `wake` is set, `timeout` passes, or the
+    /// output has news to look at ([`AudioOutput::moved`]). Must return when `wake` is set:
+    /// control calls (pause, seek, close) arrive that way. Also called with no stream open, while
+    /// an output that was lost waits to be opened again.
     fn wait(&mut self, wake: &Wake, timeout: Duration);
+
+    /// What the output heard while it waited, looked at before each round of writing while a
+    /// stream is open and playing. Ok(true) when it is to be opened again at once because it
+    /// should play on another device now (Windows' default output moved under an output that
+    /// follows it); an error when its stream is lost (the device went), as its next call would
+    /// say; Ok(false) otherwise, and always for an output that hears nothing. Asked every round,
+    /// so it must cost next to nothing when there is no news.
+    fn moved(&mut self) -> Result<bool, Error> {
+        Ok(false)
+    }
 
     /// Releases the device. `open` may be called again afterwards.
     fn close(&mut self);
@@ -77,6 +89,9 @@ impl<T: AudioOutput + ?Sized> AudioOutput for Box<T> {
     }
     fn wait(&mut self, wake: &Wake, timeout: Duration) {
         (**self).wait(wake, timeout)
+    }
+    fn moved(&mut self) -> Result<bool, Error> {
+        (**self).moved()
     }
     fn close(&mut self) {
         (**self).close()

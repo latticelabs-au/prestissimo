@@ -40,9 +40,13 @@ const RETRY_PAUSES: [Duration; 3] = [Duration::from_millis(500), Duration::from_
 const POSITION_EVERY: Duration = Duration::from_millis(250);
 /// How long close waits for the decode thread (which may be inside a slow network read).
 const DECODE_EXIT_WAIT: Duration = Duration::from_secs(2);
-/// A safety net for waits on the output while playing: a device that stops signalling is noticed
-/// within this time.
+/// A safety net for waits on the output while playing: a device that stops signalling with no word
+/// from Windows (which wakes the wait at once, see [`AudioOutput::moved`]) is noticed within this
+/// time. Also the longest a lost output waits for Windows to name another before the book stops.
 const OUTPUT_WAIT: Duration = Duration::from_secs(2);
+/// The most opens a lost output is given within [`OUTPUT_WAIT`]: one at once, then one on each
+/// word from Windows (it may say one change several times before it names the next default).
+const REOPEN_TRIES: u32 = 8;
 /// The most frames the render thread moves per write.
 const SCRATCH_FRAMES: usize = 4096;
 
@@ -139,7 +143,8 @@ pub struct Player {
 
 impl Player {
     /// Starts playing `tracks` from `book_time` (seconds on the book's timeline) at `speed`
-    /// (0.5 to 3.0, clamped) and `volume` (0 to 100, clamped), on the default audio output.
+    /// (0.5 to 3.0, clamped) and `volume` (0 to 100, clamped), on Windows' default audio output,
+    /// moving to the next one as Windows makes another output the default.
     ///
     /// Returns at once: opening the first track and the device happens on the player's threads,
     /// and problems there arrive as [`Event::Error`]. Fails only on bad arguments (no tracks, a
@@ -848,6 +853,21 @@ impl RenderThread {
                 continue;
             }
             self.paused_reported = false;
+            // Windows' word heard while waiting: a device that went is fallen back from now, and a
+            // default that moved under an output following it is followed.
+            if self.format.is_some() {
+                match self.out.moved() {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        self.follow();
+                        continue;
+                    }
+                    Err(e) => {
+                        self.output_failed(e);
+                        continue;
+                    }
+                }
+            }
             if let Some(s) = &mut self.sonic {
                 s.set_speed(ctl.speed);
             }
@@ -1175,18 +1195,27 @@ impl RenderThread {
         }
     }
 
-    /// The output failed: try once more on the default device (headphones unplugged, say),
-    /// else report it and pause. Resuming tries the device again.
+    /// The output should play on another device now (Windows' default output moved under an
+    /// output that follows it): opened again at once, at the same place. What was queued in the
+    /// old stream counts as heard, as after a fall-back, and nothing is said: nothing failed, and
+    /// an output with no device chosen is on the default wherever that is. An open that fails is
+    /// taken as a lost output.
+    fn follow(&mut self) {
+        self.running = false;
+        let Some(format) = self.format else { return };
+        if let Err(e) = self.out.open(format) {
+            self.output_failed(e);
+        }
+    }
+
+    /// The output failed: open it again, on the default device when its own went (headphones
+    /// unplugged, say), else report it and pause. Resuming tries the device again.
     fn output_failed(&mut self, e: Error) {
         self.running = false;
-        if e.kind() != ErrorKind::NoOutput {
-            if let Some(format) = self.format {
-                if self.out.open(format).is_ok() {
-                    // What was queued in the old stream is gone; count it as heard.
-                    self.emit(Event::OutputFellBack { on_default: self.out.on_default() });
-                    return;
-                }
-            }
+        if e.kind() != ErrorKind::NoOutput && self.reopen() {
+            // What was queued in the old stream is gone; count it as heard.
+            self.emit(Event::OutputFellBack { on_default: self.out.on_default() });
+            return;
         }
         // Keep what was decoded: the chunk on hand stays held and opens the output on resume.
         self.out.close();
@@ -1206,6 +1235,31 @@ impl RenderThread {
             self.paused_reported = true;
             self.emit(Event::Error { message: e.message().to_string(), fatal: true });
             self.emit(Event::Paused { book_time: self.heard });
+        }
+    }
+
+    /// Opens the output again in the format it had, at once. A device that went may leave Windows
+    /// a moment behind in naming the next default, so an open that fails is tried again as Windows
+    /// says more (the output's wait wakes on its word, as on a control call), up to
+    /// [`REOPEN_TRIES`] opens and once more as [`OUTPUT_WAIT`] runs out, before the book stops on
+    /// it. True once it is open.
+    fn reopen(&mut self) -> bool {
+        let Some(format) = self.format else { return false };
+        let deadline = Instant::now() + OUTPUT_WAIT;
+        let mut tries = 0;
+        loop {
+            if self.out.open(format).is_ok() {
+                return true;
+            }
+            tries += 1;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if tries == REOPEN_TRIES || left.is_zero() {
+                return false;
+            }
+            self.out.wait(&self.shared.wake, left);
+            if self.control().closing {
+                return false;
+            }
         }
     }
 }

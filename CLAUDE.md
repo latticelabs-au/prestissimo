@@ -724,7 +724,13 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   Tests give the plugin a `Network` of their own (`tests/local_route.rs`).
 - `prestissimo-bookplayer` (`crates/bookplayer`): Media Foundation decoding, a Sonic port for
   pitch-kept speed, WASAPI output, under the player service; `examples/probe.rs` opens any path or
-  URL and times it.
+  URL and times it. An open `WasapiOutput` hears Windows say the outputs changed (the client
+  `watch_devices` registers, once from its first open until it closes), which wakes the render
+  thread's wait at once: a device that goes, which never signals its stream again, is fallen back
+  from then (`AudioOutput::moved`), not when the 2 s wait on the output runs out (`OUTPUT_WAIT`,
+  kept as the safety net), and an open that fails meanwhile is tried again on Windows' next word.
+  A book with no output chosen follows Windows' default output as it changes, opened again there
+  at the same place; one on a chosen output never moves with the default.
 - `templates/`: the content of two repos, authored and checked here and published by hand.
   `prestissimo-plugin/` is the template repo (`latticelabs-au/prestissimo-plugin`): README,
   AGENTS.md, GUIDE.md (a copy of `docs/plugins.md`), the example plugin "Recently played" with
