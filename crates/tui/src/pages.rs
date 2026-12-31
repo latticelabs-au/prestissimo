@@ -825,6 +825,14 @@ pub struct StationPlay {
     dry: u8,
 }
 
+impl StationPlay {
+    /// The station a queue that was kept was playing from ([`crate::queue_file`]): its first songs
+    /// came in the last run, so it counts as started, and nothing is asked for until a song plays.
+    pub fn kept(station: Station) -> StationPlay {
+        StationPlay { station, started: true, pending: false, asked_at: None, resume: false, dry: 0 }
+    }
+}
+
 /// Every page the app holds, and the station playing.
 #[derive(Debug)]
 pub struct Pages {

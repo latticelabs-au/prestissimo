@@ -112,7 +112,7 @@ fn heard_at(lines: &[String], kind: &str) -> Vec<usize> {
 fn run_player<E: EngineLink>(app: App<FakeCatalog, E>) -> anyhow::Result<player::Exit> {
     let link = WindowLink::new();
     let terminal = Terminal::new(WindowBackend::new(link.clone()))?;
-    player::run(app, terminal, Parts { link, state_path: None, media_keys: None, after_first_pass: None })
+    player::run(app, terminal, Parts { link, state_path: None, queue_path: None, media_keys: None, after_first_pass: None })
 }
 
 /// A headless player with the folder's stand-in running, loaded as `add_dll_plugins` loads it,

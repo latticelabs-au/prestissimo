@@ -118,7 +118,7 @@ fn stand_in_of(name: &str, build: &'static str, ready: Option<String>, songs: us
                 app.set_headless();
                 app.set_build(build);
                 let terminal = Terminal::new(WindowBackend::new(link.clone())).unwrap();
-                let _ = player::run(app, terminal, Parts { link, state_path: None, media_keys: None, after_first_pass: None });
+                let _ = player::run(app, terminal, Parts { link, state_path: None, queue_path: None, media_keys: None, after_first_pass: None });
                 // Its process would exit now, and the pipe with it.
                 serving.stop();
             }

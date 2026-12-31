@@ -85,6 +85,9 @@ pub enum Update {
     /// The answer to a player's hand-over has been read whole by the asking player (see
     /// [`crate::control`]): the headless player that handed over may go.
     HandOverSent,
+    /// Apple Music's queue as the last run kept it, read and checked off the UI thread (see
+    /// [`crate::queue_file`]); None when there is none to restore.
+    QueueRestored(Option<Box<crate::queue_file::Restored>>),
     /// A window attached and has the screen (see [`crate::screen::WindowLink`]): the player draws it
     /// whole, at the window's size. `open` is the id of the plugin whose mode the window asked to
     /// start in. `session` is the Windows session the window runs in, when it said.

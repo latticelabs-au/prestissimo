@@ -1,0 +1,476 @@
+//! Keeping Apple Music's queue between runs, the app's side (the file's own is
+//! [`crate::queue_file`]).
+//!
+//! The queue is kept as it changes, by the player's loop ([`crate::player`]): once the queue (its
+//! songs, the current one, shuffle, repeat) or the station it plays from has stopped changing for
+//! [`crate::SAVE_DELAY`], the loop takes a snapshot ([`App::take_queue_snapshot`]: pointers, not
+//! songs) and hands it to the writer thread, and takes one more as the player goes. What tells it
+//! the queue changed is a stamp ([`App::queue_stamp`]), two integers compared each pass, and no
+//! timer runs while the stamp stays as it was. Plugins' places are not here: they stay with the
+//! plugins.
+//!
+//! It is restored as the player starts, from a file read and checked on a thread of its own
+//! ([`crate::queue_file::restore_in_background`]). The first frame never waits for it: it arrives
+//! through the inbox, as one more update, and a read that is done by the first pass is in the first
+//! frame. Until it has come, the engine is not warmed ([`App::expect_queue_restore`]), so that the
+//! warm-up is of the song the queue is on and not of the library's first one.
+//!
+//! What comes back is the queue as it was and nothing playing: the current song is paused at its
+//! start, with no track in the engine, exactly as a paused song after a take-over is
+//! ([`crate::app::hand_over`]). The engine is warmed with it, and as it answers it is sent the song
+//! to build paused at 0:00 and the songs after it, so Space (or Next) starts at once. The place
+//! the song had reached is never kept. A player that took a queue over from another player of
+//! another build has that queue, and restores none.
+//!
+//! Until something plays, a restored queue asks for nothing (no Autoplay songs, no more of a
+//! station's songs: the network is not touched for a queue nobody started), and the media overlay
+//! does not show it (a session with a paused song nobody played this run would be taken for the one
+//! to answer the keyboard's play key). The first song that starts clears both.
+
+use super::{App, Hold, PlayState};
+use crate::catalog::Catalog;
+use crate::engine::EngineLink;
+use crate::pages::StationPlay;
+use crate::queue_file::{Restored, Snapshot};
+use prestissimo_protocol::control::NowPlaying;
+use std::hash::{Hash, Hasher};
+
+/// What says whether the queue changed since it was kept: the queue's revision, and a number for
+/// the station playing (0 for none).
+pub type QueueStamp = (u64, u64);
+
+impl<C: Catalog, E: EngineLink> App<C, E> {
+    /// A kept queue is being read ([`crate::queue_file::restore_in_background`]): the engine is
+    /// not warmed until it has come ([`App::queue_restored`]), whatever it holds.
+    pub fn expect_queue_restore(&mut self) {
+        self.queue_restoring = true;
+    }
+
+    /// Changes whenever the queue or the station it plays from does, and is the same while they
+    /// stay as they are. O(1): two integers.
+    pub fn queue_stamp(&self) -> QueueStamp {
+        let station = self.station_id().map_or(0, |id| {
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            id.hash(&mut hash);
+            hash.finish() | 1
+        });
+        (self.queue.rev(), station)
+    }
+
+    /// Whether the queue is not what was last kept.
+    pub fn queue_unkept(&self) -> bool {
+        self.queue_stamp() != self.queue_kept
+    }
+
+    /// The queue as it is now, to keep it, and it counts as kept from here; None when it is as it
+    /// was when it last was. The songs are shared with the queue, not copied.
+    pub fn take_queue_snapshot(&mut self) -> Option<Snapshot> {
+        let stamp = self.queue_stamp();
+        if stamp == self.queue_kept {
+            return None;
+        }
+        self.queue_kept = stamp;
+        let station = self.pages.station.as_ref().filter(|s| s.started).map(|s| s.station.clone());
+        Some(Snapshot { queue: self.queue.parts(), station, live: self.pages.live.iter().cloned().collect() })
+    }
+
+    /// What was kept of the queue has been read (None: nothing to restore). It becomes the queue,
+    /// with nothing playing, only if nothing has taken the queue meanwhile: a song played, or songs
+    /// queued, or a queue handed over, before it arrived are what the person chose last.
+    /// Either way the engine is warmed now, with the current song if there is one.
+    pub(super) fn queue_restored(&mut self, restored: Option<Box<Restored>>) {
+        self.queue_restoring = false;
+        let free = self.queue.is_empty() && self.player.state == PlayState::Stopped && !self.hand_over_waiting;
+        if let Some(restored) = restored.filter(|r| free && !r.queue.is_empty()) {
+            let Restored { queue, station, live } = *restored;
+            self.queue.adopt(queue);
+            self.pages.live.extend(live);
+            self.pages.station = station.map(StationPlay::kept);
+            self.queue_idle = true;
+            if let Some(song) = self.queue.current() {
+                // Paused at the start with no track in the engine: Space plays it from there, and
+                // the Prefetch that follows the engine's Ready builds it (see
+                // [`App::send_prefetch`]).
+                let duration = song.duration_ms as f64 / 1000.0;
+                let p = &mut self.player;
+                p.state = PlayState::Paused;
+                p.position = 0.0;
+                p.shown = 0.0;
+                p.duration = duration;
+                p.at = None;
+                p.hold = Hold::Released;
+            }
+            self.queue_cursor.selected = self.queue.pos().unwrap_or(0);
+            self.queue_cursor.fit(self.queue.len(), self.rows);
+            // It is what is on disk already.
+            self.queue_kept = self.queue_stamp();
+            self.dirty = true;
+        }
+        self.maybe_warm();
+        self.update_prefetch();
+    }
+
+    /// What the media overlay shows: [`App::now_playing`], except a restored queue that nothing
+    /// has played yet.
+    pub fn overlay_playing(&self) -> Option<NowPlaying> {
+        if self.queue_idle && !self.plugin_has_transport() {
+            return None;
+        }
+        self.now_playing()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autoplay::Request;
+    use crate::catalog::FakeCatalog;
+    use crate::engine::RecordingEngine;
+    use crate::pages::BrowseRequest;
+    use crate::queue_file;
+    use crate::state::Saved;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use prestissimo_apple::browse::Station;
+    use prestissimo_apple::Song;
+    use prestissimo_protocol::control::{ControlRequest, ControlResponse, SongInfo};
+    use prestissimo_protocol::{Command, Event};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type TestApp = App<FakeCatalog, RecordingEngine>;
+
+    fn library(n: usize) -> Vec<Song> {
+        (0..n).map(|i| Song { catalog_id: Some(format!("c{i}")), name: format!("Song {i:03}"), duration_ms: 200_000, ..Song::default() }).collect()
+    }
+
+    fn info(i: usize) -> SongInfo {
+        SongInfo { catalog_id: Some(format!("c{i}")), name: format!("Song {i:03}"), artist: format!("Artist {}", i % 3), album: format!("Album {}", i / 4), duration_ms: 200_000, rating: None }
+    }
+
+    /// A player's app as it starts: the library of twenty songs, nothing queued, and the commands it
+    /// has sent so far forgotten.
+    fn app() -> TestApp {
+        let mut app = App::new(FakeCatalog::new(library(20)), RecordingEngine::default(), Saved::default()).with_seed(11);
+        app.set_rows(10);
+        // On the songs list, where the keys that shuffle, repeat and move on are the plain ones.
+        app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        app.prepare();
+        app.engine_mut().take_sent();
+        app
+    }
+
+    fn key(app: &mut TestApp, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        app.prepare();
+    }
+
+    fn sent(app: &mut TestApp) -> Vec<Command> {
+        app.engine_mut().take_sent()
+    }
+
+    fn ids(app: &TestApp) -> Vec<String> {
+        app.queue().entries().iter().map(|e| e.song.catalog_id.clone().unwrap()).collect()
+    }
+
+    fn cur(app: &TestApp) -> String {
+        app.queue().current().and_then(|s| s.catalog_id.clone()).unwrap_or_default()
+    }
+
+    /// An app playing ten songs from `start` at 42 seconds in, shuffled and repeating all.
+    fn played(start: usize) -> TestApp {
+        let mut a = app();
+        assert_eq!(a.handle_control(ControlRequest::Play { songs: (0..10).map(info).collect(), start }), ControlResponse::Ok);
+        a.on_engine_event(Event::Playing { catalog_id: format!("c{start}"), position: 42.0, duration: 200.0, first_audio_ms: Some(80) });
+        key(&mut a, KeyCode::Char('s'));
+        key(&mut a, KeyCode::Char('r'));
+        assert!(a.queue().shuffle() && a.queue().repeat() == crate::queue::Repeat::All);
+        a
+    }
+
+    /// What the next run reads of what `a` keeps: through the file's bytes.
+    fn kept(a: &mut TestApp) -> Restored {
+        let snapshot = a.take_queue_snapshot().expect("the queue changed since it was kept");
+        let mut bytes = Vec::new();
+        queue_file::encode(&mut bytes, &snapshot).unwrap();
+        queue_file::decode(&bytes).unwrap()
+    }
+
+    /// A player that starts: the warm-up on, waiting for the queue that is being read.
+    fn starting() -> TestApp {
+        let mut b = app();
+        b.expect_queue_restore();
+        b.enable_auto_warm();
+        b
+    }
+
+    #[test]
+    fn a_restored_queue_is_the_queue_as_it_was_paused_at_the_start_of_its_song() {
+        let mut a = played(3);
+        let restored = kept(&mut a);
+        let mut b = starting();
+        assert!(sent(&mut b).is_empty(), "the engine is not warmed while the queue is being read");
+        b.queue_restored(Some(Box::new(restored)));
+        assert_eq!(ids(&b), ids(&a), "the songs, in the order they were to play");
+        assert_eq!(cur(&b), "c3", "the song it was on");
+        assert!(b.queue().shuffle() && b.queue().repeat() == crate::queue::Repeat::All, "shuffle and repeat");
+        let p = b.player();
+        assert_eq!((p.state, p.position, p.shown, p.duration, p.hold), (crate::app::PlayState::Paused, 0.0, 0.0, 200.0, Hold::Released), "paused at the start, not at 42 seconds");
+        assert_eq!(b.queue_cursor.selected, b.queue().pos().unwrap(), "the queue view is on the current song");
+        // The engine is warmed with the current song, and as it comes up it is told to build the
+        // song at its start, and the two after it.
+        assert_eq!(sent(&mut b), vec![Command::Warm { catalog_id: "c3".into() }]);
+        b.on_engine_event(Event::Ready { startup_ms: 900 });
+        let next = b.queue().upcoming_ids(2);
+        assert_eq!(sent(&mut b), vec![Command::Prefetch { catalog_ids: vec!["c3".into(), next[0].clone(), next[1].clone()], from: Some(0.0), held: true }]);
+        // Space plays it from its start.
+        key(&mut b, KeyCode::Char(' '));
+        assert_eq!(sent(&mut b)[0], Command::Play { catalog_id: "c3".into(), position: None });
+        assert_eq!(b.player().state, crate::app::PlayState::Loading);
+    }
+
+    #[test]
+    fn the_place_in_the_song_is_never_kept() {
+        let mut a = played(3);
+        a.on_engine_event(Event::Position { catalog_id: "c3".into(), position: 99.0, duration: 200.0 });
+        let snapshot = a.take_queue_snapshot().unwrap();
+        let mut bytes = Vec::new();
+        queue_file::encode(&mut bytes, &snapshot).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("42.0") && !text.contains("99.0"), "{text}");
+    }
+
+    #[test]
+    fn what_the_queue_plays_from_comes_back_with_it() {
+        let mut a = app();
+        // Playing a list ends the station before it, so the station is set once the list plays.
+        a.handle_control(ControlRequest::Play { songs: (0..4).map(info).collect(), start: 0 });
+        let station = Station { id: "ra.u-1".into(), name: "A Station".into(), subtitle: "For you".into(), live: false, artwork: None };
+        a.pages.station = Some(StationPlay::kept(station));
+        a.pages.live.insert("c1".into());
+        assert_eq!((a.station_name(), a.playing_live()), (Some("A Station"), false));
+        let restored = kept(&mut a);
+        let mut b = starting();
+        b.queue_restored(Some(Box::new(restored)));
+        assert_eq!(b.station_name(), Some("A Station"), "the play bar names the station again");
+        assert!(b.is_live(b.queue().get(1).unwrap()) && !b.is_live(b.queue().get(0).unwrap()), "the live entries are live again");
+        // No station was playing: none comes back.
+        let mut c = starting();
+        let mut plain = app();
+        plain.handle_control(ControlRequest::Play { songs: (0..4).map(info).collect(), start: 0 });
+        c.queue_restored(Some(Box::new(kept(&mut plain))));
+        assert_eq!(c.station_name(), None);
+    }
+
+    #[test]
+    fn the_engine_is_warmed_with_the_library_when_nothing_was_kept() {
+        let mut b = starting();
+        assert!(sent(&mut b).is_empty());
+        b.queue_restored(None);
+        assert_eq!(sent(&mut b), vec![Command::Warm { catalog_id: "c0".into() }], "as before: the first song of the library");
+        assert!(b.queue().is_empty());
+        assert_eq!(b.player().state, crate::app::PlayState::Stopped);
+    }
+
+    #[test]
+    fn an_empty_kept_queue_restores_nothing() {
+        let mut b = starting();
+        let empty = Restored { queue: crate::queue::Queue::default(), station: None, live: vec![] };
+        b.queue_restored(Some(Box::new(empty)));
+        assert!(b.queue().is_empty());
+        assert_eq!(sent(&mut b), vec![Command::Warm { catalog_id: "c0".into() }]);
+        assert!(!b.queue_unkept());
+    }
+
+    #[test]
+    fn a_queue_the_person_started_before_the_kept_one_arrived_is_left_as_it_is() {
+        let mut a = played(3);
+        let restored = kept(&mut a);
+        let mut b = starting();
+        b.handle_control(ControlRequest::Play { songs: (10..13).map(info).collect(), start: 1 });
+        b.queue_restored(Some(Box::new(restored)));
+        assert_eq!(ids(&b), ["c10", "c11", "c12"]);
+        assert_eq!(cur(&b), "c11");
+        assert_eq!(b.player().state, crate::app::PlayState::Loading, "what plays goes on");
+        // Songs queued with nothing playing count as well.
+        let mut c = starting();
+        c.handle_control(ControlRequest::Enqueue { songs: vec![info(15)], next: false });
+        c.queue_restored(Some(Box::new(kept(&mut played(2)))));
+        assert_eq!(ids(&c), ["c15"]);
+    }
+
+    #[test]
+    fn a_restored_queue_is_on_disk_already_and_the_next_change_is_not() {
+        let mut a = played(3);
+        let restored = kept(&mut a);
+        let mut b = starting();
+        b.queue_restored(Some(Box::new(restored)));
+        assert!(!b.queue_unkept(), "nothing to write for a queue just read");
+        assert!(b.take_queue_snapshot().is_none());
+        key(&mut b, KeyCode::Char('n'));
+        assert!(b.queue_unkept());
+        let snapshot = b.take_queue_snapshot().expect("moving to the next song changes what is kept");
+        assert_eq!(snapshot.queue.pos, b.queue().pos());
+        assert!(b.take_queue_snapshot().is_none(), "handed over once");
+    }
+
+    #[test]
+    fn the_stamp_moves_with_the_queue_and_the_station_and_with_nothing_else() {
+        let mut a = app();
+        assert_eq!(a.queue_stamp(), (0, 0));
+        assert!(!a.queue_unkept() && a.take_queue_snapshot().is_none(), "an empty queue nobody touched keeps nothing");
+        let mut seen = a.queue_stamp();
+        let mut changed = |a: &TestApp, what: &str| {
+            let now = a.queue_stamp();
+            assert_ne!(now, seen, "{what} did not move the stamp");
+            seen = now;
+        };
+        a.handle_control(ControlRequest::Play { songs: (0..6).map(info).collect(), start: 1 });
+        changed(&a, "playing a list");
+        key(&mut a, KeyCode::Char('n'));
+        changed(&a, "the next song");
+        key(&mut a, KeyCode::Char('s'));
+        changed(&a, "shuffle");
+        key(&mut a, KeyCode::Char('r'));
+        changed(&a, "repeat");
+        a.handle_control(ControlRequest::Enqueue { songs: vec![info(8)], next: true });
+        changed(&a, "a song queued");
+        let station = Station { id: "ra.u-7".into(), name: "S".into(), ..Station::default() };
+        a.pages.station = Some(StationPlay::kept(station));
+        changed(&a, "a station playing");
+        // The volume, a seek, the song's own reports and the view are not the queue's.
+        let before = a.queue_stamp();
+        a.on_engine_event(Event::Position { catalog_id: cur(&a), position: 12.0, duration: 200.0 });
+        key(&mut a, KeyCode::Char('9'));
+        a.handle_control(ControlRequest::SetVolume { percent: 30 });
+        a.handle_control(ControlRequest::Seek { seconds: 20.0 });
+        assert_eq!(a.queue_stamp(), before);
+    }
+
+    #[test]
+    fn a_restored_queue_asks_for_nothing_until_a_song_of_it_plays() {
+        // Its current song is its last, so Autoplay would ask for songs like it; it is a station's, so
+        // the station would ask for more.
+        let mut a = app();
+        a.handle_control(ControlRequest::Play { songs: (0..3).map(info).collect(), start: 2 });
+        let station = Station { id: "ra.u-1".into(), name: "A Station".into(), ..Station::default() };
+        a.pages.station = Some(StationPlay::kept(station));
+        let restored = kept(&mut a);
+        let mut b = starting();
+        let asked: Rc<RefCell<Vec<Request>>> = Rc::default();
+        let browsed: Rc<RefCell<Vec<BrowseRequest>>> = Rc::default();
+        let (r, s) = (asked.clone(), browsed.clone());
+        b.set_autoplay_source(move |request| r.borrow_mut().push(request));
+        b.set_browse_source(move |request| s.borrow_mut().push(request));
+        // Pages ask for themselves; it is the station's songs that must not be asked for.
+        let stations = || browsed.borrow().iter().filter(|r| matches!(r, BrowseRequest::StationTracks(_))).cloned().collect::<Vec<_>>();
+        b.queue_restored(Some(Box::new(restored)));
+        for _ in 0..3 {
+            key(&mut b, KeyCode::Char('j'));
+        }
+        assert!(asked.borrow().is_empty() && stations().is_empty(), "{:?} {:?}", asked.borrow(), stations());
+        // Space plays it: the station asks for more, as it does for any song near its end.
+        key(&mut b, KeyCode::Char(' '));
+        assert_eq!(stations(), [BrowseRequest::StationTracks("ra.u-1".into())]);
+        // The same with no station: Autoplay asks once the last song plays.
+        let mut plain = app();
+        plain.handle_control(ControlRequest::Play { songs: (0..3).map(info).collect(), start: 2 });
+        let restored = kept(&mut plain);
+        let mut c = starting();
+        let asked: Rc<RefCell<Vec<Request>>> = Rc::default();
+        let r = asked.clone();
+        c.set_autoplay_source(move |request| r.borrow_mut().push(request));
+        c.queue_restored(Some(Box::new(restored)));
+        key(&mut c, KeyCode::Char('j'));
+        assert!(asked.borrow().is_empty());
+        key(&mut c, KeyCode::Char(' '));
+        assert_eq!(asked.borrow().iter().map(|r| r.seed.as_str()).collect::<Vec<_>>(), ["c2"]);
+    }
+
+    #[test]
+    fn the_media_overlay_shows_a_restored_queue_only_once_a_song_of_it_plays() {
+        let mut a = played(3);
+        let restored = kept(&mut a);
+        let mut b = starting();
+        b.queue_restored(Some(Box::new(restored)));
+        assert!(b.overlay_playing().is_none(), "no media session for a song nobody played this run");
+        let now = b.now_playing().expect("an AI client still sees the queue's song");
+        assert_eq!((now.song.name.as_str(), now.state.as_str(), now.position), ("Song 003", "paused", 0.0));
+        key(&mut b, KeyCode::Char(' '));
+        assert_eq!(b.overlay_playing().map(|n| n.song.name), Some("Song 003".to_string()));
+    }
+
+    #[test]
+    fn a_player_that_took_a_queue_over_restores_none() {
+        // main starts no read for it, so no restore ever arrives and the warm-up is the hand-over's.
+        let mut a = app();
+        a.hold_warm_up_for_hand_over();
+        a.enable_auto_warm();
+        assert!(sent(&mut a).is_empty());
+        assert!(!a.queue_restoring);
+    }
+
+    #[test]
+    fn the_snapshot_holds_what_is_kept() {
+        let mut a = played(5);
+        a.pages.live.insert("c6".into());
+        a.pages.live.insert("not-in-the-queue".into());
+        let station = Station { id: "ra.u-1".into(), name: "A Station".into(), ..Station::default() };
+        a.pages.station = Some(StationPlay::kept(station.clone()));
+        let snapshot = a.take_queue_snapshot().unwrap();
+        assert_eq!(snapshot.queue.entries.len(), 10);
+        assert_eq!(snapshot.queue.pos, a.queue().pos());
+        assert!(snapshot.queue.shuffle);
+        assert_eq!(snapshot.station, Some(station));
+        let mut live = snapshot.live.clone();
+        live.sort();
+        assert_eq!(live, ["c6", "not-in-the-queue"], "the session's live stations: the file keeps those in the queue");
+        // The snapshot is of the queue as it was: a change after it does not reach it.
+        key(&mut a, KeyCode::Char('n'));
+        assert_ne!(snapshot.queue.pos, a.queue().pos());
+    }
+
+    #[test]
+    fn a_50k_queue_is_taken_for_keeping_and_taken_in_within_a_frame_each_and_read_within_the_hand_over_budget() {
+        let _lock = crate::budget_lock();
+        let mut a = app();
+        assert_eq!(a.handle_control(ControlRequest::Play { songs: (0..50_000).map(info).collect(), start: 25_000 }), ControlResponse::Ok);
+        let t = std::time::Instant::now();
+        let snapshot = a.take_queue_snapshot().unwrap();
+        let taking = t.elapsed();
+        let mut bytes = Vec::new();
+        queue_file::encode(&mut bytes, &snapshot).unwrap();
+        let t = std::time::Instant::now();
+        let restored = queue_file::decode(&bytes).unwrap();
+        let reading = t.elapsed();
+        let mut b = starting();
+        let t = std::time::Instant::now();
+        b.queue_restored(Some(Box::new(restored)));
+        let taking_in = t.elapsed();
+        assert_eq!((b.queue().len(), cur(&b)), (50_000, "c25000".to_string()));
+        assert_eq!(b.queue().pos(), Some(25_000));
+        let frame = std::time::Duration::from_millis(16);
+        assert!(taking < frame, "taking the snapshot of 50,000 songs took {taking:?}");
+        assert!(taking_in < frame, "taking 50,000 restored songs in took {taking_in:?}");
+        assert!(reading < std::time::Duration::from_millis(500), "reading 50,000 songs took {reading:?}");
+    }
+
+    #[test]
+    fn a_kept_queue_with_an_unreadable_song_in_it_restores_the_playable_ones() {
+        let mut a = played(3);
+        let snapshot = a.take_queue_snapshot().unwrap();
+        let mut bytes = Vec::new();
+        queue_file::encode(&mut bytes, &snapshot).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // The song after the current one in play order is no longer playable.
+        let at = a.queue().pos().unwrap() + 1;
+        json["songs"][at]["id"] = "".into();
+        let restored = queue_file::decode(json.to_string().as_bytes()).unwrap();
+        let mut b = starting();
+        b.queue_restored(Some(Box::new(restored)));
+        assert_eq!(b.queue().len(), 9);
+        assert_eq!(cur(&b), "c3");
+        let mut want = ids(&a);
+        want.remove(at);
+        assert_eq!(ids(&b), want);
+    }
+}

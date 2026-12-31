@@ -62,6 +62,12 @@ pub mod source;
 #[path = "hand_over.rs"]
 mod hand_over;
 
+/// Keeping Apple Music's queue between runs: the stamp the player's loop compares, the snapshot it
+/// takes, and the restore as the player starts.
+#[path = "queue_keep.rs"]
+mod queue_keep;
+pub use queue_keep::QueueStamp;
+
 /// Telling the user of a failure that nobody may be looking at: the player's icon by the clock and
 /// `headless.log`, besides the status line a window reads it on.
 #[path = "failures.rs"]
@@ -498,6 +504,14 @@ pub struct App<C, E> {
     /// this app was built: what the engine says of it waits until the song is in the queue
     /// ([`App::hold_engine_events_for_started_play`]), or it would be taken for a stale report.
     engine_events_held: bool,
+    /// A kept queue is being read ([`App::expect_queue_restore`]): the engine is not warmed until it
+    /// has come.
+    queue_restoring: bool,
+    /// The queue was restored and nothing has played since: it asks for nothing (no Autoplay songs,
+    /// no more of a station's) and the media overlay leaves it out ([`queue_keep`]).
+    queue_idle: bool,
+    /// The queue as it was when it was last kept ([`App::queue_stamp`]).
+    queue_kept: QueueStamp,
     /// A window is on its way: one started this player and has not attached yet
     /// ([`App::expect_window`]), or one was answered `Ok` to its `Attach` and the connection's
     /// thread attaches the link a moment after ([`App::attach_pending`]).
@@ -632,6 +646,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             open_wanted: None,
             plugins_loaded: false,
             hand_over_waiting: false,
+            queue_restoring: false,
+            queue_idle: false,
+            queue_kept: (0, 0),
             engine_events_held: false,
             attach_pending: false,
             demo: false,
@@ -727,9 +744,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// Warms a stopped engine, at most once per [`WARM_RETRY`], unless it reported that no song
     /// can play. Not while a hand-over waits to be taken in (the song handed over is what to
-    /// warm with), and never for the demo's songs.
+    /// warm with) or a kept queue is being read (its current song is), and never for the demo's
+    /// songs.
     fn maybe_warm(&mut self) {
-        if !self.auto_warm || self.player.engine_alive || self.player.halted || self.plugin_open() || self.hand_over_waiting || self.demo {
+        if !self.auto_warm || self.player.engine_alive || self.player.halted || self.plugin_open() || self.hand_over_waiting || self.queue_restoring || self.demo {
             return;
         }
         if self.last_warm.is_some_and(|t| t.elapsed() < WARM_RETRY) {
@@ -936,7 +954,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// nothing to ask, so every entry point can call it. Not while a long list is still being
     /// queued (the queue is not complete) or while no song can play.
     fn maybe_autoplay(&mut self) {
-        if self.plugin_heard() {
+        // A queue restored from the last run asks for nothing until a song of it plays.
+        if self.plugin_heard() || self.queue_idle {
             return;
         }
         // A station plays on by itself (see [`pages`]): Autoplay stays out of its way.
@@ -1200,6 +1219,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     let _ = reply.send(answer);
                 }
                 crate::inbox::Update::HandOverSent => self.hand_over_sent = true,
+                crate::inbox::Update::QueueRestored(restored) => self.queue_restored(restored),
                 crate::inbox::Update::WindowAttached { open, session } => self.window_attached_from(open, session),
                 crate::inbox::Update::WindowInput(input) => self.window_input(input),
                 crate::inbox::Update::WindowGone => self.window_gone(),
@@ -2414,6 +2434,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // Something plays: an Autoplay answer still on its way no longer starts playback, and
         // never brings this song back.
         self.autoplay_resume = false;
+        // A queue restored from the last run is the player's own from here on ([`queue_keep`]).
+        self.queue_idle = false;
         if !self.played.contains(&catalog_id) {
             self.played.insert(catalog_id.clone());
         }
