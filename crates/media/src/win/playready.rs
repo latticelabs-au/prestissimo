@@ -742,6 +742,14 @@ pub fn protected_engine(
         let class: IMFMediaEngineClassFactory =
             CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
         let engine = class.CreateInstance(0, &attrs)?;
+        // The media engine does not take the renderer's endpoint attribute above: it opens the
+        // device it is told through IMFMediaEngineAudioEndpointId, which applies to the source set
+        // next, so it is set here, before any source.
+        if let Some(id) = &endpoint {
+            engine
+                .cast::<IMFMediaEngineAudioEndpointId>()?
+                .SetAudioEndpointId(windows::core::PCWSTR(id.as_ptr()))?;
+        }
         let pm = protection_manager(cdm)?;
         engine
             .cast::<IMFMediaEngineProtectedContent>()?

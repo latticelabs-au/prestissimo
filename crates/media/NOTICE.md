@@ -16,6 +16,8 @@ file in this crate is under MPL-2.0, including those two; the rest of prestissim
 Changes made to the vendored files (MPL-2.0 asks for them to be stated):
 
 - `src/win/playready.rs`, `protected_engine`: a new `endpoint` parameter, the Windows id of the
-  audio output the engine plays on (`MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID`), and a one-line
-  `default_key_id: None` in one of its tests. The engine is built inside that function, so the
-  attribute cannot be set from outside it. Keep both when taking a newer copy from snowlark.
+  audio output the engine plays on, given to the media engine through
+  `IMFMediaEngineAudioEndpointId::SetAudioEndpointId` right after it is created (the media engine
+  ignores the renderer's `MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID`, which is also still set), and a
+  one-line `default_key_id: None` in one of its tests. The engine is built inside that function,
+  so the endpoint cannot be set from outside it. Keep both when taking a newer copy from snowlark.
