@@ -250,7 +250,8 @@ pub(crate) struct Shared {
     told: Mutex<HashSet<String>>,
     /// What the icon is to say by a balloon and has not yet, for the window's thread to take: it
     /// stays here while the icon does not show (Explorer is not up yet, the add was refused), until
-    /// it does.
+    /// it does, and after the shell refused its balloon or one ahead of it, until the icon is added
+    /// again or new words are asked.
     notices: Mutex<Notices>,
     /// Explorer's side of the icon; None is the real one. The tests give their own, so that none
     /// of them puts an icon in the real notification area.
@@ -273,8 +274,10 @@ struct Notices {
     /// In the order they were asked.
     waiting: VecDeque<String>,
     /// Words were asked for since the thread last looked at what waits (with a message, if the
-    /// window was up). Every look takes it: words asked for before a look are seen by that look,
-    /// and their message then finds nothing to do, so the shell is not asked for them twice.
+    /// window was up). Every look takes it. A look tries what waits from the front and stops at a
+    /// balloon the shell refused, so words asked for before it are either tried by it or wait
+    /// behind that balloon, untried, until the icon is added again or new words are asked. Either
+    /// way their message then finds nothing to do, and the shell is not asked for them twice.
     asked: bool,
 }
 
@@ -331,8 +334,9 @@ impl Shared {
     /// Asks the icon to say a failure of the player by a balloon: once per cause (the same words
     /// are never said twice while the player runs), and only while no window is attached (a window
     /// shows the failure on its status line). It never waits: the window thread shows it, now or as
-    /// soon as the icon shows (a cause is used up only by a balloon that was shown). Whether the
-    /// icon was newly asked: false for words that were said or already wait.
+    /// soon as the icon shows (a cause is used up only by a balloon that was shown). Words behind a
+    /// balloon the shell refused wait with it, until the icon is added again or new words are
+    /// asked. Whether the icon was newly asked: false for words that were said or already wait.
     pub(crate) fn notify(&self, text: &str, window_attached: bool) -> bool {
         if window_attached {
             return false;
@@ -344,8 +348,9 @@ impl Shared {
                 return false;
             }
             notices.waiting.push_back(text.to_owned());
-            // Under the same lock as the words: the thread's next look at what waits sees them and
-            // takes this ask with them, so their message is taken once.
+            // Under the same lock as the words: the thread's next look at what waits takes this ask
+            // with them (and tries them, unless it stops at a refused balloon ahead of them), so
+            // their message is taken once.
             notices.asked = true;
         }
         // No window yet: the thread takes what waits as its window comes up.
@@ -354,15 +359,17 @@ impl Shared {
     }
 
     /// The words that wait to be said, the first of them: None when none wait. Looking takes the
-    /// ask for words that came before ([`Notices::asked`]): this look sees them.
+    /// ask for all the words that came before ([`Notices::asked`]), not only the first: this look
+    /// and the ones after it in `say_waiting` try them, unless the shell refuses a balloon ahead of
+    /// them, and then they wait with it.
     fn waiting_notice(&self) -> Option<String> {
         let mut notices = lock(&self.notices);
         notices.asked = false;
         notices.waiting.front().cloned()
     }
 
-    /// Takes the ask a `WM_TRAY_NOTICE` was posted for: false when a look at what waits came since
-    /// and saw its words.
+    /// Takes the ask a `WM_TRAY_NOTICE` was posted for: false when a look at what waits came since,
+    /// which tried its words or stopped at a refused balloon ahead of them.
     fn take_notice_ask(&self) -> bool {
         std::mem::take(&mut lock(&self.notices).asked)
     }
@@ -818,7 +825,8 @@ mod platform {
                 // failures to say. A request made after the window was set posts a message; one made
                 // before it was set is seen here, as it is noted before the window is looked at. One
                 // made in between is seen both here and as its message, and taken by whichever comes
-                // first (the channel is drained, the asks are swapped out), so it is done once.
+                // first (the channel is drained, and each ask is taken once: the icon's by a swap,
+                // a balloon's under the lock that holds its words), so it is done once.
                 state.show();
                 // (Adding the icon says what it was asked to say before the window existed.)
                 if shared.take_tray_ask() {
@@ -1125,8 +1133,10 @@ mod platform {
         /// [`State::add_tray`]): the cause is used up only by a balloon that was shown. A balloon
         /// the shell takes may still not be seen (a quiet hour, an icon that is hidden): that is the
         /// shell's, and the failure is on the status line and in the log besides. Each look at what
-        /// waits takes the asks for the words it sees ([`super::Notices::asked`]), so their
-        /// messages find nothing to do and the shell is not asked for them a second time.
+        /// waits takes the asks for every word asked before it ([`super::Notices::asked`]): those
+        /// it tries, and those left waiting behind a refused balloon, which are tried when the icon
+        /// is added again or new words are asked. Their messages find nothing to do, so the shell
+        /// is not asked for them a second time.
         fn say_waiting(&self) {
             while let Some(text) = self.shared.waiting_notice() {
                 if !self.icon.borrow_mut().balloon(tray::BALLOON_TITLE, &text) {
