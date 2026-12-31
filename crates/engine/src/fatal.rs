@@ -178,10 +178,13 @@ pub fn forget_dev_token(file: &Path, since: std::time::SystemTime, overridden: b
 }
 
 /// Whether a user token is set up where prestissimo-apple looks for one: `env` (`PRESTISSIMO_USER_TOKEN`) not
-/// blank, or a token `file` that is not empty. Only the file's size is looked at, never what it
-/// holds.
+/// blank, or a token saved in `file` for this Windows account. A token encrypted by another account
+/// or on another PC is none, as is one whose file this account may not open: the app then opens
+/// Apple's sign-in, which saves a new one over it. One that cannot be read just now (another
+/// program holding the file, say) still counts, so a moment's failure never opens the sign-in.
+/// Asked only after the client failed to start, never on the way to a song.
 pub fn user_token_present(env: Option<&str>, file: &Path) -> bool {
-    env.is_some_and(|t| !t.trim().is_empty()) || std::fs::metadata(file).is_ok_and(|m| m.len() > 0)
+    env.is_some_and(|t| !t.trim().is_empty()) || crate::apple::has_saved_user_token(file)
 }
 
 /// Windows' PlayReady module did not start: the verdict, with a reason told by the Windows error
@@ -384,6 +387,39 @@ mod tests {
         assert!(!user_token_present(None, &file));
         std::fs::write(&file, "stand-in").unwrap();
         assert!(user_token_present(None, &file));
+        // Saved encrypted, as `prestissimo setup` saves it.
+        prestissimo_secrets::write(&file, b"stand-in").unwrap();
+        assert!(user_token_present(None, &file));
+        // Encrypted by another account (a master key this account does not have): no token here,
+        // unless the variable gives one.
+        let mut blob = std::fs::read(&file).unwrap();
+        for b in &mut blob[24..40] {
+            *b ^= 0x5a;
+        }
+        std::fs::write(&file, &blob).unwrap();
+        assert!(!user_token_present(None, &file));
+        assert!(user_token_present(Some("stand-in"), &file));
+        // One that cannot be read just now (held by a program that shares it with nobody) is
+        // still there.
+        prestissimo_secrets::write(&file, b"stand-in").unwrap();
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap()
+        };
+        assert!(user_token_present(None, &file));
+        drop(held);
+        // One whose file this account may not open (a profile moved with another account's
+        // access lists keeps them) is none: the sign-in's save replaces it.
+        std::fs::remove_file(&file).unwrap();
+        let mut denied = prestissimo_secrets::owner_only::create_with_sddl(&file, "D:P(A;;FA;;;SY)").unwrap();
+        std::io::Write::write_all(&mut denied, &prestissimo_secrets::encrypt(b"stand-in").unwrap()).unwrap();
+        drop(denied);
+        assert!(!user_token_present(None, &file));
+        assert!(user_token_present(Some("stand-in"), &file));
+        // As is a folder where the file should be.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(&file).unwrap();
+        assert!(!user_token_present(None, &file));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -13,7 +13,7 @@
 //! relay.json is read again before each attempt and whenever it changes: a new secret or URL
 //! relinks at once, and a removed relay.json ends the link (and prestissimo-relay).
 
-use super::config::{self, NotPrivate, RelayConfig};
+use super::config::{self, RelayConfig};
 use super::log::Log;
 use crate::dispatch;
 use crate::server::AmServer;
@@ -151,7 +151,8 @@ enum LinkEnd {
 
 /// Keeps the link up until relay.json is removed. `changes` gets a message whenever relay.json
 /// may have changed (None: no watch; relay.json is then read before each attempt only). An Err
-/// is a relay.json other accounts can read: the relay refuses to run with it.
+/// is a relay.json other accounts can open (or could while it was plain text), or one this
+/// account cannot decrypt: the relay refuses to run with it.
 pub async fn run_link(
     config_path: &Path,
     server: &AmServer,
@@ -167,7 +168,7 @@ pub async fn run_link(
                 log.line("relay.json was removed: stopping");
                 return Ok(Ended::Removed);
             }
-            Err(e) if e.downcast_ref::<NotPrivate>().is_some() => {
+            Err(e) if config::is_refused(&e) => {
                 log.line(&format!("{e:#}"));
                 return Err(e);
             }

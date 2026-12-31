@@ -1538,7 +1538,8 @@ mod tests {
             // The decoy (too short) never reached the validator; the token did, once.
             assert_eq!(*asked.lock().unwrap(), [token.clone()]);
             assert_eq!(saved, [token.clone()]);
-            assert_eq!(std::fs::read_to_string(&token_file).unwrap(), token);
+            assert!(prestissimo_secrets::is_encrypted_file(&token_file).unwrap(), "saved encrypted");
+            assert_eq!(prestissimo_secrets::read(&token_file).unwrap().unwrap().into_string().unwrap(), token);
             let paths = site.paths();
             assert!(paths.iter().any(|p| p == "/popup"), "the popup opened: {paths:?}");
             assert!(!paths.iter().any(|p| p.contains("blocked")), "nothing outside the allow-list loaded: {paths:?}");

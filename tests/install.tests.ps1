@@ -106,6 +106,13 @@ try {
     $text = [IO.File]::ReadAllText($installScript)
     Assert-True (-not $text.Contains([string][char]0x2014)) 'install.ps1 has no em dash'
     Assert-True (-not $text.Contains('Machine')) 'install.ps1 never touches the machine environment'
+    # Secrets are the programs' alone: prestissimo-secrets keeps them encrypted to the user's Windows
+    # account (DPAPI), reads a plain one from an earlier release and encrypts it. The installer never
+    # opens one itself; it checks the sign-in through `prestissimo setup --check`, which does all that.
+    foreach ($secret in @('user-token.txt', 'relay.json', 'relay-setup.json', 'secrets.json', 'ProtectedData', 'CryptUnprotectData')) {
+        Assert-True (-not $text.Contains($secret)) "install.ps1 never reads or writes a secret itself ($secret)"
+    }
+    Assert-True ($text.Contains("'prestissimo.exe') setup --check")) 'the installer checks the sign-in through prestissimo setup --check'
 
     # -- PATH strings -----------------------------------------------------------------------
     $dir = 'C:\Users\Jane Doe\AppData\Local\Programs\prestissimo'

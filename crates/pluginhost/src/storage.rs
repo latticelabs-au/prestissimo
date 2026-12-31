@@ -4,16 +4,20 @@
 //! - `settings.json`: a small store of JSON values by key. It is read at the first call and kept,
 //!   and written whole on each change: to a new file beside it, then renamed over it, so it is
 //!   never left half written.
-//! - `secrets.json`: secrets by key, in a file only the user's account can open from the moment
-//!   it exists ([`crate::private_file`]). It is rewritten the same way, through a new file made
-//!   owner-only. A secret's text is never logged, and no Debug form shows it.
+//! - `secrets.json`: secrets by key, encrypted to the user's Windows account, in a file only that
+//!   account can open from the moment it exists (prestissimo-secrets, which also reads it). It is
+//!   rewritten the same way, through a new file made owner-only. A plain `secrets.json` from an
+//!   earlier release is encrypted as it is read, and every plugin's as the player that runs
+//!   plugins starts ([`encrypt_plain_secrets`]), those nothing asks for included. A secret's text
+//!   is never logged, and no Debug form shows it.
 //!
 //! A file that cannot be read as JSON (edited by hand, say) is moved aside to `.bad` beside it,
-//! and the store starts empty: a plugin is never left unable to keep its settings.
+//! and the store starts empty: a plugin is never left unable to keep its settings. So is a
+//! `secrets.json` another Windows account, or this account on another PC, encrypted: the plugin
+//! asks for its sign-in again.
 //!
 //! Nothing is made on disk until something is stored, or the folder is asked for.
 
-use crate::private_file;
 use prestissimo_plugin::serde_json::{self, Map, Value};
 use prestissimo_plugin::Hidden;
 use serde::de::DeserializeOwned;
@@ -56,28 +60,63 @@ fn plain(e: &impl std::fmt::Display) -> String {
     e.to_string().split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').to_string()
 }
 
-/// Reads a store. A file that is not there is an empty store; one that is not JSON of the right
-/// shape is moved aside to `.bad`, with a note saying so, and is an empty store too.
+/// Moves a store's file aside to `.bad`, with a note: what `why` says (given the aside's name).
+fn set_aside(path: &Path, note: &mut Option<String>, why: impl FnOnce(&str) -> String) -> Result<(), String> {
+    let aside = path.with_extension("json.bad");
+    std::fs::rename(path, &aside).map_err(|e| format!("Prestissimo could not move {} aside: {}.", name(path), plain(&e)))?;
+    *note = Some(why(&name(&aside)));
+    Ok(())
+}
+
+/// A store from its file's bytes. Not JSON of the right shape: the file is moved aside to
+/// `.bad`, with a note saying so, and the store starts empty.
+fn parse<T: DeserializeOwned + Default>(path: &Path, bytes: &[u8], note: &mut Option<String>) -> Result<T, String> {
+    match serde_json::from_slice(bytes) {
+        Ok(store) => Ok(store),
+        Err(_) => {
+            set_aside(path, note, |aside| format!("Prestissimo could not read {} and moved it aside to {aside}.", name(path)))?;
+            Ok(T::default())
+        }
+    }
+}
+
+/// Reads the settings. A file that is not there is an empty store.
 fn read<T: DeserializeOwned + Default>(path: &Path, note: &mut Option<String>) -> Result<T, String> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
         Err(e) => return Err(format!("Prestissimo could not read {}: {}.", name(path), plain(&e))),
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(store) => Ok(store),
-        Err(_) => {
-            let aside = path.with_extension("json.bad");
-            std::fs::rename(path, &aside).map_err(|e| format!("Prestissimo could not move {} aside: {}.", name(path), plain(&e)))?;
-            *note = Some(format!("Prestissimo could not read {} and moved it aside to {}.", name(path), name(&aside)));
+    parse(path, &bytes, note)
+}
+
+/// Reads the secrets, decrypted. A file that is not there is an empty store; one this account
+/// cannot decrypt is moved aside, with a note, and is an empty store too, so the plugin asks for
+/// its sign-in again.
+fn read_secrets<T: DeserializeOwned + Default>(path: &Path, note: &mut Option<String>) -> Result<T, String> {
+    match prestissimo_secrets::read(path) {
+        Ok(Some(bytes)) => parse(path, bytes.as_bytes(), note),
+        Ok(None) => Ok(T::default()),
+        Err(prestissimo_secrets::Error::NotThisAccount(_)) => {
+            set_aside(path, note, |aside| {
+                format!(
+                    "Prestissimo could not read {}: it was encrypted by another Windows account or on another PC. It moved it aside to {aside}, \
+                     so the plugin asks for its sign-in again.",
+                    name(path)
+                )
+            })?;
             Ok(T::default())
+        }
+        // Kept as it is: a moment's failure passes, and a file this account may not open is not
+        // moved aside without asking.
+        Err(prestissimo_secrets::Error::Io(_, e) | prestissimo_secrets::Error::Unreadable(_, e)) => {
+            Err(format!("Prestissimo could not read {}: {}.", name(path), plain(&e)))
         }
     }
 }
 
-/// Writes a whole store: to a new file beside it (made owner-only when `private`), synced, then
-/// renamed over it.
-fn write<T: Serialize>(path: &Path, store: &T, private: bool) -> Result<(), String> {
+/// Writes the whole settings store: to a new file beside it, synced, then renamed over it.
+fn write<T: Serialize>(path: &Path, store: &T) -> Result<(), String> {
     let failed = |e: std::io::Error| format!("Prestissimo could not write {}: {}.", name(path), plain(&e));
     let bytes = serde_json::to_vec_pretty(store).map_err(|e| format!("Prestissimo could not write {}: {}.", name(path), plain(&e)))?;
     if let Some(dir) = path.parent() {
@@ -87,7 +126,7 @@ fn write<T: Serialize>(path: &Path, store: &T, private: bool) -> Result<(), Stri
     // One left by a write that failed half way.
     let _ = std::fs::remove_file(&new);
     let written = (|| {
-        let mut file = if private { private_file::create_new(&new)? } else { std::fs::File::create(&new)? };
+        let mut file = std::fs::File::create(&new)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
@@ -98,6 +137,30 @@ fn write<T: Serialize>(path: &Path, store: &T, private: bool) -> Result<(), Stri
         return Err(failed(e));
     }
     Ok(())
+}
+
+/// Writes the whole secrets store, encrypted to the Windows account, through a new owner-only
+/// file renamed over it (prestissimo-secrets). The JSON in memory is overwritten afterwards.
+fn write_secrets<T: Serialize>(path: &Path, store: &T) -> Result<(), String> {
+    let bytes = prestissimo_secrets::SecretBytes::from(
+        serde_json::to_vec_pretty(store).map_err(|e| format!("Prestissimo could not write {}: {}.", name(path), plain(&e)))?,
+    );
+    prestissimo_secrets::write(path, bytes.as_bytes()).map_err(|e| format!("Prestissimo could not write {}: {}.", name(path), plain(&e)))
+}
+
+/// Encrypts each plugin's plain `secrets.json` from an earlier release under `root`
+/// (`%APPDATA%\prestissimo\plugin-data`, [`crate::data_root`]), as the player that runs plugins
+/// starts: those of plugins turned off, that cannot load or that were removed too, whose secrets
+/// nothing else would read. An encrypted one is only looked at (its first bytes), never decrypted.
+/// Blocks: a worker's job, never the UI thread's. Quiet: one that cannot be done now is tried at
+/// the next start, and the plugin's own first read does it too. A folder that is a link is left.
+pub fn encrypt_plain_secrets(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for entry in entries.filter_map(Result::ok) {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let _ = prestissimo_secrets::encrypt_if_plain(&entry.path().join(SECRETS));
+        }
+    }
 }
 
 impl Storage {
@@ -125,7 +188,7 @@ impl Storage {
 
     fn secrets(&mut self) -> Result<&mut BTreeMap<String, Hidden>, String> {
         if self.secrets.is_none() {
-            self.secrets = Some(read(&self.dir.join(SECRETS), &mut self.note)?);
+            self.secrets = Some(read_secrets(&self.dir.join(SECRETS), &mut self.note)?);
         }
         Ok(self.secrets.get_or_insert_with(BTreeMap::new))
     }
@@ -146,7 +209,7 @@ impl Storage {
         } else {
             changed.insert(key.to_owned(), value);
         }
-        write(&path, &changed, false)?;
+        write(&path, &changed)?;
         self.settings = Some(changed);
         Ok(())
     }
@@ -156,8 +219,8 @@ impl Storage {
         Ok(self.secrets()?.get(key).cloned())
     }
 
-    /// Keeps a secret, or removes it with `None`, and writes the owner-only file. Kept as it was
-    /// when the file cannot be written.
+    /// Keeps a secret, or removes it with `None`, and writes the encrypted, owner-only file. Kept
+    /// as it was when the file cannot be written.
     pub fn set_secret(&mut self, key: &str, value: Option<Hidden>) -> Result<(), String> {
         let path = self.dir.join(SECRETS);
         let secrets = self.secrets()?;
@@ -166,7 +229,7 @@ impl Storage {
             Some(value) => changed.insert(key.to_owned(), value),
             None => changed.remove(key),
         };
-        write(&path, &changed, true)?;
+        write_secrets(&path, &changed)?;
         self.secrets = Some(changed);
         Ok(())
     }

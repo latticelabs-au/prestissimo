@@ -111,7 +111,12 @@ fn dll_modes() -> impl Iterator<Item = String> {
 
 /// The plugins folder, the state file with the plugins turned off, and the plugins' log.
 fn plugin_places(state_path: &Path) -> PluginPlaces {
-    PluginPlaces { folder: prestissimo_pluginhost::plugins_dir(), state: state_path.to_path_buf(), log: prestissimo_tui::state::local_dir().join("plugins.log") }
+    PluginPlaces {
+        folder: prestissimo_pluginhost::plugins_dir(),
+        state: state_path.to_path_buf(),
+        log: prestissimo_tui::state::local_dir().join("plugins.log"),
+        data: prestissimo_pluginhost::data_root(),
+    }
 }
 
 /// What starts the app before it runs: it is the player, which has no window until one attaches and

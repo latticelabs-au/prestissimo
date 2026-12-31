@@ -86,9 +86,10 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1   # builds, installs, add
 ```
 
 The first start opens Apple's own sign-in (music.apple.com, in a small window that only goes to
-Apple's sites), picks up your sign-in from there, checks it with Apple and keeps it readable only
-by your Windows account. Whenever Apple asks you to sign in again, the window comes back by
-itself. More, including AI clients and uninstalling: docs/setup.md.
+Apple's sites), picks up your sign-in from there, checks it with Apple and keeps it encrypted to
+your Windows account, so a copy of the file is of no use to another account or on another PC.
+Whenever Apple asks you to sign in again, the window comes back by itself. More, including AI
+clients and uninstalling: docs/setup.md.
 
 Prestissimo is an unofficial player: it uses music.apple.com's own web endpoints and the web
 player's public developer token, so an Apple change can break it until it is updated.
@@ -262,7 +263,7 @@ there. `0` switches between Apple Music and Audiobooks (`Alt+0` while typing in 
 box), and `prestissimo audiobooks` starts in Audiobooks. The top right names the modes, lights
 the one on screen and marks the one playing with `▶`. Sign in once with the server's address,
 your username and your password; Prestissimo stays signed in and never stores the password (only
-the session the server hands back, readable only by your Windows account). If you signed in
+the session the server hands back, encrypted to your Windows account). If you signed in
 with the Audiobooks that came with earlier versions, that sign-in carries over by itself the
 first time, with your speed and volume, and you are not asked again.
 

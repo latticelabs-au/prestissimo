@@ -1094,7 +1094,7 @@ mod tests {
     }
 
     fn places(root: &std::path::Path) -> PluginPlaces {
-        PluginPlaces { folder: Some(root.join("plugins")), state: root.join("state.json"), log: root.join("plugins.log") }
+        PluginPlaces { folder: Some(root.join("plugins")), state: root.join("state.json"), log: root.join("plugins.log"), data: None }
     }
 
     /// The player serves the control pipe, so it runs the plugins folder's plugins. It skips a

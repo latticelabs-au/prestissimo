@@ -477,6 +477,38 @@ Library crates:
 - `prestissimo-library`: the local SQLite mirror of the user's library (bundled rusqlite, FTS5 over
   folded text, WAL so the UI reads while a background sync writes). Browse and search never wait
   on the network.
+- `prestissimo-secrets` (`crates/secrets`): every secret at rest, and the one place that reads or
+  writes one: the Apple user token (`user-token.txt`), `relay.json` (and `relay-setup.json`) and
+  each plugin's `secrets.json`. A secret file is DPAPI's blob (`CryptProtectData` with the current
+  user's key, no prompt, the entropy `ENTROPY`), so a copy is of no use to another account or on
+  another PC, written through a new owner-only file renamed over the old one (`owner_only.rs`,
+  the one owner-only rule and its Win32 calls, which `setup.rs`, the relay's `sys.rs` and the
+  plugin host's `private_file.rs` re-export). `read` decrypts; a plain file from an earlier
+  release is read as it is and rewritten encrypted, whoever could open it. When others could, a
+  note beside it (`<name>.exposed`, `may_have_been_seen`) is written first, since its secret may
+  have been seen: prestissimo-relay refuses such a relay.json until `prestissimo connect claude-web`
+  saves new secrets, and `prestissimo setup --check` says the token may have been seen. `write`
+  removes the note just before its rename, and puts it back should the rename fail, so its Err
+  always means nothing was saved and a secret it saved never has a note beside it; `remove`
+  deletes the file, then the note if it can (beside no file a note says nothing). The plain file
+  is replaced only while it still holds what was read, checked just before the rename; one
+  program's changes take turns (a lock), so a secret saved meanwhile in the same program is never
+  replaced. `encrypt_if_plain` encrypts without decrypting anything: the player that runs plugins
+  has a worker pass every plugin's `secrets.json` through it as it starts
+  (`encrypt_plain_secrets`), those of plugins turned off or removed included. A file this account
+  cannot decrypt (DPAPI's NTE_BAD_KEY_STATE, ERROR_INVALID_DATA or NTE_BAD_DATA) is
+  `Error::NotThisAccount`, told in a plain sentence: the token's readers then count no token (the
+  app opens the sign-in), prestissimo-relay stops, and the plugin host moves `secrets.json` aside
+  to `.bad`. A file this account cannot read for good (access denied, as for a profile moved with
+  another account's access lists, or a folder in its place) is `Error::Unreadable`: the token's
+  readers count no token either, and say to sign in again (the sign-in's save goes over it);
+  prestissimo-relay tries again on its backoff, and the plugin host keeps the file, never moving
+  it aside unasked. Only a failure that may pass is `Error::Io` (`Error::may_pass`): a failure to
+  decrypt other than those three, or to read that Windows may allow in a moment (`READ_MAY_PASS`:
+  another program holding the file unshared or locked, the disk not ready, a redirected AppData's
+  network, no memory or resources). The token still counts then, prestissimo-relay tries again on
+  its backoff, and the plugin host keeps the file. Off Windows nothing is encrypted (its own tests
+  use a stand-in cipher).
 - `prestissimo-media`: fMP4 and CENC parsing plus Windows PlayReady and a protected Media Foundation
   source. Vendored from snowlark under MPL-2.0; the four files listed in `crates/media/NOTICE.md`
   stay as vendored, bar the changes that file lists. The rest of the repo is AGPL-3.0-only with the plugin exception
@@ -512,8 +544,8 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   2 s in all) and answers their calls (`Services`, `calls.rs`). The services: the player service
   (`player.rs`, over `prestissimo-bookplayer`, one plugin holding it at a time), downloads
   (`downloads/`: resume, `job.json` written last, a stopped job never writes again), watching
-  (`watch.rs`, one rule for what is news), storage (`storage.rs`, secrets owner-only through
-  `private_file.rs`) and acting (searches and playlists on the plugin's own thread through
+  (`watch.rs`, one rule for what is news), storage (`storage.rs`, secrets encrypted and owner-only
+  through prestissimo-secrets) and acting (searches and playlists on the plugin's own thread through
   `prestissimo-sources`, the rest to the UI). The UI's side is the `Bridge` trait: the host never
   calls into the UI thread or waits on it.
 - The marketplace's side of the host, `crates/pluginhost/src/market/`: the plugin list
@@ -647,14 +679,17 @@ Inside the TUI:
   rows. The UI thread never waits on the network or on a window, and idle CPU is 0%: do not add
   polling timers.
 
-User data: `%APPDATA%\prestissimo\` holds `user-token.txt` (readable only by the user's account;
-`PRESTISSIMO_USER_TOKEN` overrides it), `relay.json`, and `plugin-data\<id>\` for each plugin
-(`settings.json`, the owner-only `secrets.json`, and `downloads\`: Audiobooks' downloaded books,
-one folder per book). The old compiled-in Audiobooks' `audiobookshelf.json` and `audiobooks.json`
-there are carried over once by the plugin and removed. `%LOCALAPPDATA%\prestissimo\` holds
-`library.db`, `headless.log`, `relay.log`, `plugins.log`, `plugin-index.json` (the plugin list,
-kept a day) and `plugins\` (the plugins, with `.incoming\` for downloads under way); its old
-`audiobooks\` folder is no longer read.
+User data: `%APPDATA%\prestissimo\` holds `user-token.txt` (encrypted to the user's Windows account
+and openable only by it; `PRESTISSIMO_USER_TOKEN` overrides it), `relay.json` (encrypted the same
+way), and `plugin-data\<id>\` for each plugin (`settings.json`, the encrypted, owner-only
+`secrets.json`, and `downloads\`: Audiobooks' downloaded books, one folder per book). Plain secret
+files from earlier releases are encrypted as they are first read, whoever could open them, and
+plugins' as the player starts; one other accounts could open gets a `<name>.exposed` note beside
+it until a new secret is saved (prestissimo-secrets). The old compiled-in Audiobooks'
+`audiobookshelf.json` and `audiobooks.json` there are carried over once by the plugin and removed.
+`%LOCALAPPDATA%\prestissimo\` holds `library.db`, `headless.log`, `relay.log`, `plugins.log`,
+`plugin-index.json` (the plugin list, kept a day) and `plugins\` (the plugins, with `.incoming\`
+for downloads under way); its old `audiobooks\` folder is no longer read.
 
 ## Conventions
 
@@ -663,7 +698,8 @@ kept a day) and `plugins\` (the plugins, with `.incoming\` for downloads under w
   `prestissimo-mcp` take `budget_lock()` so they never share the CPU with another heavy test.
   `docs/speed.md` records how each published figure is measured, and the figures before and after
   soft close; nothing may get slower than the "before" figures.
-- The Apple user token is never printed, logged or returned. Lyrics never reach AI clients, the
+- The Apple user token is never printed, logged or returned, and every secret on disk is encrypted
+  to the user through prestissimo-secrets, which alone reads and writes them. Lyrics never reach AI clients, the
   relay or plugins. Live tests print counts and field presence only. Relay logs never hold message
   bodies, tool arguments or secrets, and no Debug form of a plugin type shows a secret, a form's
   values or an address's token.

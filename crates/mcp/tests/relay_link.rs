@@ -2,7 +2,9 @@
 //! (docs/remote-mcp.md): the link and its bearer secret, rpc envelopes and their replies,
 //! notifications, malformed frames, the keepalive, a 1,000-envelope burst, dropped and replaced
 //! links, a Worker gone silent, a new relay.json, a removed one, one that cannot be read yet, one
-//! others can read, a refused secret, and the built prestissimo-relay's admin commands.
+//! others can read (encrypted as it is read, and refused until new secrets are saved), a plain one
+//! from an earlier release (encrypted as it is read), one another account encrypted, a refused
+//! secret, and the built prestissimo-relay's admin commands.
 
 mod common;
 
@@ -71,7 +73,8 @@ fn relay_json_text(addr: SocketAddr, secret: &str) -> String {
     )
 }
 
-/// Writes relay.json as `prestissimo connect` does: owner-only from creation, renamed into place.
+/// Writes relay.json as an earlier release of `prestissimo connect` did: plain, owner-only from
+/// creation, renamed into place.
 fn write_relay_json(path: &Path, text: &str) {
     let tmp = path.with_file_name(format!(".relay.json.{}.prestissimo-tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
@@ -80,6 +83,19 @@ fn write_relay_json(path: &Path, text: &str) {
     f.sync_all().unwrap();
     drop(f);
     std::fs::rename(&tmp, path).unwrap();
+}
+
+/// Writes relay.json as `prestissimo connect` does now: encrypted to this Windows account,
+/// owner-only from creation, renamed into place.
+#[cfg(windows)]
+fn save_relay_json(path: &Path, text: &str) {
+    prestissimo_secrets::write(path, text.as_bytes()).unwrap();
+}
+
+/// Off Windows nothing is encrypted: as an earlier release wrote it.
+#[cfg(not(windows))]
+fn save_relay_json(path: &Path, text: &str) {
+    write_relay_json(path, text);
 }
 
 // ---- the fake Worker -----------------------------------------------------------------------
@@ -298,6 +314,10 @@ async fn the_link_answers_rpcs_and_survives_drops_replacement_and_a_new_secret()
 
     let mut link = worker.next_link().await;
     assert_eq!(link.auth, format!("Bearer {SECRET}"), "the secret is the bearer token");
+    // The plain relay.json of an earlier release, which only this account could open, is
+    // encrypted now: the same link, nobody signs in again.
+    #[cfg(windows)]
+    assert!(prestissimo_secrets::is_encrypted_file(&temp.relay_json()).unwrap());
 
     // initialize, then a notification (no reply), then ping: ids are echoed.
     link.rpc("e1", request(1, "initialize", json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "claude-ai", "version": "1" } })))
@@ -377,7 +397,7 @@ async fn the_link_answers_rpcs_and_survives_drops_replacement_and_a_new_secret()
     // A new secret in relay.json: the relay leaves the old link and links with the new one.
     let mut link = link;
     *worker.secret.lock().unwrap() = NEW_SECRET.to_string();
-    write_relay_json(&temp.relay_json(), &relay_json_text(worker.addr, NEW_SECRET));
+    save_relay_json(&temp.relay_json(), &relay_json_text(worker.addr, NEW_SECRET));
     assert_eq!(link.closed_by_pc().await, Some(1000), "closed normally");
     let mut link = worker.next_link().await;
     assert_eq!(link.auth, format!("Bearer {NEW_SECRET}"));
@@ -418,11 +438,58 @@ async fn a_relay_json_other_accounts_can_read_is_refused() {
     worker.no_link_within(Duration::from_millis(300)).await;
     let log = std::fs::read_to_string(temp.log()).unwrap();
     assert!(log.contains("other accounts") && !log.contains(SECRET), "{log}");
+    // Its secret is in plain text no more: encrypted, only this account can open it, and noted
+    // as maybe seen.
+    let on_disk = std::fs::read(temp.relay_json()).unwrap();
+    assert!(prestissimo_secrets::is_encrypted(&on_disk) && !on_disk.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
+    assert!(sys::is_owner_only(&temp.relay_json()).unwrap());
+    assert!(prestissimo_secrets::may_have_been_seen(&temp.relay_json()));
+
+    // Refused again at the next start, encrypted or not: its secrets may have been seen.
+    let e = ended(start_relay(&temp, fast()), Duration::from_secs(5)).await.expect_err("still refused");
+    let said = format!("{e:#}");
+    assert!(said.contains("was kept in plain text that other accounts") && said.contains("prestissimo connect claude-web"), "{said}");
+    worker.no_link_within(Duration::from_millis(300)).await;
+
+    // `prestissimo connect claude-web` saves new secrets: the relay links again.
+    prestissimo_secrets::write(&temp.relay_json(), relay_json_text(worker.addr, SECRET).as_bytes()).unwrap();
+    assert!(!prestissimo_secrets::may_have_been_seen(&temp.relay_json()));
+    let relay = start_relay(&temp, fast());
+    let mut link = worker.next_link().await;
+    link.rpc("e1", request(1, "ping", json!({}))).await;
+    assert_eq!(link.next_reply().await["id"], "e1");
+    std::fs::remove_file(temp.relay_json()).unwrap();
+    assert!(matches!(ended(relay, Duration::from_secs(5)).await, Ok(prestissimo_mcp::relay::link::Ended::Removed)));
 
     // No relay.json at all: nothing to do, and a clean end.
     let empty = Temp::new("none");
     let result = ended(start_relay(&empty, fast()), Duration::from_secs(5)).await;
     assert!(matches!(result, Ok(prestissimo_mcp::relay::link::Ended::Removed)), "{result:?}");
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_json_another_account_encrypted_is_refused() {
+    let temp = Temp::new("other-account");
+    let mut worker = Worker::start(SECRET).await;
+    // Encrypted, but with a master key this account does not have (another account's, or this
+    // account's on another PC), in a file only this account can open.
+    let mut blob = prestissimo_secrets::encrypt(relay_json_text(worker.addr, SECRET).as_bytes()).unwrap();
+    for b in &mut blob[24..40] {
+        *b ^= 0x5a;
+    }
+    let mut f = sys::create_owner_only(&temp.relay_json()).unwrap();
+    f.write_all(&blob).unwrap();
+    drop(f);
+    let relay = start_relay(&temp, fast());
+    let result = ended(relay, Duration::from_secs(5)).await;
+    let e = result.expect_err("the relay refuses to run");
+    let said = format!("{e:#}");
+    assert!(said.contains("another Windows account or on another PC") && said.contains("prestissimo connect claude-web"), "{said}");
+    worker.no_link_within(Duration::from_millis(300)).await;
+    let log = std::fs::read_to_string(temp.log()).unwrap();
+    assert!(log.contains("another Windows account or on another PC"), "{log}");
+    assert_eq!(std::fs::read(temp.relay_json()).unwrap(), blob, "left as it is");
 }
 
 #[cfg(windows)]

@@ -767,7 +767,7 @@ impl Apple {
         let token = std::env::var("PRESTISSIMO_USER_TOKEN")
             .ok()
             .filter(|t| !t.trim().is_empty())
-            .or_else(|| std::fs::read_to_string(prestissimo_apple::config_dir().join("user-token.txt")).ok())
+            .or_else(|| prestissimo_apple::saved_user_token(&prestissimo_apple::user_token_path()).ok().flatten())
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| panic!("these cases play through Apple Music and need the saved sign-in: run `prestissimo setup` first (or set PRESTISSIMO_USER_TOKEN)"));

@@ -1196,7 +1196,7 @@ fn a_start_in_a_plugins_mode_shows_the_note_about_plugins_there() {
     let folder = Folder::new("start_note");
     folder.plugin("fixture", true);
     folder.manifest("future", &manifest("future", 2, true));
-    let places = PluginPlaces { folder: Some(folder.plugins()), state: folder.state(), log: folder.0.join("plugins.log") };
+    let places = PluginPlaces { folder: Some(folder.plugins()), state: folder.state(), log: folder.0.join("plugins.log"), data: None };
     let empty = Folder::new("start_note_none");
 
     let mut p = player(&empty.plugins(), &[]);
@@ -1231,7 +1231,7 @@ fn the_player_tidies_the_plugins_folder_before_it_loads_them() {
     // An update cut off after its new DLL came in, and an old DLL left aside.
     std::fs::write(dir.join("manifest.toml.new"), manifest("fixture", 1, true).replace("1.0.0", "1.1.0")).unwrap();
     std::fs::write(dir.join("fixture.dll.old"), b"old").unwrap();
-    let places = PluginPlaces { folder: Some(folder.plugins()), state: folder.state(), log: folder.0.join("plugins.log") };
+    let places = PluginPlaces { folder: Some(folder.plugins()), state: folder.state(), log: folder.0.join("plugins.log"), data: None };
     let empty = Folder::new("tidy_none");
 
     // The player finishes the update before it loads it.
@@ -1241,6 +1241,33 @@ fn the_player_tidies_the_plugins_folder_before_it_loads_them() {
     q.select(Item::Plugin(0));
     let row = q.line_with("Stand-in fixture");
     assert!(row.contains("1.1.0"), "{row}");
+}
+
+#[test]
+fn the_player_encrypts_a_turned_off_plugins_plain_secrets_on_a_worker() {
+    let folder = Folder::new("plain_secrets");
+    folder.plugin("fixture", true);
+    state::save_plugins_off(&folder.state(), &["fixture".to_string()]).unwrap();
+    // As an earlier release left it: plain. The plugin is off, so it never asks for its secrets.
+    let secrets = folder.0.join("data").join("fixture").join("secrets.json");
+    std::fs::create_dir_all(secrets.parent().unwrap()).unwrap();
+    std::fs::write(&secrets, r#"{"token": "made-up-plugin-secret"}"#).unwrap();
+    let places = PluginPlaces { folder: Some(folder.plugins()), state: folder.state(), log: folder.0.join("plugins.log"), data: Some(folder.0.join("data")) };
+    let empty = Folder::new("plain_secrets_none");
+
+    let mut q = player(&empty.plugins(), &[]);
+    start_window_plugins(&mut q.app, &q._notifier.clone(), &places, None, None);
+    // On a worker: the player's start does not wait for it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !prestissimo_secrets::is_encrypted_file(&secrets).unwrap() {
+        assert!(Instant::now() < deadline, "secrets.json was not encrypted within 5 s");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let on_disk = std::fs::read(&secrets).unwrap();
+    assert!(!on_disk.windows(b"made-up-plugin-secret".len()).any(|w| w == b"made-up-plugin-secret"), "in plain text no more");
+    let kept = prestissimo_secrets::read(&secrets).unwrap().unwrap();
+    assert_eq!(kept.as_bytes(), br#"{"token": "made-up-plugin-secret"}"#, "the same secrets, for when it is turned on");
+    assert!(q.app.open_plugin_screen().is_none(), "the plugin stayed off");
 }
 
 /// An in-process plugin with a mode, which plays nothing.

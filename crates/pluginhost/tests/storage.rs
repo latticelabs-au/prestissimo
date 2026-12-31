@@ -1,6 +1,6 @@
 //! A plugin's storage: its data folder, its settings in `settings.json` there, and its secrets in
-//! `secrets.json`, a file only the user's account can open. A secret's text never reaches a log
-//! or a Debug form.
+//! `secrets.json`, encrypted to the user's Windows account in a file only that account can open.
+//! A secret's text never reaches a log, a Debug form or the disk as it is.
 //!
 //! Each test loads its own copy of the stand-in plugin's DLL, which cargo builds beside this test
 //! binary, with its data folder under the test's own folder, never in %APPDATA%. The folders go
@@ -79,6 +79,18 @@ fn call(vtable: &HostVtable, call: &HostCall) -> HostAnswer {
 
 const SECRET: &str = "s3cr3t-t0ken-4471";
 
+/// Whether `bytes` hold `text` as it is.
+fn holds(bytes: &[u8], text: &str) -> bool {
+    bytes.windows(text.len()).any(|w| w == text.as_bytes())
+}
+
+/// secrets.json as saved: encrypted (it never holds a secret as it is), and its JSON decrypted.
+fn saved_secrets(path: &Path) -> Value {
+    let on_disk = std::fs::read(path).unwrap();
+    assert!(prestissimo_secrets::is_encrypted(&on_disk), "secrets.json is encrypted");
+    serde_json::from_slice(prestissimo_secrets::read(path).unwrap().unwrap().as_bytes()).unwrap()
+}
+
 #[test]
 fn settings_round_trip_and_secrets_are_owner_only() {
     let root = folder("round_trip");
@@ -103,14 +115,16 @@ fn settings_round_trip_and_secrets_are_owner_only() {
     assert_eq!(call(vtable, &HostCall::SetSetting { key: "books".into(), value: Value::Null }), HostAnswer::Ok);
     assert_eq!(call(vtable, &HostCall::Setting { key: "books".into() }), HostAnswer::Setting(None));
 
-    // A secret: in secrets.json, which only this account can open, and never in settings.json.
+    // A secret: in secrets.json, encrypted, which only this account can open, and never in
+    // settings.json.
     let set = HostCall::SetSecret { key: "token".into(), value: Some(Hidden(SECRET.into())) };
     assert_eq!(call(vtable, &set), HostAnswer::Ok);
     let got = call(vtable, &HostCall::Secret { key: "token".into() });
     assert_eq!(got, HostAnswer::Secret(Some(Hidden(SECRET.into()))));
     let secrets = data.join("secrets.json");
     assert_eq!(private_file::is_owner_only(&secrets).unwrap(), true, "secrets.json can be opened by others");
-    assert!(std::fs::read_to_string(&secrets).unwrap().contains(SECRET));
+    assert!(!holds(&std::fs::read(&secrets).unwrap(), SECRET), "secrets.json holds the secret as it is");
+    assert_eq!(saved_secrets(&secrets), json!({"token": SECRET}));
     assert!(!std::fs::read_to_string(data.join("settings.json")).unwrap().contains(SECRET));
     // Changed, it is still owner-only.
     assert_eq!(call(vtable, &HostCall::SetSecret { key: "other".into(), value: Some(Hidden("x".into())) }), HostAnswer::Ok);
@@ -132,12 +146,127 @@ fn settings_round_trip_and_secrets_are_owner_only() {
     // Removed, it is gone.
     assert_eq!(call(vtable, &HostCall::SetSecret { key: "token".into(), value: None }), HostAnswer::Ok);
     assert_eq!(call(vtable, &HostCall::Secret { key: "token".into() }), HostAnswer::Secret(None));
-    assert!(!std::fs::read_to_string(&secrets).unwrap().contains(SECRET));
+    assert_eq!(saved_secrets(&secrets), json!({"other": "x"}));
     runner.quit(Duration::from_secs(2));
 
     let all: Vec<String> = logs.lock().unwrap().iter().chain(logs_again.lock().unwrap().iter()).cloned().collect();
     assert!(!all.is_empty(), "the plugin logged its events");
     assert!(all.iter().all(|l| !l.contains(SECRET)), "{all:?}");
+}
+
+#[test]
+fn a_plain_secrets_json_from_an_earlier_release_is_encrypted_and_another_accounts_is_set_aside() {
+    let root = folder("plain_secrets");
+    let data = root.join("data").join("keeper");
+    std::fs::create_dir_all(&data).unwrap();
+    let secrets = data.join("secrets.json");
+    // As an earlier release wrote it: plain JSON, in a file only this account can open.
+    let mut f = private_file::create_new(&secrets).unwrap();
+    std::io::Write::write_all(&mut f, format!("{{\"token\": \"{SECRET}\"}}").as_bytes()).unwrap();
+    drop(f);
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let services = make_services(&root, &logs);
+    let runner = start(&root, "keeper", "first", &services);
+    let vtable = runner.host_vtable();
+    // The same secret: nobody signs in again. And the file is encrypted now.
+    assert_eq!(call(vtable, &HostCall::Secret { key: "token".into() }), HostAnswer::Secret(Some(Hidden(SECRET.into()))));
+    assert_eq!(saved_secrets(&secrets), json!({"token": SECRET}));
+    assert_eq!(private_file::is_owner_only(&secrets).unwrap(), true);
+    runner.quit(Duration::from_secs(2));
+
+    // Encrypted by another account (a master key this account does not have): moved aside with
+    // a note that names no secret, and the plugin starts with none, free to store a new one.
+    let mut blob = std::fs::read(&secrets).unwrap();
+    for b in &mut blob[24..40] {
+        *b ^= 0x5a;
+    }
+    std::fs::write(&secrets, &blob).unwrap();
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let services = make_services(&root, &logs);
+    let runner = start(&root, "keeper", "second", &services);
+    let vtable = runner.host_vtable();
+    assert_eq!(call(vtable, &HostCall::Secret { key: "token".into() }), HostAnswer::Secret(None));
+    assert_eq!(std::fs::read(data.join("secrets.json.bad")).unwrap(), blob, "kept, aside");
+    let set = HostCall::SetSecret { key: "token".into(), value: Some(Hidden("a-new-sign-in".into())) };
+    assert_eq!(call(vtable, &set), HostAnswer::Ok);
+    assert_eq!(saved_secrets(&secrets), json!({"token": "a-new-sign-in"}));
+    runner.quit(Duration::from_secs(2));
+    let all = logs.lock().unwrap().join("\n");
+    assert!(all.contains("encrypted by another Windows account or on another PC") && all.contains("secrets.json.bad"), "{all}");
+    assert!(!all.contains(SECRET) && !all.contains("a-new-sign-in"), "{all}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_secrets_json_this_account_may_not_open_is_left_where_it_is() {
+    // A profile moved or restored with another account's access lists keeps them: the file names
+    // only another account. It is not moved aside without asking, and nothing is saved over it.
+    let root = folder("denied_secrets");
+    let data = root.join("data").join("keeper");
+    std::fs::create_dir_all(&data).unwrap();
+    let secrets = data.join("secrets.json");
+    let blob = prestissimo_secrets::encrypt(format!("{{\"token\": \"{SECRET}\"}}").as_bytes()).unwrap();
+    let mut f = prestissimo_secrets::owner_only::create_with_sddl(&secrets, "D:P(A;;FA;;;SY)").unwrap();
+    std::io::Write::write_all(&mut f, &blob).unwrap();
+    drop(f);
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let services = make_services(&root, &logs);
+    let runner = start(&root, "keeper", "first", &services);
+    let vtable = runner.host_vtable();
+    assert_eq!(call(vtable, &HostCall::Secret { key: "token".into() }), HostAnswer::Secret(None));
+    let set = HostCall::SetSecret { key: "token".into(), value: Some(Hidden("a-new-sign-in".into())) };
+    match call(vtable, &set) {
+        HostAnswer::Refused(why) => assert!(why.starts_with("Prestissimo could not read secrets.json: ") && !why.contains("a-new-sign-in"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    runner.quit(Duration::from_secs(2));
+    assert!(std::fs::File::open(&secrets).is_err(), "left as it was");
+    assert!(!data.join("secrets.json.bad").exists());
+    let all = logs.lock().unwrap().join("\n");
+    assert!(!all.contains(SECRET) && !all.contains("a-new-sign-in"), "{all}");
+}
+
+#[test]
+fn every_plain_secrets_json_is_encrypted_at_a_start_even_a_turned_off_plugins() {
+    // Plugins no Runner starts: one turned off, one removed (its data stays), one already
+    // encrypted, and a folder with no secrets.
+    let root = folder("ahead");
+    let data = root.join("data");
+    let plain = |id: &str, shared: bool| {
+        let dir = data.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.json");
+        let text = format!("{{\"token\": \"{SECRET}-{id}\"}}");
+        if shared {
+            // Restored from a backup, say: the folder's access list, which other accounts are on.
+            std::fs::write(&path, text).unwrap();
+        } else {
+            let mut f = private_file::create_new(&path).unwrap();
+            std::io::Write::write_all(&mut f, text.as_bytes()).unwrap();
+        }
+        path
+    };
+    let off = plain("turned-off", false);
+    let removed = plain("removed", true);
+    let encrypted = data.join("encrypted").join("secrets.json");
+    prestissimo_secrets::write(&encrypted, br#"{"token": "kept"}"#).unwrap();
+    let before = std::fs::read(&encrypted).unwrap();
+    std::fs::create_dir_all(data.join("no-secrets")).unwrap();
+
+    prestissimo_pluginhost::encrypt_plain_secrets(&data);
+    assert_eq!(saved_secrets(&off), json!({"token": format!("{SECRET}-turned-off")}));
+    assert_eq!(saved_secrets(&removed), json!({"token": format!("{SECRET}-removed")}));
+    for path in [&off, &removed] {
+        assert!(!holds(&std::fs::read(path).unwrap(), SECRET) && private_file::is_owner_only(path).unwrap());
+    }
+    // Others could open the removed plugin's: noted as maybe seen. Nobody else the other's.
+    assert!(prestissimo_secrets::may_have_been_seen(&removed) && !prestissimo_secrets::may_have_been_seen(&off));
+    assert_eq!(std::fs::read(&encrypted).unwrap(), before, "an encrypted one is left as it is");
+    assert_eq!(std::fs::read_dir(data.join("no-secrets")).unwrap().count(), 0, "and nothing is made where there is none");
+    // Again: nothing left to do. No folder at all: nothing to do.
+    prestissimo_pluginhost::encrypt_plain_secrets(&data);
+    assert_eq!(saved_secrets(&off), json!({"token": format!("{SECRET}-turned-off")}));
+    prestissimo_pluginhost::encrypt_plain_secrets(&root.join("missing"));
 }
 
 #[test]

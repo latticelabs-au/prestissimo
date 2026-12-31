@@ -58,7 +58,8 @@ Two Worker secrets, generated on the PC by `prestissimo connect claude-web` and 
 `wrangler secret put` (never printed except where noted):
 
 - `RELAY_SECRET`: 32 random bytes, base64url without padding. Authenticates the PC's WebSocket
-  and the admin endpoints. Stored on the PC in `%APPDATA%\prestissimo\relay.json` (owner-only).
+  and the admin endpoints. Stored on the PC in `%APPDATA%\prestissimo\relay.json` (encrypted to the
+  Windows account with DPAPI, owner-only).
 - `APPROVAL_CODE`: 16 characters from the Crockford base32 alphabet, shown to the user as four
   groups of four (`ABCD-EFGH-JKMN-PQRS`); case, spaces and dashes are ignored when compared.
   Entered on the consent page when an AI client connects. `prestissimo connect claude-web --code` shows it.

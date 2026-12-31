@@ -4,14 +4,15 @@
 //! commands answer on standard output only when that is redirected (as `prestissimo connect` does).
 //!
 //! - `prestissimo-relay`: keeps the link up; one per user (the mutex [`sys::instance_name`]); ends when
-//!   relay.json is removed. Exit 0, or 1 when relay.json can be read by other accounts.
+//!   relay.json is removed. Exit 0, or 1 when relay.json can be opened by other accounts, could while
+//!   it was plain text, or was encrypted by another (or on another PC).
 //! - `prestissimo-relay status`: prints `{"linked":bool,"grants":number}` from the Worker.
 //! - `prestissimo-relay revoke-all`: signs out every AI client; prints `{"revoked":number}`.
 //!
 //! Admin exit codes: 0 done, 1 failed (the reason on standard error), 3 not set up (no
 //! relay.json).
 
-use super::config::{self, NotPrivate, RelayConfig};
+use super::config::{self, RelayConfig};
 use super::link::{self, Admin, Ended, LinkSettings};
 use super::log::{self, Log};
 use super::sys;
@@ -88,7 +89,8 @@ fn run() -> ExitCode {
 
 /// Keeps the link for the relay.json at `path` until it is removed: a watch on its folder, a
 /// runtime with two workers (tools run on blocking threads of their own), [`link::run_link`].
-/// It stops at once only without a relay.json, or with one other accounts can read; a relay.json
+/// It stops at once only without a relay.json, or with one other accounts can open (or could
+/// while it was plain text) or this account cannot decrypt; a relay.json
 /// that cannot be read yet (a scanner holding it, a roaming AppData not reachable yet at
 /// sign-in) is tried again on the backoff schedule, as it is once linked.
 pub fn run_with(path: &Path, server: AmServer, settings: &LinkSettings, log: &Log) -> anyhow::Result<Ended> {
@@ -98,7 +100,7 @@ pub fn run_with(path: &Path, server: AmServer, settings: &LinkSettings, log: &Lo
             log.line("there is no relay.json (run `prestissimo connect claude-web`): nothing to do");
             return Ok(Ended::Removed);
         }
-        Err(e) if e.downcast_ref::<NotPrivate>().is_some() => {
+        Err(e) if config::is_refused(&e) => {
             log.line(&format!("{e:#}"));
             return Err(e);
         }

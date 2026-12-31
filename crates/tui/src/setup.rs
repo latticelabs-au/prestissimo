@@ -5,7 +5,8 @@
 //! in and the token is picked up by itself (see [`crate::login`]). `prestissimo setup --paste`, and the
 //! fallback when that window cannot open, asks for the token instead, with echo off. Either way
 //! it is checked with one cheap Apple request and saved to `%APPDATA%\prestissimo\user-token.txt`:
-//! written atomically, and readable only by the current user from the moment the file exists.
+//! encrypted to the Windows account (prestissimo-secrets), written atomically, and openable only by
+//! the current user from the moment the file exists.
 //! The token is never echoed, printed or logged, not even in part; only the number of characters
 //! received is shown while it is pasted.
 //!
@@ -72,14 +73,14 @@ prestissimo plays music with your own Apple Music subscription, so it needs your
 the sign-in cookie music.apple.com keeps after you sign in. To copy it, sign in at\r\n\
 https://music.apple.com, open the browser's developer tools (F12), go to Application (Chrome,\r\n\
 Edge) or Storage (Firefox, Safari), then Cookies, https://music.apple.com, and copy the Value\r\n\
-of media-user-token. Treat it like a password: prestissimo keeps it where only your Windows account\r\n\
-can read it.\r\n";
+of media-user-token. Treat it like a password: prestissimo keeps it encrypted, so only your Windows\r\n\
+account can read it.\r\n";
 
 const WINDOW_INTRO: &str = "\
 prestissimo plays music with your own Apple Music subscription, so it needs you to sign in. A window
 opens with Apple's own sign-in for music.apple.com: sign in there (click Sign In if the page does
 not ask by itself). prestissimo then picks up the sign-in token by itself, checks it with Apple Music
-and keeps it where only your Windows account can read it. Esc or closing the window cancels.
+and keeps it encrypted, so only your Windows account can read it. Esc or closing the window cancels.
 ";
 
 const NEXT_STEPS: &str = "
@@ -168,7 +169,7 @@ pub fn token_path() -> Result<PathBuf> {
     if std::env::var_os("APPDATA").is_none_or(|v| v.is_empty()) {
         bail!("APPDATA is not set, so there is nowhere to save the token");
     }
-    Ok(prestissimo_apple::config_dir().join("user-token.txt"))
+    Ok(prestissimo_apple::user_token_path())
 }
 
 fn env_token() -> Option<Secret> {
@@ -180,9 +181,8 @@ fn env_token() -> Option<Secret> {
 /// error. A token in `PRESTISSIMO_USER_TOKEN` cannot be deleted from here: a second line says the
 /// player still uses it.
 pub(crate) fn sign_out(token: &Path, profile: &Path, env_set: bool, out: &mut dyn Write) -> Result<()> {
-    let had_token = match fs::remove_file(token) {
-        Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+    let had_token = match prestissimo_secrets::remove(token) {
+        Ok(had) => had,
         Err(e) => bail!("Could not delete the saved token {}: {e}", token.display()),
     };
     match fs::remove_dir_all(profile) {
@@ -213,10 +213,15 @@ mod sign_out_tests {
         let (token, profile) = (dir.join("user-token.txt"), dir.join("login-webview"));
         std::fs::create_dir_all(profile.join("Default")).unwrap();
         std::fs::write(profile.join("Default").join("Cookies"), "made-up cookie jar").unwrap();
+        // A plain token other accounts could open, encrypted as it is read and noted as maybe seen.
         std::fs::write(&token, "made-up-token").unwrap();
+        prestissimo_secrets::read(&token).unwrap();
+        assert!(prestissimo_secrets::may_have_been_seen(&token));
         let mut out = Vec::new();
         sign_out(&token, &profile, false, &mut out).unwrap();
         assert!(!token.exists() && !profile.exists(), "both are gone");
+        assert!(!prestissimo_secrets::may_have_been_seen(&token), "and the note with the token");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing is left");
         let said = String::from_utf8(out).unwrap();
         assert_eq!(said.lines().count(), 1, "{said}");
         assert!(said.starts_with("Signed out of Apple Music"), "{said}");
@@ -267,7 +272,7 @@ pub(crate) fn finish_window_setup(
                 Some(storefront) => writeln!(out, "Apple Music accepts the token (storefront: {storefront}).")?,
                 None => writeln!(out, "Signed in.")?,
             }
-            writeln!(out, "Saved to {} (only your Windows account can read it).", path.display())?;
+            writeln!(out, "Saved to {} (encrypted, so only your Windows account can read it).", path.display())?;
             out.flush()?;
             Ok(true)
         }
@@ -282,7 +287,7 @@ pub(crate) fn finish_window_setup(
                 return Ok(false);
             }
             save_token(path, token.as_str())?;
-            write!(out, "Saved to {} (only your Windows account can read it).\r\n", path.display())?;
+            write!(out, "Saved to {} (encrypted, so only your Windows account can read it).\r\n", path.display())?;
             out.flush()?;
             Ok(true)
         }
@@ -759,7 +764,7 @@ pub(crate) fn interactive_setup(
             }
         }
         save_token(path, token)?;
-        write!(out, "Saved to {} (only your Windows account can read it).\r\n", path.display())?;
+        write!(out, "Saved to {} (encrypted, so only your Windows account can read it).\r\n", path.display())?;
         out.flush()?;
         return Ok(true);
     }
@@ -782,7 +787,7 @@ pub(crate) fn setup_from_reader(input: &mut dyn Read, out: &mut dyn Write, check
         }
     }
     save_token(path, token)?;
-    writeln!(out, "Saved to {} (only your Windows account can read it).", path.display())?;
+    writeln!(out, "Saved to {} (encrypted, so only your Windows account can read it).", path.display())?;
     Ok(())
 }
 
@@ -795,19 +800,37 @@ pub(crate) fn check_token(env: Option<Secret>, path: &Path, out: &mut dyn Write,
             t
         }
         None => {
-            let text = match fs::read(path) {
-                Ok(bytes) => Secret::from(String::from_utf8(bytes).map_err(|_| anyhow!("{} is not text. Run `prestissimo setup`.", path.display()))?),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => bail!("No Apple Music token is set up. Run `prestissimo setup`."),
-                Err(e) => return Err(anyhow!(e).context(format!("reading {}", path.display()))),
+            // A plain token from an earlier release is encrypted as it is read here, whoever
+            // could open it.
+            let text = match prestissimo_secrets::read(path) {
+                Ok(Some(secret)) => {
+                    Secret::from(secret.into_string().ok_or_else(|| anyhow!("{} is not text. Run `prestissimo setup`.", path.display()))?)
+                }
+                Ok(None) => bail!("No Apple Music token is set up. Run `prestissimo setup`."),
+                // Encrypted by another account or on another PC, or a file this account may not
+                // open: only a new sign-in helps.
+                Err(e) if !e.may_pass() => bail!("{e}. Run `prestissimo setup` to sign in again."),
+                Err(e) => return Err(anyhow::Error::new(e)),
             };
             writeln!(out, "Token: saved in {}", path.display())?;
-            match private::is_owner_only(path) {
-                Ok(true) => writeln!(out, "Only your Windows account can read it.")?,
-                Ok(false) => writeln!(
+            let encrypted = prestissimo_secrets::is_encrypted_file(path).unwrap_or(false);
+            match (encrypted, private::is_owner_only(path)) {
+                (true, Ok(true)) if prestissimo_secrets::may_have_been_seen(path) => writeln!(
                     out,
-                    "Other accounts on this PC may be able to read it: run `prestissimo setup` to save it again so only you can."
+                    "It is encrypted now, so only your Windows account can read it, but it was kept in plain text that other accounts on \
+                     this PC could open, so it may have been seen: run `prestissimo setup` to sign in again and replace it."
                 )?,
-                Err(_) => {}
+                (true, Ok(true)) => writeln!(out, "It is encrypted, so only your Windows account can read it.")?,
+                (true, Ok(false)) => writeln!(
+                    out,
+                    "It is encrypted for your Windows account, but other accounts on this PC can open the file: run `prestissimo setup` to save it again."
+                )?,
+                (false, Ok(true)) => writeln!(out, "It is not encrypted yet: run `prestissimo setup` to save it again, encrypted.")?,
+                (false, Ok(false)) => writeln!(
+                    out,
+                    "Other accounts on this PC may be able to read it: run `prestissimo setup` to save it again, encrypted, so only you can."
+                )?,
+                (_, Err(_)) => {}
             }
             text
         }
@@ -835,23 +858,10 @@ pub(crate) fn check_token(env: Option<Secret>, path: &Path, out: &mut dyn Write,
     }
 }
 
-/// Saves the token: a new file that only the current user can open (from its creation on), its
-/// bytes flushed to disk, then renamed over the old one.
+/// Saves the token encrypted to the Windows account: a new file that only the current user can
+/// open (from its creation on), its bytes flushed to disk, then renamed over the old one.
 pub(crate) fn save_token(path: &Path, token: &str) -> Result<()> {
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).ok_or_else(|| anyhow!("{} has no folder", path.display()))?;
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let tmp = temp_sibling(path);
-    let written = (|| -> io::Result<()> {
-        let mut f = private::create_new(&tmp)?;
-        f.write_all(token.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written.with_context(|| format!("saving the token to {}", path.display()))
+    prestissimo_secrets::write(path, token.as_bytes()).with_context(|| format!("saving the token to {}", path.display()))
 }
 
 fn open_apple_music() -> Result<()> {
@@ -891,235 +901,8 @@ pub(crate) fn open_url(url: &str) -> Result<()> {
     }
 }
 
-/// Files only the current user can open.
-#[cfg(windows)]
-pub(crate) mod private {
-    use std::ffi::{c_void, OsStr};
-    use std::fs::File;
-    use std::io;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::FromRawHandle;
-    use std::path::Path;
-
-    type Handle = *mut c_void;
-
-    #[repr(C)]
-    struct SecurityAttributes {
-        length: u32,
-        descriptor: *mut c_void,
-        inherit: i32,
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn CreateFileW(
-            name: *const u16,
-            access: u32,
-            share: u32,
-            security: *const SecurityAttributes,
-            disposition: u32,
-            flags: u32,
-            template: Handle,
-        ) -> Handle;
-        fn GetCurrentProcess() -> Handle;
-        fn CloseHandle(handle: Handle) -> i32;
-        fn LocalFree(memory: *mut c_void) -> *mut c_void;
-    }
-
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
-        fn GetTokenInformation(token: Handle, class: u32, info: *mut c_void, length: u32, returned: *mut u32) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut c_void, text: *mut *mut u16) -> i32;
-        fn ConvertStringSidToSidW(text: *const u16, sid: *mut *mut c_void) -> i32;
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            text: *const u16,
-            revision: u32,
-            descriptor: *mut *mut c_void,
-            size: *mut u32,
-        ) -> i32;
-        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor: *mut c_void,
-            revision: u32,
-            info: u32,
-            text: *mut *mut u16,
-            length: *mut u32,
-        ) -> i32;
-        fn GetFileSecurityW(name: *const u16, info: u32, descriptor: *mut c_void, length: u32, needed: *mut u32) -> i32;
-    }
-
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const CREATE_NEW: u32 = 1;
-    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
-    const TOKEN_QUERY: u32 = 0x0008;
-    const TOKEN_USER: u32 = 1;
-    const SDDL_REVISION_1: u32 = 1;
-    const DACL_SECURITY_INFORMATION: u32 = 0x4;
-
-    fn wide(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(Some(0)).collect()
-    }
-
-    /// Copies a LocalAlloc'd, NUL-terminated UTF-16 string and frees it.
-    ///
-    /// # Safety
-    /// `p` is such a string, owned by the caller.
-    unsafe fn take_wide(p: *mut u16) -> String {
-        let mut n = 0;
-        while *p.add(n) != 0 {
-            n += 1;
-        }
-        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-        LocalFree(p.cast());
-        s
-    }
-
-    /// The current user's SID as text (S-1-5-21-...).
-    pub fn user_sid() -> io::Result<String> {
-        // SAFETY: out pointers to locals; the token handle and the SID string are released here.
-        unsafe {
-            let mut token: Handle = std::ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut needed = 0u32;
-            GetTokenInformation(token, TOKEN_USER, std::ptr::null_mut(), 0, &mut needed);
-            // u64 cells: TOKEN_USER holds pointers and must be aligned for them.
-            let mut buf = vec![0u64; (needed as usize).div_ceil(8).max(4)];
-            let ok = GetTokenInformation(token, TOKEN_USER, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut needed);
-            let err = io::Error::last_os_error();
-            CloseHandle(token);
-            if ok == 0 {
-                return Err(err);
-            }
-            // TOKEN_USER starts with SID_AND_ATTRIBUTES, whose first field is the SID pointer.
-            let sid = *(buf.as_ptr() as *const *mut c_void);
-            let mut text: *mut u16 = std::ptr::null_mut();
-            if ConvertSidToStringSidW(sid, &mut text) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(take_wide(text))
-        }
-    }
-
-    /// The access list of prestissimo's token file: the current user, full control, and nobody else;
-    /// nothing inherited from the folder (P).
-    pub fn owner_only_sddl() -> io::Result<String> {
-        Ok(format!("D:P(A;;FA;;;{})", user_sid()?))
-    }
-
-    /// Creates a new file (an error if it exists) that only the current user can open, from the
-    /// moment it exists.
-    pub fn create_new(path: &Path) -> io::Result<File> {
-        let sddl = wide(OsStr::new(&owner_only_sddl()?));
-        let name = wide(path.as_os_str());
-        // SAFETY: NUL-terminated strings and a descriptor that outlive the calls; the descriptor
-        // is freed here and the handle is owned by the returned File.
-        unsafe {
-            let mut sd: *mut c_void = std::ptr::null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let sa = SecurityAttributes { length: std::mem::size_of::<SecurityAttributes>() as u32, descriptor: sd, inherit: 0 };
-            let h = CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut());
-            let err = io::Error::last_os_error();
-            LocalFree(sd);
-            if h as isize == -1 {
-                return Err(err);
-            }
-            Ok(File::from_raw_handle(h))
-        }
-    }
-
-    /// A file's access list as SDDL, for example `D:P(A;;FA;;;S-1-5-21-...)`.
-    pub fn dacl_sddl(path: &Path) -> io::Result<String> {
-        let name = wide(path.as_os_str());
-        // SAFETY: out pointers to locals and a buffer of the size asked for; the string is freed.
-        unsafe {
-            let mut needed = 0u32;
-            GetFileSecurityW(name.as_ptr(), DACL_SECURITY_INFORMATION, std::ptr::null_mut(), 0, &mut needed);
-            if needed == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
-            if GetFileSecurityW(name.as_ptr(), DACL_SECURITY_INFORMATION, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut needed) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut text: *mut u16 = std::ptr::null_mut();
-            if ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                buf.as_mut_ptr().cast(),
-                SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
-                &mut text,
-                std::ptr::null_mut(),
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(take_wide(text))
-        }
-    }
-
-    /// A SID written in SDDL, as S-1-... text or as an alias such as `SY` or `LA` (the built-in
-    /// Administrator), in S-1-... form.
-    pub fn canonical_sid(text: &str) -> io::Result<String> {
-        let name = wide(OsStr::new(text));
-        // SAFETY: a NUL-terminated string and out pointers to locals; both allocations are freed.
-        unsafe {
-            let mut sid: *mut c_void = std::ptr::null_mut();
-            if ConvertStringSidToSidW(name.as_ptr(), &mut sid) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut out: *mut u16 = std::ptr::null_mut();
-            let ok = ConvertSidToStringSidW(sid, &mut out);
-            let err = io::Error::last_os_error();
-            LocalFree(sid);
-            if ok == 0 {
-                return Err(err);
-            }
-            Ok(take_wide(out))
-        }
-    }
-
-    /// Whether an SDDL trustee (a SID or an alias) is the account `me` (S-1-... text).
-    pub fn is_sid(trustee: &str, me: &str) -> bool {
-        trustee == me || canonical_sid(trustee).is_ok_and(|s| s == me)
-    }
-
-    /// Whether only the current user can open the file.
-    pub fn is_owner_only(path: &Path) -> io::Result<bool> {
-        let me = user_sid()?;
-        Ok(super::owner_only(&dacl_sddl(path)?, &|trustee| is_sid(trustee, &me)))
-    }
-}
-
-/// Files only the current user can open.
-#[cfg(unix)]
-pub(crate) mod private {
-    use std::fs::{File, OpenOptions};
-    use std::io;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::path::Path;
-
-    pub fn create_new(path: &Path) -> io::Result<File> {
-        OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
-    }
-
-    pub fn is_owner_only(path: &Path) -> io::Result<bool> {
-        Ok(std::fs::metadata(path)?.permissions().mode() & 0o077 == 0)
-    }
-}
-
-/// Whether an SDDL access list (`D:` part) lets exactly one account do everything, with nothing
-/// inherited, and `is_me` says that account is the current user. Windows writes some accounts as
-/// an alias instead of a SID (`LA` for the built-in Administrator), so `is_me` gets the trustee
-/// as written.
-pub(crate) fn owner_only(sddl: &str, is_me: &dyn Fn(&str) -> bool) -> bool {
-    let Some(rest) = sddl.strip_prefix("D:") else { return false };
-    let (flags, aces) = rest.split_at(rest.find('(').unwrap_or(rest.len()));
-    let Some(trustee) = aces.strip_prefix("(A;;FA;;;").and_then(|a| a.strip_suffix(')')) else { return false };
-    flags.contains('P') && !trustee.is_empty() && !trustee.contains(['(', ')', ';']) && is_me(trustee)
-}
+/// Files only the current user can open (prestissimo-secrets' rule, which every secret file follows).
+pub(crate) use prestissimo_secrets::owner_only as private;
 
 // ---------------------------------------------------------------------------------------------
 // Files: atomic replacement and backups
@@ -1894,34 +1677,27 @@ impl RelayFile {
     }
 }
 
-/// relay.json, if there is one, and whether only the user can read it.
+/// relay.json (or relay-setup.json), decrypted, if there is one, and whether its secrets are the
+/// user's alone: only the user can open the file, and nobody else could while it was plain text.
+/// A plain file from an earlier release is encrypted as it is read, whoever could open it; one
+/// others could open is noted as maybe seen first (prestissimo-secrets), so its secrets are still
+/// told apart, and replaced by `prestissimo connect claude-web`.
 pub(crate) fn read_relay_file(path: &Path) -> Result<Option<(RelayFile, bool)>> {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(anyhow!(e).context(format!("reading {}", path.display()))),
+    let text = match prestissimo_secrets::read(path) {
+        Ok(Some(secret)) => secret.into_string().ok_or_else(|| anyhow!("{} is not a relay config", path.display()))?,
+        Ok(None) => return Ok(None),
+        Err(e) if e.is_not_this_account() => bail!("{e}"),
+        Err(e) => return Err(anyhow::Error::new(e)),
     };
+    let private = !prestissimo_secrets::may_have_been_seen(path) && private::is_owner_only(path).unwrap_or(false);
     let file = RelayFile::parse(&text).ok_or_else(|| anyhow!("{} is not a relay config", path.display()))?;
-    Ok(Some((file, private::is_owner_only(path).unwrap_or(false))))
+    Ok(Some((file, private)))
 }
 
-/// Writes a file only the current user can open (from its creation on), flushed, then renamed
-/// over the old one.
-pub(crate) fn save_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).ok_or_else(|| anyhow!("{} has no folder", path.display()))?;
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let tmp = temp_sibling(path);
-    let written = (|| -> io::Result<()> {
-        let mut f = private::create_new(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written.with_context(|| format!("writing {}", path.display()))
+/// Saves a relay file encrypted to the Windows account, in a file only the current user can open
+/// (from its creation on), flushed, then renamed over the old one.
+pub(crate) fn save_secret(path: &Path, bytes: &[u8]) -> Result<()> {
+    prestissimo_secrets::write(path, bytes).with_context(|| format!("writing {}", path.display()))
 }
 
 // ---- secrets ----
@@ -2175,7 +1951,7 @@ pub(crate) fn connect_claude_web(places: &WebPlaces, programs: &dyn Programs, ru
     // it: `wrangler secret put` already creates the Worker, so a setup that fails after that
     // leaves no Worker whose name nobody knows, and a retry finishes the same one.
     if before.is_none() {
-        save_private(&places.unfinished(), draft.to_json().as_bytes())?;
+        save_secret(&places.unfinished(), draft.to_json().as_bytes())?;
     }
     let url = match deploy_worker(dir, npx, &draft, programs, out) {
         Ok(url) => url,
@@ -2184,9 +1960,9 @@ pub(crate) fn connect_claude_web(places: &WebPlaces, programs: &dyn Programs, ru
     };
 
     let file = RelayFile { url, ..draft };
-    save_private(&places.relay_json, file.to_json().as_bytes())?;
+    save_secret(&places.relay_json, file.to_json().as_bytes())?;
     // relay.json remembers the Worker from now on.
-    let _ = fs::remove_file(places.unfinished());
+    let _ = prestissimo_secrets::remove(&places.unfinished());
     run_key.set(RUN_VALUE, &format!("\"{}\"", path_text(&places.relay_exe)?))?;
     // A running prestissimo-relay sees the new relay.json by itself and links again.
     if !programs.relay_running() {
@@ -2284,7 +2060,8 @@ pub(crate) fn show_code(places: &WebPlaces, out: &mut dyn Write) -> Result<()> {
     if !private {
         writeln!(
             out,
-            "Other accounts on this PC can read {}, so prestissimo-relay will not use it: run `prestissimo connect claude-web` to save it again.",
+            "Other accounts on this PC can open {}, or could while it was plain text, so prestissimo-relay will not use it: run \
+             `prestissimo connect claude-web` to make new secrets.",
             places.relay_json.display()
         )?;
     }
@@ -2316,7 +2093,8 @@ pub(crate) fn new_code_web(places: &WebPlaces, programs: &dyn Programs, out: &mu
     };
     if !private {
         bail!(
-            "Other accounts on this PC can read {}: run `prestissimo connect claude-web`, which makes a new relay secret and approval code.",
+            "Other accounts on this PC can open {}, or could while it was plain text: run `prestissimo connect claude-web`, which makes a \
+             new relay secret and approval code.",
             places.relay_json.display()
         );
     }
@@ -2335,7 +2113,7 @@ pub(crate) fn new_code_web(places: &WebPlaces, programs: &dyn Programs, out: &mu
         bail!("{}\nThe approval code did not change.", wrangler_failure(&format!("Setting APPROVAL_CODE on the Worker {}", file.worker), &said));
     }
     file.approval_code = code;
-    save_private(&places.relay_json, file.to_json().as_bytes())
+    save_secret(&places.relay_json, file.to_json().as_bytes())
         .context("The relay has a new approval code, but this PC could not save it: run `prestissimo connect claude-web --new-code` again")?;
     writeln!(out, "claude.ai: the relay has a new approval code; the old one no longer works.")?;
 
@@ -2387,10 +2165,8 @@ pub(crate) fn remove_web(places: &WebPlaces, programs: &dyn Programs, run_key: &
         Ok(Some((f, _))) if is_worker_name(&f.worker) => Some(f.worker),
         _ => None,
     };
-    match fs::remove_file(places.unfinished()) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(anyhow!(e).context(format!("removing {}", places.unfinished().display()))),
+    if let Err(e) = prestissimo_secrets::remove(&places.unfinished()) {
+        return Err(anyhow!(e).context(format!("removing {}", places.unfinished().display())));
     }
     if file.is_some() && places.relay_exe.is_file() {
         match revoke_all(places, programs) {
@@ -2401,9 +2177,9 @@ pub(crate) fn remove_web(places: &WebPlaces, programs: &dyn Programs, run_key: &
     if run_key.remove(RUN_VALUE)? {
         writeln!(out, "prestissimo-relay no longer starts when you sign in to Windows.")?;
     }
-    match fs::remove_file(&places.relay_json) {
-        Ok(()) => writeln!(out, "Removed {}.", places.relay_json.display())?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    match prestissimo_secrets::remove(&places.relay_json) {
+        Ok(true) => writeln!(out, "Removed {}.", places.relay_json.display())?,
+        Ok(false) => {}
         Err(e) => return Err(anyhow!(e).context(format!("removing {}", places.relay_json.display()))),
     }
     if programs.relay_running() {
@@ -3572,6 +3348,7 @@ mod json_text {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prestissimo_secrets::owner_only::owner_only;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::rc::Rc;
@@ -3622,6 +3399,12 @@ mod tests {
                 ALPHABET[(x >> 58) as usize] as char
             })
             .collect()
+    }
+
+    /// The token saved at `path`: the file is encrypted to this Windows account, and decrypts to it.
+    fn saved_token(path: &Path) -> String {
+        assert!(prestissimo_secrets::is_encrypted_file(path).unwrap(), "{} is saved encrypted", path.display());
+        prestissimo_secrets::read(path).unwrap().expect("a saved token").into_string().unwrap()
     }
 
     /// No 12-character slice of the token appears in the output.
@@ -3969,7 +3752,7 @@ mod tests {
         assert!(saved);
         assert_eq!(opened, 0, "the paste did not open the browser");
         assert_eq!(*apple.asked.borrow(), vec![token.clone()], "the hidden input started empty");
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
         assert!(out.contains("That was a paste, so it was ignored"), "{out}");
         assert_no_leak(&out, &token);
 
@@ -4004,7 +3787,7 @@ mod tests {
             .enter();
         let (saved, out, _) = run_flow(script, None, &path, false);
         assert!(saved, "{out}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
     }
 
     #[test]
@@ -4016,7 +3799,7 @@ mod tests {
         let (saved, out, opened) = run_flow(Script::default().typed("n").typed(&token).enter(), Some(&apple), &path, true);
         assert!(saved);
         assert_eq!(opened, 0);
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
         assert_eq!(*apple.asked.borrow(), vec![token.clone()]);
         assert!(out.contains("media-user-token") && out.contains("storefront: au") && out.contains("Saved to"), "{out}");
         assert_no_leak(&out, &token);
@@ -4041,7 +3824,7 @@ mod tests {
         assert_eq!(opened, 1);
         assert_eq!(apple.asked.borrow().len(), 2, "the short input never reached Apple");
         assert!(out.contains("spaces") && out.contains("HTTP 401") && out.contains("wrong or has expired"), "{out}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), good);
+        assert_eq!(saved_token(&path), good);
         assert_no_leak(&out, &refused);
         assert_no_leak(&out, &good);
     }
@@ -4066,7 +3849,7 @@ mod tests {
         let apple = FakeApple::new(vec![Err(anyhow!("network down"))]);
         let (saved, _, _) = run_flow(Script::default().typed(&token).enter().typed("y"), Some(&apple), &path, false);
         assert!(saved);
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
         assert!(dir.names() == ["user-token.txt"], "{:?}", dir.names());
     }
 
@@ -4127,7 +3910,7 @@ mod tests {
         assert!(out.find(why.as_str()) < out.find("Paste the token"), "the reason comes first: {out}");
         assert!(out.contains("developer tools"), "the paste flow explains where the token is: {out}");
         assert_eq!(*apple.asked.borrow(), vec![token.clone()]);
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
         assert_no_leak(&out, &token);
     }
 
@@ -4146,7 +3929,7 @@ mod tests {
         assert_no_leak(&out, &token);
         let (saved, out, _) = after_window(unchecked(), Some(Script::default().typed("y")), None, &path);
         assert!(saved, "{out}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
         assert_no_leak(&out, &token);
         #[cfg(windows)]
         assert!(private::is_owner_only(&path).unwrap());
@@ -4171,7 +3954,7 @@ mod tests {
         let check = |t: &str| apple.check(t);
         let mut out = Vec::new();
         setup_from_reader(&mut format!("{token}\r\n").as_bytes(), &mut out, Some(&check), &path).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), token);
+        assert_eq!(saved_token(&path), token);
         let out = String::from_utf8(out).unwrap();
         assert_no_leak(&out, &token);
 
@@ -4208,8 +3991,7 @@ mod tests {
         check_token(None, &path, &mut out, &|t| apple.check(t)).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("saved in") && out.contains("storefront: au"), "{out}");
-        #[cfg(windows)]
-        assert!(out.contains("Only your Windows account"), "{out}");
+        assert!(out.contains("It is encrypted, so only your Windows account can read it."), "{out}");
         assert_no_leak(&out, &token);
 
         let apple = FakeApple::new(vec![Ok(TokenStatus::Refused { status: 401 })]);
@@ -4231,6 +4013,79 @@ mod tests {
         assert!(e.to_string().contains("too short"), "{e}");
     }
 
+    #[test]
+    fn check_encrypts_a_plain_token_from_an_earlier_release_and_refuses_another_accounts() {
+        let dir = TempDir::new("check-plain");
+        let path = dir.join("user-token.txt");
+        let token = fake_token(450, 40);
+        // As an earlier release saved it: plain, in a file only this account can open.
+        let mut f = private::create_new(&path).unwrap();
+        f.write_all(token.as_bytes()).unwrap();
+        drop(f);
+        let apple = FakeApple::new(vec![valid()]);
+        let mut out = Vec::new();
+        check_token(None, &path, &mut out, &|t| apple.check(t)).unwrap();
+        assert_eq!(*apple.asked.borrow(), vec![token.clone()], "the same token: no new sign-in");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("It is encrypted, so only your Windows account can read it."), "{out}");
+        assert_eq!(saved_token(&path), token, "and it is encrypted now");
+        assert_eq!(dir.names(), ["user-token.txt"]);
+        assert_no_leak(&out, &token);
+
+        // Plain, in a file other accounts can open: encrypted too, and said to be maybe seen.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, &token).unwrap();
+        let apple = FakeApple::new(vec![valid()]);
+        let mut out = Vec::new();
+        check_token(None, &path, &mut out, &|t| apple.check(t)).unwrap();
+        assert_eq!(*apple.asked.borrow(), vec![token.clone()], "the same token: no new sign-in");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("It is encrypted now") && out.contains("it may have been seen: run `prestissimo setup`"), "{out}");
+        assert_eq!(saved_token(&path), token, "and it is encrypted now");
+        assert_no_leak(&out, &token);
+        // Said again at the next check, until a sign-in saves a new token.
+        let mut out = Vec::new();
+        check_token(None, &path, &mut out, &|t| FakeApple::new(vec![valid()]).check(t)).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("it may have been seen"));
+        save_token(&path, &token).unwrap();
+        let mut out = Vec::new();
+        check_token(None, &path, &mut out, &|t| FakeApple::new(vec![valid()]).check(t)).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("It is encrypted, so only your Windows account can read it."));
+        assert_eq!(dir.names(), ["user-token.txt"]);
+
+        // Encrypted by another account (a master key this account does not have): refused, in
+        // words, before Apple is asked.
+        save_token(&path, &token).unwrap();
+        let mut blob = fs::read(&path).unwrap();
+        for b in &mut blob[24..40] {
+            *b ^= 0x5a;
+        }
+        fs::write(&path, &blob).unwrap();
+        let never = |_: &str| -> Result<TokenStatus> { panic!("Apple must not be asked") };
+        let e = check_token(None, &path, &mut Vec::new(), &never).unwrap_err();
+        let said = e.to_string();
+        assert!(said.contains("was encrypted by another Windows account or on another PC") && said.contains("prestissimo setup"), "{said}");
+        // PRESTISSIMO_USER_TOKEN still wins over it.
+        let apple = FakeApple::new(vec![valid()]);
+        check_token(Some(Secret::from(token.clone())), &path, &mut Vec::new(), &|t| apple.check(t)).unwrap();
+
+        // A file this account may not open (a profile moved or restored with another account's
+        // access lists keeps them): refused the same way, before Apple is asked, and a sign-in's
+        // save replaces it.
+        #[cfg(windows)]
+        {
+            fs::remove_file(&path).unwrap();
+            let mut denied = private::create_with_sddl(&path, "D:P(A;;FA;;;SY)").unwrap();
+            denied.write_all(&prestissimo_secrets::encrypt(token.as_bytes()).unwrap()).unwrap();
+            drop(denied);
+            let said = check_token(None, &path, &mut Vec::new(), &never).unwrap_err().to_string();
+            assert!(said.starts_with(&format!("could not read {}: ", path.display())), "{said}");
+            assert!(said.ends_with("Run `prestissimo setup` to sign in again."), "{said}");
+            save_token(&path, &token).unwrap();
+            assert_eq!(saved_token(&path), token);
+        }
+    }
+
     // -- saving the token ----------------------------------------------------------------------
 
     #[test]
@@ -4239,9 +4094,9 @@ mod tests {
         let path = dir.join("user-token.txt");
         let (a, b) = (fake_token(400, 12), fake_token(420, 13));
         save_token(&path, &a).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), a);
+        assert_eq!(saved_token(&path), a);
         save_token(&path, &b).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), b);
+        assert_eq!(saved_token(&path), b);
         assert_eq!(dir.names(), ["user-token.txt"]);
         // A failed save (the target is a folder) leaves no temp file behind.
         let blocked = dir.join("blocked");
@@ -4934,6 +4789,12 @@ mod web_tests {
         }
     }
 
+    /// A relay file as saved: encrypted to this Windows account, and what it decrypts to.
+    fn relay_file(path: &Path) -> RelayFile {
+        assert!(prestissimo_secrets::is_encrypted_file(path).unwrap(), "{} is saved encrypted", path.display());
+        RelayFile::parse(&prestissimo_secrets::read(path).unwrap().expect("a relay file").into_string().unwrap()).unwrap()
+    }
+
     /// An installed prestissimo (prestissimo.exe, prestissimo-relay.exe and the relay folder) in a temporary folder.
     fn installed(temp: &Temp) -> WebPlaces {
         let programs = temp.0.join("Programs").join("prestissimo");
@@ -5168,7 +5029,7 @@ mod web_tests {
         let run_key = FakeRunKey::default();
         let out = connect_web(&places, &programs, &run_key).unwrap();
 
-        let file = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let file = relay_file(&places.relay_json);
         let worker = file.worker.clone();
         assert!(is_worker_name(&worker), "{worker}");
         assert_eq!(
@@ -5228,11 +5089,11 @@ mod web_tests {
         let first = FakePrograms::default();
         let run_key = FakeRunKey::default();
         connect_web(&places, &first, &run_key).unwrap();
-        let before = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let before = relay_file(&places.relay_json);
 
         let again = FakePrograms { running: Cell::new(true), ..FakePrograms::default() };
         let out = connect_web(&places, &again, &run_key).unwrap();
-        let after = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let after = relay_file(&places.relay_json);
         assert_eq!(after, before, "same Worker, secret and code");
         assert!(!again.lines().iter().any(|l| l.starts_with("npm") || l.contains("login")), "{:?}", again.lines());
         assert!(again.started.borrow().is_empty(), "the running prestissimo-relay picks up relay.json itself");
@@ -5254,17 +5115,27 @@ mod web_tests {
         fs::create_dir_all(places.relay_json.parent().unwrap()).unwrap();
         // A plain file takes its folder's access list: not owner-only.
         fs::write(&places.relay_json, old.to_json()).unwrap();
+        // The first read (prestissimo-relay's at sign-in, or this one) encrypts it, and notes
+        // that its secrets may have been seen, so they are still told apart once it is encrypted.
+        let mut shown = Vec::new();
+        show_code(&places, &mut shown).unwrap();
+        let shown = text(shown);
+        assert!(shown.contains("Other accounts on this PC can open") && shown.contains("could while it was plain text"), "{shown}");
+        assert_eq!(relay_file(&places.relay_json), old, "encrypted, with the secrets it had");
+        assert!(private::is_owner_only(&places.relay_json).unwrap() && prestissimo_secrets::may_have_been_seen(&places.relay_json));
         // A prestissimo update brought a newer lock file.
         let lock = fs::File::options().write(true).open(places.worker_dir.as_ref().unwrap().join("package-lock.json")).unwrap();
         lock.set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
         drop(lock);
         let programs = FakePrograms::default();
         connect_web(&places, &programs, &FakeRunKey::default()).unwrap();
-        let new = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let new = relay_file(&places.relay_json);
         assert_eq!(new.worker, old.worker, "the same Worker");
         assert_ne!(new.relay_secret, old.relay_secret);
         assert_ne!(new.approval_code, old.approval_code);
         assert!(private::is_owner_only(&places.relay_json).unwrap());
+        assert!(!prestissimo_secrets::may_have_been_seen(&places.relay_json), "new secrets have been seen by nobody");
+        assert_eq!(fs::read_dir(places.relay_json.parent().unwrap()).unwrap().count(), 1, "relay.json alone: {:?}", places.relay_json.parent());
         assert_eq!(programs.lines()[0], "npm.cmd ci --no-audit --no-fund");
     }
 
@@ -5283,7 +5154,7 @@ mod web_tests {
         let run_key = FakeRunKey::default();
         let e = format!("{:#}", connect_web(&places, &programs, &run_key).unwrap_err());
         let code = programs.input_for("APPROVAL_CODE");
-        let worker = RelayFile::parse(&fs::read_to_string(places.unfinished()).unwrap()).unwrap().worker;
+        let worker = relay_file(&places.unfinished()).worker;
         assert!(e.contains(&format!("Setting APPROVAL_CODE on the Worker {worker} failed")), "{e}");
         assert!(e.contains("CLOUDFLARE_ACCOUNT_ID") && e.contains("More than one account"), "the hint reaches a failed secret put: {e}");
         assert!(!e.contains(&code), "the code Wrangler echoed is cut out: {e}");
@@ -5336,7 +5207,7 @@ mod web_tests {
             ..FakePrograms::default()
         };
         let e = format!("{:#}", connect_web(&places, &failing, &run_key).unwrap_err());
-        let pending = RelayFile::parse(&fs::read_to_string(places.unfinished()).unwrap()).unwrap();
+        let pending = relay_file(&places.unfinished());
         let worker = pending.worker.clone();
         assert!(is_worker_name(&worker), "{worker}");
         assert!(failing.lines().contains(&format!("npx.cmd wrangler secret put APPROVAL_CODE --name {worker}")), "{:?}", failing.lines());
@@ -5354,7 +5225,7 @@ mod web_tests {
         // The retry finishes the same Worker with the same secrets: no second Worker.
         let retry = FakePrograms::default();
         connect_web(&places, &retry, &run_key).unwrap();
-        let file = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let file = relay_file(&places.relay_json);
         assert_eq!(file.worker, worker, "the same Worker");
         assert_eq!((&file.relay_secret, &file.approval_code), (&pending.relay_secret, &pending.approval_code), "the same secrets");
         let named: Vec<String> = retry.lines().into_iter().filter(|l| l.contains("--name")).collect();
@@ -5370,7 +5241,7 @@ mod web_tests {
         let run_key = FakeRunKey::default();
         let failing = FakePrograms { deploy: Some((false, "X [ERROR] Something else went wrong".into())), ..FakePrograms::default() };
         connect_web(&places, &failing, &run_key).unwrap_err();
-        let worker = RelayFile::parse(&fs::read_to_string(places.unfinished()).unwrap()).unwrap().worker;
+        let worker = relay_file(&places.unfinished()).worker;
         let mut out = Vec::new();
         remove_web(&places, &failing, &run_key, &mut out).unwrap();
         let out = text(out);
@@ -5434,7 +5305,7 @@ mod web_tests {
         assert_eq!(web_status_line(&places, &programs, &run_key), "not set up: run `prestissimo connect claude-web`");
 
         connect_web(&places, &programs, &run_key).unwrap();
-        let file = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let file = relay_file(&places.relay_json);
 
         let mut out = Vec::new();
         show_code(&places, &mut out).unwrap();
@@ -5484,13 +5355,13 @@ mod web_tests {
         assert!(e.contains("not set up"), "{e}");
         assert!(programs.calls.borrow().is_empty(), "nothing runs before setup");
         connect_web(&places, &programs, &run_key).unwrap();
-        let before = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let before = relay_file(&places.relay_json);
 
         let programs = FakePrograms { running: Cell::new(true), ..FakePrograms::default() };
         let mut out = Vec::new();
         new_code_web(&places, &programs, &mut out).unwrap();
         let out = text(out);
-        let after = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let after = relay_file(&places.relay_json);
         assert!(is_approval_code(&after.approval_code), "{after:?}");
         assert_ne!(after.approval_code, before.approval_code, "a new code");
         assert_eq!(RelayFile { approval_code: before.approval_code.clone(), ..after.clone() }, before, "and nothing else changed");
@@ -5519,7 +5390,7 @@ mod web_tests {
         let e = format!("{:#}", new_code_web(&places, &refusing, &mut Vec::new()).unwrap_err());
         let tried = refusing.input_for("APPROVAL_CODE");
         assert!(e.contains("did not change") && !e.contains(&tried) && !e.contains(&after.approval_code), "{e}");
-        assert_eq!(RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap(), after, "relay.json is untouched");
+        assert_eq!(relay_file(&places.relay_json), after, "relay.json is untouched");
         assert!(!refusing.lines().iter().any(|l| l.contains("revoke-all")), "{:?}", refusing.lines());
 
         // A relay.json other accounts can read: a full setup replaces both secrets instead.
@@ -5529,6 +5400,41 @@ mod web_tests {
         let e = format!("{:#}", new_code_web(&places, &readable, &mut Vec::new()).unwrap_err());
         assert!(e.contains("Other accounts") && e.contains("prestissimo connect claude-web"), "{e}");
         assert!(readable.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_plain_relay_json_from_an_earlier_release_is_encrypted_and_keeps_its_secrets() {
+        let temp = Temp::new("plain");
+        let places = installed(&temp);
+        let old = RelayFile {
+            url: "https://prestissimo-relay-qwerty.jane-doe.workers.dev".into(),
+            relay_secret: "B".repeat(43),
+            approval_code: "ABCDEFGHJKMNPQRS".into(),
+            worker: "prestissimo-relay-qwerty".into(),
+        };
+        // As an earlier release wrote it: plain, in a file only this account can open.
+        fs::create_dir_all(places.relay_json.parent().unwrap()).unwrap();
+        let mut f = private::create_new(&places.relay_json).unwrap();
+        f.write_all(old.to_json().as_bytes()).unwrap();
+        drop(f);
+        let mut shown = Vec::new();
+        show_code(&places, &mut shown).unwrap();
+        let shown = text(shown);
+        assert!(shown.contains(&grouped_code(&old.approval_code)) && !shown.contains("Other accounts"), "{shown}");
+        assert_eq!(relay_file(&places.relay_json), old, "encrypted now, with the same secrets: nobody signs in again");
+        assert!(private::is_owner_only(&places.relay_json).unwrap());
+        assert_eq!(fs::read_dir(places.relay_json.parent().unwrap()).unwrap().count(), 1, "no temporary file is left");
+
+        // Encrypted by another account (a master key this account does not have): said in words,
+        // and a new setup starts afresh with new secrets.
+        let mut blob = fs::read(&places.relay_json).unwrap();
+        for b in &mut blob[24..40] {
+            *b ^= 0x5a;
+        }
+        fs::write(&places.relay_json, &blob).unwrap();
+        let e = format!("{:#}", show_code(&places, &mut Vec::new()).unwrap_err());
+        assert!(e.contains("was encrypted by another Windows account or on another PC"), "{e}");
+        assert!(web_status_line(&places, &FakePrograms::default(), &FakeRunKey::default()).contains("another Windows account"));
     }
 
     // -- prestissimo-relay's single-instance mutex, across processes ------------------------------------

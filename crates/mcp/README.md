@@ -129,9 +129,13 @@ claude.ai calls connectors from Anthropic's servers, so it reaches prestissimo t
 all (docs/setup.md). `prestissimo-relay.exe` is the PC end, built from this crate (`src/bin/prestissimo-relay.rs`,
 `src/relay/`), against the fixed wire contract in docs/remote-mcp.md:
 
-- It reads `%APPDATA%\prestissimo\relay.json` (the Worker's address and the relay secret) and refuses to
-  run when other accounts can read that file. One it cannot read yet (a scanner holding it at
-  sign-in, say) is tried again on the backoff schedule below.
+- It reads `%APPDATA%\prestissimo\relay.json` (the Worker's address and the relay secret, encrypted to
+  the Windows account with DPAPI) and refuses to run when other accounts can open that file, or when
+  another account (or this one on another PC) encrypted it. A plain relay.json from an earlier
+  release is encrypted as it is read, whoever could open it; one other accounts could open is
+  refused from then on (its secrets may have been seen), until `prestissimo connect claude-web` makes
+  new ones. One it cannot read or decrypt yet (a scanner holding it at sign-in, Windows' data
+  protection not ready, say) is tried again on the backoff schedule below.
 - It keeps a WebSocket to `wss://<worker>/relay/connect` up, authenticated with the relay secret
   as a bearer token (TLS with the Mozilla roots; plain `ws://` only for a Worker on this PC, such
   as `wrangler dev`). It sends `{"type":"ping"}` every 30 seconds, takes a link that has said
@@ -156,13 +160,14 @@ all (docs/setup.md). `prestissimo-relay.exe` is the PC end, built from this crat
 
 The catalogue tools (`search_catalog`, `recently_played`, `play` when your library has no match,
 `play` by `catalog_id`) and playback itself need your Apple Music user token, the same one `prestissimo`
-uses: the `media-user-token` cookie from music.apple.com, saved as the only line of
+uses: the `media-user-token` cookie from music.apple.com, which `prestissimo setup` saves, encrypted to the
+Windows account, in
 
 ```
 %APPDATA%\prestissimo\user-token.txt
 ```
 
-(or in the `PRESTISSIMO_USER_TOKEN` environment variable). prestissimo-mcp never prints, logs or returns it.
+(or in the `PRESTISSIMO_USER_TOKEN` environment variable, which wins). prestissimo-mcp never prints, logs or returns it.
 
 ## Environment
 
