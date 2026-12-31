@@ -6,7 +6,8 @@
 //! last, with the usual rules for books; the download service ([`Downloads`]), which fetches a
 //! plugin's files into its own data folder; watching ([`WatchHub`]), which tells the plugins that
 //! watch each change of what plays, from every source; and storage ([`Storage`]), a plugin's
-//! settings and its secrets (in a file only the user's account can open, [`private_file`]).
+//! settings and its secrets (encrypted to the user's Windows account, in a file only that account
+//! can open: prestissimo-secrets, whose owner-only rule [`private_file`] re-exports).
 //!
 //! - Plugin code: `%LOCALAPPDATA%\prestissimo\plugins\<id>\`, a `manifest.toml` and the DLL
 //!   ([`plugins_dir`]).

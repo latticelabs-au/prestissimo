@@ -15,6 +15,8 @@ prestissimo-bookplayer = { path = "../bookplayer" }
 prestissimo-sources = { path = "../sources" }
 # The songs those give.
 prestissimo-apple = { path = "../apple" }
+# Plugins' secrets, encrypted to the Windows account in files only it can open (storage.rs).
+prestissimo-secrets = { path = "../secrets" }
 libloading = "0.8"
 # The download service: the platform verifier trusts what Windows trusts, as Media Foundation does.
 ureq = { version = "3", features = ["platform-verifier"] }
@@ -25,10 +27,6 @@ serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 serde_json = "1"
 toml = "1"
-
-[target.'cfg(windows)'.dependencies]
-# Secrets in files only the user's account can open (private_file.rs).
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # A library synced as the player syncs it, for the searches plugins make.

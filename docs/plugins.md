@@ -548,8 +548,12 @@ without one cannot be played). Anything that cannot be done is `ControlAnswer::E
 - Settings live in `settings.json` in that folder: JSON values by key, written whole on each
   change through a new file renamed over it. A file that is not JSON (edited by hand) is moved
   aside to `.bad`, and the plugin starts with no settings.
-- Secrets live in `secrets.json`, a file only the user's account can open from the moment it
-  exists. A secret's text is never logged, and its Debug form never shows it.
+- Secrets live in `secrets.json`, encrypted to the user's Windows account (Windows' data
+  protection, DPAPI), in a file only that account can open from the moment it exists. A copy of
+  it is of no use to another account or on another PC. One that another account, or this account
+  on another PC, encrypted is moved aside to `secrets.json.bad`, and the plugin starts with no
+  secrets: ask for the sign-in again. A secret's text is never logged, and its Debug form never
+  shows it.
 - `settings_form(form)` gives the plugin a page under Settings › Plugins › <its name>, built from a
   form block. Enter on the plugin in Settings opens it; Enter there sends `Event::Settings` with
   every field's value, and Esc goes back. Show the form again after a submit, with a `message`
