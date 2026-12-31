@@ -237,6 +237,11 @@ pub(crate) struct Shared {
     /// The player asked for the icon by the clock ([`MediaKeys::add_tray`]), maybe before the
     /// window existed: the thread adds it as soon as it can, and again when Explorer restarts.
     tray_wanted: AtomicBool,
+    /// An ask for the icon that the thread has not taken yet ([`Shared::take_tray_ask`]). An ask
+    /// made as the window starts can be seen both by the thread's look at what was asked before its
+    /// window existed and as the message it posted: whichever comes first takes it, and the other
+    /// finds nothing to do, so the shell is asked once.
+    tray_asked: AtomicBool,
     /// The icon shows. Changes of the tooltip are forwarded for it even while SMTC is off.
     tray_up: AtomicBool,
     /// The failures the icon has said ([`Shared::notify`]), each by its words: one is said once
@@ -246,7 +251,7 @@ pub(crate) struct Shared {
     /// What the icon is to say by a balloon and has not yet, for the window's thread to take: it
     /// stays here while the icon does not show (Explorer is not up yet, the add was refused), until
     /// it does.
-    notices: Mutex<VecDeque<String>>,
+    notices: Mutex<Notices>,
     /// Explorer's side of the icon; None is the real one. The tests give their own, so that none
     /// of them puts an icon in the real notification area.
     #[cfg(windows)]
@@ -254,6 +259,34 @@ pub(crate) struct Shared {
     /// For tests: SMTC "fails to come up" with this reason, before anything registers with it.
     #[cfg(test)]
     fail_overlay: Option<String>,
+    /// For tests: run on the window's thread just after it publishes its window, before it says it is
+    /// up and looks at what was asked before the window existed. An ask made here posts its message
+    /// and is seen by that look as well.
+    #[cfg(all(test, windows))]
+    published: Option<Published>,
+}
+
+/// The words the icon is to say ([`Shared::notices`]), and whether a message was posted for some
+/// that the window's thread has not looked at yet.
+#[derive(Debug, Default)]
+struct Notices {
+    /// In the order they were asked.
+    waiting: VecDeque<String>,
+    /// Words were asked for since the thread last looked at what waits (with a message, if the
+    /// window was up). Every look takes it: words asked for before a look are seen by that look,
+    /// and their message then finds nothing to do, so the shell is not asked for them twice.
+    asked: bool,
+}
+
+/// What a test runs on the window's thread as it publishes its window ([`Shared::published`]).
+#[cfg(all(test, windows))]
+struct Published(Box<dyn Fn(&Shared) + Send + Sync>);
+
+#[cfg(all(test, windows))]
+impl std::fmt::Debug for Published {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Published")
+    }
 }
 
 impl Shared {
@@ -264,13 +297,35 @@ impl Shared {
         Shared { shell: Some(shell), fail_overlay: Some("SMTC is not used by this test".into()), ..Shared::default() }
     }
 
+    /// For tests: `run` is run on the window's thread just after it publishes its window, before it
+    /// says it is up (so the start waits for it) and looks at what was asked before the window
+    /// existed.
+    #[cfg(all(test, windows))]
+    pub(crate) fn on_published(self, run: impl Fn(&Shared) + Send + Sync + 'static) -> Shared {
+        Shared { published: Some(Published(Box::new(run))), ..self }
+    }
+
+    /// Whether the window is up, for a test that asks while it starts.
+    #[cfg(all(test, windows))]
+    pub(crate) fn has_window(&self) -> bool {
+        lock(&self.window).is_some()
+    }
+
     /// Asks for the icon by the clock. It never waits: the window thread adds it, now if the
     /// window is up and as soon as it is otherwise.
     pub(crate) fn add_tray(&self) {
-        // The order matters: the thread sets its window and then looks at this flag, so one of
-        // the two sees the other (the window is set under the lock `post` takes).
         self.tray_wanted.store(true, Ordering::Release);
+        // The order matters: the thread sets its window and then takes this ask, so one of the two
+        // sees the other (the window is set under the lock `post` takes). An ask made in between is
+        // seen by both, and taken by whichever comes first.
+        self.tray_asked.store(true, Ordering::Release);
         self.post(platform::WM_TRAY_ADD);
+    }
+
+    /// Takes the ask for the icon: true once per ask (or per asks that came together), for the
+    /// first of the thread's look as its window comes up and the message the ask posted.
+    fn take_tray_ask(&self) -> bool {
+        self.tray_asked.swap(false, Ordering::AcqRel)
     }
 
     /// Asks the icon to say a failure of the player by a balloon: once per cause (the same words
@@ -285,19 +340,31 @@ impl Shared {
         {
             let told = lock(&self.told);
             let mut notices = lock(&self.notices);
-            if told.contains(text) || notices.iter().any(|waiting| waiting == text) {
+            if told.contains(text) || notices.waiting.iter().any(|waiting| waiting == text) {
                 return false;
             }
-            notices.push_back(text.to_owned());
+            notices.waiting.push_back(text.to_owned());
+            // Under the same lock as the words: the thread's next look at what waits sees them and
+            // takes this ask with them, so their message is taken once.
+            notices.asked = true;
         }
         // No window yet: the thread takes what waits as its window comes up.
         self.post(platform::WM_TRAY_NOTICE);
         true
     }
 
-    /// The words that wait to be said, the first of them: None when none wait.
+    /// The words that wait to be said, the first of them: None when none wait. Looking takes the
+    /// ask for words that came before ([`Notices::asked`]): this look sees them.
     fn waiting_notice(&self) -> Option<String> {
-        lock(&self.notices).front().cloned()
+        let mut notices = lock(&self.notices);
+        notices.asked = false;
+        notices.waiting.front().cloned()
+    }
+
+    /// Takes the ask a `WM_TRAY_NOTICE` was posted for: false when a look at what waits came since
+    /// and saw its words.
+    fn take_notice_ask(&self) -> bool {
+        std::mem::take(&mut lock(&self.notices).asked)
     }
 
     /// A balloon was shown for `text`: its cause is used up. Marked said before it leaves the line, so
@@ -306,7 +373,7 @@ impl Shared {
         let mut told = lock(&self.told);
         let mut notices = lock(&self.notices);
         told.insert(text.to_owned());
-        notices.retain(|waiting| waiting != text);
+        notices.waiting.retain(|waiting| waiting != text);
     }
 
     /// Why SMTC must fail to come up (tests only); None: bring it up.
@@ -741,21 +808,29 @@ mod platform {
                 let state = Rc::new(State::new(hwnd, notifier, rx, shared.clone(), report));
                 STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
                 *lock(&shared.window) = Some(hwnd.0 as isize);
+                #[cfg(test)]
+                if let Some(published) = &shared.published {
+                    (published.0)(shared.as_ref());
+                }
                 let _ = ready.send(Ok(()));
                 drop(ready);
-                // What was asked before the window existed: the channel's changes, and the icon.
-                // (A request made after the window was set posts a message; one made before it was
-                // set is seen here, as the flag is set before the window is looked at.)
+                // What was asked before the window existed: the channel's changes, the icon and the
+                // failures to say. A request made after the window was set posts a message; one made
+                // before it was set is seen here, as it is noted before the window is looked at. One
+                // made in between is seen both here and as its message, and taken by whichever comes
+                // first (the channel is drained, the asks are swapped out), so it is done once.
                 state.show();
                 // (Adding the icon says what it was asked to say before the window existed.)
-                if shared.tray_wanted.load(Ordering::Acquire) {
+                if shared.take_tray_ask() {
                     state.add_tray();
+                }
+                if shared.take_notice_ask() {
+                    state.show_notices();
                 }
                 // Windows is asked to say when the person comes back (see super::Presence) only
                 // once the loop reaches this message, after what was queued as the thread started:
-                // the start stays as it was, with nothing slow between publishing the window and
-                // the look at what was asked before it existed (a request made in between would be
-                // seen both there and as its message).
+                // nothing slow comes between publishing the window and the look at what was asked
+                // before it existed.
                 unsafe {
                     let _ = PostMessageW(Some(hwnd), WM_PRESENCE, WPARAM(0), LPARAM(0));
                 }
@@ -909,8 +984,18 @@ mod platform {
         fn message(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
             match msg {
                 WM_SHOW => self.show(),
-                WM_TRAY_ADD => self.add_tray(),
-                WM_TRAY_NOTICE => self.show_notices(),
+                // An ask taken already is not done again: by the look as the window came up, or for
+                // words to say, by any look at what waits since they were asked.
+                WM_TRAY_ADD => {
+                    if self.shared.take_tray_ask() {
+                        self.add_tray();
+                    }
+                }
+                WM_TRAY_NOTICE => {
+                    if self.shared.take_notice_ask() {
+                        self.show_notices();
+                    }
+                }
                 WM_TRAY => self.on_tray(wparam, lparam),
                 WM_TRAY_MENU => self.show_menu(wparam, true),
                 // Windows changed a setting: only the colours matter, and only for the icon.
@@ -1039,7 +1124,9 @@ mod platform {
         /// refused) stays asked, with what comes after it, and is shown as the icon shows (see
         /// [`State::add_tray`]): the cause is used up only by a balloon that was shown. A balloon
         /// the shell takes may still not be seen (a quiet hour, an icon that is hidden): that is the
-        /// shell's, and the failure is on the status line and in the log besides.
+        /// shell's, and the failure is on the status line and in the log besides. Each look at what
+        /// waits takes the asks for the words it sees ([`super::Notices::asked`]), so their
+        /// messages find nothing to do and the shell is not asked for them a second time.
         fn say_waiting(&self) {
             while let Some(text) = self.shared.waiting_notice() {
                 if !self.icon.borrow_mut().balloon(tray::BALLOON_TITLE, &text) {
