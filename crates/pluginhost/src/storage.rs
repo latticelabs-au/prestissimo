@@ -107,7 +107,11 @@ fn read_secrets<T: DeserializeOwned + Default>(path: &Path, note: &mut Option<St
             })?;
             Ok(T::default())
         }
-        Err(prestissimo_secrets::Error::Io(_, e)) => Err(format!("Prestissimo could not read {}: {}.", name(path), plain(&e))),
+        // Kept as it is: a moment's failure passes, and a file this account may not open is not
+        // moved aside without asking.
+        Err(prestissimo_secrets::Error::Io(_, e) | prestissimo_secrets::Error::Unreadable(_, e)) => {
+            Err(format!("Prestissimo could not read {}: {}.", name(path), plain(&e)))
+        }
     }
 }
 

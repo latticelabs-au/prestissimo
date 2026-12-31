@@ -106,15 +106,20 @@ fn zero(bytes: &mut [u8]) {
     }
 }
 
-/// Why a secret file could not be read. Neither form ever holds the secret.
+/// Why a secret file could not be read. No form ever holds the secret.
 #[derive(Debug)]
 pub enum Error {
     /// The file is encrypted, but not for this Windows account on this PC: another account, or
     /// this account on another PC, encrypted it (or it is damaged). Only a new secret helps.
     NotThisAccount(PathBuf),
-    /// The file could not be read, or not decrypted just now (Windows' data protection failing
-    /// for a moment: no memory, its service not answering, a profile not loaded yet at sign-in).
-    /// Reading it again may work.
+    /// The file is there, but this account cannot read it, and that does not pass by itself: it
+    /// may not open it (a profile moved or restored with another account's access lists, say), or
+    /// something that is not a file is in its place. Only a new secret, saved over it, helps.
+    Unreadable(PathBuf, io::Error),
+    /// The file could not be read just now (another program holding it without sharing it, the
+    /// disk not ready, the system short of memory), or not decrypted just now (Windows' data
+    /// protection failing for a moment: no memory, its service not answering, a profile not loaded
+    /// yet at sign-in). Reading it again may work.
     Io(PathBuf, io::Error),
 }
 
@@ -122,6 +127,12 @@ impl Error {
     /// Whether this account can never read the file (see [`Error::NotThisAccount`]).
     pub fn is_not_this_account(&self) -> bool {
         matches!(self, Error::NotThisAccount(_))
+    }
+
+    /// Whether reading the file again may work ([`Error::Io`]). When not, only a new secret helps:
+    /// the file was encrypted for another account, or this account cannot read it.
+    pub fn may_pass(&self) -> bool {
+        matches!(self, Error::Io(..))
     }
 }
 
@@ -133,7 +144,7 @@ impl fmt::Display for Error {
                 "{} was encrypted by another Windows account or on another PC, so this account cannot read it",
                 path.display()
             ),
-            Error::Io(path, e) => write!(f, "could not read {}: {e}", path.display()),
+            Error::Unreadable(path, e) | Error::Io(path, e) => write!(f, "could not read {}: {e}", path.display()),
         }
     }
 }
@@ -142,7 +153,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::NotThisAccount(_) => None,
-            Error::Io(_, e) => Some(e),
+            Error::Unreadable(_, e) | Error::Io(_, e) => Some(e),
         }
     }
 }
@@ -169,7 +180,8 @@ impl Cipher for Dpapi {
 /// earlier release is read as it is, and rewritten encrypted, whoever could open it (should that
 /// fail, it is tried again at the next read); when other accounts could open it, the note
 /// [`may_have_been_seen`] reads is written first. A file this account cannot decrypt is
-/// [`Error::NotThisAccount`].
+/// [`Error::NotThisAccount`], one it cannot read for good [`Error::Unreadable`], and one it cannot
+/// read or decrypt just now [`Error::Io`].
 pub fn read(path: &Path) -> Result<Option<SecretBytes>, Error> {
     read_with(path, &Dpapi)
 }
@@ -224,11 +236,37 @@ fn not_for_this_account(e: &io::Error) -> bool {
     e.raw_os_error().is_some_and(|code| NOT_FOR_THIS_ACCOUNT.contains(&code))
 }
 
+/// What Windows answers for a file it cannot read just now: another program has it open and shares
+/// it with nobody, or has locked a part of it (a scan or a backup, say: ERROR_SHARING_VIOLATION,
+/// ERROR_LOCK_VIOLATION), the disk is not ready (ERROR_NOT_READY), the network to a redirected
+/// AppData failed (ERROR_UNEXP_NET_ERR, ERROR_NETNAME_DELETED), or the system is short of resources
+/// (ERROR_NO_SYSTEM_RESOURCES and the four quotas after it).
+const READ_MAY_PASS: [i32; 10] = [32, 33, 21, 59, 64, 1450, 1451, 1452, 1453, 1454];
+
+/// Whether a failure to read a secret file may pass by itself: [`READ_MAY_PASS`] on Windows, or a
+/// kind that means the same anywhere (no memory, interrupted, timed out, busy, the network down).
+/// Any other lasts, access denied first of all: a file whose access list names another account
+/// (a profile moved with its access lists) stays that way until a new secret replaces it.
+fn read_may_pass(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(e.kind(), OutOfMemory | Interrupted | TimedOut | WouldBlock | ResourceBusy | NetworkDown | NetworkUnreachable | HostUnreachable)
+        || (cfg!(windows) && e.raw_os_error().is_some_and(|code| READ_MAY_PASS.contains(&code)))
+}
+
+/// The error for a secret file at `path` that could not be read (other than not being there).
+fn read_failed(path: &Path, e: io::Error) -> Error {
+    if read_may_pass(&e) {
+        Error::Io(path.to_path_buf(), e)
+    } else {
+        Error::Unreadable(path.to_path_buf(), e)
+    }
+}
+
 fn read_with(path: &Path, cipher: &dyn Cipher) -> Result<Option<SecretBytes>, Error> {
     let bytes = match fs::read(path) {
         Ok(bytes) => SecretBytes(bytes),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Error::Io(path.to_path_buf(), e)),
+        Err(e) => return Err(read_failed(path, e)),
     };
     if is_encrypted(bytes.as_bytes()) {
         return match cipher.decrypt(bytes.as_bytes()) {
@@ -247,7 +285,7 @@ fn encrypt_if_plain_with(path: &Path, cipher: &dyn Cipher) -> Result<(), Error> 
         Ok(true) => Ok(()),
         Ok(false) => read_with(path, cipher).map(drop),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(Error::Io(path.to_path_buf(), e)),
+        Err(e) => Err(read_failed(path, e)),
     }
 }
 
@@ -441,6 +479,20 @@ mod tests {
         assert!(!owner_only::is_owner_only(path).unwrap());
     }
 
+    /// A file holding `bytes` that this account may not open: on Windows an access list that names
+    /// only SYSTEM, as a profile moved or restored with another account's access lists keeps;
+    /// elsewhere mode 000. False where nothing is denied to this account (root, say).
+    fn denied(path: &Path, bytes: &[u8]) -> bool {
+        #[cfg(windows)]
+        owner_only::create_with_sddl(path, "D:P(A;;FA;;;SY)").unwrap().write_all(bytes).unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(path, bytes).unwrap();
+            fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        }
+        fs::File::open(path).is_err()
+    }
+
     #[test]
     fn a_secret_round_trips_and_is_never_on_disk_as_it_is() {
         let dir = TempDir::new("round-trip");
@@ -584,9 +636,54 @@ mod tests {
         fs::create_dir_all(&path).unwrap();
         let e = read_with(&path, &ME).unwrap_err();
         assert!(!e.is_not_this_account() && e.to_string().starts_with(&format!("could not read {}", path.display())), "{e}");
+        // A folder in its place stays there: reading again does not help.
+        assert!(matches!(e, Error::Unreadable(..)) && !e.may_pass(), "{e:?}");
+        assert!(matches!(encrypt_if_plain_with(&path, &NeverDecrypts), Err(Error::Unreadable(..))));
         // Saving over a folder fails, and leaves no temporary file behind.
         assert!(write_with(&path, SECRET, &ME).is_err());
         assert_eq!(dir.names(), ["secrets.json"]);
+    }
+
+    #[test]
+    fn a_file_this_account_may_not_open_is_unreadable_for_good_and_a_new_secret_replaces_it() {
+        let dir = TempDir::new("denied");
+        let path = dir.0.join("user-token.txt");
+        if !denied(&path, &ME.encrypt(b"the-old-account's-made-up-secret").unwrap()) {
+            return;
+        }
+        let e = read_with(&path, &ME).unwrap_err();
+        assert!(matches!(e, Error::Unreadable(..)) && !e.may_pass() && !e.is_not_this_account(), "{e:?}");
+        assert!(e.to_string().starts_with(&format!("could not read {}: ", path.display())), "{e}");
+        assert!(matches!(encrypt_if_plain_with(&path, &NeverDecrypts), Err(Error::Unreadable(..))));
+        // The sign-in's save goes over it.
+        write_with(&path, SECRET, &ME).unwrap();
+        assert_eq!(read_with(&path, &ME).unwrap().unwrap().as_bytes(), SECRET);
+        assert!(owner_only::is_owner_only(&path).unwrap());
+        assert_eq!(dir.names(), ["user-token.txt"]);
+    }
+
+    #[test]
+    fn only_a_moments_failure_to_read_may_pass() {
+        use io::ErrorKind::*;
+        for kind in [OutOfMemory, Interrupted, TimedOut, WouldBlock, ResourceBusy, NetworkDown, NetworkUnreachable, HostUnreachable] {
+            assert!(read_may_pass(&io::Error::from(kind)), "{kind:?}");
+            assert!(read_failed(Path::new("x"), io::Error::from(kind)).may_pass(), "{kind:?}");
+        }
+        for kind in [PermissionDenied, IsADirectory, NotADirectory, InvalidFilename, InvalidData, Unsupported, Other] {
+            assert!(!read_may_pass(&io::Error::from(kind)), "{kind:?}");
+            assert!(!read_failed(Path::new("x"), io::Error::from(kind)).may_pass(), "{kind:?}");
+        }
+        // Windows' own: held by a program that shares it with nobody, a part locked, the disk not
+        // ready, the network to a redirected AppData failing, no resources. Access denied lasts.
+        #[cfg(windows)]
+        {
+            for code in [32, 33, 21, 59, 64, 1450, 1454] {
+                assert!(read_may_pass(&io::Error::from_raw_os_error(code)), "{code}");
+            }
+            for code in [5, 1920, 123] {
+                assert!(!read_may_pass(&io::Error::from_raw_os_error(code)), "{code}");
+            }
+        }
     }
 
     #[test]
@@ -684,6 +781,33 @@ mod tests {
             write(&path, SECRET).unwrap();
             assert!(!may_have_been_seen(&path));
             assert_eq!(dir.names(), ["user-token.txt"]);
+        }
+
+        #[test]
+        fn a_file_held_open_by_another_program_may_pass_and_reads_once_it_is_let_go() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let dir = TempDir::new("dpapi-held");
+            let path = dir.0.join("secrets.json");
+            write(&path, SECRET).unwrap();
+            // A scanner or a backup holding it and sharing it with nobody.
+            let held = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            let e = read(&path).unwrap_err();
+            assert!(matches!(&e, Error::Io(_, why) if why.raw_os_error() == Some(32)) && e.may_pass(), "{e:?}");
+            assert!(encrypt_if_plain(&path).unwrap_err().may_pass());
+            drop(held);
+            assert_eq!(read(&path).unwrap().unwrap().as_bytes(), SECRET);
+        }
+
+        #[test]
+        fn a_file_another_accounts_access_list_keeps_from_this_one_is_unreadable_and_replaced_by_a_save() {
+            let dir = TempDir::new("dpapi-denied");
+            let path = dir.0.join("user-token.txt");
+            assert!(denied(&path, &encrypt(b"the-old-account's-made-up-secret").unwrap()));
+            let e = read(&path).unwrap_err();
+            assert!(matches!(&e, Error::Unreadable(_, why) if why.kind() == io::ErrorKind::PermissionDenied) && !e.may_pass(), "{e:?}");
+            write(&path, SECRET).unwrap();
+            assert_eq!(read(&path).unwrap().unwrap().as_bytes(), SECRET);
+            assert!(owner_only::is_owner_only(&path).unwrap());
         }
 
         #[test]

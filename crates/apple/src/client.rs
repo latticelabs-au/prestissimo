@@ -406,13 +406,14 @@ pub fn has_user_token() -> bool {
 }
 
 /// Whether a user token is saved in `file` for this Windows account: one it reads, or one it
-/// cannot read just now (Windows' data protection or the disk failing for a moment), which is
-/// still there and needs no new sign-in. None, a blank one, and one another account or PC
-/// encrypted are no token: the sign-in replaces them.
+/// cannot read just now (another program holding the file, Windows' data protection failing for a
+/// moment), which is still there and needs no new sign-in. None, a blank one, one another account
+/// or PC encrypted, and one this account may not open (a profile moved with another account's
+/// access lists, say) are no token: the sign-in replaces them.
 pub fn has_saved_user_token(file: &Path) -> bool {
     match saved_user_token(file) {
         Ok(token) => token.is_some(),
-        Err(e) => matches!(e.downcast_ref::<prestissimo_secrets::Error>(), Some(prestissimo_secrets::Error::Io(..))),
+        Err(e) => e.downcast_ref::<prestissimo_secrets::Error>().is_some_and(prestissimo_secrets::Error::may_pass),
     }
 }
 
@@ -438,14 +439,15 @@ fn user_token_from(env: Option<String>, file: &Path) -> Result<Option<String>> {
 
 /// The user token saved in `file`, decrypted and trimmed; None when there is none. A plain file
 /// from an earlier release is read too, and encrypted as it is read, whoever could open it
-/// (prestissimo-secrets). The error for a token this Windows account cannot decrypt says to sign
-/// in again; one that cannot be read just now holds its [`prestissimo_secrets::Error::Io`]. No
-/// error holds the token.
+/// (prestissimo-secrets). The error for a token this Windows account cannot decrypt, or whose file
+/// it may not open, says to sign in again; one that cannot be read just now holds its
+/// [`prestissimo_secrets::Error`], whose [`may_pass`](prestissimo_secrets::Error::may_pass) is
+/// true. No error holds the token.
 pub fn saved_user_token(file: &Path) -> Result<Option<String>> {
     let secret = match prestissimo_secrets::read(file) {
         Ok(Some(secret)) => secret,
         Ok(None) => return Ok(None),
-        Err(e) if e.is_not_this_account() => {
+        Err(e) if !e.may_pass() => {
             bail!("the saved Apple Music user token cannot be used: {e}. Sign in again with `prestissimo setup`")
         }
         Err(e) => return Err(anyhow::Error::new(e).context("the saved Apple Music user token cannot be used")),
@@ -690,13 +692,74 @@ mod saved_token_tests {
 
     #[test]
     fn a_token_that_cannot_be_read_just_now_is_still_a_token() {
-        // A folder where the file should be stands in for one the disk will not give up now.
         let dir = folder("unreadable");
         let file = dir.join("user-token.txt");
-        std::fs::create_dir_all(&file).unwrap();
+        // On Windows, a scanner or a backup holding the file and sharing it with nobody.
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            prestissimo_secrets::write(&file, TOKEN.as_bytes()).unwrap();
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap()
+        };
+        // Elsewhere nothing decrypts DPAPI's blob, a failure that stands in for one that passes.
+        #[cfg(not(windows))]
+        someone_elses_token(&file);
         let e = saved_user_token(&file).unwrap_err();
-        assert!(format!("{e:#}").starts_with("the saved Apple Music user token cannot be used: could not read"), "{e:#}");
+        let said = format!("{e:#}");
+        assert!(said.starts_with("the saved Apple Music user token cannot be used: could not read"), "{said}");
+        assert!(!said.contains("prestissimo setup"), "nothing to sign in again for: {said}");
         assert!(has_saved_user_token(&file), "nothing opens the sign-in for it");
+        #[cfg(windows)]
+        {
+            drop(held);
+            assert_eq!(saved_user_token(&file).unwrap().as_deref(), Some(TOKEN), "read once it is let go");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A token file this account may not open: on Windows an access list that names only SYSTEM,
+    /// as a profile moved or restored with another account's access lists keeps; elsewhere mode
+    /// 000. False where nothing is denied to this account (root, say).
+    fn denied_token(file: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            let blob = prestissimo_secrets::encrypt(TOKEN.as_bytes()).unwrap();
+            let mut f = prestissimo_secrets::owner_only::create_with_sddl(file, "D:P(A;;FA;;;SY)").unwrap();
+            std::io::Write::write_all(&mut f, &blob).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            std::fs::write(file, TOKEN).unwrap();
+            std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+        }
+        std::fs::File::open(file).is_err()
+    }
+
+    #[test]
+    fn a_token_file_this_account_may_not_open_is_no_token_and_says_to_sign_in_again() {
+        let dir = folder("denied");
+        let file = dir.join("user-token.txt");
+        if denied_token(&file) {
+            let said = format!("{:#}", saved_user_token(&file).unwrap_err());
+            assert!(said.starts_with(&format!("the saved Apple Music user token cannot be used: could not read {}: ", file.display())), "{said}");
+            assert!(said.ends_with("Sign in again with `prestissimo setup`"), "{said}");
+            assert!(!said.contains(TOKEN), "{said}");
+            assert!(!has_saved_user_token(&file), "no token here: the sign-in opens");
+            // And the sign-in's save goes over it.
+            #[cfg(windows)]
+            {
+                prestissimo_secrets::write(&file, b"a-new-made-up-user-token").unwrap();
+                assert_eq!(saved_user_token(&file).unwrap().as_deref(), Some("a-new-made-up-user-token"));
+                assert!(has_saved_user_token(&file));
+            }
+        }
+        // Nor is a folder where the file should be a token.
+        let folder_there = dir.join("folder").join("user-token.txt");
+        std::fs::create_dir_all(&folder_there).unwrap();
+        assert!(format!("{:#}", saved_user_token(&folder_there).unwrap_err()).ends_with("Sign in again with `prestissimo setup`"));
+        assert!(!has_saved_user_token(&folder_there));
+        #[cfg(unix)]
+        let _ = std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

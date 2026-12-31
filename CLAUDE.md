@@ -486,16 +486,22 @@ Library crates:
   saves new secrets, and `prestissimo setup --check` says the token may have been seen. `write`
   removes the note, as `remove` does with the file. The plain file is replaced only while it still
   holds what was read, checked just before the rename; one program's changes take turns (a lock),
-  so a secret saved meanwhile in the same program is never replaced. `encrypt_if_plain` encrypts
-  without decrypting anything: the player that runs plugins has a worker pass every plugin's
-  `secrets.json` through it as it starts (`encrypt_plain_secrets`), those of plugins turned off or
-  removed included. A file this account cannot decrypt (DPAPI's NTE_BAD_KEY_STATE,
-  ERROR_INVALID_DATA or NTE_BAD_DATA) is `Error::NotThisAccount`, told in a plain sentence: the
-  token's readers then count no token (the app opens the sign-in), prestissimo-relay stops, and
-  the plugin host moves `secrets.json` aside to `.bad`. Any other failure to decrypt may pass
-  (`Error::Io`): the token still counts, prestissimo-relay tries again on its backoff, and the
-  plugin host keeps the file. Off Windows nothing is encrypted (its own tests use a stand-in
-  cipher).
+  so a secret saved meanwhile in the same program is never replaced. `encrypt_if_plain` encrypts without decrypting anything: the player that runs plugins
+  has a worker pass every plugin's `secrets.json` through it as it starts
+  (`encrypt_plain_secrets`), those of plugins turned off or removed included. A file this account
+  cannot decrypt (DPAPI's NTE_BAD_KEY_STATE, ERROR_INVALID_DATA or NTE_BAD_DATA) is
+  `Error::NotThisAccount`, told in a plain sentence: the token's readers then count no token (the
+  app opens the sign-in), prestissimo-relay stops, and the plugin host moves `secrets.json` aside
+  to `.bad`. A file this account cannot read for good (access denied, as for a profile moved with
+  another account's access lists, or a folder in its place) is `Error::Unreadable`: the token's
+  readers count no token either, and say to sign in again (the sign-in's save goes over it);
+  prestissimo-relay tries again on its backoff, and the plugin host keeps the file, never moving
+  it aside unasked. Only a failure that may pass is `Error::Io` (`Error::may_pass`): a failure to
+  decrypt other than those three, or to read that Windows may allow in a moment (`READ_MAY_PASS`:
+  another program holding the file unshared or locked, the disk not ready, a redirected AppData's
+  network, no memory or resources). The token still counts then, prestissimo-relay tries again on
+  its backoff, and the plugin host keeps the file. Off Windows nothing is encrypted (its own tests
+  use a stand-in cipher).
 - `prestissimo-media`: fMP4 and CENC parsing plus Windows PlayReady and a protected Media Foundation
   source. Vendored from snowlark under MPL-2.0; the four files listed in `crates/media/NOTICE.md`
   stay as vendored, bar the changes that file lists. The rest of the repo is AGPL-3.0-only with the plugin exception

@@ -807,7 +807,9 @@ pub(crate) fn check_token(env: Option<Secret>, path: &Path, out: &mut dyn Write,
                     Secret::from(secret.into_string().ok_or_else(|| anyhow!("{} is not text. Run `prestissimo setup`.", path.display()))?)
                 }
                 Ok(None) => bail!("No Apple Music token is set up. Run `prestissimo setup`."),
-                Err(e) if e.is_not_this_account() => bail!("{e}. Run `prestissimo setup` to sign in again."),
+                // Encrypted by another account or on another PC, or a file this account may not
+                // open: only a new sign-in helps.
+                Err(e) if !e.may_pass() => bail!("{e}. Run `prestissimo setup` to sign in again."),
                 Err(e) => return Err(anyhow::Error::new(e)),
             };
             writeln!(out, "Token: saved in {}", path.display())?;
@@ -4066,6 +4068,22 @@ mod tests {
         // PRESTISSIMO_USER_TOKEN still wins over it.
         let apple = FakeApple::new(vec![valid()]);
         check_token(Some(Secret::from(token.clone())), &path, &mut Vec::new(), &|t| apple.check(t)).unwrap();
+
+        // A file this account may not open (a profile moved or restored with another account's
+        // access lists keeps them): refused the same way, before Apple is asked, and a sign-in's
+        // save replaces it.
+        #[cfg(windows)]
+        {
+            fs::remove_file(&path).unwrap();
+            let mut denied = private::create_with_sddl(&path, "D:P(A;;FA;;;SY)").unwrap();
+            denied.write_all(&prestissimo_secrets::encrypt(token.as_bytes()).unwrap()).unwrap();
+            drop(denied);
+            let said = check_token(None, &path, &mut Vec::new(), &never).unwrap_err().to_string();
+            assert!(said.starts_with(&format!("could not read {}: ", path.display())), "{said}");
+            assert!(said.ends_with("Run `prestissimo setup` to sign in again."), "{said}");
+            save_token(&path, &token).unwrap();
+            assert_eq!(saved_token(&path), token);
+        }
     }
 
     // -- saving the token ----------------------------------------------------------------------

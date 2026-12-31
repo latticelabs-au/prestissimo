@@ -196,6 +196,36 @@ fn a_plain_secrets_json_from_an_earlier_release_is_encrypted_and_another_account
     assert!(!all.contains(SECRET) && !all.contains("a-new-sign-in"), "{all}");
 }
 
+#[cfg(windows)]
+#[test]
+fn a_secrets_json_this_account_may_not_open_is_left_where_it_is() {
+    // A profile moved or restored with another account's access lists keeps them: the file names
+    // only another account. It is not moved aside without asking, and nothing is saved over it.
+    let root = folder("denied_secrets");
+    let data = root.join("data").join("keeper");
+    std::fs::create_dir_all(&data).unwrap();
+    let secrets = data.join("secrets.json");
+    let blob = prestissimo_secrets::encrypt(format!("{{\"token\": \"{SECRET}\"}}").as_bytes()).unwrap();
+    let mut f = prestissimo_secrets::owner_only::create_with_sddl(&secrets, "D:P(A;;FA;;;SY)").unwrap();
+    std::io::Write::write_all(&mut f, &blob).unwrap();
+    drop(f);
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let services = make_services(&root, &logs);
+    let runner = start(&root, "keeper", "first", &services);
+    let vtable = runner.host_vtable();
+    assert_eq!(call(vtable, &HostCall::Secret { key: "token".into() }), HostAnswer::Secret(None));
+    let set = HostCall::SetSecret { key: "token".into(), value: Some(Hidden("a-new-sign-in".into())) };
+    match call(vtable, &set) {
+        HostAnswer::Refused(why) => assert!(why.starts_with("Prestissimo could not read secrets.json: ") && !why.contains("a-new-sign-in"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    runner.quit(Duration::from_secs(2));
+    assert!(std::fs::File::open(&secrets).is_err(), "left as it was");
+    assert!(!data.join("secrets.json.bad").exists());
+    let all = logs.lock().unwrap().join("\n");
+    assert!(!all.contains(SECRET) && !all.contains("a-new-sign-in"), "{all}");
+}
+
 #[test]
 fn every_plain_secrets_json_is_encrypted_at_a_start_even_a_turned_off_plugins() {
     // Plugins no Runner starts: one turned off, one removed (its data stays), one already

@@ -98,7 +98,10 @@ have been seen: sign in again with `prestissimo setup` to replace it. Until then
 `user-token.txt.exposed`, sits beside the file.
 
 A token saved by another Windows account, or on another PC (a copied `%APPDATA%` folder, say),
-cannot be read here: prestissimo says so, and the next sign-in replaces it.
+cannot be read here: prestissimo says so, and the next sign-in replaces it. So does a token file
+your account may not open, such as one in a profile moved or restored with another account's
+access lists. A file that cannot be read only for a moment (another program holding it) is still
+your token: nothing asks you to sign in again for it.
 
 ### Sign out
 
