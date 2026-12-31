@@ -637,7 +637,13 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   `question.rs` (the one yes or no question, a box drawn through `look::panel`, the one panel every
   overlay uses), `volume.rs` (the one volume and mute, applied to the engine and the player service) and
   `output.rs` (the audio output, chosen in Settings and applied to the engine and the player
-  service; `Command::SetOutput` in the engine protocol). The interface's module docs state the
+  service; `Command::SetOutput` in the engine protocol. The outputs are listed on the settings
+  worker, which registers an `IMMNotificationClient` with its first listing
+  (`prestissimo_bookplayer::watch_devices`); Windows' word that an output came, went or became the
+  default reaches the loop once a burst as `Update::OutputsChanged` (`output::Changes`, re-armed as
+  the worker starts a listing), and the app lists the outputs at once. So a chosen output that is
+  unplugged mid-song is said and the default plays, and one plugged back in takes the song (started
+  again at its place) and the book playing back then; no timer). The interface's module docs state the
   rules: the player has modes (Apple Music's, then one per plugin, `0` to the next), each its own
   content area between the player's top row and its play bar (Settings and the keys list open over
   it from every mode, and Ctrl+C asks first in every mode); switching modes never changes what is

@@ -1,10 +1,11 @@
 //! [`WasapiOutput`]: the default render endpoint in shared mode, event driven, with Windows
-//! converting the sample rate and channel layout to the device's.
+//! converting the sample rate and channel layout to the device's. [`devices`] lists the outputs, and
+//! [`watch_devices`] hears Windows say they changed.
 
 use std::time::Duration;
 
-use windows::core::w;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::core::{implement, w, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::MFAudioFormat_Float;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
@@ -144,7 +145,7 @@ impl AudioOutput for WasapiOutput {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(failed)?;
             let chosen = self.device.as_deref().and_then(|id| {
                 let id: Vec<u16> = id.encode_utf16().chain(Some(0)).collect();
-                let device = enumerator.GetDevice(windows::core::PCWSTR(id.as_ptr())).ok()?;
+                let device = enumerator.GetDevice(PCWSTR(id.as_ptr())).ok()?;
                 // One that was unplugged is still known to Windows, but is not active.
                 (device.GetState().ok()? == DEVICE_STATE_ACTIVE).then_some(device)
             });
@@ -300,5 +301,88 @@ pub fn devices() -> Result<Vec<Device>, Error> {
             out.push(Device { default: default_id.as_deref() == Some(id.as_str()), id, name });
         }
         Ok(out)
+    }
+}
+
+/// Windows' word when the audio outputs change, for as long as this lives (see [`watch_devices`]).
+/// Dropping it unregisters the callback.
+pub struct DeviceWatch {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+}
+
+// SAFETY: the device enumerator is an in-process object Windows makes free threaded (its class is
+// registered "Both"), and the client is our own, which only calls a `Send + Sync` closure. Moving
+// the watch to another thread of the process and unregistering there is what Windows allows.
+unsafe impl Send for DeviceWatch {}
+
+impl Drop for DeviceWatch {
+    fn drop(&mut self) {
+        // SAFETY: the client registered with this enumerator in `watch_devices`.
+        unsafe {
+            let _ = self.enumerator.UnregisterEndpointNotificationCallback(&self.client);
+        }
+    }
+}
+
+impl std::fmt::Debug for DeviceWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceWatch")
+    }
+}
+
+/// Calls `changed` whenever Windows adds or removes an audio endpoint, changes one's state (a
+/// device unplugged, disabled or plugged back in), or changes the default output. Recording
+/// endpoints are among them: the callback cannot tell them apart without opening the device, which
+/// Windows advises against inside it, so the caller lists the outputs ([`devices`]) to see what
+/// changed. Windows calls `changed` on a thread of its own, often several times for one change,
+/// and nothing runs between changes (no timer). `changed` must return at once and never wait:
+/// Windows asks that of the callback. Registering asks Windows, so never on the UI thread.
+pub fn watch_devices(changed: impl Fn() + Send + Sync + 'static) -> Result<DeviceWatch, Error> {
+    ensure_com();
+    let failed = |e: windows::core::Error| output_error(&e, "Windows does not say when the audio outputs change.");
+    // SAFETY: COM activation of the device enumerator and registration of our own client, which
+    // the enumerator holds a reference to until it is unregistered (in Drop).
+    unsafe {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(failed)?;
+        let client: IMMNotificationClient = Changes { changed: Box::new(changed) }.into();
+        enumerator.RegisterEndpointNotificationCallback(&client).map_err(failed)?;
+        Ok(DeviceWatch { enumerator, client })
+    }
+}
+
+/// The client Windows calls about endpoints: every change that may bring, take or move an output
+/// is passed on.
+#[implement(IMMNotificationClient)]
+struct Changes {
+    changed: Box<dyn Fn() + Send + Sync>,
+}
+
+impl IMMNotificationClient_Impl for Changes_Impl {
+    fn OnDeviceStateChanged(&self, _device: &PCWSTR, _state: DEVICE_STATE) -> windows::core::Result<()> {
+        (self.changed)();
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _device: &PCWSTR) -> windows::core::Result<()> {
+        (self.changed)();
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _device: &PCWSTR) -> windows::core::Result<()> {
+        (self.changed)();
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, _role: ERole, _device: &PCWSTR) -> windows::core::Result<()> {
+        // A null id too: there is no default output any more.
+        if flow == eRender {
+            (self.changed)();
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _device: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
     }
 }

@@ -1214,6 +1214,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 crate::inbox::Update::Tray(action) => self.handle_tray(action),
                 crate::inbox::Update::TrayShown(shown) => self.set_icon_shown(shown),
                 crate::inbox::Update::PersonBack => self.person_back(),
+                crate::inbox::Update::OutputsChanged => self.outputs_changed(),
                 crate::inbox::Update::Control { request, reply } => {
                     let answer = self.handle_control(request);
                     let _ = reply.send(answer);

@@ -33,7 +33,8 @@ pub use loader::{discover, load, Found, LoadError, PluginDll};
 pub use manifest::{check_id, Manifest};
 pub use player::{NowState, OutputFactory, PlayerService, RELEASE_AFTER, RESTART_WITHIN};
 /// The audio outputs the player service plays to: [`NullOutput`] is a silent one, for tests.
-pub use prestissimo_bookplayer::{devices as output_devices, AudioOutput, Device as OutputDevice, Error, ErrorKind, Format, NullOutput, Wake};
+/// [`output_devices`] lists the outputs, and [`watch_output_devices`] hears Windows say they changed.
+pub use prestissimo_bookplayer::{devices as output_devices, watch_devices as watch_output_devices, AudioOutput, Device as OutputDevice, DeviceWatch as OutputWatch, Error, ErrorKind, Format, NullOutput, Wake};
 pub use runner::{RunState, Runner};
 pub use storage::{encrypt_plain_secrets, Storage};
 pub use watch::{changed, now_ms, WatchHub, APPLE_MUSIC, SEEK_SLACK};

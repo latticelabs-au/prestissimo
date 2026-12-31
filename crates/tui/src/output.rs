@@ -5,9 +5,51 @@
 //! player can say which one: it plays on the system default output meanwhile and says so. The
 //! choice is kept, and applied again when a later listing shows the device back. Which
 //! outputs there are is asked of Windows on the settings worker ([`crate::settings::Request::Outputs`]),
-//! never on the UI thread; this module is only the logic over what the worker found.
+//! never on the UI thread; this module is the logic over what the worker found.
+//!
+//! The player hears Windows say the outputs changed (an output plugged in or pulled out, turned
+//! on or off, or a new default): the settings worker registers for Windows' word with its first
+//! listing, and [`Changes`] passes a burst of it on as one [`Update::OutputsChanged`], on which the
+//! app asks for the outputs at once. So a chosen output that goes away mid-song, or comes back,
+//! is acted on then, not at the next song. Nothing runs between changes: no timer.
 
 pub use prestissimo_pluginhost::OutputDevice;
+
+use crate::inbox::{Notifier, Update};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+/// Windows' word that the outputs changed, passed to the player as one [`Update::OutputsChanged`]
+/// a burst. Windows says one change many times (a device plugged in is added, changes state, and
+/// becomes the default for each of its roles), each on a thread of its own. Only the first word
+/// since the last listing is passed on: the listing the app then asks for sees every change made
+/// before it starts ([`Changes::listing`]), and a change after that is passed on again.
+#[derive(Clone)]
+pub struct Changes {
+    notifier: Notifier,
+    /// Word was passed on that no listing has started since.
+    told: Arc<AtomicBool>,
+}
+
+impl Changes {
+    pub fn new(notifier: Notifier) -> Changes {
+        Changes { notifier, told: Arc::default() }
+    }
+
+    /// An output came, went or changed. Called on Windows' own thread: it never waits (a flag,
+    /// and at most one update queued).
+    pub fn changed(&self) {
+        if !self.told.swap(true, Ordering::AcqRel) {
+            self.notifier.send(Update::OutputsChanged);
+        }
+    }
+
+    /// The outputs are being listed now (on the settings worker, just before it asks Windows):
+    /// what changes from here on is passed on again.
+    pub fn listing(&self) {
+        self.told.store(false, Ordering::Release);
+    }
+}
 
 /// The output chosen: a Windows audio endpoint id, and its name when it was chosen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +232,44 @@ mod tests {
         assert!(out.choose(0), "lets the missing choice go");
         assert_eq!((out.choice(), out.is_absent()), (None, false));
         assert!(!out.choose(0));
+    }
+
+    /// Windows says one change many times, from threads of its own: the player hears of it once,
+    /// until the outputs are listed again. A change after the listing started is heard again.
+    #[test]
+    fn a_burst_of_windows_word_is_one_update_until_the_next_listing() {
+        let (notifier, inbox) = crate::inbox::inbox();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w = Arc::clone(&wakes);
+        inbox.set_waker(Arc::new(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        }));
+        let changes = Changes::new(notifier);
+        let taken = |inbox: &crate::inbox::Inbox| std::iter::from_fn(|| inbox.try_recv()).map(|u| matches!(u, Update::OutputsChanged)).collect::<Vec<bool>>();
+        // A device plugged in: added, its state, the default for each role, on 8 threads at once.
+        let burst = |changes: &Changes| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let changes = changes.clone();
+                    std::thread::spawn(move || (0..100).for_each(|_| changes.changed()))
+                })
+                .collect();
+            threads.into_iter().for_each(|t| t.join().unwrap());
+        };
+        burst(&changes);
+        assert_eq!(taken(&inbox), [true], "one update for the burst");
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "one wake");
+        // Taken by the player, but nothing listed yet: the listing it asks for will see more word.
+        changes.changed();
+        assert_eq!(taken(&inbox), Vec::<bool>::new(), "the listing asked for covers it");
+        // The worker starts listing: the next change is news again, once.
+        changes.listing();
+        burst(&changes);
+        assert_eq!(taken(&inbox), [true]);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        // No word, no update.
+        changes.listing();
+        assert_eq!(taken(&inbox), Vec::<bool>::new());
     }
 
     #[test]

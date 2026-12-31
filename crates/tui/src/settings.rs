@@ -988,6 +988,13 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         }
     }
 
+    /// Windows says the outputs changed ([`Update::OutputsChanged`], one for a burst): they are
+    /// asked for now, however recently they were last, so that a chosen output that went away
+    /// mid-song is said and played around, and one that came back is played on again, at once.
+    pub fn outputs_changed(&mut self) {
+        self.ask_outputs();
+    }
+
     /// [`App::ask_outputs`], unless it was asked a moment ago: for the times playback may have met
     /// a device that went away (no output, a new song).
     pub(crate) fn ask_outputs_soon(&mut self) {
@@ -1982,9 +1989,11 @@ fn failed(request: &Request) -> Outcome {
     }
 }
 
-/// Starts the settings worker on this PC; returns where its requests go.
+/// Starts the settings worker on this PC; returns where its requests go. From its first listing of
+/// the audio outputs on, it hears Windows say they changed, and the app hears of it
+/// ([`Update::OutputsChanged`]).
 pub fn start(notifier: Notifier) -> Sender<Request> {
-    start_with(SystemJobs, notifier)
+    start_with(SystemJobs::new(notifier.clone()), notifier)
 }
 
 /// [`start`] with the jobs given (fakes in tests). One thread, asleep on its channel between
@@ -2001,7 +2010,24 @@ pub fn start_with<J: Jobs + Send + 'static>(mut jobs: J, notifier: Notifier) -> 
 }
 
 /// The real PC's jobs.
-pub struct SystemJobs;
+pub struct SystemJobs {
+    /// Passes Windows' word that the outputs changed to the app, once a burst.
+    changes: crate::output::Changes,
+    /// Whether Windows' word was asked for: with the first listing, after the player's first
+    /// frame, so it never holds that up.
+    watch_asked: bool,
+    /// Windows' word, for as long as the worker runs. None when Windows would not take the
+    /// callback: the outputs are then looked at when a song starts or fails and when Settings
+    /// opens.
+    _watch: Option<prestissimo_pluginhost::OutputWatch>,
+}
+
+impl SystemJobs {
+    /// Jobs that tell the app through `notifier` when the outputs change.
+    pub fn new(notifier: Notifier) -> SystemJobs {
+        SystemJobs { changes: crate::output::Changes::new(notifier), watch_asked: false, _watch: None }
+    }
+}
 
 impl Jobs for SystemJobs {
     fn account(&mut self) -> (bool, Option<Result<(String, String), String>>) {
@@ -2095,6 +2121,14 @@ impl Jobs for SystemJobs {
         Market::standard().map(|m| prestissimo_pluginhost::discover(m.root())).unwrap_or_default()
     }
     fn outputs(&mut self) -> Result<Vec<OutputDevice>, String> {
+        if !std::mem::replace(&mut self.watch_asked, true) {
+            let changes = self.changes.clone();
+            self._watch = prestissimo_pluginhost::watch_output_devices(move || changes.changed())
+                .map_err(|e| crate::state::log_headless(&format!("{} The player looks at the outputs when a song starts or fails, and when Settings opens.", e.message())))
+                .ok();
+        }
+        // This listing sees every change before it: one after this is passed on again.
+        self.changes.listing();
         prestissimo_pluginhost::output_devices().map_err(|e| e.message().to_owned())
     }
 }
@@ -3345,6 +3379,75 @@ mod tests {
         assert_eq!(*asked.borrow(), [Request::Outputs]);
         app.on_engine_event(prestissimo_protocol::Event::NoOutputDevice);
         assert_eq!(asked.borrow().len(), 1, "not again within {OUTPUTS_FRESH:?}");
+    }
+
+    /// Windows' word that the outputs changed reaches the app through the inbox, and the app asks
+    /// the worker for the outputs at once, however recently it asked: the look playback makes at
+    /// most every 30 s does not hold it back. Nothing changes before the worker answers.
+    #[test]
+    fn windows_word_that_the_outputs_changed_asks_for_them_at_once() {
+        let path = state_file("changed");
+        let (mut app, asked) = with_worker(Saved::default());
+        let (n, inbox) = inbox();
+        app.set_inbox(inbox);
+        app.set_output_state(path.clone());
+        assert_eq!(*asked.borrow(), [Request::Outputs], "at the start");
+        app.engine_mut().take_sent();
+        n.send(Update::OutputsChanged);
+        app.poll_inbox();
+        assert_eq!(*asked.borrow(), [Request::Outputs, Request::Outputs], "asked again a moment later");
+        n.send(Update::OutputsChanged);
+        app.poll_inbox();
+        assert_eq!(*asked.borrow(), [Request::Outputs, Request::Outputs, Request::Outputs]);
+        assert!(app.engine_mut().take_sent().is_empty(), "nothing is sent before the answer");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The chosen output pulled out mid-song and plugged back in, as Windows says it. Each word asks
+    /// for the outputs. The listing without it says so on the status line and plays the song on the
+    /// system default from its place; the listing with it again moves the song back to it, from
+    /// where it is then: now, not at the next song.
+    #[test]
+    fn a_chosen_output_that_goes_and_comes_back_mid_song_takes_the_song_with_it() {
+        let path = state_file("mid-song");
+        crate::state::save_output(&path, Some(&crate::output::Choice { id: "{b}".into(), name: "Headphones (USB)".into() })).unwrap();
+        let (mut app, asked) = with_worker(Saved { view: View::Songs, ..Saved::default() });
+        let (n, inbox) = inbox();
+        app.set_inbox(inbox);
+        app.set_output_state(path.clone());
+        app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+        // A song plays on the headphones, 42 s in.
+        key(&mut app, KeyCode::Enter);
+        let id = app.current_id().unwrap().to_owned();
+        app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 42.0, duration: 200.0, first_audio_ms: None });
+        app.engine_mut().take_sent();
+        asked.borrow_mut().clear();
+
+        // Pulled out: Windows says so, the player looks, and the listing has no headphones.
+        n.send(Update::OutputsChanged);
+        app.poll_inbox();
+        assert_eq!(*asked.borrow(), [Request::Outputs]);
+        assert!(app.engine_mut().take_sent().is_empty());
+        app.settings_outcome(Outcome::Outputs(Ok(headphones()[..1].to_vec())));
+        assert_eq!(app.status(), Some("Headphones (USB) is not available: Prestissimo plays on the system default output."));
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: None }, Command::Play { catalog_id: id.clone(), position: Some(42.0) }]);
+        assert_eq!(crate::state::load_output(&path).map(|c| c.id), Some("{b}".to_string()), "the choice is kept");
+
+        // It plays on the default, and at 50 s the headphones are plugged back in.
+        app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 50.0, duration: 200.0, first_audio_ms: None });
+        app.engine_mut().take_sent();
+        n.send(Update::OutputsChanged);
+        app.poll_inbox();
+        assert_eq!(*asked.borrow(), [Request::Outputs, Request::Outputs], "asked again at once");
+        app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+        assert_eq!(app.status(), Some("Headphones (USB) is available again: Prestissimo plays on it."));
+        assert_eq!(
+            app.engine_mut().take_sent(),
+            [Command::SetOutput { device: Some("{b}".into()) }, Command::Play { catalog_id: id, position: Some(50.0) }],
+            "the song moves to the headphones from its place"
+        );
+        assert_eq!(app.settings_value(Item::Output(2)), ("In use".to_string(), Tone::Good));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// The engine reports an unplugged output as a plain error when another remains.
