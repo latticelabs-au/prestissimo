@@ -417,6 +417,22 @@ mod tests {
     }
 
     #[test]
+    fn a_player_that_took_a_queue_over_leaves_the_file_as_it_is_until_its_queue_changes() {
+        use crate::control::HandedOver;
+        let mut b = app();
+        b.hold_warm_up_for_hand_over();
+        let handed = HandedOver { songs: (0..6).map(info).collect(), current: Some(2), position: 0.0, playing: false, volume: 50, plugin: None, started: false };
+        b.take_handed_over(handed);
+        assert_eq!((b.queue().len(), cur(&b)), (6, "c2".to_string()));
+        assert!(!b.queue_unkept(), "the file holds what the player it took over from kept, with the station and the modes: not written over with this reduced queue");
+        assert!(b.take_queue_snapshot().is_none());
+        key(&mut b, KeyCode::Char('n'));
+        assert!(b.queue_unkept(), "from its first change on, the queue is kept as any is");
+        let snapshot = b.take_queue_snapshot().expect("the change is kept");
+        assert_eq!(snapshot.queue.pos, b.queue().pos());
+    }
+
+    #[test]
     fn the_snapshot_holds_what_is_kept() {
         let mut a = played(5);
         a.pages.live.insert("c6".into());

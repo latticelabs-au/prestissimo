@@ -227,6 +227,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             }
         }
         self.queue_cursor.fit(self.queue.len(), self.rows);
+        // The queue file holds what the player that handed over kept, with what a hand-over does not
+        // carry (the station, the shuffle order, repeat and the Autoplay songs). It is left as it is
+        // until this queue changes, and not written over with the reduced one a second from now.
+        self.queue_kept = self.queue_stamp();
         // Held while this waited ([`App::hold_warm_up_for_hand_over`]): the songs that come next, and
         // the one under a window's cursor, go to the engine now. After the Play, so the engine has
         // played the song it built by then.

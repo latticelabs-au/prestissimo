@@ -337,9 +337,14 @@ Four executables, all built into `target\release` and expected to sit in one fol
       once, with the library's first song, as with no queue kept, so a big queue's parse delays
       nothing). The queue comes back paused at the start of its current song with no track in the
       engine, as a paused song after a take-over does, so the held Prefetch (issue #101) goes as the
-      restore arrives, or as the engine's Ready does, and Space plays it from 0:00. It is applied only to a player with an empty queue that has not
-      played, and never in a player that took a queue over (`handed`) or in the demo. Until a song
-      of it plays (`queue_idle`), it asks for no Autoplay songs and no more of a station's, and the
+      restore arrives, or as the engine's Ready does, and Space plays it from 0:00. It is applied
+      only to a player with an empty queue that has not played, and never in a player that took a
+      queue over (`handed`) or in the demo (`queue_file::plan`, one tested decision). A player that
+      took a queue over keeps its own from the first change on: until then the file is left as the
+      player it took over from kept it (`take_handed_over` counts the handed queue as kept), because
+      a hand-over carries no station, shuffle order, repeat or Autoplay songs and a write a second
+      later would drop them. Until a song of it plays (`queue_idle`), it asks for no Autoplay songs
+      and no more of a station's, and the
       media overlay leaves it out (`App::overlay_playing`). Budgets the tests hold: the snapshot of
       a 50,000-song queue within 16 ms (a pointer), the file of 50,000 songs read and checked within
       500 ms (the hand-over's budget) and handed to the writer within 16 ms.
