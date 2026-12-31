@@ -19,7 +19,9 @@
 //! by itself as the song before it ends ([`hands_over`]), and is let go once a Prefetch wants that
 //! song with no place it serves ([`keeps_build`]). A seek before its place (Previous, which seeks to
 //! 0:00) prepares the song again at the place sought, as a Play there does, and it plays from
-//! there; a paused song is built there paused, for Resume (issue #81).
+//! there; a paused song is built there paused, for Resume (issue #81). A Pause that comes before a
+//! song is built (the app had not heard it load) has it built paused, with no sound, and says it is
+//! paused.
 //!
 //! A Prefetch that says its first song is held (`held`) comes from an app that has that song
 //! paused with no track (the engine exited under it, say), with nothing playing. Then the song
@@ -661,7 +663,8 @@ struct Pending {
     /// request and the first bytes from Apple.
     reprepared: bool,
     /// It is built paused at `position`, and plays on Resume: the song was paused when a seek to
-    /// before where its track's audio began prepared it again (issue #81).
+    /// before where its track's audio began prepared it again (issue #81), or a Pause came before it
+    /// was built.
     paused: bool,
 }
 
@@ -781,6 +784,9 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
     }
     outputs.default = output;
     let mut play_asked = Instant::now();
+    // The serial of the track built paused for a song paused before it was built (see Command::Pause
+    // and Command::Seek), until its Resume: that Resume starts its first audio.
+    let mut built_paused: Option<u64> = None;
     let mut auto_advanced: Option<(String, Instant)> = None;
     let mut failed: HashMap<String, Instant> = HashMap::new();
     // Warm-up: the song being warmed (and when it was asked for), its silent pipeline, and
@@ -975,20 +981,30 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                                 Ok(()) => out.emit(Event::Paused { catalog_id: t.id().to_string(), position: t.position() }),
                                 Err(e) => out.emit(Event::Error { catalog_id: Some(t.id().to_string()), message: format!("pause: {e:#}"), fatal: false }),
                             }
+                        } else if let Some(q) = pending.as_mut() {
+                            // A song not built yet (a Play's, or one a seek prepares again, below) is
+                            // built paused, so no sound gets out, and the app hears it paused at its
+                            // place: the app may not have heard it load yet, and takes it as playing.
+                            q.paused = true;
+                            out.emit(Event::Paused { catalog_id: q.catalog_id.clone(), position: q.position });
                         }
                     }
                     Command::Resume => {
-                        // A track built paused (for a seek, below) first plays now.
-                        play_asked = Instant::now();
                         if let Some(t) = track.as_mut() {
+                            // A track built paused (for a Pause or a seek before it was built) first
+                            // plays now: its first audio is timed from here.
+                            if built_paused.take() == Some(t.serial()) {
+                                play_asked = Instant::now();
+                            }
                             if let Err(e) = t.resume() {
                                 out.emit(Event::Error { catalog_id: Some(t.id().to_string()), message: format!("resume: {e:#}"), fatal: false });
                             }
                         } else if let Some(q) = pending.as_mut().filter(|q| q.paused) {
-                            // The paused song a seek prepares again (below) plays once it is built,
-                            // as from a Play: the app hears it load, and that it waits for an output.
+                            // A paused song not built yet plays once it is built, as from a Play: the
+                            // app hears it load, and that it waits for an output.
                             q.paused = false;
                             out.emit(Event::Loading { catalog_id: q.catalog_id.clone() });
+                            play_asked = Instant::now();
                             outputs.told = false;
                             last_device_check = Instant::now() - DEVICE_RECHECK;
                         }
@@ -1343,7 +1359,10 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                     let p = pending.take().expect("checked above");
                     let prep = prepared.remove(&p.catalog_id).expect("checked above");
                     match media.start(prep, volume, p.position, !p.paused) {
-                        Ok(t) => track = Some(t),
+                        Ok(t) => {
+                            built_paused = p.paused.then(|| t.serial());
+                            track = Some(t);
+                        }
                         Err(e) => out.emit(Event::Error { catalog_id: Some(p.catalog_id), message: format!("{e:#}"), fatal: false }),
                     }
                     last_active = Instant::now();
@@ -2728,6 +2747,150 @@ mod tests {
         let (heard, exit) = drive_from(&stand, begin, script);
         assert!(heard.0.borrow().iter().any(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle"))), "the engine idles out");
         assert!(matches!(exit, Exit::Leave(tracks) if tracks.is_empty()));
+    }
+
+    /// Without Windows' word on outputs, the paused song prepared again for a seek that waits for an
+    /// output sets no device timer: nothing waits to play it, so the loop sleeps until its idle exit
+    /// (or a message). Resume then looks at once, tells the app there is no output, and looks every
+    /// [`DEVICE_RECHECK`] from then on, as a Play does.
+    #[test]
+    fn without_windows_word_a_paused_song_prepared_again_for_a_seek_sets_no_device_timer() {
+        let stand = Stand::new(true);
+        let from_seek = Rc::new(Cell::new(0));
+        let mut script = taken_over_at_83();
+        // Every dwell ends, so none of them wakes the loop either.
+        script.push(dwell());
+        script.extend(passes(2));
+        script.push(cmd(Command::Pause));
+        script.push(Step::Act(Box::new(|s| s.output.set(false))));
+        let mark = from_seek.clone();
+        script.push(Step::Check(Box::new(move |s, _| mark.set(s.dues.borrow().len()))));
+        script.push(seek(0.0));
+        script.extend(passes(3));
+        let mark = from_seek.clone();
+        script.push(Step::Check(Box::new(move |s, heard| {
+            assert_eq!(places_prepared(s, "c0"), [83.0, 0.0]);
+            assert_eq!(s.builds_of("c0"), 1, "nothing is built with no output");
+            assert_eq!(no_output_told(heard), 0, "nothing waits to play");
+            let dues = s.dues.borrow();
+            let later = Instant::now() + Duration::from_secs(60);
+            assert!(dues[mark.get()..].iter().all(|due| due.is_none_or(|d| d > later)), "no device timer: {:?}", &dues[mark.get()..]);
+        })));
+        script.push(cmd(Command::Resume));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(no_output_told(heard), 1, "Resume looks at once");
+            let due = s.dues.borrow().last().copied().flatten();
+            assert!(due.is_some_and(|d| d <= Instant::now() + DEVICE_RECHECK), "and every two seconds from then on: {due:?}");
+        })));
+        drive_from(&stand, Start { notified: false, ..start(&stand) }, script);
+    }
+
+    /// The `first_audio_ms` of each Playing for `id`, in order.
+    fn first_audio(heard: &Heard, id: &str) -> Vec<Option<u64>> {
+        heard.0.borrow().iter().filter_map(|e| match e {
+            Event::Playing { catalog_id, first_audio_ms, .. } if catalog_id == id => Some(*first_audio_ms),
+            _ => None,
+        }).collect()
+    }
+
+    /// A Pause can come before the playing song a seek prepares again is built: the app had not heard
+    /// it load, so it took the song as playing. The song is built paused at the place sought, with no
+    /// sound, and the app hears it paused there. Resume plays it, its first audio timed from the
+    /// Resume.
+    #[test]
+    fn a_pause_before_a_song_prepared_again_for_a_seek_is_built_builds_it_paused() {
+        let stand = Stand::new(true);
+        let mut script = taken_over_at_83();
+        script.push(Step::Act(Box::new(|s| s.delivers.set(false))));
+        script.push(seek(0.0));
+        script.push(cmd(Command::Pause));
+        script.push(finish("c0", 0.0));
+        script.extend(passes(1));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(builds(s, "c0"), [(83.0, false), (0.0, false)], "built at 0:00, paused");
+            assert_eq!(played(heard, "c0"), 1, "only the take-over's Play plays it");
+            assert_eq!(heard.count(|e| matches!(e, Event::Paused { catalog_id, position } if catalog_id == "c0" && *position == 0.0)), 1);
+        })));
+        script.push(Step::Wait(Duration::from_millis(300)));
+        script.push(cmd(Command::Resume));
+        script.extend(passes(1));
+        let (heard, exit) = drive(&stand, script);
+        assert_eq!(places_prepared(&stand, "c0"), [83.0, 0.0]);
+        assert_eq!(stand.builds_of("c0"), 2, "Resume builds nothing");
+        sought_only_what_was_built(&stand);
+        let firsts = first_audio(&heard, "c0");
+        assert_eq!(firsts.len(), 2, "Resume plays it");
+        assert!(firsts[1].is_some_and(|ms| ms < 300), "timed from the Resume: {firsts:?}");
+        assert_eq!(playing_at_exit(exit), ("c0".to_string(), 0.0, true));
+    }
+
+    /// A Pause before a Play's song is built has it built paused too, and the app hears it paused at
+    /// the Play's place. A Resume before it is built plays it once it is (the app hears it load), its
+    /// first audio timed from that Resume. A Pause while it waits for an output ends the wait: the
+    /// Resume is told again that it waits.
+    #[test]
+    fn a_pause_before_a_plays_song_is_built_builds_it_paused_for_resume() {
+        let stand = Stand::new(true);
+        stand.delivers.set(false);
+        let mut script = vec![play_at("a", Some(40.0)), cmd(Command::Pause), finish("a", 40.0)];
+        script.extend(passes(1));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(*s.built.borrow(), vec![("a".to_string(), 40.0, false)], "built at its place, paused");
+            assert_eq!(played(heard, "a"), 0);
+            assert_eq!(heard.count(|e| matches!(e, Event::Paused { catalog_id, position } if catalog_id == "a" && *position == 40.0)), 1);
+        })));
+        script.push(cmd(Command::Resume));
+        script.push(Step::Check(Box::new(|_, heard| assert_eq!(played(heard, "a"), 1, "Resume plays it at once"))));
+        // A second Play waits for an output; a Pause ends the wait, and a Resume before it is built
+        // waits again, told so again.
+        script.push(Step::Act(Box::new(|s| s.output.set(false))));
+        script.push(play_at("b", None));
+        script.push(finish("b", 0.0));
+        script.extend(passes(1));
+        script.push(Step::Check(Box::new(|_, heard| assert_eq!(no_output_told(heard), 1, "the Play waits"))));
+        script.push(cmd(Command::Pause));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(no_output_told(heard), 1);
+            assert_eq!(heard.count(|e| matches!(e, Event::Paused { catalog_id, .. } if catalog_id == "b")), 1);
+            assert_eq!(s.builds_of("b"), 0);
+        })));
+        script.push(Step::Wait(Duration::from_millis(300)));
+        script.push(cmd(Command::Resume));
+        script.push(Step::Check(Box::new(|_, heard| {
+            assert_eq!(heard.count(|e| matches!(e, Event::Loading { catalog_id } if catalog_id == "b")), 2, "the Play's, and the Resume's");
+            assert_eq!(no_output_told(heard), 2, "the Resume waits, and is told so");
+        })));
+        script.extend(output_arrives());
+        script.extend(passes(2));
+        let (heard, exit) = drive(&stand, script);
+        assert_eq!(*stand.built.borrow(), vec![("a".to_string(), 40.0, false), ("b".to_string(), 0.0, true)]);
+        assert!(first_audio(&heard, "a")[0].is_some(), "the Resume starts its first audio");
+        let firsts = first_audio(&heard, "b");
+        assert_eq!(firsts.len(), 1);
+        assert!(firsts[0].is_some_and(|ms| ms < 300), "timed from the Resume, not the Play: {firsts:?}");
+        assert_eq!(playing_at_exit(exit), ("b".to_string(), 0.0, true));
+    }
+
+    /// A Resume that changes nothing (it comes while the playing song a seek prepares again is still
+    /// preparing, so nothing is paused) does not move the time the first audio is timed from: that
+    /// is the seek, which started the pipeline.
+    #[test]
+    fn a_resume_that_changes_nothing_leaves_the_first_audio_timed_from_the_seek() {
+        let stand = Stand::new(true);
+        let mut script = taken_over_at_83();
+        script.push(Step::Act(Box::new(|s| s.delivers.set(false))));
+        script.push(seek(0.0));
+        script.push(Step::Wait(Duration::from_millis(200)));
+        script.push(cmd(Command::Resume));
+        script.push(finish("c0", 0.0));
+        script.extend(passes(1));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(builds(&stand, "c0"), [(83.0, false), (0.0, true)]);
+        let firsts = first_audio(&heard, "c0");
+        assert_eq!(firsts.len(), 2);
+        assert!(firsts[1].is_some_and(|ms| ms >= 200), "timed from the seek: {firsts:?}");
+        assert_eq!(heard.count(|e| matches!(e, Event::Loading { catalog_id } if catalog_id == "c0")), 2, "the take-over's Play, and the seek's");
     }
 
     // ---- with no audio output (issue #102) ----

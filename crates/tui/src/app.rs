@@ -2552,9 +2552,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 }
             }
             PlayState::Loading => {
-                // The engine ignores Pause until the song has started, and pausing it the moment
-                // it starts would let a blip of audio out: stop the load instead, and play from
-                // here on resume.
+                // Stop the load rather than pause it: the song is held here with no track in the
+                // engine (see [`App::paused_without_track`]), and Space plays it from here.
                 self.release_track();
             }
             PlayState::Paused if self.player.engine_alive && self.player.hold == Hold::Held => {
@@ -2884,6 +2883,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 p.at = None;
                 p.hold = Hold::Held;
                 p.report_due = None;
+                // A paused song waits for no output. One paused before it was built (the engine
+                // prepared it again for a seek, and the Pause went before its Loading came) may have
+                // been said to wait: that wait is over, and a Resume that waits is told again.
+                p.no_output = false;
             }
             Event::Position { catalog_id, position, duration } => {
                 if !self.reports_for(&catalog_id) {
@@ -3902,7 +3905,7 @@ mod tests {
         sent(&mut a);
         assert_eq!(a.player().state, PlayState::Loading);
         ch(&mut a, ' ');
-        assert_eq!(sent(&mut a), vec![Command::Stop], "the engine ignores Pause before the song starts");
+        assert_eq!(sent(&mut a), vec![Command::Stop], "the load is stopped, not paused");
         assert_eq!(a.player().state, PlayState::Paused);
         assert!(!a.wants_tick());
         // Reports the engine sent before it took the Stop are stale: no audio, no flip to Playing.
@@ -4151,6 +4154,31 @@ mod tests {
         let mut d = waiting();
         d.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
         assert!(!d.player().no_output, "a Play sent again is told again if it waits");
+    }
+
+    /// Previous past 3 s seeks to 0:00, and the engine prepares the song again there when it was built
+    /// later in the song (issue #81). Space before the app hears it load is a Pause, which the engine
+    /// answers with Paused after it may have said the song waits for an output: the song stays paused
+    /// at 0:00, the warning goes, and Space then sends Resume.
+    #[test]
+    fn a_pause_answered_before_the_song_a_seek_prepares_again_is_built_keeps_it_paused() {
+        let mut a = app(3);
+        play_songs_from(&mut a, 0);
+        playing(&mut a, "c0", 83.0);
+        sent(&mut a);
+        ch(&mut a, 'p');
+        assert_eq!(sent(&mut a), vec![Command::Seek { position: 0.0 }]);
+        ch(&mut a, ' ');
+        assert_eq!(sent(&mut a), vec![Command::Pause]);
+        a.on_engine_event(Event::Loading { catalog_id: "c0".into() });
+        a.on_engine_event(Event::NoOutputDevice);
+        a.on_engine_event(Event::Paused { catalog_id: "c0".into(), position: 0.0 });
+        assert_eq!(a.player().state, PlayState::Paused);
+        assert_eq!(a.player().shown, 0.0);
+        assert!(!a.player().no_output, "nothing waits for an output while it is paused");
+        assert!(!a.wants_tick());
+        ch(&mut a, ' ');
+        assert_eq!(sent(&mut a), vec![Command::Resume]);
     }
 
     #[test]
