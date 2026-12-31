@@ -1906,28 +1906,48 @@ fn a_book_that_fell_to_the_default_goes_back_when_the_chosen_output_is_listed_ag
     p.services.player().command(0, prestissimo_plugin::PlayerCommand::Stop).unwrap();
 }
 
-/// Windows says the outputs changed while a book plays on the chosen output: the player asks for
-/// them at once, each time. The listing without the chosen output moves the book to the system
-/// default, still playing, and the listing with it again moves the book back, at its place and
-/// still playing.
+/// Windows says the outputs changed while a book plays on the chosen output, with no window
+/// attached: the outputs' own thread lists them at once on its word (Windows and its lists stood in
+/// for), the list reaches the player through the inbox, and the book moves to the system default,
+/// still playing, then back to the chosen output, at its place and still playing. Each move is a
+/// line for headless.log, by the output's name.
 #[test]
 fn a_book_follows_the_chosen_output_away_and_back_when_windows_says_the_outputs_changed() {
-    use prestissimo_tui::output::OutputDevice;
-    use prestissimo_tui::settings::{Outcome, Request};
+    use prestissimo_tui::output::{OutputDevice, Watch};
+    use prestissimo_tui::settings::{Outcome, Worker};
     let folder = Folder::new("output_watch");
     folder.plugin("fixture", true);
     let book = folder.0.join("book.wav");
     std::fs::write(&book, wav(120)).unwrap();
     let mut p = player(&folder.plugins(), &[]);
-    let asked: std::rc::Rc<std::cell::RefCell<Vec<Request>>> = std::rc::Rc::default();
-    let worker = std::rc::Rc::clone(&asked);
-    p.app.set_settings_worker(move |request| worker.borrow_mut().push(request));
+    let logged: std::rc::Rc<std::cell::RefCell<Vec<String>>> = std::rc::Rc::default();
+    let log = std::rc::Rc::clone(&logged);
+    p.app.set_log(move |line| log.borrow_mut().push(line.to_owned()));
+    // Windows, stood in for: the outputs it lists, and its word that they changed.
+    let speakers = OutputDevice { id: "{s}".into(), name: "Speakers".into(), default: true };
+    let headphones = OutputDevice { id: "{a}".into(), name: "Headphones".into(), default: false };
+    let listed = Arc::new(Mutex::new(vec![speakers.clone(), headphones.clone()]));
+    type Word = Box<dyn Fn() + Send + Sync>;
+    let word: Arc<Mutex<Option<Word>>> = Arc::default();
+    let (registered, lists, posted) = (Arc::clone(&word), Arc::clone(&listed), p._notifier.clone());
+    let watch = Watch::start_with(
+        move |said| {
+            *registered.lock().unwrap() = Some(said);
+            Ok(())
+        },
+        move || Ok(lists.lock().unwrap().clone()),
+        move |list, _windows| posted.send(prestissimo_tui::Update::Settings(Outcome::Outputs(list))),
+        |_| {},
+    );
+    let worker = Worker::new(channel().0, watch);
+    p.app.set_settings_worker(move |request| worker.send(request));
+    let windows_says = |devices: Vec<OutputDevice>| {
+        *listed.lock().unwrap() = devices;
+        (word.lock().unwrap().as_ref().expect("registered"))();
+    };
     let choice = prestissimo_tui::output::Choice { id: "{a}".into(), name: "Headphones".into() };
     prestissimo_tui::state::save_output(&folder.state(), Some(&choice)).unwrap();
     p.app.set_output_state(folder.state());
-    let speakers = OutputDevice { id: "{s}".into(), name: "Speakers".into(), default: true };
-    let headphones = OutputDevice { id: "{a}".into(), name: "Headphones".into(), default: false };
-    p._notifier.send(prestissimo_tui::Update::Settings(Outcome::Outputs(Ok(vec![speakers.clone(), headphones.clone()]))));
     for (key, value) in [("track", json!(book.to_string_lossy())), ("title", json!("A Book")), ("length", json!(120.0))] {
         assert_eq!(p.services.answer(0, HostCall::SetSetting { key: key.into(), value }), HostAnswer::Ok);
     }
@@ -1936,28 +1956,25 @@ fn a_book_follows_the_chosen_output_away_and_back_when_windows_says_the_outputs_
     p.key(KeyCode::Char('p'));
     p.until(Duration::from_secs(5), |p| p.services.player().now().is_some_and(|(_, now)| now.playing));
     assert_eq!(p.outputs.lock().unwrap().last().cloned(), Some(Some("{a}".to_string())), "on the chosen output");
+    assert!(logged.borrow().is_empty(), "nothing moved yet: {:?}", logged.borrow());
 
-    // Pulled out: Windows says so, and the player asks for the outputs.
-    asked.borrow_mut().clear();
-    p._notifier.send(prestissimo_tui::Update::OutputsChanged);
-    p.until(Duration::from_secs(2), |_| asked.borrow().contains(&Request::Outputs));
+    // Pulled out: Windows says so, and the outputs' thread lists them at once.
     let before = p.outputs.lock().unwrap().len();
-    p._notifier.send(prestissimo_tui::Update::Settings(Outcome::Outputs(Ok(vec![speakers.clone()]))));
+    windows_says(vec![speakers.clone()]);
     p.until(Duration::from_secs(2), |p| p.outputs.lock().unwrap().len() > before);
     assert_eq!(p.outputs.lock().unwrap().last().cloned(), Some(None), "on the system default");
     assert!(p.services.player().now().is_some_and(|(_, now)| now.playing), "still playing");
+    assert_eq!(*logged.borrow(), ["Headphones is not listed: the book playing moves to the system default output"]);
 
-    // Plugged back in: asked again at once, and the book goes back to the headphones.
-    asked.borrow_mut().clear();
-    p._notifier.send(prestissimo_tui::Update::OutputsChanged);
-    p.until(Duration::from_secs(2), |_| asked.borrow().contains(&Request::Outputs));
+    // Plugged back in: listed again at once, and the book goes back to the headphones.
     let at = p.services.player().position(0).unwrap();
     let before = p.outputs.lock().unwrap().len();
-    p._notifier.send(prestissimo_tui::Update::Settings(Outcome::Outputs(Ok(vec![speakers, headphones]))));
+    windows_says(vec![speakers, headphones]);
     p.until(Duration::from_secs(2), |p| p.outputs.lock().unwrap().len() > before);
     assert_eq!(p.outputs.lock().unwrap().len(), before + 1, "one player, on the chosen output");
     assert_eq!(p.outputs.lock().unwrap().last().cloned(), Some(Some("{a}".to_string())), "on the chosen output again");
     let now = p.services.player().now().unwrap().1;
     assert!(now.playing && (now.position - at).abs() < 2.0, "{at} then {}", now.position);
+    assert_eq!(logged.borrow().last().map(String::as_str), Some("Headphones is listed again: the book playing moves to it"));
     p.services.player().command(0, prestissimo_plugin::PlayerCommand::Stop).unwrap();
 }

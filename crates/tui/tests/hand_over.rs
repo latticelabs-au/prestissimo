@@ -1176,9 +1176,9 @@ fn a_window_that_attaches_before_the_take_over_leaves_the_song_prepared_for_the_
 
 /// A new build takes over with an audio output chosen in Settings. Its engine link is told that output
 /// before the song is prepared, so the song is built on the output it plays on. The player's start that
-/// follows, as `main.rs` runs it (the folder's plugins, which read Settings and apply the output, then
-/// what was handed over), sends the engine nothing between the take-over's Prefetch and the Play: no
-/// SetOutput, which would make the engine build the song again, and no Prefetch or Warm.
+/// follows, as `main.rs` runs it (Settings' output read right after the app is built, then the folder's
+/// plugins, then what was handed over), sends the engine nothing between the take-over's Prefetch and
+/// the Play: no SetOutput, which would make the engine build the song again, and no Prefetch or Warm.
 #[test]
 fn a_new_build_prepares_the_song_on_the_output_chosen_and_plays_it_without_building_it_again() {
     let root = folder("prepares_on_the_output");
@@ -1199,11 +1199,12 @@ fn a_new_build_prepares_the_song_on_the_output_chosen_and_plays_it_without_build
     let handed = handed.expect("the player handed over");
     assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
 
-    // As main.rs begins it, then as the loop's first pass goes on: the folder's plugins, which read
-    // Settings, then what was handed over.
+    // As main.rs begins it (Settings' output read as the app is built), then as the loop's first pass
+    // goes on: the folder's plugins, then what was handed over.
     let mut app = App::new(FakeCatalog::demo(100), engine, Saved::default());
     app.resize(200, 60);
     app.set_inbox(its);
+    app.set_output_state(state.clone());
     app.hold_warm_up_for_hand_over();
     for event in heard {
         app.on_engine_event(event);

@@ -461,6 +461,9 @@ pub struct App<C, E> {
     /// A book moved to the system default output by itself, and the outputs asked for in answer
     /// have not come yet: that listing says whether the chosen one is there again.
     output_fallback: bool,
+    /// Where a line goes for `headless.log` (see [`App::set_log`]): what the player did by itself
+    /// that a person may want to look up later, such as moving what plays to another output.
+    log: Option<Box<dyn FnMut(&str)>>,
     pub(crate) show_lyrics: bool,
     pub(crate) lyrics: Option<Lyrics>,
     /// Where the user scrolled unsynced lyrics to, for one song: the pane follows the song again
@@ -633,6 +636,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             output_state: None,
             outputs_asked: None,
             output_fallback: false,
+            log: None,
             show_lyrics: saved.lyrics,
             lyrics: None,
             lyrics_scroll: None,
@@ -1214,7 +1218,6 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 crate::inbox::Update::Tray(action) => self.handle_tray(action),
                 crate::inbox::Update::TrayShown(shown) => self.set_icon_shown(shown),
                 crate::inbox::Update::PersonBack => self.person_back(),
-                crate::inbox::Update::OutputsChanged => self.outputs_changed(),
                 crate::inbox::Update::Control { request, reply } => {
                     let answer = self.handle_control(request);
                     let _ = reply.send(answer);

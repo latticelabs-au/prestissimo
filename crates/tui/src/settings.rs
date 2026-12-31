@@ -933,16 +933,35 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     // ---- the audio output ----
 
+    /// Where lines for `headless.log` go: what the player did by itself that a person may want to
+    /// look up later (it moved what plays because the chosen output went or came back). Rare, and
+    /// never an id or a secret.
+    pub fn set_log(&mut self, log: impl FnMut(&str) + 'static) {
+        self.log = Some(Box::new(log));
+    }
+
+    /// A line for `headless.log` (see [`App::set_log`]).
+    pub(crate) fn log(&mut self, line: &str) {
+        if let Some(log) = self.log.as_mut() {
+            log(line);
+        }
+    }
+
     /// The state file the audio output chosen is kept in: it is read now, and applied to the
-    /// engine and the player service, and each choice after is written there. The outputs are
-    /// asked for (on the worker, once there is one), so that one gone since the last run falls
-    /// back to the system default with a word.
+    /// engine and the player service, and each choice after is written there. The player reads it
+    /// as it starts, before anything can start an engine, and tells the engine link then
+    /// (`main.rs`), so the engine's first command is that output. The outputs are asked for (on
+    /// their thread, once there is one), so that one gone since the last run falls back to the
+    /// system default with a word.
     pub fn set_output_state(&mut self, path: std::path::PathBuf) {
         self.output = crate::output::Output::new(crate::state::load_output(&path));
         self.output_state = Some(path);
-        // The system default is what every player starts on: nothing to tell any of them.
-        if self.output.device().is_some() {
-            self.apply_output(false);
+        // The system default is what every player starts on: nothing to tell any of them. An engine
+        // link told this output already has built nothing on another. One that was not may have a
+        // song built or playing on the default by now: it moves to the output, from its place, as
+        // when the output comes back.
+        if let Some(told) = self.output.device().map(|device| self.engine.has_output(Some(device))) {
+            self.apply_output(!told);
         }
         self.ask_outputs();
     }
@@ -978,21 +997,29 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.dirty = true;
     }
 
-    /// Asks the worker for the active outputs. Nothing waits.
+    /// Asks for the active outputs: the settings worker hands this to the outputs' own thread
+    /// ([`crate::output::Watch`]), which also lists them by itself whenever Windows says they
+    /// changed. Nothing waits.
     pub(crate) fn ask_outputs(&mut self) {
         self.outputs_asked = Some(Instant::now());
-        // Not a thing to complain of where there is no worker (a headless player): the choice
-        // stands, and an output that cannot be opened plays on the default one.
+        // Not a thing to complain of where there is no worker (the demo, tests): the choice stands,
+        // and an output that is not there plays on the default one.
         if let Some(ask) = self.settings.worker.as_mut() {
             ask(Request::Outputs);
         }
     }
 
-    /// Windows says the outputs changed ([`Update::OutputsChanged`], one for a burst): they are
-    /// asked for now, however recently they were last, so that a chosen output that went away
-    /// mid-song is said and played around, and one that came back is played on again, at once.
-    pub fn outputs_changed(&mut self) {
-        self.ask_outputs();
+    /// What moving the output takes along now, for the log: Apple Music's song (playing, or on its
+    /// way) and the book a plugin plays.
+    fn what_moves(&self) -> &'static str {
+        let song = matches!(self.player.state, PlayState::Playing | PlayState::Loading);
+        let book = self.plugin_host.as_ref().is_some_and(|host| host.services.player().now().is_some_and(|(_, now)| now.playing));
+        match (song, book) {
+            (true, true) => "Apple Music's song and the book playing move to",
+            (true, false) => "Apple Music's song moves to",
+            (false, true) => "the book playing moves to",
+            (false, false) => "nothing plays now, and what plays next plays on",
+        }
     }
 
     /// [`App::ask_outputs`], unless it was asked a moment ago: for the times playback may have met
@@ -1016,19 +1043,27 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Listed::Same => {
                 if fell_back && self.output.device().is_some() {
                     if let Some(host) = &self.plugin_host {
+                        let name = self.output.name().to_owned();
                         match host.services.player().return_to_chosen_output() {
-                            Ok(()) => self.background_status(format!("{} is available again: Prestissimo plays on it.", self.output.name())),
+                            Ok(()) => {
+                                self.log(&format!("{name} is listed again: the book that fell to the system default output moves back to it"));
+                                self.background_status(format!("{name} is available again: Prestissimo plays on it."));
+                            }
                             Err(why) => self.background_status(why),
                         }
                     }
                 }
             }
             Listed::Gone(name) => {
+                let moves = self.what_moves();
                 self.apply_output(true);
+                self.log(&format!("{name} is not listed: {moves} the system default output"));
                 self.background_status(format!("{name} is not available: Prestissimo plays on the system default output."));
             }
             Listed::Back(name) => {
+                let moves = self.what_moves();
                 self.apply_output(true);
+                self.log(&format!("{name} is listed again: {moves} it"));
                 self.background_status(format!("{name} is available again: Prestissimo plays on it."));
             }
         }
@@ -1910,7 +1945,8 @@ pub trait Jobs {
     }
     /// The plugins folder's folders, read now.
     fn plugins_found(&mut self) -> Vec<Found>;
-    /// The active audio outputs, in Windows' order. Asks Windows: only ever on the worker.
+    /// The active audio outputs, in Windows' order, for a worker that lists them itself (fakes in
+    /// tests). On this PC they are listed on a thread of their own instead ([`Worker`]).
     fn outputs(&mut self) -> Result<Vec<OutputDevice>, String> {
         Err("The outputs are not listed here.".into())
     }
@@ -1989,15 +2025,42 @@ fn failed(request: &Request) -> Outcome {
     }
 }
 
-/// Starts the settings worker on this PC; returns where its requests go. From its first listing of
-/// the audio outputs on, it hears Windows say they changed, and the app hears of it
-/// ([`Update::OutputsChanged`]).
-pub fn start(notifier: Notifier) -> Sender<Request> {
-    start_with(SystemJobs::new(notifier.clone()), notifier)
+/// Where the app's Settings requests go on this PC ([`start`]): the audio outputs to their own
+/// thread ([`crate::output::Watch`]), so a listing never waits behind a slow job (an update check, a
+/// plugin download), and everything else to the settings worker. Dropped with the app, as the player
+/// goes: the outputs' thread then lets go of Windows' word before the process ends.
+pub struct Worker {
+    settings: Sender<Request>,
+    outputs: crate::output::Watch,
 }
 
-/// [`start`] with the jobs given (fakes in tests). One thread, asleep on its channel between
-/// requests; it ends when the app lets go of the sender.
+impl Worker {
+    /// A worker over these two (fakes in tests).
+    pub fn new(settings: Sender<Request>, outputs: crate::output::Watch) -> Worker {
+        Worker { settings, outputs }
+    }
+
+    /// Hands `request` to whoever does it. Never waits.
+    pub fn send(&self, request: Request) {
+        match request {
+            Request::Outputs => self.outputs.list(),
+            request => {
+                let _ = self.settings.send(request);
+            }
+        }
+    }
+}
+
+/// Starts the settings worker on this PC, and the outputs' thread, which hears Windows say the
+/// outputs changed from now on (with a window or not) and lists them then; returns where requests
+/// go.
+pub fn start(notifier: Notifier) -> Worker {
+    let outputs = crate::output::Watch::start(notifier.clone(), crate::state::log_headless);
+    Worker::new(start_with(SystemJobs, notifier), outputs)
+}
+
+/// [`start`]'s settings worker with the jobs given (fakes in tests). One thread, asleep on its
+/// channel between requests; it ends when the app lets go of the sender.
 pub fn start_with<J: Jobs + Send + 'static>(mut jobs: J, notifier: Notifier) -> Sender<Request> {
     let (tx, rx) = mpsc::channel::<Request>();
     let _ = std::thread::Builder::new().name("settings".into()).spawn(move || {
@@ -2009,25 +2072,9 @@ pub fn start_with<J: Jobs + Send + 'static>(mut jobs: J, notifier: Notifier) -> 
     tx
 }
 
-/// The real PC's jobs.
-pub struct SystemJobs {
-    /// Passes Windows' word that the outputs changed to the app, once a burst.
-    changes: crate::output::Changes,
-    /// Whether Windows' word was asked for: with the first listing, after the player's first
-    /// frame, so it never holds that up.
-    watch_asked: bool,
-    /// Windows' word, for as long as the worker runs. None when Windows would not take the
-    /// callback: the outputs are then looked at when a song starts or fails and when Settings
-    /// opens.
-    _watch: Option<prestissimo_pluginhost::OutputWatch>,
-}
-
-impl SystemJobs {
-    /// Jobs that tell the app through `notifier` when the outputs change.
-    pub fn new(notifier: Notifier) -> SystemJobs {
-        SystemJobs { changes: crate::output::Changes::new(notifier), watch_asked: false, _watch: None }
-    }
-}
+/// The real PC's jobs. The audio outputs are not among them: they have a thread of their own
+/// ([`Worker`]).
+pub struct SystemJobs;
 
 impl Jobs for SystemJobs {
     fn account(&mut self) -> (bool, Option<Result<(String, String), String>>) {
@@ -2119,17 +2166,6 @@ impl Jobs for SystemJobs {
 
     fn plugins_found(&mut self) -> Vec<Found> {
         Market::standard().map(|m| prestissimo_pluginhost::discover(m.root())).unwrap_or_default()
-    }
-    fn outputs(&mut self) -> Result<Vec<OutputDevice>, String> {
-        if !std::mem::replace(&mut self.watch_asked, true) {
-            let changes = self.changes.clone();
-            self._watch = prestissimo_pluginhost::watch_output_devices(move || changes.changed())
-                .map_err(|e| crate::state::log_headless(&format!("{} The player looks at the outputs when a song starts or fails, and when Settings opens.", e.message())))
-                .ok();
-        }
-        // This listing sees every change before it: one after this is passed on again.
-        self.changes.listing();
-        prestissimo_pluginhost::output_devices().map_err(|e| e.message().to_owned())
     }
 }
 
@@ -3381,65 +3417,92 @@ mod tests {
         assert_eq!(asked.borrow().len(), 1, "not again within {OUTPUTS_FRESH:?}");
     }
 
-    /// Windows' word that the outputs changed reaches the app through the inbox, and the app asks
-    /// the worker for the outputs at once, however recently it asked: the look playback makes at
-    /// most every 30 s does not hold it back. Nothing changes before the worker answers.
+    /// Settings' slow jobs never hold the outputs up: the worker hands an ask for them to their own
+    /// thread, and every other request to the settings worker, which may be busy for seconds (here
+    /// it never answers at all).
     #[test]
-    fn windows_word_that_the_outputs_changed_asks_for_them_at_once() {
-        let path = state_file("changed");
-        let (mut app, asked) = with_worker(Saved::default());
-        let (n, inbox) = inbox();
-        app.set_inbox(inbox);
-        app.set_output_state(path.clone());
-        assert_eq!(*asked.borrow(), [Request::Outputs], "at the start");
-        app.engine_mut().take_sent();
-        n.send(Update::OutputsChanged);
-        app.poll_inbox();
-        assert_eq!(*asked.borrow(), [Request::Outputs, Request::Outputs], "asked again a moment later");
-        n.send(Update::OutputsChanged);
-        app.poll_inbox();
-        assert_eq!(*asked.borrow(), [Request::Outputs, Request::Outputs, Request::Outputs]);
-        assert!(app.engine_mut().take_sent().is_empty(), "nothing is sent before the answer");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    fn the_outputs_are_listed_on_their_own_thread_never_behind_settings_jobs() {
+        let (settings, requests) = mpsc::channel();
+        let (posted, posts) = mpsc::channel();
+        let watch = crate::output::Watch::start_with(
+            |_| Ok(()),
+            || Ok(headphones()),
+            move |list, windows| {
+                let _ = posted.send((list, windows));
+            },
+            |_| {},
+        );
+        let worker = Worker::new(settings, watch);
+        worker.send(Request::CheckUpdate);
+        worker.send(Request::Outputs);
+        assert_eq!(posts.recv_timeout(Duration::from_secs(5)).expect("listed"), (Ok(headphones()), false));
+        assert_eq!(requests.try_iter().collect::<Vec<_>>(), [Request::CheckUpdate], "the rest goes to the settings worker");
     }
 
-    /// The chosen output pulled out mid-song and plugged back in, as Windows says it. Each word asks
-    /// for the outputs. The listing without it says so on the status line and plays the song on the
-    /// system default from its place; the listing with it again moves the song back to it, from
-    /// where it is then: now, not at the next song.
+    /// The chosen output pulled out mid-song and plugged back in, with no window attached, end to
+    /// end from Windows' word (Windows and its lists stood in for): the outputs' thread lists them
+    /// on each word, the list reaches the app through the inbox, and the song moves to the system
+    /// default from its place, then back to the chosen output from where it is then: now, not at
+    /// the next song. Each move is a line for headless.log, by the output's name.
     #[test]
     fn a_chosen_output_that_goes_and_comes_back_mid_song_takes_the_song_with_it() {
+        type Word = Box<dyn Fn() + Send + Sync>;
         let path = state_file("mid-song");
         crate::state::save_output(&path, Some(&crate::output::Choice { id: "{b}".into(), name: "Headphones (USB)".into() })).unwrap();
-        let (mut app, asked) = with_worker(Saved { view: View::Songs, ..Saved::default() });
+        let mut app = app_with(Saved { view: View::Songs, ..Saved::default() });
         let (n, inbox) = inbox();
         app.set_inbox(inbox);
+        let logged: Rc<RefCell<Vec<String>>> = Rc::default();
+        let log = logged.clone();
+        app.set_log(move |line| log.borrow_mut().push(line.to_owned()));
+        let listed = std::sync::Arc::new(std::sync::Mutex::new(headphones()));
+        let word: std::sync::Arc<std::sync::Mutex<Option<Word>>> = std::sync::Arc::default();
+        let (registered, lists) = (word.clone(), listed.clone());
+        let watch = crate::output::Watch::start_with(
+            move |said| {
+                *registered.lock().unwrap() = Some(said);
+                Ok(())
+            },
+            move || Ok(lists.lock().unwrap().clone()),
+            move |list, _windows| n.send(Update::Settings(Outcome::Outputs(list))),
+            |_| {},
+        );
+        let worker = Worker::new(mpsc::channel().0, watch);
+        app.set_settings_worker(move |request| worker.send(request));
+        // Takes the list the outputs' thread posts next.
+        let take_list = |app: &mut TestApp| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.inbox_ref().is_some_and(|i| i.queued() == 0) {
+                assert!(Instant::now() < deadline, "no list came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            app.poll_inbox();
+        };
+        let windows_says = |app: &mut TestApp, devices: Vec<OutputDevice>| {
+            *listed.lock().unwrap() = devices;
+            (word.lock().unwrap().as_ref().expect("registered"))();
+            take_list(app);
+        };
         app.set_output_state(path.clone());
-        app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+        take_list(&mut app);
         // A song plays on the headphones, 42 s in.
         key(&mut app, KeyCode::Enter);
         let id = app.current_id().unwrap().to_owned();
         app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 42.0, duration: 200.0, first_audio_ms: None });
         app.engine_mut().take_sent();
-        asked.borrow_mut().clear();
+        assert!(logged.borrow().is_empty());
 
-        // Pulled out: Windows says so, the player looks, and the listing has no headphones.
-        n.send(Update::OutputsChanged);
-        app.poll_inbox();
-        assert_eq!(*asked.borrow(), [Request::Outputs]);
-        assert!(app.engine_mut().take_sent().is_empty());
-        app.settings_outcome(Outcome::Outputs(Ok(headphones()[..1].to_vec())));
+        // Pulled out: the list Windows' word brings has no headphones.
+        windows_says(&mut app, headphones()[..1].to_vec());
         assert_eq!(app.status(), Some("Headphones (USB) is not available: Prestissimo plays on the system default output."));
         assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: None }, Command::Play { catalog_id: id.clone(), position: Some(42.0) }]);
         assert_eq!(crate::state::load_output(&path).map(|c| c.id), Some("{b}".to_string()), "the choice is kept");
+        assert_eq!(*logged.borrow(), ["Headphones (USB) is not listed: Apple Music's song moves to the system default output"]);
 
         // It plays on the default, and at 50 s the headphones are plugged back in.
         app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 50.0, duration: 200.0, first_audio_ms: None });
         app.engine_mut().take_sent();
-        n.send(Update::OutputsChanged);
-        app.poll_inbox();
-        assert_eq!(*asked.borrow(), [Request::Outputs, Request::Outputs], "asked again at once");
-        app.settings_outcome(Outcome::Outputs(Ok(headphones())));
+        windows_says(&mut app, headphones());
         assert_eq!(app.status(), Some("Headphones (USB) is available again: Prestissimo plays on it."));
         assert_eq!(
             app.engine_mut().take_sent(),
@@ -3447,6 +3510,29 @@ mod tests {
             "the song moves to the headphones from its place"
         );
         assert_eq!(app.settings_value(Item::Output(2)), ("In use".to_string(), Tone::Good));
+        assert_eq!(logged.borrow().last().map(String::as_str), Some("Headphones (USB) is listed again: Apple Music's song moves to it"));
+        // Windows' word that changes nothing for the choice moves nothing, and says nothing.
+        windows_says(&mut app, headphones());
+        assert!(app.engine_mut().take_sent().is_empty());
+        assert_eq!(logged.borrow().len(), 2);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A player whose engine link was not told the output as it started (any link but the one
+    /// `main.rs` makes) may have a song playing on the default already when the choice is first
+    /// read: it moves to the choice from its place, as when the output comes back. A link told it
+    /// already (see [`an_engine_link_told_the_output_already_is_not_told_again`]) moves nothing.
+    #[test]
+    fn a_song_playing_when_the_choice_is_first_read_moves_to_it() {
+        let path = state_file("first-read");
+        crate::state::save_output(&path, Some(&crate::output::Choice { id: "{b}".into(), name: "Headphones (USB)".into() })).unwrap();
+        let (mut app, _asked) = with_worker(Saved { view: View::Songs, ..Saved::default() });
+        key(&mut app, KeyCode::Enter);
+        let id = app.current_id().unwrap().to_owned();
+        app.on_engine_event(prestissimo_protocol::Event::Playing { catalog_id: id.clone(), position: 42.0, duration: 200.0, first_audio_ms: None });
+        app.engine_mut().take_sent();
+        app.set_output_state(path.clone());
+        assert_eq!(app.engine_mut().take_sent(), [Command::SetOutput { device: Some("{b}".into()) }, Command::Play { catalog_id: id, position: Some(42.0) }]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

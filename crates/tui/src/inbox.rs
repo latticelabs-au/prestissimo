@@ -75,10 +75,6 @@ pub enum Update {
     /// or connected to, the PC woke for them, or the display came on (see
     /// [`crate::media_keys::Presence`]). A paused song is warmed for ([`crate::App::person_back`]).
     PersonBack,
-    /// Windows says the audio outputs changed: one was plugged in or pulled out, turned on or
-    /// off, or another became the default. One for a burst (see [`crate::output::Changes`]): the
-    /// player asks for the outputs ([`crate::App::outputs_changed`]).
-    OutputsChanged,
     /// A remote-control request (from prestissimo-mcp over the control pipe); the answer goes to `reply`.
     Control { request: prestissimo_protocol::control::ControlRequest, reply: std::sync::mpsc::Sender<prestissimo_protocol::control::ControlResponse> },
     /// A starting player's hand-over ([`prestissimo_protocol::control::ControlRequest::HandOver`])

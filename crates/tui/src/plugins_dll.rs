@@ -396,8 +396,6 @@ pub struct PluginPlaces {
 /// Err when there is no plugins folder, with why. Otherwise each plugin that could not load, as
 /// its name and why.
 pub fn add_dll_plugins<C: Catalog, E: EngineLink>(app: &mut App<C, E>, notifier: &Notifier, places: &PluginPlaces) -> Result<Vec<String>, String> {
-    // The audio output chosen applies to every player that plays, plugins or not.
-    app.set_output_state(places.state.clone());
     // No plugin's secret stays in plain text, whether it loads or not. On a worker of its own:
     // the files and Windows' data protection are never waited on here.
     if let Some(data) = places.data.clone() {

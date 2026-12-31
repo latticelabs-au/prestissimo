@@ -649,13 +649,18 @@ are `docs/superpowers/plans/2026-12-15-plugin-host.md` (the host and SDK),
   `question.rs` (the one yes or no question, a box drawn through `look::panel`, the one panel every
   overlay uses), `volume.rs` (the one volume and mute, applied to the engine and the player service) and
   `output.rs` (the audio output, chosen in Settings and applied to the engine and the player
-  service; `Command::SetOutput` in the engine protocol. The outputs are listed on the settings
-  worker, which registers an `IMMNotificationClient` with its first listing
-  (`prestissimo_bookplayer::watch_devices`); Windows' word that an output came, went or became the
-  default reaches the loop once a burst as `Update::OutputsChanged` (`output::Changes`, re-armed as
-  the worker starts a listing), and the app lists the outputs at once. So a chosen output that is
-  unplugged mid-song is said and the default plays, and one plugged back in takes the song (started
-  again at its place) and the book playing back then; no timer). The interface's module docs state the
+  service; `Command::SetOutput` in the engine protocol. The saved choice is read as the player
+  starts (`main.rs`), before anything can start an engine: the link tells it to every engine it
+  starts before any other command (`ProcessEngine::with_saved_output`), and the player service gets
+  it as it is made. The outputs are listed on a thread of their own (`output::Watch`, which the
+  settings worker hands `Request::Outputs` to, `settings::Worker`), never behind Settings' slow
+  jobs. It registers for Windows' word as the player starts (`prestissimo_bookplayer::watch_devices`)
+  and lists the outputs at once on each burst of it, with a window attached or not, and the list
+  reaches the app as `Outcome::Outputs`. So a chosen output that is unplugged mid-song is said and
+  the default plays, and one plugged back in takes the song (started again at its place) and the
+  book playing back then; no timer. Each list Windows' word brings, and each move of what plays to
+  another output, is a line in `headless.log`, by the output's name. The app drops the watch as it
+  goes, which lets go of Windows' word on its thread). The interface's module docs state the
   rules: the player has modes (Apple Music's, then one per plugin, `0` to the next), each its own
   content area between the player's top row and its play bar (Settings and the keys list open over
   it from every mode, and Ctrl+C asks first in every mode); switching modes never changes what is

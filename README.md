@@ -205,9 +205,10 @@ is left out of search, pages and their shelves, Autoplay and stations, and so ar
 same way. Apple sells some songs and albums in an explicit and a clean edition, and Clean versions
 leaves out the clean edition so the original shows; a song with no rating stays), the audio output
 (the outputs Windows has, "System default" first: the one you pick plays Apple Music and every
-plugin's audio at once, is remembered, and when it is unplugged or turned off the system default
-plays and the status line says so; plugged back in, it plays again at once, the song or book
-playing included, from where it was), and Windows' sound settings.
+plugin's audio at once, is remembered, and while it is unplugged, asleep or turned off the system
+default plays and the status line says so; plugged back in, it plays again at once, the song or
+book playing included, from where it was, with the window open or closed), and Windows' sound
+settings.
 Library: when it last synced, how many songs, Sync now, and
 Auto sync every 1, 6 or 24 hours. AI assistants: Claude Code, Codex, Claude Desktop and claude.ai,
 connected or not; `Enter` connects or disconnects one (claude.ai is set up in a terminal: `Enter`

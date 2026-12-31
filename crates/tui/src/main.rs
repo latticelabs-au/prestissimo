@@ -139,6 +139,8 @@ fn plugin_places(state_path: &Path) -> PluginPlaces {
 fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: Option<&HandedOver>, notifier: &Notifier, prepared: Vec<Event>, balloons: Balloons) {
     app.set_headless();
     app.set_build(prestissimo_tui::build::id());
+    // What the player does by itself that a person may look up later (a move to another output).
+    app.set_log(log_headless);
     app.set_failure_notice(move |text, window| {
         log_headless(&format!("failed: {text}"));
         balloons.notify(text, window);
@@ -185,12 +187,14 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     // it asks: [`control::start_player_prepared`] hands back what it said. The app itself is built
     // after the start, not before it: the library opens only once the pipe is served and the ready
     // signal is out, so no start waits on it. What the engine said comes to the app in [`begin`].
-    // The demo's songs are not Apple Music's, so nothing is prepared for them. A song prepared is
-    // prepared on the audio output chosen in Settings, which is read from the state file then.
-    let mut engine = ProcessEngine::new()?;
+    // The demo's songs are not Apple Music's, so nothing is prepared for them. The audio output
+    // chosen in Settings is read from the state file now, before anything can start an engine, and
+    // the link tells it to every engine it starts before anything else: a Play that comes before
+    // the first frame (an AI client's, a media key's) or a take-over's song is built on it too.
+    let state_path = prestissimo_tui::state::state_path();
+    let mut engine = ProcessEngine::new()?.with_saved_output(&state_path);
     let demo = cfg!(feature = "demo") || std::env::var_os("PRESTISSIMO_DEMO").is_some_and(|v| v == "1");
     let build = prestissimo_tui::build::id();
-    let state_path = prestissimo_tui::state::state_path();
     let (started, prepared) = if demo {
         (control::start_player(&pipe, &notifier, build, link.clone()), Vec::new())
     } else {
@@ -250,6 +254,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         let saved = prestissimo_tui::Saved { view: prestissimo_tui::View::Songs, ..start_state(&state_path) };
         let mut app = App::new(prestissimo_tui::FakeCatalog::demo(DEMO_SONGS), engine, saved);
         app.set_inbox(inbox);
+        app.set_output_state(state_path.clone());
         // The demo's songs are not Apple Music's: no warm-up and no prefetch for them.
         app.set_demo();
         begin(&mut app, handed.as_ref(), &notifier, prepared, balloons);
@@ -278,6 +283,11 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     };
     let mut app = App::new(library, engine, saved);
     app.set_inbox(inbox);
+    // The audio output chosen, from the first: the engine link has it already, and the player
+    // service gets it as it is made. The outputs' thread lists them once it runs (below), which
+    // marks a choice that is gone since the last run, and hears Windows say they changed from then
+    // on, with a window or not.
+    app.set_output_state(state_path.clone());
     // The player loads its plugins after its first frame, and takes in what a player of another
     // build handed over then.
     begin(&mut app, handed.as_ref(), &notifier, prepared, balloons);
@@ -341,7 +351,8 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         outcomes,
     );
     // Settings (`,`): the account, the AI assistants, the update check, the clipboard and
-    // Windows' settings, off the UI thread.
+    // Windows' settings, off the UI thread; and the audio outputs, on a thread of their own that
+    // hears Windows say they changed. The app holds them, and lets go of them as it is dropped.
     let settings = prestissimo_tui::settings::start(notifier.clone());
     app.set_settings_worker(move |request| {
         let _ = settings.send(request);

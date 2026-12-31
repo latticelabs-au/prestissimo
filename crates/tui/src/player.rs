@@ -1501,6 +1501,44 @@ mod tests {
         assert_eq!((stats.wakes, stats.ticks, stats.saves), (1, 0, 0), "asleep until the one update: {stats:?}");
     }
 
+    /// A player started for an AI client, with an output chosen in Settings: the client's Play comes
+    /// over the pipe before the loop's first pass, so before the plugins load. The output was read as
+    /// the player started (right after the app is built, as `main.rs` does), so the engine hears it
+    /// before that Play, once, and what loads after the first pass sends it no more and moves
+    /// nothing. Before, the output was read only as the plugins loaded, and the song played on the
+    /// default output throughout.
+    #[test]
+    fn a_play_before_the_first_pass_plays_on_the_output_saved() {
+        let dir = std::env::temp_dir().join(format!("prestissimo-first-pass-output-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("state.json");
+        crate::state::save_output(&state, Some(&crate::output::Choice { id: "{usb}".into(), name: "Headphones (USB)".into() })).unwrap();
+        let (mut app, n) = app_with_inbox(10);
+        app.set_output_state(state);
+        let (reply, answer) = mpsc::channel();
+        n.send(Update::Control { request: ControlRequest::Play { songs: (0..10).map(info).collect(), start: 0 }, reply });
+        let at_first_pass: Arc<std::sync::Mutex<Vec<Command>>> = Arc::default();
+        let after = {
+            let (seen, n) = (Arc::clone(&at_first_pass), n.clone());
+            Box::new(move |app: &mut TestApp| {
+                *seen.lock().unwrap() = app.engine_mut().sent.clone();
+                quit_from_icon(&n);
+            })
+        };
+        let link = WindowLink::new();
+        let mut term = terminal(80, 24);
+        drive(&mut app, &mut term, Parts { after_first_pass: Some(after), ..parts(&link) }, NEVER);
+        assert_eq!(answer.recv_timeout(Duration::from_secs(1)).unwrap(), ControlResponse::Ok);
+        let sent = at_first_pass.lock().unwrap().clone();
+        let output = sent.iter().position(|c| *c == Command::SetOutput { device: Some("{usb}".into()) }).expect("the output was told");
+        let play = sent.iter().position(|c| matches!(c, Command::Play { catalog_id, .. } if catalog_id == "c0")).expect("the Play went before the first pass ended");
+        assert!(output < play, "the output before the Play: {sent:?}");
+        let all = app.engine_mut().take_sent();
+        assert_eq!(all.iter().filter(|c| matches!(c, Command::SetOutput { .. })).count(), 1, "told once: {all:?}");
+        assert_eq!(all.iter().filter(|c| matches!(c, Command::Play { .. })).count(), 1, "the song was not moved: {all:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A window that is attached from the start has its frame drawn before the plugins load.
     #[test]
     fn plugins_load_after_the_first_frame() {

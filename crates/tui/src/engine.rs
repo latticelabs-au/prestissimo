@@ -733,6 +733,20 @@ impl ProcessEngine {
         }
     }
 
+    /// Tells the link the audio output saved in Settings (in the state file `state`), before it
+    /// starts any engine: the first command of every engine it starts is then that output, so no
+    /// song is ever built on another, whatever starts the engine (a Play or a Warm, an AI client's
+    /// before the player's first frame, a take-over's). The player does this as it starts
+    /// (`main.rs`). Nothing is told for the system default, which every engine starts on. Whether
+    /// the output is there is the engine's to look at as it builds (crate::machine in
+    /// prestissimo-engine): one that is not plays on the default meanwhile.
+    pub fn with_saved_output(mut self, state: &Path) -> Self {
+        if let Some(choice) = crate::state::load_output(state) {
+            self.output = Some(Some(choice.id));
+        }
+        self
+    }
+
     /// Shorter watchdog limits, so tests need not wait 20 s for a hung engine.
     #[cfg(test)]
     fn with_limits(mut self, limits: Limits) -> Self {
@@ -1795,6 +1809,40 @@ mod tests {
         }
     }
 
+    /// The commands a stand-in engine that says them back ([`stand_in_engine`]'s "tells-commands")
+    /// was started with, by one Play.
+    fn commands_an_engine_starts_with(e: &mut ProcessEngine) -> Vec<Command> {
+        let wakes = channel_waker(e);
+        e.send(play("7")).unwrap();
+        until_exiting(e, &wakes, Duration::from_secs(20))
+            .into_iter()
+            .filter_map(|ev| match ev {
+                Event::Error { message, .. } => prestissimo_protocol::decode::<Command>(&message).ok(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The player's link is told the output saved in Settings as the player starts: every engine it
+    /// starts, the first and one after an exit alike, hears that output before the command that
+    /// started it, so its first song is built there. With nothing saved, nothing is told.
+    #[test]
+    fn every_engine_the_player_starts_hears_the_output_saved_first() {
+        let dir = std::env::temp_dir().join(format!("prestissimo-saved-output-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("state.json");
+        crate::state::save_output(&state, Some(&crate::output::Choice { id: "{usb}".into(), name: "Headphones (USB)".into() })).unwrap();
+        let mut e = stand_in("tells-commands", Limits::all(Duration::from_secs(20))).with_saved_output(&state);
+        assert!(e.has_output(Some("{usb}")), "the app reading Settings later has nothing to tell it");
+        for round in 0..2 {
+            assert_eq!(commands_an_engine_starts_with(&mut e), [Command::SetOutput { device: Some("{usb}".into()) }, play("7")], "engine {round}");
+        }
+        let mut e = stand_in("tells-commands", Limits::all(Duration::from_secs(20))).with_saved_output(&dir.join("none.json"));
+        assert!(!e.has_output(Some("{usb}")) && !e.has_output(None));
+        assert_eq!(commands_an_engine_starts_with(&mut e), [play("7")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// This test binary, run again as a stand-in engine in `mode` (see [`stand_in_engine`]),
     /// behind a link whose watchdog allows `limits`.
     fn stand_in(mode: &str, limits: Limits) -> ProcessEngine {
@@ -1892,6 +1940,19 @@ mod tests {
         match mode.as_str() {
             // Takes its commands and never says a word, until its input closes.
             "silent" => for _ in commands {},
+            // Says back each command it is given, as an error's words, up to the first Play or Warm,
+            // then says it is exiting and ends: the commands an engine starts with.
+            "tells-commands" => {
+                say(Event::Ready { startup_ms: 1 });
+                for c in commands {
+                    let starts = matches!(c, Command::Play { .. } | Command::Warm { .. });
+                    say(Event::Error { catalog_id: None, message: prestissimo_protocol::encode(&c), fatal: false });
+                    if starts {
+                        say(Event::Exiting { reason: "told".into() });
+                        break;
+                    }
+                }
+            }
             // Plays the first song asked for, reports three positions, then falls silent while
             // staying alive.
             "hangs-playing" => {

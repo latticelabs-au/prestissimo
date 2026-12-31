@@ -3,52 +3,145 @@
 //!
 //! The choice is the endpoint's id and the name it had, so that when the device goes away the
 //! player can say which one: it plays on the system default output meanwhile and says so. The
-//! choice is kept, and applied again when a later listing shows the device back. Which
-//! outputs there are is asked of Windows on the settings worker ([`crate::settings::Request::Outputs`]),
-//! never on the UI thread; this module is the logic over what the worker found.
+//! choice is kept, and applied again when a later listing shows the device back. The rest of this
+//! module is the logic over what Windows lists.
 //!
-//! The player hears Windows say the outputs changed (an output plugged in or pulled out, turned
-//! on or off, or a new default): the settings worker registers for Windows' word with its first
-//! listing, and [`Changes`] passes a burst of it on as one [`Update::OutputsChanged`], on which the
-//! app asks for the outputs at once. So a chosen output that goes away mid-song, or comes back,
-//! is acted on then, not at the next song. Nothing runs between changes: no timer.
+//! The outputs are listed on a thread of their own ([`Watch`]), never on the UI thread and never
+//! behind Settings' slow work (an update check, a plugin download). That thread registers for
+//! Windows' word that the outputs changed (an output plugged in or pulled out, turned on or off,
+//! asleep or awake, or a new default) as the player starts, and lists them at once on each burst of
+//! it, as well as whenever the app asks ([`crate::settings::Request::Outputs`]). Each list reaches
+//! the app through the inbox ([`crate::settings::Outcome::Outputs`]), with a window attached or not.
+//! So a chosen output that goes away mid-song, or comes back, is acted on then, not at the next
+//! song. Nothing runs between changes: no timer. Each time Windows' word is heard, the outputs it
+//! lists go to `headless.log`, by name.
 
 pub use prestissimo_pluginhost::OutputDevice;
 
 use crate::inbox::{Notifier, Update};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
-/// Windows' word that the outputs changed, passed to the player as one [`Update::OutputsChanged`]
-/// a burst. Windows says one change many times (a device plugged in is added, changes state, and
-/// becomes the default for each of its roles), each on a thread of its own. Only the first word
-/// since the last listing is passed on: the listing the app then asks for sees every change made
-/// before it starts ([`Changes::listing`]), and a change after that is passed on again.
-#[derive(Clone)]
-pub struct Changes {
-    notifier: Notifier,
-    /// Word was passed on that no listing has started since.
-    told: Arc<AtomicBool>,
+/// What the player falls back on when Windows will not say that the outputs changed.
+pub const WITHOUT_WORD: &str = "The player looks at the outputs when a song fails or finds no output, when a missing choice may be back as a song starts, and when Settings opens.";
+
+/// How long dropping a [`Watch`] waits for its thread to let go of Windows' word.
+const STOP_WAIT: Duration = Duration::from_millis(500);
+
+/// What wakes the outputs thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// Windows says the outputs changed.
+    Windows,
+    /// The app asks for them.
+    App,
+    /// The watch is going.
+    Stop,
 }
 
-impl Changes {
-    pub fn new(notifier: Notifier) -> Changes {
-        Changes { notifier, told: Arc::default() }
+/// The outputs, listed on a thread of their own: on each burst of Windows' word that they changed,
+/// and whenever the app asks ([`Watch::list`]). Dropping it lets go of Windows' word (on that
+/// thread, waited for at most [`STOP_WAIT`]), so nothing is called after the player has gone.
+pub struct Watch {
+    asks: Sender<Ask>,
+    /// Closed by the thread as it ends, once Windows' word is let go.
+    ended: Receiver<()>,
+}
+
+impl Watch {
+    /// The real PC's: Windows' word through [`prestissimo_pluginhost::watch_output_devices`], the
+    /// outputs from [`prestissimo_pluginhost::output_devices`], each list to the app through
+    /// `notifier`, and a line to `log` (headless.log) for each list Windows' word brought.
+    pub fn start(notifier: Notifier, log: fn(&str)) -> Watch {
+        Watch::start_with(
+            |word| prestissimo_pluginhost::watch_output_devices(word).map_err(|e| e.message().to_owned()),
+            || prestissimo_pluginhost::output_devices().map_err(|e| e.message().to_owned()),
+            move |list, windows| {
+                if windows {
+                    log(&listing_line(&list));
+                }
+                notifier.send(Update::Settings(crate::settings::Outcome::Outputs(list)));
+            },
+            log,
+        )
     }
 
-    /// An output came, went or changed. Called on Windows' own thread: it never waits (a flag,
-    /// and at most one update queued).
-    pub fn changed(&self) {
-        if !self.told.swap(true, Ordering::AcqRel) {
-            self.notifier.send(Update::OutputsChanged);
+    /// [`Watch::start`] with the parts given (fakes in tests). On its thread, `register` is handed
+    /// what Windows' word calls, once, first thing, and returns what keeps that word coming until it
+    /// is dropped (an error says why there is none: `log` hears it). Then `list` runs once for each
+    /// burst of that word and each ask, for all of it at once: a burst that comes while it lists
+    /// brings one list more, so nothing said is missed, and none waits behind another job. `post`
+    /// gets each list, and whether Windows' word brought it.
+    pub fn start_with<G: 'static>(
+        register: impl FnOnce(Box<dyn Fn() + Send + Sync>) -> Result<G, String> + Send + 'static,
+        mut list: impl FnMut() -> Result<Vec<OutputDevice>, String> + Send + 'static,
+        mut post: impl FnMut(Result<Vec<OutputDevice>, String>, bool) + Send + 'static,
+        log: impl Fn(&str) + Send + 'static,
+    ) -> Watch {
+        let (asks, rx) = mpsc::channel::<Ask>();
+        let (said_ended, ended) = mpsc::channel::<()>();
+        let windows = asks.clone();
+        let started = std::thread::Builder::new().name("outputs".into()).spawn(move || {
+            let _ended = said_ended;
+            // Never waits: Windows asks that of its callback. A message is all it costs.
+            let word: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+                let _ = windows.send(Ask::Windows);
+            });
+            let watch = register(word).map_err(|why| log(&format!("{why} {WITHOUT_WORD}"))).ok();
+            serve(&rx, &mut list, &mut post);
+            drop(watch);
+        });
+        if let Err(e) = started {
+            crate::state::log_headless(&format!("The audio outputs could not be watched ({e}). {WITHOUT_WORD}"));
+        }
+        Watch { asks, ended }
+    }
+
+    /// Lists the outputs on the watch's thread, now; the list reaches the app as every list does.
+    /// Never waits.
+    pub fn list(&self) {
+        let _ = self.asks.send(Ask::App);
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if self.asks.send(Ask::Stop).is_ok() {
+            // Done when the thread ends (the channel closes), or the wait is up.
+            let _ = self.ended.recv_timeout(STOP_WAIT);
         }
     }
+}
 
-    /// The outputs are being listed now (on the settings worker, just before it asks Windows):
-    /// what changes from here on is passed on again.
-    pub fn listing(&self) {
-        self.told.store(false, Ordering::Release);
+/// The outputs thread's loop: asleep until something is asked, then one list for everything asked
+/// by then, until the watch goes.
+fn serve(rx: &Receiver<Ask>, list: &mut impl FnMut() -> Result<Vec<OutputDevice>, String>, post: &mut impl FnMut(Result<Vec<OutputDevice>, String>, bool)) {
+    while let Ok(first) = rx.recv() {
+        let asked: Vec<Ask> = std::iter::once(first).chain(rx.try_iter()).collect();
+        if asked.contains(&Ask::Stop) {
+            return;
+        }
+        post(list(), asked.contains(&Ask::Windows));
     }
+}
+
+/// The line `headless.log` gets when Windows says the outputs changed and they are listed: their
+/// names, the default marked, and never an id.
+pub fn listing_line(list: &Result<Vec<OutputDevice>, String>) -> String {
+    match list {
+        Ok(devices) if devices.is_empty() => "Windows says the audio outputs changed: none is active".to_owned(),
+        Ok(devices) => {
+            let names: Vec<String> = devices.iter().map(|d| if d.default { format!("{} (default)", d.name) } else { d.name.clone() }).collect();
+            format!("Windows says the audio outputs changed: {}", names.join(", "))
+        }
+        Err(why) => format!("Windows says the audio outputs changed, and they could not be listed: {why}"),
+    }
+}
+
+/// Whether two Windows endpoint ids name the same output: Windows does not tell their letters'
+/// case apart (a GUID may be written in capitals).
+fn same_id(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 /// The output chosen: a Windows audio endpoint id, and its name when it was chosen.
@@ -131,7 +224,7 @@ impl Output {
     pub fn is_chosen(&self, i: usize) -> bool {
         match (i.checked_sub(1).and_then(|k| self.known.get(k)), self.chosen.as_ref().filter(|_| !self.absent)) {
             (None, None) => i == 0,
-            (Some(device), Some(c)) => device.id == c.id,
+            (Some(device), Some(c)) => same_id(&device.id, &c.id),
             _ => false,
         }
     }
@@ -154,9 +247,11 @@ impl Output {
     pub fn listed(&mut self, devices: Vec<OutputDevice>) -> Listed {
         self.known = devices;
         let Some(chosen) = self.chosen.as_mut() else { return Listed::Same };
-        match self.known.iter().find(|d| d.id == chosen.id) {
+        match self.known.iter().find(|d| same_id(&d.id, &chosen.id)) {
             Some(device) => {
                 chosen.name.clone_from(&device.name);
+                // Spelled as Windows spells it now, for every player it is handed to.
+                chosen.id.clone_from(&device.id);
                 if std::mem::replace(&mut self.absent, false) {
                     Listed::Back(chosen.name.clone())
                 } else {
@@ -234,42 +329,144 @@ mod tests {
         assert!(!out.choose(0));
     }
 
-    /// Windows says one change many times, from threads of its own: the player hears of it once,
-    /// until the outputs are listed again. A change after the listing started is heard again.
+    /// What a test's outputs thread was given and did: Windows' word (to call as Windows would),
+    /// how many times it registered and listed, and whether it let go of the word.
+    #[derive(Default)]
+    struct Seen {
+        word: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        registered: std::sync::atomic::AtomicUsize,
+        lists: std::sync::atomic::AtomicUsize,
+        let_go: std::sync::atomic::AtomicBool,
+        logged: std::sync::Mutex<Vec<String>>,
+    }
+
+    /// What keeps a test's word coming: dropping it is letting go.
+    struct Registered(std::sync::Arc<Seen>);
+
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            self.0.let_go.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    type Posted = mpsc::Receiver<(Result<Vec<OutputDevice>, String>, bool)>;
+
+    /// A watch over stand-ins: each list says it began (to `began`), then waits for a word on
+    /// `gate` before it answers, so a test can hold one while Windows speaks; each is posted to what
+    /// is returned.
+    fn watch(seen: &std::sync::Arc<Seen>, gate: mpsc::Receiver<()>, began: mpsc::Sender<()>, refuse: bool) -> (Watch, Posted) {
+        use std::sync::atomic::Ordering;
+        let (posted, posts) = mpsc::channel();
+        let (reg, lister, logger) = (seen.clone(), seen.clone(), seen.clone());
+        let watch = Watch::start_with(
+            move |word| {
+                reg.registered.fetch_add(1, Ordering::SeqCst);
+                if refuse {
+                    return Err("Windows does not say when the audio outputs change.".to_owned());
+                }
+                *reg.word.lock().unwrap() = Some(word);
+                Ok(Registered(reg))
+            },
+            move || {
+                let _ = began.send(());
+                let _ = gate.recv_timeout(Duration::from_secs(5));
+                lister.lists.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![device("{a}", "Speakers (Realtek)")])
+            },
+            move |list, windows| {
+                let _ = posted.send((list, windows));
+            },
+            move |line| logger.logged.lock().unwrap().push(line.to_owned()),
+        );
+        (watch, posts)
+    }
+
+    fn next(posts: &Posted) -> bool {
+        let (list, windows) = posts.recv_timeout(Duration::from_secs(5)).expect("a list");
+        assert_eq!(list, Ok(vec![device("{a}", "Speakers (Realtek)")]));
+        windows
+    }
+
+    /// The thread registers for Windows' word once, first thing, and lists on its own: for the app's
+    /// ask, and for Windows' word. Windows says one change many times, on threads of its own, even as
+    /// a list is being made: all of it is one list more, never one each, and none is missed. Dropping
+    /// the watch lets go of the word before the drop returns.
     #[test]
-    fn a_burst_of_windows_word_is_one_update_until_the_next_listing() {
-        let (notifier, inbox) = crate::inbox::inbox();
-        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let w = Arc::clone(&wakes);
-        inbox.set_waker(Arc::new(move || {
-            w.fetch_add(1, Ordering::SeqCst);
-        }));
-        let changes = Changes::new(notifier);
-        let taken = |inbox: &crate::inbox::Inbox| std::iter::from_fn(|| inbox.try_recv()).map(|u| matches!(u, Update::OutputsChanged)).collect::<Vec<bool>>();
-        // A device plugged in: added, its state, the default for each role, on 8 threads at once.
-        let burst = |changes: &Changes| {
-            let threads: Vec<_> = (0..8)
-                .map(|_| {
-                    let changes = changes.clone();
-                    std::thread::spawn(move || (0..100).for_each(|_| changes.changed()))
+    fn the_outputs_are_listed_once_for_an_ask_and_once_for_a_burst_of_windows_word() {
+        use std::sync::atomic::Ordering;
+        let seen = std::sync::Arc::new(Seen::default());
+        let (open, gate) = mpsc::channel();
+        let (began, listing) = mpsc::channel();
+        let (watch, posts) = watch(&seen, gate, began, false);
+        // The app asks, and the list is held open while Windows speaks: a device plugged in is added,
+        // changes state, and becomes the default for each role, on 8 threads at once.
+        watch.list();
+        listing.recv_timeout(Duration::from_secs(5)).expect("the list began");
+        assert!(seen.word.lock().unwrap().is_some(), "registered first thing");
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        (seen.word.lock().unwrap().as_ref().unwrap())();
+                    }
                 })
-                .collect();
-            threads.into_iter().for_each(|t| t.join().unwrap());
-        };
-        burst(&changes);
-        assert_eq!(taken(&inbox), [true], "one update for the burst");
-        assert_eq!(wakes.load(Ordering::SeqCst), 1, "one wake");
-        // Taken by the player, but nothing listed yet: the listing it asks for will see more word.
-        changes.changed();
-        assert_eq!(taken(&inbox), Vec::<bool>::new(), "the listing asked for covers it");
-        // The worker starts listing: the next change is news again, once.
-        changes.listing();
-        burst(&changes);
-        assert_eq!(taken(&inbox), [true]);
-        assert_eq!(wakes.load(Ordering::SeqCst), 2);
-        // No word, no update.
-        changes.listing();
-        assert_eq!(taken(&inbox), Vec::<bool>::new());
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        open.send(()).unwrap();
+        assert!(!next(&posts), "the app's list");
+        open.send(()).unwrap();
+        assert!(next(&posts), "one list for all of Windows' word");
+        assert!(posts.recv_timeout(Duration::from_millis(100)).is_err(), "and no more");
+        assert_eq!(seen.lists.load(Ordering::SeqCst), 2);
+        // Windows speaks again later: one more list.
+        open.send(()).unwrap();
+        (seen.word.lock().unwrap().as_ref().unwrap())();
+        assert!(next(&posts));
+        assert_eq!((seen.registered.load(Ordering::SeqCst), seen.lists.load(Ordering::SeqCst)), (1, 3));
+        assert!(!seen.let_go.load(Ordering::SeqCst));
+        drop(watch);
+        assert!(seen.let_go.load(Ordering::SeqCst), "let go before the drop returned");
+        // A word that comes as Windows lets go reaches nobody, and breaks nothing.
+        (seen.word.lock().unwrap().as_ref().unwrap())();
+        assert!(seen.logged.lock().unwrap().is_empty());
+    }
+
+    /// Windows will not take the callback: the log says so, and what the player looks at instead,
+    /// and the app's asks are still listed.
+    #[test]
+    fn without_windows_word_the_log_says_so_and_asks_are_still_listed() {
+        let seen = std::sync::Arc::new(Seen::default());
+        let (open, gate) = mpsc::channel();
+        let (began, _listing) = mpsc::channel();
+        let (watch, posts) = watch(&seen, gate, began, true);
+        open.send(()).unwrap();
+        watch.list();
+        assert!(!next(&posts));
+        assert_eq!(*seen.logged.lock().unwrap(), [format!("Windows does not say when the audio outputs change. {WITHOUT_WORD}")]);
+        drop(watch);
+        assert!(!seen.let_go.load(std::sync::atomic::Ordering::SeqCst), "nothing to let go of");
+    }
+
+    /// What headless.log gets for a list Windows' word brought: the names, the default marked, and
+    /// never an id.
+    #[test]
+    fn the_log_names_the_outputs_windows_word_brought() {
+        let listed = vec![OutputDevice { id: "{a}".into(), name: "Speakers (Realtek)".into(), default: true }, device("{b}", "Headphones (USB)")];
+        assert_eq!(listing_line(&Ok(listed)), "Windows says the audio outputs changed: Speakers (Realtek) (default), Headphones (USB)");
+        assert_eq!(listing_line(&Ok(Vec::new())), "Windows says the audio outputs changed: none is active");
+        assert_eq!(listing_line(&Err("no".into())), "Windows says the audio outputs changed, and they could not be listed: no");
+    }
+
+    /// Windows does not tell an id's capitals apart: a choice saved in other capitals is the output
+    /// listed, and is handed on as Windows spells it.
+    #[test]
+    fn a_choice_in_other_capitals_is_the_output_listed() {
+        let mut out = Output::new(Some(Choice { id: "{0.0.0.00000000}.{ABCDEF}".into(), name: "Headphones (USB)".into() }));
+        assert_eq!(out.listed(vec![device("{0.0.0.00000000}.{abcdef}", "Headphones (USB)")]), Listed::Same);
+        assert_eq!(out.device(), Some("{0.0.0.00000000}.{abcdef}"));
+        assert!(out.is_chosen(1) && !out.is_absent());
     }
 
     #[test]
