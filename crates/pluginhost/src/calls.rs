@@ -4,9 +4,9 @@ use crate::downloads::Downloads;
 use crate::player::{OutputFactory, PlayerService};
 use crate::storage::Storage;
 use crate::watch::{self, WatchHub};
-use prestissimo_apple::Song;
+use prestissimo_apple::{ContentRating, Song};
 use prestissimo_bookplayer::{AudioOutput, WasapiOutput};
-use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, PlaybackState, Playing, Screen, SongRef, TransportCommand};
+use prestissimo_plugin::{ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, PlaybackState, Playing, Screen, SongRating, SongRef, TransportCommand};
 use prestissimo_sources::{pick_playlist, Catalogue, Library};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -56,9 +56,15 @@ struct Sources {
     catalogue: Box<dyn Catalogue>,
 }
 
-/// A song as acting on the player sees it.
+/// A song as acting on the player sees it: with Apple's rating when it has one, so the queue
+/// marks an explicit song a plugin plays.
 fn song_ref(song: &Song) -> SongRef {
-    SongRef { id: song.catalog_id.clone(), name: song.name.clone(), artist: song.artist.clone(), album: song.album.clone(), length: song.duration_ms as f64 / 1000.0, rating: None }
+    let rating = match song.rating {
+        ContentRating::Explicit => Some(SongRating::Explicit),
+        ContentRating::Clean => Some(SongRating::Clean),
+        ContentRating::None => None,
+    };
+    SongRef { id: song.catalog_id.clone(), name: song.name.clone(), artist: song.artist.clone(), album: song.album.clone(), length: song.duration_ms as f64 / 1000.0, rating }
 }
 
 /// Whether a song can be played: it has a catalogue id.

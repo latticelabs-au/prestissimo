@@ -7,10 +7,10 @@
 //! Each test loads its own copies of the stand-in plugin's DLL, which cargo builds beside this
 //! test binary. The copies go under cargo's target folder, so `cargo clean` removes them.
 
-use prestissimo_apple::{Playlist, Song};
+use prestissimo_apple::{ContentRating, Playlist, Song};
 use prestissimo_plugin::abi::HostVtable;
 use prestissimo_plugin::serde_json::{self, json};
-use prestissimo_plugin::{Body, ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, Screen, SongRef};
+use prestissimo_plugin::{Body, ControlAnswer, ControlOp, Event, Form, HostAnswer, HostCall, Screen, SongRating, SongRef};
 use prestissimo_pluginhost::{discover, load, Bridge, RunState, Runner, Services, ACT_LIMIT};
 use prestissimo_sources::{Catalogue, LocalLibrary};
 use std::ffi::c_void;
@@ -516,7 +516,8 @@ fn a_call_acting_on_the_player_during_quit_is_answered_at_once() {
 }
 
 /// The library a player syncs, as the player syncs it: `songs` made-up songs, every 250th of them
-/// named "Love Song <n>", and one playlist ("Everything") of the first 100.
+/// named "Love Song <n>", and one playlist ("Everything") of the first 100 (or all of a smaller
+/// library).
 struct Synced {
     songs: Vec<Song>,
 }
@@ -532,7 +533,7 @@ impl prestissimo_library::LibrarySource for Synced {
         Ok(vec![Playlist { name: "Everything".into(), library_id: Some("p.1".into()), ..Default::default() }])
     }
     fn playlist_tracks(&self, _playlist: &Playlist) -> anyhow::Result<Vec<Song>> {
-        Ok(self.songs[..100].to_vec())
+        Ok(self.songs[..self.songs.len().min(100)].to_vec())
     }
 }
 
@@ -550,6 +551,11 @@ fn synced_library(path: &Path, count: usize) {
             ..Song::default()
         })
         .collect();
+    sync(path, songs);
+}
+
+/// Syncs `songs` into a library file, as the player does.
+fn sync(path: &Path, songs: Vec<Song>) {
     let mut lib = prestissimo_library::open(path).unwrap();
     lib.sync(&Synced { songs }, &mut |_| {}).unwrap();
 }
@@ -567,6 +573,69 @@ impl Catalogue for NoCatalogue {
     fn recent(&self, _limit: usize) -> anyhow::Result<Vec<Song>> {
         Ok(Vec::new())
     }
+}
+
+/// A catalogue that answers every search with the same songs.
+struct Found(Vec<Song>);
+
+impl Catalogue for Found {
+    fn search_songs(&self, _query: &str, _limit: usize) -> anyhow::Result<Vec<Song>> {
+        Ok(self.0.clone())
+    }
+    fn song(&self, _catalog_id: &str) -> anyhow::Result<Option<Song>> {
+        Ok(None)
+    }
+    fn recent(&self, _limit: usize) -> anyhow::Result<Vec<Song>> {
+        Ok(Vec::new())
+    }
+}
+
+/// A song with Apple's `rating`, named `name`.
+fn rated(i: usize, name: &str, rating: ContentRating) -> Song {
+    Song { catalog_id: Some(format!("{}", 1_500_000_000 + i)), library_id: Some(format!("i.{i:08X}")), name: name.into(), artist: "Band".into(), album: "Record".into(), duration_ms: 200_000, rating, ..Song::default() }
+}
+
+/// What a plugin is told of each song's rating, by name: explicit, clean, or none.
+fn ratings(songs: &[SongRef]) -> Vec<(&str, Option<SongRating>)> {
+    let mut found: Vec<_> = songs.iter().map(|s| (s.name.as_str(), s.rating)).collect();
+    found.sort_by_key(|(name, _)| *name);
+    found
+}
+
+/// The songs the host gives a plugin (the library's search, the catalogue's search and a playlist
+/// it asks to play) carry Apple's rating, so the queue marks an explicit song a plugin plays; a
+/// song with no rating carries none, and is the bytes it was before the field existed.
+#[test]
+fn the_songs_a_plugin_is_given_carry_their_rating() {
+    let plugins = Plugins::new("ratings");
+    let library = plugins.path().join("library.db");
+    sync(&library, vec![rated(0, "Tune Rough", ContentRating::Explicit), rated(1, "Tune Edited", ContentRating::Clean), rated(2, "Tune Plain", ContentRating::None)]);
+    let catalogue = vec![rated(10, "Hit Rough", ContentRating::Explicit), rated(11, "Hit Plain", ContentRating::None)];
+    let path = library.clone();
+    let (services, recorder) = services_made(&plugins, false, move |s| s.with_sources(LocalLibrary::new(path), Found(catalogue)));
+    let runner = plugins.start("ratings", 0, &services);
+    let vtable = runner.host_vtable();
+    let expected = [("Tune Edited", Some(SongRating::Clean)), ("Tune Plain", None), ("Tune Rough", Some(SongRating::Explicit))];
+
+    // The library's search.
+    let HostAnswer::Control(ControlAnswer::Songs { songs, .. }) = call(vtable, &HostCall::Act(ControlOp::SearchLibrary { query: "tune".into(), limit: 20 })) else { panic!("no songs") };
+    assert_eq!(ratings(&songs), expected);
+
+    // The catalogue's search.
+    let HostAnswer::Control(ControlAnswer::Songs { songs, .. }) = call(vtable, &HostCall::Act(ControlOp::SearchCatalog { query: "hit".into(), limit: 20 })) else { panic!("no songs") };
+    assert_eq!(ratings(&songs), [("Hit Plain", None), ("Hit Rough", Some(SongRating::Explicit))]);
+
+    // A playlist the plugin asks to play goes to the UI as its songs, in order, with their ratings.
+    assert_eq!(call(vtable, &HostCall::Act(ControlOp::PlayPlaylist { name: "Everything".into() })), HostAnswer::Control(ControlAnswer::Ok));
+    match recorder.acts.recv_timeout(Duration::from_secs(1)).expect("the UI was not asked to play") {
+        ControlOp::Play { songs, start: 0 } => assert_eq!(ratings(&songs), expected),
+        other => panic!("{other:?}"),
+    }
+
+    // A song with no rating says nothing of one: the bytes are what they were before the field.
+    let plain = serde_json::to_string(&SongRef { id: Some("1".into()), name: "Plain".into(), ..SongRef::default() }).unwrap();
+    assert!(!plain.contains("rating"), "{plain}");
+    runner.quit(QUIT);
 }
 
 #[test]
