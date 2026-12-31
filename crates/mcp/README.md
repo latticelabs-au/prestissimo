@@ -134,8 +134,8 @@ all (docs/setup.md). `prestissimo-relay.exe` is the PC end, built from this crat
   another account (or this one on another PC) encrypted it. A plain relay.json from an earlier
   release is encrypted as it is read, whoever could open it; one other accounts could open is
   refused from then on (its secrets may have been seen), until `prestissimo connect claude-web` makes
-  new ones. One it cannot read yet (a scanner holding it at sign-in, say) is tried again on the
-  backoff schedule below.
+  new ones. One it cannot read or decrypt yet (a scanner holding it at sign-in, Windows' data
+  protection not ready, say) is tried again on the backoff schedule below.
 - It keeps a WebSocket to `wss://<worker>/relay/connect` up, authenticated with the relay secret
   as a bearer token (TLS with the Mozilla roots; plain `ws://` only for a Worker on this PC, such
   as `wrangler dev`). It sends `{"type":"ping"}` every 30 seconds, takes a link that has said

@@ -487,10 +487,12 @@ Library crates:
   removes the note, as `remove` does with the file. The plain file is replaced only while it still
   holds what was read, checked just before the rename; one program's changes take turns (a lock),
   so a secret saved meanwhile in the same program is never replaced. A file this account cannot
-  decrypt is `Error::NotThisAccount`, told in a plain sentence: the token's readers then count no
-  token (the app opens the sign-in), prestissimo-relay stops, and the plugin host moves
-  `secrets.json` aside to `.bad`. Off Windows nothing is encrypted (its own tests use a stand-in
-  cipher).
+  decrypt (DPAPI's NTE_BAD_KEY_STATE, ERROR_INVALID_DATA or NTE_BAD_DATA) is
+  `Error::NotThisAccount`, told in a plain sentence: the token's readers then count no token (the
+  app opens the sign-in), prestissimo-relay stops, and the plugin host moves `secrets.json` aside
+  to `.bad`. Any other failure to decrypt may pass (`Error::Io`): the token still counts,
+  prestissimo-relay tries again on its backoff, and the plugin host keeps the file. Off Windows
+  nothing is encrypted (its own tests use a stand-in cipher).
 - `prestissimo-media`: fMP4 and CENC parsing plus Windows PlayReady and a protected Media Foundation
   source. Vendored from snowlark under MPL-2.0; the four files listed in `crates/media/NOTICE.md`
   stay as vendored, bar the changes that file lists. The rest of the repo is AGPL-3.0-only with the plugin exception

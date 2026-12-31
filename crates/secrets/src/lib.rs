@@ -112,7 +112,9 @@ pub enum Error {
     /// The file is encrypted, but not for this Windows account on this PC: another account, or
     /// this account on another PC, encrypted it (or it is damaged). Only a new secret helps.
     NotThisAccount(PathBuf),
-    /// The file could not be read.
+    /// The file could not be read, or not decrypted just now (Windows' data protection failing
+    /// for a moment: no memory, its service not answering, a profile not loaded yet at sign-in).
+    /// Reading it again may work.
     Io(PathBuf, io::Error),
 }
 
@@ -206,6 +208,15 @@ pub fn is_encrypted_file(path: &Path) -> io::Result<bool> {
     Ok(is_encrypted(&head))
 }
 
+/// What Windows' data protection answers for a blob this account cannot decrypt: a master key it
+/// does not hold, another account's or this account's on another PC (NTE_BAD_KEY_STATE), or data
+/// not made for it, or damaged (ERROR_INVALID_DATA, NTE_BAD_DATA). Any other failure may pass.
+const NOT_FOR_THIS_ACCOUNT: [i32; 3] = [0x8009_000B_u32 as i32, 13, 0x8009_0005_u32 as i32];
+
+fn not_for_this_account(e: &io::Error) -> bool {
+    e.raw_os_error().is_some_and(|code| NOT_FOR_THIS_ACCOUNT.contains(&code))
+}
+
 fn read_with(path: &Path, cipher: &dyn Cipher) -> Result<Option<SecretBytes>, Error> {
     let bytes = match fs::read(path) {
         Ok(bytes) => SecretBytes(bytes),
@@ -215,8 +226,8 @@ fn read_with(path: &Path, cipher: &dyn Cipher) -> Result<Option<SecretBytes>, Er
     if is_encrypted(bytes.as_bytes()) {
         return match cipher.decrypt(bytes.as_bytes()) {
             Ok(secret) => Ok(Some(secret)),
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => Err(Error::Io(path.to_path_buf(), e)),
-            Err(_) => Err(Error::NotThisAccount(path.to_path_buf())),
+            Err(e) if not_for_this_account(&e) => Err(Error::NotThisAccount(path.to_path_buf())),
+            Err(e) => Err(Error::Io(path.to_path_buf(), e)),
         };
     }
     // Best effort: the secret is read either way, and a plain file left is tried again next time.
@@ -345,6 +356,19 @@ mod tests {
     const ME: StandIn = StandIn { account: 1 };
     const SOMEONE_ELSE: StandIn = StandIn { account: 2 };
     const NTE_BAD_KEY_STATE: i32 = 0x8009_000B_u32 as i32;
+
+    /// This account's encryption, whose decryption fails with Windows error `code`.
+    struct Failing(i32);
+
+    impl Cipher for Failing {
+        fn encrypt(&self, secret: &[u8]) -> io::Result<Vec<u8>> {
+            ME.encrypt(secret)
+        }
+
+        fn decrypt(&self, _blob: &[u8]) -> io::Result<SecretBytes> {
+            Err(io::Error::from_raw_os_error(self.0))
+        }
+    }
 
     struct TempDir(PathBuf);
 
@@ -484,6 +508,27 @@ mod tests {
         assert_eq!(said, format!("{} was encrypted by another Windows account or on another PC, so this account cannot read it", path.display()));
         assert!(!holds(said.as_bytes(), SECRET) && !holds(format!("{e:?}").as_bytes(), SECRET));
         assert_eq!(fs::read(&path).unwrap(), before, "left as it is");
+    }
+
+    #[test]
+    fn only_a_key_or_data_not_for_this_account_counts_as_another_accounts_file() {
+        let dir = TempDir::new("failures");
+        let path = dir.0.join("secrets.json");
+        write_with(&path, SECRET, &ME).unwrap();
+        let before = fs::read(&path).unwrap();
+        // A master key this account does not hold, or data not made for it (or damaged).
+        for code in [NTE_BAD_KEY_STATE, 13, 0x8009_0005_u32 as i32] {
+            assert!(read_with(&path, &Failing(code)).unwrap_err().is_not_this_account(), "{code:#x}");
+        }
+        // No memory, the security service not answering, a profile not loaded yet: it may pass,
+        // so it is tried again rather than taken for another account's file.
+        for code in [8, 14, 1722, 1726, 0x8007_000E_u32 as i32] {
+            let e = read_with(&path, &Failing(code)).unwrap_err();
+            assert!(matches!(e, Error::Io(..)), "{code:#x}: {e:?}");
+            assert!(e.to_string().starts_with(&format!("could not read {}", path.display())), "{e}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), before, "left as it is");
+        assert_eq!(read_with(&path, &ME).unwrap().unwrap().as_bytes(), SECRET, "and read once it passes");
     }
 
     #[test]
