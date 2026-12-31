@@ -87,3 +87,49 @@ pub fn output_active(id: &str) -> bool {
         e.GetDevice(PCWSTR(id.as_ptr())).and_then(|d| d.GetState()).is_ok_and(|state| state == DEVICE_STATE_ACTIVE)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Media::Audio::{DEVICE_STATE, DEVICE_STATE_DISABLED, DEVICE_STATE_NOTPRESENT, DEVICE_STATE_UNPLUGGED};
+
+    /// The id of an output Windows knows but has not active (turned off, unplugged or gone), when it
+    /// has one.
+    fn an_inactive_output() -> Option<String> {
+        prestissimo_media::win::ensure_com();
+        let states = DEVICE_STATE(DEVICE_STATE_DISABLED.0 | DEVICE_STATE_UNPLUGGED.0 | DEVICE_STATE_NOTPRESENT.0);
+        // SAFETY: test code: COM enumeration of audio endpoints; the id Windows allocated is copied
+        // out, then freed as GetId asks.
+        unsafe {
+            let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let all = e.EnumAudioEndpoints(eRender, states).ok()?;
+            if all.GetCount().ok()? == 0 {
+                return None;
+            }
+            let id = all.Item(0).ok()?.GetId().ok()?;
+            let text = id.to_string().ok();
+            CoTaskMemFree(Some(id.0 as *const _));
+            text
+        }
+    }
+
+    /// The whole "not active, so the song plays on the default" rule of a chosen output rests on
+    /// `output_active` (crate::machine's `Outputs`), so it is checked against Windows itself: the
+    /// default output is active, an id Windows does not know is not, and neither is one it knows
+    /// but has not active, when it has one. On a PC with no audio output (GitHub's runner) there is
+    /// nothing to look at: it says so and passes.
+    #[test]
+    fn whether_an_output_is_active_is_what_windows_says_of_it() {
+        let Some(default) = default_output() else {
+            eprintln!("no audio output on this PC: nothing to look at");
+            return;
+        };
+        assert!(output_active(&default), "the default output is active");
+        assert!(!output_active("{not-an-endpoint}"), "an id Windows does not know is not active");
+        assert!(!output_active(""), "nor is no id at all");
+        match an_inactive_output() {
+            Some(id) => assert!(!output_active(&id), "an output Windows has turned off, unplugged or gone is not active"),
+            None => eprintln!("no output that Windows knows but has not active: that part looks at nothing"),
+        }
+    }
+}
