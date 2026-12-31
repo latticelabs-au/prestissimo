@@ -338,8 +338,9 @@ Four executables, all built into `target\release` and expected to sit in one fol
       nothing). The queue comes back paused at the start of its current song with no track in the
       engine, as a paused song after a take-over does, so the held Prefetch (issue #101) goes as the
       restore arrives, or as the engine's Ready does, and Space plays it from 0:00. It is applied
-      only to a player with an empty queue that has not played, and never in a player that took a
-      queue over (`handed`) or in the demo (`queue_file::plan`, one tested decision). A player that
+      only to a player with an empty queue that has not played and has no station waiting for its
+      songs, and never in a player that took a queue over (`handed`) or in the demo
+      (`queue_file::plan`, one tested decision). A player that
       took a queue over keeps its own from the first change on: until then the file is left as the
       player it took over from kept it (`take_handed_over` counts the handed queue as kept), because
       a hand-over carries no station, shuffle order, repeat or Autoplay songs and a write a second

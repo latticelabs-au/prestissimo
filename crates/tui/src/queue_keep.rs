@@ -72,11 +72,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
 
     /// What was kept of the queue has been read (None: nothing to restore). It becomes the queue,
     /// with nothing playing, only if nothing has taken the queue meanwhile: a song played, or songs
-    /// queued, or a queue handed over, before it arrived are what the person chose last. The
+    /// queued, or a station started and not answered yet, or a queue handed over, before it arrived
+    /// are what the person chose last. The
     /// engine was warmed already (see the module's words): it is sent the queue's songs to build
     /// now if it is up, or as its Ready comes.
     pub(super) fn queue_restored(&mut self, restored: Option<Box<Restored>>) {
-        let free = self.queue.is_empty() && self.player.state == PlayState::Stopped && !self.hand_over_waiting;
+        // A station the person started waits for its songs with the queue empty and nothing playing:
+        // the old queue must not take its place, and its answer would be dropped.
+        let station_waits = self.pages.station.as_ref().is_some_and(|s| s.pending);
+        let free = self.queue.is_empty() && self.player.state == PlayState::Stopped && !self.hand_over_waiting && !station_waits;
         if let Some(restored) = restored.filter(|r| free && !r.queue.is_empty()) {
             let Restored { queue, station, live } = *restored;
             self.queue.adopt(queue);
@@ -313,6 +317,25 @@ mod tests {
         c.handle_control(ControlRequest::Enqueue { songs: vec![info(15)], next: false });
         c.queue_restored(Some(Box::new(kept(&mut played(2)))));
         assert_eq!(ids(&c), ["c15"]);
+    }
+
+    #[test]
+    fn a_station_started_before_the_kept_queue_arrived_is_not_replaced_by_it() {
+        let mut a = played(3);
+        let restored = kept(&mut a);
+        let mut b = starting();
+        // Started and not answered yet: the queue is empty and nothing plays.
+        b.set_browse_source(|_| {});
+        b.start_station(Station { id: "ra.u-9".into(), name: "Chosen".into(), ..Station::default() });
+        assert!(b.queue().is_empty() && b.player().state == crate::app::PlayState::Stopped);
+        b.queue_restored(Some(Box::new(restored)));
+        assert!(b.queue().is_empty(), "the old queue did not take the empty queue the station's songs are for");
+        assert_eq!(b.pages.station.as_ref().map(|s| (s.station.id.as_str(), s.pending)), Some(("ra.u-9", true)), "the station is still the one that waits");
+        // Its songs come, and are the queue.
+        b.station_songs("ra.u-9".into(), library(5));
+        assert_eq!(b.station_name(), Some("Chosen"));
+        assert_eq!(ids(&b).first().map(String::as_str), Some("c0"));
+        assert!(!ids(&b).contains(&"c9".to_string()), "nothing of the old queue: {:?}", ids(&b));
     }
 
     #[test]
