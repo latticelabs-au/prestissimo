@@ -148,6 +148,13 @@ pub enum ControlResponse {
         /// that took over tells that plugin to play on. Missing from an older player's answer.
         #[serde(default)]
         plugin: Option<String>,
+        /// The player that handed over keeps its queue in a file, and wrote its last state there
+        /// before this answer: the whole of it, with the station, the shuffle order, repeat and the
+        /// Autoplay songs that `songs` leaves out. The player that took over then leaves that file
+        /// as it is until its own queue changes. Missing from an older player's answer (it keeps
+        /// none): false, and the player that took over keeps what it was handed.
+        #[serde(default)]
+        queue_kept: bool,
     },
 }
 
@@ -169,19 +176,24 @@ mod tests {
         assert_eq!(line, r#"{"op":"hand_over","build":null}"#);
         assert_eq!(serde_json::from_str::<ControlRequest>(&line).unwrap(), ControlRequest::HandOver { build: None });
         let songs = vec![SongInfo { catalog_id: Some("1".into()), name: "A".into(), duration_ms: 200_000, ..Default::default() }, SongInfo::default()];
-        let h = ControlResponse::HandedOver { songs, current: Some(1), position: 42.5, playing: true, volume: 35, plugin: None };
+        let h = ControlResponse::HandedOver { songs, current: Some(1), position: 42.5, playing: true, volume: 35, plugin: None, queue_kept: false };
         let line = serde_json::to_string(&h).unwrap();
         assert!(line.starts_with(r#"{"kind":"handed_over""#), "{line}");
         assert_eq!(serde_json::from_str::<ControlResponse>(&line).unwrap(), h);
         // A plugin was playing rather than Apple Music: the answer names it.
-        let h = ControlResponse::HandedOver { songs: Vec::new(), current: None, position: 0.0, playing: false, volume: 50, plugin: Some("books".into()) };
+        let h = ControlResponse::HandedOver { songs: Vec::new(), current: None, position: 0.0, playing: false, volume: 50, plugin: Some("books".into()), queue_kept: false };
         let line = serde_json::to_string(&h).unwrap();
         assert!(line.contains(r#""plugin":"books""#), "{line}");
         assert_eq!(serde_json::from_str::<ControlResponse>(&line).unwrap(), h);
-        // An older player's answer has no plugin in it.
+        // An older player's answer has no plugin in it, and says nothing of a kept queue.
         let older = r#"{"kind":"handed_over","songs":[],"current":null,"position":0.0,"playing":false,"volume":50}"#;
-        let h = ControlResponse::HandedOver { songs: Vec::new(), current: None, position: 0.0, playing: false, volume: 50, plugin: None };
+        let h = ControlResponse::HandedOver { songs: Vec::new(), current: None, position: 0.0, playing: false, volume: 50, plugin: None, queue_kept: false };
         assert_eq!(serde_json::from_str::<ControlResponse>(older).unwrap(), h);
+        // A player that kept its queue in a file before it answered says so, and reads back so.
+        let h = ControlResponse::HandedOver { songs: Vec::new(), current: None, position: 0.0, playing: false, volume: 50, plugin: None, queue_kept: true };
+        let line = serde_json::to_string(&h).unwrap();
+        assert!(line.contains(r#""queue_kept":true"#), "{line}");
+        assert_eq!(serde_json::from_str::<ControlResponse>(&line).unwrap(), h);
     }
 
     #[test]
@@ -207,7 +219,7 @@ mod tests {
         let line = serde_json::to_string(&song(Some(SongRating::Explicit))).unwrap();
         assert_eq!(serde_json::from_str::<Old>(&line).unwrap(), Old { catalog_id: Some("1".into()), name: "A".into() });
         // In a hand-over's queue, which is where it matters.
-        let h = ControlResponse::HandedOver { songs: vec![song(Some(SongRating::Explicit)), song(None)], current: Some(0), position: 1.0, playing: true, volume: 50, plugin: None };
+        let h = ControlResponse::HandedOver { songs: vec![song(Some(SongRating::Explicit)), song(None)], current: Some(0), position: 1.0, playing: true, volume: 50, plugin: None, queue_kept: false };
         assert_eq!(serde_json::from_str::<ControlResponse>(&serde_json::to_string(&h).unwrap()).unwrap(), h);
     }
 

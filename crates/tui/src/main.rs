@@ -220,6 +220,16 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         }
         PlayerStart::Failed(why) => return Err(anyhow::anyhow!(why)),
     };
+    // Apple Music's queue as the last run kept it is read now, on a thread of its own, while the
+    // library opens and the app is built: it reaches the app through the inbox, in the first frame
+    // if it is read by then, and holds nothing up. A player that took over from another keeps the
+    // queue it was handed. The demo's songs are not Apple Music's: it keeps and restores nothing.
+    let queue = prestissimo_tui::queue_file::plan(demo, handed.is_some(), prestissimo_tui::state::queue_path());
+    if let Some(path) = queue.restore {
+        let n = notifier.clone();
+        prestissimo_tui::queue_file::restore_in_background(path, log_headless, move |found| n.send(Update::QueueRestored(found.map(Box::new))));
+    }
+    let queue_path = queue.keep;
     // The message window, with the media keys and the Windows media overlay: the player has no
     // terminal of its own, so the keyboard's play/pause and next keys are the only local control
     // when no window is open. SMTC comes up with the first song, not now: a prestissimo media
@@ -246,7 +256,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         if window_started_it {
             app.expect_window();
         }
-        return launch(app, Launch { state_path, media_keys, link, notifier, handed, start_on: open });
+        return launch(app, Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on: open });
     }
 
     let lib_path = prestissimo_library::default_path();
@@ -367,7 +377,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     app.set_lyrics_fetcher(move |id| {
         let _ = lyrics.send(id);
     });
-    launch(app, Launch { state_path, media_keys, link, notifier, handed, start_on: open })
+    launch(app, Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on: open })
 }
 
 /// The saved state the player starts with: the volume, Autoplay, the sidebar and Settings' choices
@@ -381,6 +391,8 @@ fn start_state(path: &Path) -> prestissimo_tui::Saved {
 /// What [`launch`] runs the app with.
 struct Launch {
     state_path: PathBuf,
+    /// Where Apple Music's queue is kept; None for the demo.
+    queue_path: Option<PathBuf>,
     media_keys: LazyMediaKeys,
     link: WindowLink,
     notifier: Notifier,
@@ -392,7 +404,7 @@ struct Launch {
 
 /// Runs the built app as the player: its one loop draws for whichever window attaches to its link.
 fn launch<C: Catalog + 'static, E: EngineLink + 'static>(mut app: App<C, E>, start: Launch) -> anyhow::Result<()> {
-    let Launch { state_path, media_keys, link, notifier, handed, start_on } = start;
+    let Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on } = start;
     // A copy the player could not make on the clipboard (or that went to another Windows session's
     // clipboard than the window's) goes to the window's terminal (OSC 52): the link queues it for
     // the window's writer, and never waits.
@@ -409,6 +421,7 @@ fn launch<C: Catalog + 'static, E: EngineLink + 'static>(mut app: App<C, E>, sta
     let parts = Parts {
         link: link.clone(),
         state_path: Some(state_path),
+        queue_path,
         // Media keys that fail (to start, or SMTC afterwards) are not fatal there: it is logged.
         media_keys: Some(media_keys),
         after_first_pass: Some(Box::new(move |app: &mut App<C, E>| {

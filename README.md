@@ -247,6 +247,20 @@ open finds it warm. Idle it costs memory and no CPU, and the playback engine sti
 idle minutes; a paused song is made ready again when you come back to the PC or the window. With no icon (no Explorer in the session, say) a player with no window, nothing
 playing and no request for 15 minutes exits.
 
+Apple Music's queue comes back after Prestissimo is quit and opened again: its songs, the song it
+was on, the station it plays from (the play bar names it again), and shuffle, repeat and Autoplay as
+they were. That song waits paused at its start, made ready as any paused song is, and `Space` plays
+it from the beginning, never from where you stopped. Nothing plays by itself, and no Autoplay songs
+(or more of a station's) are asked for until a song of it plays. The queue is saved a second after
+it last changed, and once more as the player quits, so a crash or a shutdown keeps it too. It lives
+in `%LOCALAPPDATA%\prestissimo\queue.json` (on this PC only: it can be a few megabytes for a queue
+of 50,000 songs). A file Prestissimo cannot read is ignored, with a line in `headless.log`. A song
+that Apple has taken off the catalogue since is passed over: when Apple says it will not serve the
+song, the queue moves on to the next song and plays it, with no error for a song you did not choose
+(at most three in a row, so the queue is not walked to its end). Any other failure, such as a network
+that is down, is shown as a playback error and the queue stays on your song. A plugin's place, such as
+Audiobooks' book and position, stays with the plugin.
+
 Settings › Playback has "Keep playing when the window closes", on by default. Off, closing the
 window quits Prestissimo, as closing it did before.
 

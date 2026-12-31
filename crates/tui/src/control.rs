@@ -351,6 +351,11 @@ pub struct HandedOver {
     /// `PlayOn` in the player that took over, right after `Started` (see
     /// [`crate::app::App::take_handed_over`]).
     pub plugin: Option<String>,
+    /// The player that handed over wrote its queue to its file, with all it keeps (the station,
+    /// the shuffle order, repeat and the Autoplay songs that `songs` leaves out), before it
+    /// answered: the player that took over leaves that file as it is until its own queue changes
+    /// (see [`crate::app::App::take_handed_over`]). False from a player that keeps none.
+    pub queue_kept: bool,
     /// The song was sent to the engine to play already, at the place and at the volume that was
     /// handed over, the moment the answer came (see [`start_player_prepared`]): the player that took
     /// over takes it in without sending the Play again. False in every answer as it comes off the
@@ -470,7 +475,7 @@ fn ask_hand_over(name: &str, build: &str) -> (Result<Option<HandedOver>>, Option
     // Found before the answer: the answer may be the last thing this player does.
     let process = PlayerProcess::serving(&pipe);
     let answer = exchange(&pipe, &ControlRequest::HandOver { build: Some(build.to_owned()) }, HAND_OVER_LINE).and_then(|response| match response {
-        ControlResponse::HandedOver { songs, current, position, playing, volume, plugin } => Ok(Some(HandedOver { songs, current, position, playing, volume, plugin, started: false })),
+        ControlResponse::HandedOver { songs, current, position, playing, volume, plugin, queue_kept } => Ok(Some(HandedOver { songs, current, position, playing, volume, plugin, queue_kept, started: false })),
         // An older player's server could not read the request (see `answer`).
         ControlResponse::Error { message } if message.starts_with("malformed request") => Ok(None),
         ControlResponse::Error { message } if [HAS_A_WINDOW, SAME_BUILD, HANDING_OVER, NOT_HANDED_OVER].contains(&message.as_str()) => Err(Refused(message).into()),
@@ -1663,7 +1668,7 @@ mod tests {
     /// A headless player's answer: a plugin was playing, and Apple Music's song waited paused.
     fn handed_over() -> ControlResponse {
         let songs = vec![SongInfo { catalog_id: Some("1".into()), name: "Song".into(), ..Default::default() }];
-        ControlResponse::HandedOver { songs, current: Some(0), position: 12.0, playing: false, volume: 40, plugin: Some("books".into()) }
+        ControlResponse::HandedOver { songs, current: Some(0), position: 12.0, playing: false, volume: 40, plugin: Some("books".into()), queue_kept: false }
     }
 
     /// A hand-over the loop does not come to within the server's wait is dropped: the asker
@@ -1808,6 +1813,25 @@ mod tests {
         let started = start_player_with(&name, &n, "b", WindowLink::new(), Duration::from_millis(300));
         assert!(t.elapsed() >= Duration::from_millis(300), "{:?}", t.elapsed());
         assert!(matches!(&started, PlayerStart::Failed(why) if why == TOOK_OVER_WITHOUT_PIPE), "{started:?}");
+    }
+
+    /// Whether the player that handed over wrote its queue file reaches the player that took over:
+    /// it leaves the file as it is only then (see [`crate::app::App::take_handed_over`]).
+    #[test]
+    fn a_hand_over_tells_the_player_that_took_over_whether_the_queue_file_was_kept() {
+        for kept in [true, false] {
+            let name = unique_name();
+            let (n, its) = inbox();
+            let answer = match handed_over() {
+                ControlResponse::HandedOver { songs, current, position, playing, volume, plugin, .. } => ControlResponse::HandedOver { songs, current, position, playing, volume, plugin, queue_kept: kept },
+                other => other,
+            };
+            let _looper = hand_over_loop(its, answer);
+            let _serving = serve_on(&name, n).unwrap();
+            let handed = hand_over(&name, "b").unwrap().expect("the player answered the hand-over");
+            assert_eq!((handed.queue_kept, handed.started), (kept, false));
+            assert_eq!(handed.plugin.as_deref(), Some("books"), "the rest of the answer is as it was");
+        }
     }
 
     /// A player a window starts reads from its command line what the window gave it: the event to
@@ -2114,7 +2138,7 @@ mod tests {
     /// What the other player handed over: three songs, the second playing at 42 s at 35 percent.
     fn handed_playing() -> HandedOver {
         let song = |id: &str| SongInfo { catalog_id: Some(id.into()), name: id.into(), ..Default::default() };
-        HandedOver { songs: vec![song("c1"), song("c2"), song("c3")], current: Some(1), position: 42.5, playing: true, volume: 35, plugin: None, started: false }
+        HandedOver { songs: vec![song("c1"), song("c2"), song("c3")], current: Some(1), position: 42.5, playing: true, volume: 35, plugin: None, queue_kept: false, started: false }
     }
 
     /// The song is sent to the engine to play on when it is one that was prepared: at the volume it
@@ -2181,7 +2205,7 @@ mod tests {
                     while let Some(u) = its.try_recv() {
                         match u {
                             Update::HandOver { claim, reply, .. } if claim.take() => {
-                                let _ = reply.send(ControlResponse::HandedOver { songs: Vec::new(), current: None, position: 0.0, playing: false, volume: 50, plugin: None });
+                                let _ = reply.send(ControlResponse::HandedOver { songs: Vec::new(), current: None, position: 0.0, playing: false, volume: 50, plugin: None, queue_kept: false });
                             }
                             Update::HandOverSent => {
                                 std::thread::sleep(hold);

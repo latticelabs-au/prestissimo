@@ -14,6 +14,7 @@ checklist Prestissimo is built against. Status: **have**,
 | Mute | have (`m`; the volume comes back) |
 | Up Next (the queue), with reordering and removing | have (view, add next, add last, remove) |
 | AutoPlay (keeps playing similar music when the queue ends) | have |
+| The queue after quitting and opening again | have (the songs, the current song, the station it plays from, shuffle, repeat and Autoplay come back; the song waits paused at its start; a song Apple took off the catalogue is passed over; saved off the UI thread, a second after the last change) |
 | Lyrics, time-synced | have (lines wrap to the pane; synced ones follow the song, unsynced ones scroll with its progress) |
 | Media keys, headset buttons, the Windows media overlay | have |
 

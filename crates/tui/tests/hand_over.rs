@@ -112,7 +112,7 @@ fn heard_at(lines: &[String], kind: &str) -> Vec<usize> {
 fn run_player<E: EngineLink>(app: App<FakeCatalog, E>) -> anyhow::Result<player::Exit> {
     let link = WindowLink::new();
     let terminal = Terminal::new(WindowBackend::new(link.clone()))?;
-    player::run(app, terminal, Parts { link, state_path: None, media_keys: None, after_first_pass: None })
+    player::run(app, terminal, Parts { link, state_path: None, queue_path: None, media_keys: None, after_first_pass: None })
 }
 
 /// A headless player with the folder's stand-in running, loaded as `add_dll_plugins` loads it,
@@ -233,6 +233,7 @@ fn a_starting_player_takes_over_from_another_build_and_plays_on() {
     assert_eq!(handed.volume, 35);
     assert!((42.0..44.0).contains(&handed.position), "{}", handed.position);
     assert_eq!(handed.plugin, None, "Apple Music was playing, not a plugin");
+    assert!(!handed.queue_kept, "this player has no queue file to keep, and says so");
     let position = handed.position;
     assert!(took_for < Duration::from_secs(3), "{took_for:?}");
     // The headless player has exited, saying it handed over (not that it quit), and its plugin quit
@@ -884,7 +885,7 @@ fn a_paused_song_handed_over_waits_paused_and_space_plays_it_from_its_place() {
     let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
     app.resize(200, 60);
     app.engine_mut().take_sent();
-    app.take_handed_over(HandedOver { songs: songs.clone(), current: Some(2), position: 30.5, playing: false, volume: 50, plugin: None, started: false });
+    app.take_handed_over(HandedOver { songs: songs.clone(), current: Some(2), position: 30.5, playing: false, volume: 50, plugin: None, queue_kept: false, started: false });
     assert_eq!((app.queue().len(), app.queue().pos()), (10, Some(2)));
     assert!(app.engine().sent.iter().all(|c| !matches!(c, Command::Play { .. })), "{:?}", app.engine().sent);
     let now = app.now_playing().unwrap();
@@ -1239,7 +1240,7 @@ fn what_a_window_shows_is_prefetched_once_a_paused_hand_over_is_taken_in() {
     app.hold_warm_up_for_hand_over();
     app.window_attached(None);
     assert!(app.engine_mut().take_sent().iter().all(|c| !matches!(c, Command::Prefetch { .. })), "held while a hand-over waits");
-    app.take_handed_over(HandedOver { songs, current: Some(3), position: 42.0, playing: false, volume: 50, plugin: None, started: false });
+    app.take_handed_over(HandedOver { songs, current: Some(3), position: 42.0, playing: false, volume: 50, plugin: None, queue_kept: false, started: false });
     assert!(app.engine_mut().take_sent().iter().any(|c| matches!(c, Command::Prefetch { .. })), "prefetched once it is taken in");
 }
 

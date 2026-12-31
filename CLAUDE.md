@@ -317,6 +317,58 @@ Four executables, all built into `target\release` and expected to sit in one fol
       writes. Never the text, and nothing in `Debug` shows the text either. There is no `clip.exe`: it
       gave no reason for a failure, decoded piped text by the console code page and kept a byte order
       mark as a stray character.
+    - Apple Music's queue is kept between runs (`queue_file.rs`, `queue_keep.rs`, and the loop's
+      `Keeper` in `player.rs`). The file is `%LOCALAPPDATA%\prestissimo\queue.json` (version 1: the
+      songs in play order with their unshuffled places, the Autoplay songs, the current song, shuffle,
+      repeat, the algorithmic station and the live stations among the songs; never the place in the
+      song, never a plugin's place). `Queue::rev` counts every change, and `App::queue_stamp` (the
+      revision and a number for the station) is what the loop compares each pass: no timer runs while
+      it stays. A second after the last change (`SAVE_DELAY`, every change pushes it back) the loop
+      takes `App::take_queue_snapshot` (the queue's entries are an `Arc<Vec<Entry>>` shared with the
+      snapshot, copied by a change only while a writer still holds them, so a 50,000-song queue costs
+      a pointer) and hands it to `queue_file::Writer`, a thread of its own started with the first
+      snapshot that coalesces to the newest and writes a temporary file, syncs it and renames it; as
+      the loop ends it hands over the last state once more, a player that handed over too (the pass
+      that answers the hand-over ends its loop, and the write runs while its plugins quit), and waits
+      for the write after the engine and plugins have shut down. The player that took over starts
+      only once that process has exited, so the file holds the last state, whole, by then.
+      - Restoring. `main.rs` starts `restore_in_background` (a thread that reads and checks the file,
+        and logs one line to `headless.log` for a file it ignores) right after the pipe is served, and
+        the result arrives as `Update::QueueRestored`, in the first frame if it is read by then. The
+        engine's warm-up never waits for it (it starts at once, with the library's first song, as
+        with no queue kept, so a big queue's parse delays nothing). The queue comes back paused at the
+        start of its current song with no track in the engine, as a paused song after a take-over
+        does, so the held Prefetch (issue #101) goes as the restore arrives, or as the engine's Ready
+        does, and Space plays it from 0:00. It is applied only to a player with an empty queue that
+        has not played and has no station waiting for its songs, and never in a player that took a
+        queue over (`handed`) or in the demo (`queue_file::plan`, one tested decision).
+      - A player that took a queue over keeps its own from the first change on. The hand-over's answer
+        says whether the player that handed over keeps a queue file (`HandedOver::queue_kept`, false
+        from an older answer), and it has then written its last state, whole, before it exits. The
+        player that took over leaves that file as it is until its own queue changes (`take_handed_over`
+        counts the handed queue as kept only then), because a hand-over carries no station, shuffle
+        order, repeat or Autoplay songs and a write a second later would drop them. From a player
+        that keeps none (a build from before the queue was kept) the queue handed over is kept as any
+        changed queue is, a second later, as there is no file to leave.
+      - Until a song of it plays (`queue_idle`), a restored queue asks for no Autoplay songs and no
+        more of a station's, and the media overlay leaves it out (`App::overlay_playing`).
+      - A song Apple took off the catalogue since is not known when the file is read. The engine
+        reports it when it cannot play it, and `App::skip_unplayable_restored` moves the queue on
+        for one error only: Apple's answer that the song has no assets
+        (`webPlayback HTTP {status}: no assets (failureType ..)`, made in `prestissimo-apple`'s
+        `Client::web_playback`; `queue_keep::apple_will_not_serve` reads it, a test holds the words,
+        and a 5xx, 408, 429, 401 or 403 is no word on the song). Any other failure (a connection that
+        broke, a licence, an output that went) is shown as any playback error is, with the queue
+        where it was. The Play the person asked for goes on with the next song at once; one they
+        stopped while it loaded (Space again, with the error already on its way) leaves the queue
+        paused at the next song's start. A failed build ahead says nothing to the app (the engine
+        only logs it), so it never gets here. No error reaches the status line for a song nobody
+        chose. It holds only while no song of the queue has played and the person has not changed it
+        (the revision it was counted at), and for at most `RESTORED_SKIPS` (3) songs in a row: Apple
+        may say the same of every song alike, which must not walk the queue to its end.
+      - Budgets the tests hold: the snapshot of a 50,000-song queue within 16 ms (a pointer), the file
+        of 50,000 songs read and checked within 500 ms (the hand-over's budget) and handed to the
+        writer within 16 ms.
     - `tray.rs` is the icon by the clock. A left click opens a window (`launch::open_window_in_background`,
       as the Start menu entry does: Windows Terminal, or a console of its own). A right click shows
       Open, Play or Pause, Next, Previous and Quit, and the tooltip names what is heard. The mark
@@ -347,8 +399,9 @@ Four executables, all built into `target\release` and expected to sit in one fol
     build. `control::start_player` (it replaces `take_over`) is how a player starts: it serves the
     pipe, or asks the one that does to hand over. That player (`hand_over.rs`) answers
     `ControlRequest::HandOver` with its queue, place and volume (and the id of the plugin playing, if
-    one is), goes quiet, lets its plugins quit and exits (its window, if one is open, is told
-    `Bye::Replaced` and says so). The new player waits for that process to end, asleep on its handle,
+    one is, and whether it keeps a queue file, which it writes whole as it goes), goes quiet, lets
+    its plugins quit and exits (its window, if one is open, is told `Bye::Replaced` and says so).
+    The new player waits for that process to end, asleep on its handle,
     then serves the pipe, loads the plugins and plays on, and the plugin named hears `Event::PlayOn`
     after `Started`. A new player
     that finds its own build serving the pipe exits at once (`EXIT_SAME_BUILD`; the running player
@@ -687,9 +740,10 @@ files from earlier releases are encrypted as they are first read, whoever could 
 plugins' as the player starts; one other accounts could open gets a `<name>.exposed` note beside
 it until a new secret is saved (prestissimo-secrets). The old compiled-in Audiobooks'
 `audiobookshelf.json` and `audiobooks.json` there are carried over once by the plugin and removed.
-`%LOCALAPPDATA%\prestissimo\` holds `library.db`, `headless.log`, `relay.log`, `plugins.log`,
-`plugin-index.json` (the plugin list, kept a day) and `plugins\` (the plugins, with `.incoming\`
-for downloads under way); its old `audiobooks\` folder is no longer read.
+`%LOCALAPPDATA%\prestissimo\` holds `library.db`, `queue.json` (Apple Music's queue, see the player
+above), `headless.log`, `relay.log`, `plugins.log`, `plugin-index.json` (the plugin list, kept a
+day) and `plugins\` (the plugins, with `.incoming\` for downloads under way); its old
+`audiobooks\` folder is no longer read.
 
 ## Conventions
 

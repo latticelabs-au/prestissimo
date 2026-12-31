@@ -241,6 +241,13 @@ pub fn state_path() -> PathBuf {
     config_dir().join("state.json")
 }
 
+/// Where Apple Music's queue is kept between runs: `%LOCALAPPDATA%\prestissimo\queue.json`, on
+/// this PC only (it can be megabytes, so it does not roam with the settings). See
+/// [`crate::queue_file`].
+pub fn queue_path() -> PathBuf {
+    local_dir().join("queue.json")
+}
+
 /// The saved state, or defaults when the file is missing or unreadable. A field the file does not
 /// have (one written before it existed), or has in a form not understood, keeps its default.
 pub fn load(path: &Path) -> Saved {

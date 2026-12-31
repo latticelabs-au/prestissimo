@@ -4,11 +4,12 @@
 //!
 //! The loop sleeps until something happens: the engine, the inbox (remote control, background
 //! results, a plugin's traffic, and what the window sends: its keys and its size), or a timer that
-//! is due. There are only three timers, and each is set only while it is needed: the progress tick
+//! is due. There are only four timers, and each is set only while it is needed: the progress tick
 //! at 4 Hz while a song plays (the tick also notices an engine that dropped the song and keeps the
 //! reported position current), the write of the saved state a second after it last changed
-//! ([`SAVE_DELAY`]), and the idle exit. Idle, with the icon by the clock showing, there is no
-//! timer at all and the loop never wakes.
+//! ([`SAVE_DELAY`]), the same wait for Apple Music's queue to be handed to the thread that keeps it
+//! in its file ([`Keeper`]), and the idle exit. Idle, with the icon by the clock showing, there is
+//! no timer at all and the loop never wakes.
 //!
 //! Each pass takes what is waiting, in this order: the engine's events, the inbox, the work
 //! deferred to once per batch of input ([`App::prepare`]: the live search), the media overlay and
@@ -49,6 +50,7 @@ use crate::app::{App, PlayState};
 use crate::catalog::Catalog;
 use crate::engine::{EngineLink, Waker};
 use crate::media_keys::LazyMediaKeys;
+use crate::queue_file;
 use crate::screen::WindowLink;
 use crate::{state, ui, SAVE_DELAY, TICK};
 use anyhow::Result;
@@ -96,6 +98,9 @@ pub struct Parts<C, E> {
     /// Where the saved state (the volume, the view, Settings' choices) is written: once it stops
     /// changing, and as the player goes.
     pub state_path: Option<PathBuf>,
+    /// Where Apple Music's queue is kept ([`crate::queue_file`]): written as it changes, off the
+    /// loop's thread, and once more as the player goes. None keeps nothing (the demo, tests).
+    pub queue_path: Option<PathBuf>,
     /// The media keys and the Windows media overlay, started with the first song (see
     /// [`LazyMediaKeys`]). They are dropped as the player goes.
     pub media_keys: Option<LazyMediaKeys>,
@@ -115,6 +120,67 @@ struct LoopStats {
     ticks: u64,
     saves: u64,
     exit: Exit,
+}
+
+/// Keeps Apple Music's queue in its file for the loop: it notes each pass whether the queue changed,
+/// and once it has stopped changing for [`SAVE_DELAY`] hands a snapshot of it to the thread that
+/// writes ([`queue_file::Writer`]). The loop pays for the stamp's two integers each pass and, a
+/// second after a change, a pointer; nothing runs while the queue stays as it was.
+struct Keeper {
+    writer: Option<queue_file::Writer>,
+    /// The stamp as of the last pass.
+    seen: crate::app::QueueStamp,
+    /// When the changes seen are handed over: a second after the last one.
+    due: Option<Instant>,
+}
+
+impl Keeper {
+    fn new(path: Option<PathBuf>) -> Keeper {
+        Keeper { writer: path.map(|path| queue_file::Writer::new(path, state::log_headless)), seen: (0, 0), due: None }
+    }
+
+    /// Notes whether the queue changed: every change pushes the hand-over back.
+    fn note<C: Catalog, E: EngineLink>(&mut self, app: &App<C, E>, now: Instant) {
+        if self.writer.is_none() {
+            return;
+        }
+        let stamp = app.queue_stamp();
+        if stamp != self.seen {
+            self.seen = stamp;
+            self.due = app.queue_unkept().then(|| now + SAVE_DELAY);
+        }
+    }
+
+    /// Hands over the queue if its time has come.
+    fn hand_over_if_due<C: Catalog, E: EngineLink>(&mut self, app: &mut App<C, E>, now: Instant) {
+        if self.due.is_some_and(|due| now >= due) {
+            self.last(app);
+        }
+    }
+
+    /// Whether there is a file to keep the queue in.
+    fn keeps(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    /// Hands over the queue as it is now, unless it is as it was when last handed over. A player
+    /// that handed over to another hands over its last state too, whole (the station, the shuffle
+    /// order, repeat and the Autoplay songs a hand-over does not carry): the player that took over
+    /// leaves the file as it is until its own queue changes ([`App::take_handed_over`]).
+    fn last<C: Catalog, E: EngineLink>(&mut self, app: &mut App<C, E>) {
+        self.due = None;
+        let Some(writer) = self.writer.as_mut() else { return };
+        if let Some(snapshot) = app.take_queue_snapshot() {
+            writer.save(snapshot);
+        }
+    }
+
+    /// Waits for what was handed over to be on disk.
+    fn finish(self) {
+        if let Some(writer) = self.writer {
+            writer.finish();
+        }
+    }
 }
 
 /// How the loop is woken: by engine events, inbox updates and the window link, each through the
@@ -169,7 +235,8 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let wiring = wire(&mut app, &parts.link);
-    let result = pass_loop(&mut app, &mut terminal, &wiring, &mut parts, idle_exit).map(|stats| stats.exit);
+    let mut keeper = Keeper::new(parts.queue_path.take());
+    let result = pass_loop(&mut app, &mut terminal, &wiring, &mut parts, idle_exit, &mut keeper).map(|stats| stats.exit);
     // The icon by the clock goes as the loop ends, not after the plugins have quit and the engine
     // has exited (which can take a few seconds): a player that quit shows no icon to click.
     drop(parts.media_keys.take());
@@ -195,15 +262,20 @@ where
     if let (Some(path), false) = (parts.state_path.as_deref(), app.handed_over()) {
         let _ = state::save(path, &app.saved());
     }
+    // The queue's last state is handed to the thread that writes it now, which writes while the
+    // engine and the plugins shut down, and is waited for at the very end. A player that handed over
+    // did so as its loop ended: this finds nothing more to write.
+    keeper.last(&mut app);
     // Dropping the app drops the engine link, which shuts the engine down, and lets each plugin
     // finish within its limit. The goodbye is written meanwhile; this makes sure it is out.
     drop(terminal);
     drop(app);
     parts.link.wait_written(GOODBYE_WAIT);
+    keeper.finish();
     result
 }
 
-fn pass_loop<B, C, E>(app: &mut App<C, E>, terminal: &mut Terminal<B>, w: &Wiring, parts: &mut Parts<C, E>, idle_exit: Duration) -> Result<LoopStats>
+fn pass_loop<B, C, E>(app: &mut App<C, E>, terminal: &mut Terminal<B>, w: &Wiring, parts: &mut Parts<C, E>, idle_exit: Duration, keeper: &mut Keeper) -> Result<LoopStats>
 where
     B: Backend,
     B::Error: std::error::Error + Send + Sync + 'static,
@@ -212,6 +284,8 @@ where
 {
     let link = parts.link.clone();
     let state_path = parts.state_path.clone();
+    // A hand-over says whether this player keeps the queue in a file ([`Keeper::last`] writes it).
+    app.set_keeps_queue_file(keeper.keeps());
     let mut stats = LoopStats { frames: 0, wakes: 0, ticks: 0, saves: 0, exit: Exit::Quit };
     // What the state file holds, the state as last seen, and when to write it.
     let mut on_disk = app.saved();
@@ -232,7 +306,7 @@ where
         // After everything that can change what plays, so a change reaches the overlay in the
         // pass that made it (the loop may sleep for good after this pass).
         if let Some(keys) = parts.media_keys.as_mut() {
-            if let Some(e) = keys.update(app.now_playing().as_ref()) {
+            if let Some(e) = keys.update(app.overlay_playing().as_ref()) {
                 app.set_status(format!("Media keys are off: {e:#}"));
             }
         }
@@ -259,6 +333,13 @@ where
             // The window is told, and ends on it. It is told too when another player took over:
             // this one is going, and the window (of this build) cannot pair with the new one.
             let handed = app.handed_over();
+            if handed {
+                // The queue's last state goes to the thread that writes it now, as the answer goes
+                // to the player that took over: the write runs while this player's plugins quit and
+                // is waited for before the process ends, which that player waits for before it starts
+                // (see [`crate::control::start_player`]).
+                keeper.last(app);
+            }
             link.bye(if handed { Bye::Replaced } else { Bye::Quit });
             stats.exit = if handed { Exit::HandedOver } else { Exit::Quit };
             return Ok(stats);
@@ -287,6 +368,8 @@ where
         }
 
         let now = Instant::now();
+        keeper.note(app, now);
+        keeper.hand_over_if_due(app, now);
         // A window open, a plugin playing (through the player service, or its own audio) and the
         // icon by the clock showing all count: nobody then needs the player to exit.
         let busy = matches!(app.player().state, PlayState::Playing | PlayState::Loading) || app.plugin_heard() || attached || app.icon_shown();
@@ -318,7 +401,7 @@ where
             next_tick = None;
         }
         let quit_due = app.quit_prompt_due();
-        let first = match tick_due.into_iter().chain(save_due).chain(idle_due).chain(quit_due).chain(window_due).min() {
+        let first = match tick_due.into_iter().chain(save_due).chain(keeper.due).chain(idle_due).chain(quit_due).chain(window_due).min() {
             None => match w.rx.recv() {
                 Ok(()) => true,
                 Err(_) => return Ok(stats),
@@ -419,7 +502,7 @@ mod tests {
     }
 
     fn parts<C, E>(link: &WindowLink) -> Parts<C, E> {
-        Parts { link: link.clone(), state_path: None, media_keys: None, after_first_pass: None }
+        Parts { link: link.clone(), state_path: None, queue_path: None, media_keys: None, after_first_pass: None }
     }
 
     /// The loop as `run` runs it, without its end: what the app is left in can be looked at.
@@ -428,7 +511,12 @@ mod tests {
         B::Error: std::error::Error + Send + Sync + 'static,
     {
         let w = wire(app, &parts.link);
-        pass_loop(app, terminal, &w, &mut parts, idle).unwrap()
+        let mut keeper = Keeper::new(parts.queue_path.take());
+        let stats = pass_loop(app, terminal, &w, &mut parts, idle, &mut keeper).unwrap();
+        // As `run_for` ends it: the queue's last state is handed over, and waited for.
+        keeper.last(app);
+        keeper.finish();
+        stats
     }
 
     fn key_input(code: KeyCode, modifiers: u8, pasted: bool) -> Update {
@@ -964,7 +1052,7 @@ mod tests {
         });
         let t = Instant::now();
         // Paused for the whole idle limit, with the engine still up.
-        let stats = pass_loop(&mut app, &mut term, &w, &mut parts(&link), Duration::from_millis(1000)).unwrap();
+        let stats = pass_loop(&mut app, &mut term, &w, &mut parts(&link), Duration::from_millis(1000), &mut Keeper::new(None)).unwrap();
         let took = t.elapsed();
         assert_eq!(client.join().unwrap(), ControlResponse::Ok);
         assert_eq!(stats.exit, Exit::Idle);
@@ -1847,7 +1935,7 @@ mod tests {
                 app.set_headless();
                 app.set_build("b");
                 let terminal = Terminal::new(WindowBackend::new(link.clone())).unwrap();
-                run(app, terminal, Parts { link, state_path: None, media_keys: None, after_first_pass: None })
+                run(app, terminal, Parts { link, state_path: None, queue_path: None, media_keys: None, after_first_pass: None })
             })
         };
         let (done, finished) = mpsc::channel();
@@ -2002,5 +2090,187 @@ mod tests {
         drive(&mut app, &mut term, parts(&link), NEVER);
         assert_eq!(app.status(), Some("The link was set on the clipboard but not checked: the clipboard is busy: mstsc.exe has it open"));
         assert_eq!(read_within(&mut reader).unwrap(), WindowOutput::Bye(prestissimo_protocol::window::Bye::Quit), "no copy before the goodbye");
+    }
+
+    // ---- Apple Music's queue, kept between runs ----
+
+    fn queue_dir(what: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("prestissimo-queue-loop-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The length and current song of the queue the file holds, if it holds one.
+    fn kept(path: &std::path::Path) -> Option<(usize, Option<usize>)> {
+        match queue_file::read(path) {
+            queue_file::Read::Restored(r) => Some((r.queue.len(), r.queue.pos())),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_queue_is_kept_a_second_after_it_changes_and_once_more_as_the_player_goes() {
+        let dir = queue_dir("kept");
+        let path = dir.join("queue.json");
+        let (mut app, n) = app_with_inbox(10);
+        let link = WindowLink::new();
+        let mut term = terminal(200, 60);
+        let client = {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                assert_eq!(ask(&n, ControlRequest::Play { songs: (0..10).map(info).collect(), start: 2 }), ControlResponse::Ok);
+                std::thread::sleep(SAVE_DELAY / 2);
+                let early = path.exists();
+                std::thread::sleep(SAVE_DELAY + Duration::from_millis(500));
+                let mid = kept(&path);
+                // One more change, and the player goes before the delay is up.
+                assert_eq!(ask(&n, ControlRequest::Next), ControlResponse::Ok);
+                quit_from_icon(&n);
+                (early, mid)
+            })
+        };
+        drive(&mut app, &mut term, Parts { queue_path: Some(path.clone()), ..parts(&link) }, NEVER);
+        let (early, mid) = client.join().unwrap();
+        let end = kept(&path);
+        let tmp = path.with_extension("json.tmp").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!early, "not before the queue has stopped changing for a moment");
+        assert_eq!(mid, Some((10, Some(2))), "a second after it changed");
+        assert_eq!(end, Some((10, Some(3))), "what the player leaves it in is kept as it goes");
+        assert!(!tmp);
+    }
+
+    #[test]
+    fn a_queue_that_does_not_change_is_not_written_again() {
+        let dir = queue_dir("quiet");
+        let path = dir.join("queue.json");
+        let (mut app, n) = app_with_inbox(10);
+        let link = WindowLink::new();
+        let mut term = terminal(200, 60);
+        // The queue is on disk already and the app knows it, as after a restore.
+        assert_eq!(app.handle_control(ControlRequest::Play { songs: (0..10).map(info).collect(), start: 0 }), ControlResponse::Ok);
+        let snapshot = app.take_queue_snapshot().unwrap();
+        queue_file::save(&path, &snapshot).unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        app.engine_mut().events.push_back(Event::Paused { catalog_id: "c0".into(), position: 3.0 });
+        let client = std::thread::spawn(move || {
+            // Volume and a pause are not the queue's: a moment later the player goes.
+            assert_eq!(ask(&n, ControlRequest::SetVolume { percent: 40 }), ControlResponse::Ok);
+            std::thread::sleep(SAVE_DELAY + Duration::from_millis(400));
+            quit_from_icon(&n);
+        });
+        drive(&mut app, &mut term, Parts { queue_path: Some(path.clone()), ..parts(&link) }, NEVER);
+        client.join().unwrap();
+        let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(before, after, "the file was not written again, not after the delay and not as the player went");
+    }
+
+    #[test]
+    fn a_player_that_handed_over_writes_its_last_queue_whole_and_says_so() {
+        for keeps in [true, false] {
+            let dir = queue_dir(if keeps { "handed" } else { "handed-none" });
+            let path = dir.join("queue.json");
+            let (mut app, n) = app_with_inbox(10);
+            app.set_rows(10);
+            // The songs list, where `s` shuffles: the order a hand-over does not carry.
+            app.handle_key(KeyEvent::new(TermKey::Char('5'), KeyModifiers::NONE));
+            app.prepare();
+            assert_eq!(app.handle_control(ControlRequest::Play { songs: (0..10).map(info).collect(), start: 2 }), ControlResponse::Ok);
+            app.handle_key(KeyEvent::new(TermKey::Char('s'), KeyModifiers::NONE));
+            app.prepare();
+            assert!(app.queue().shuffle());
+            app.set_headless();
+            app.set_build("a");
+            let link = WindowLink::new();
+            let mut term = terminal(120, 40);
+            // Asked at once: the queue changed less than a second ago, and the write is not due.
+            let asker = std::thread::spawn(move || {
+                let (reply, answer) = mpsc::channel();
+                n.send(Update::HandOver { claim: crate::control::HandOverClaim::new(), build: Some("b".into()), reply });
+                answer.recv_timeout(Duration::from_secs(5)).expect("the loop answers")
+            });
+            let stats = drive(&mut app, &mut term, Parts { queue_path: keeps.then(|| path.clone()), ..parts(&link) }, NEVER);
+            let answer = asker.join().unwrap();
+            let file = queue_file::read(&path);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(stats.exit, Exit::HandedOver);
+            match answer {
+                ControlResponse::HandedOver { queue_kept, songs, .. } => assert_eq!((queue_kept, songs.len()), (keeps, 10), "the answer says whether the queue was written"),
+                other => panic!("{other:?}"),
+            }
+            match (keeps, file) {
+                (true, queue_file::Read::Restored(r)) => assert_eq!((r.queue.len(), r.queue.pos(), r.queue.shuffle()), (10, app.queue().pos(), true), "what the player that took over leaves as it is: the queue as it was, with its modes"),
+                (false, queue_file::Read::Missing) => {}
+                (keeps, file) => panic!("keeps {keeps}: {file:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_kept_queue_read_on_its_own_thread_is_taken_in_without_holding_the_warm_up_back() {
+        let dir = queue_dir("restore");
+        let path = dir.join("queue.json");
+        let mut q = crate::queue::Queue::default();
+        q.replace(songs(10), &mut crate::rng::Rng::new(1));
+        q.jump(4);
+        queue_file::save(&path, &queue_file::Snapshot { queue: q.parts(), station: None, live: Vec::new() }).unwrap();
+        let (mut app, n) = app_with_inbox(10);
+        app.enable_auto_warm();
+        let warms = |app: &TestApp| -> Vec<Command> { app.engine().sent.iter().filter(|c| matches!(c, Command::Warm { .. })).cloned().collect() };
+        assert_eq!(warms(&app), [Command::Warm { catalog_id: "c0".into() }], "warmed at once, before the queue has been read");
+        // The engine is up before the queue comes: the loop takes its events first.
+        app.engine_mut().events.push_back(Event::Ready { startup_ms: 900 });
+        let link = WindowLink::attached_for_tests(200, 60);
+        let mut term = terminal(200, 60);
+        {
+            let n = n.clone();
+            queue_file::restore_in_background(path.clone(), |_| {}, move |found| n.send(Update::QueueRestored(found.map(Box::new))));
+        }
+        let quitter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            quit_from_icon(&n);
+        });
+        drive(&mut app, &mut term, parts(&link), NEVER);
+        quitter.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(warms(&app), [Command::Warm { catalog_id: "c0".into() }], "no second warm-up for the queue's song");
+        let held: Vec<&Command> = app.engine().sent.iter().filter(|c| matches!(c, Command::Prefetch { catalog_ids, from: Some(f), held: true } if catalog_ids.first().map(String::as_str) == Some("c4") && *f == 0.0)).collect();
+        assert!(!held.is_empty(), "the engine is sent the queue's song to build, paused at its start: {:?}", app.engine().sent);
+        assert_eq!((app.queue().len(), app.queue().pos()), (10, Some(4)));
+        assert_eq!((app.player().state, app.player().position), (PlayState::Paused, 0.0));
+        let buf = term.backend().buffer();
+        let screen: String = (0..60).map(|y| (0..200).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(screen.contains("Song 004"), "the play bar names the song it is on:\n{screen}");
+    }
+
+    #[test]
+    fn a_damaged_kept_queue_is_ignored_with_one_line_and_the_engine_warms_as_before() {
+        let dir = queue_dir("damaged");
+        let path = dir.join("queue.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"{\"version\": 1, \"songs\": [").unwrap();
+        let (mut app, n) = app_with_inbox(10);
+        app.enable_auto_warm();
+        let link = WindowLink::new();
+        let mut term = terminal(200, 60);
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        {
+            let (n, lines) = (n.clone(), lines.clone());
+            queue_file::restore_in_background(path.clone(), move |line| lines.lock().unwrap().push(line.to_owned()), move |found| n.send(Update::QueueRestored(found.map(Box::new))));
+        }
+        let quitter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            quit_from_icon(&n);
+        });
+        drive(&mut app, &mut term, parts(&link), NEVER);
+        quitter.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let said = lines.lock().unwrap().clone();
+        assert_eq!(said.len(), 1, "one line in headless.log: {said:?}");
+        assert!(said[0].contains("ignored") && !said[0].contains('\n'));
+        assert!(app.queue().is_empty());
+        let warms: Vec<Command> = app.engine().sent.iter().filter(|c| matches!(c, Command::Warm { .. })).cloned().collect();
+        assert_eq!(warms, [Command::Warm { catalog_id: "c0".into() }], "the first song of the library, as before");
     }
 }

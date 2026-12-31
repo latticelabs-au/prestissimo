@@ -8,10 +8,11 @@
 //! The player's loop ([`player`]) sleeps until something happens: the engine, or the inbox, which
 //! carries remote control, background results and, from the window attached, its keys and size.
 //! While a song plays it also ticks at 4 Hz for the progress bar, and a second after the volume or
-//! view last changed it wakes once to save them; otherwise, idle, there is no timer at all. It
-//! redraws only when the state changed, only while a window is attached, and draws only the
-//! visible rows of any list. After each pass it tells the media overlay, and the plugins that
-//! watch, what plays when that changed.
+//! view last changed it wakes once to save them (and, a second after Apple Music's queue last
+//! changed, once to hand it to the thread that keeps it in its file); otherwise, idle, there is no
+//! timer at all. It redraws only when the state changed, only while a window is attached, and draws
+//! only the visible rows of any list. After each pass it tells the media overlay, and the plugins
+//! that watch, what plays when that changed.
 
 pub mod app;
 pub mod autoplay;
@@ -42,6 +43,8 @@ pub mod player;
 /// DLL plugins as the player's plugins: loading them at start, their screens and their log.
 pub mod plugins_dll;
 pub mod queue;
+/// Apple Music's queue on disk: kept as it changes, restored as the player starts.
+pub mod queue_file;
 pub mod rng;
 /// The window attached to the player: what the player draws into, and how it gets there.
 pub mod screen;
