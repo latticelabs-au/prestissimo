@@ -108,6 +108,10 @@ impl Pipeline for Track {
         Track::output_went(self)
     }
 
+    fn take_licences_from(&mut self, other: &mut Track) {
+        Track::take_licences_from(self, other)
+    }
+
     fn movable(&self) -> bool {
         Track::movable(self)
     }
@@ -231,8 +235,8 @@ impl Media for Real {
         save_seed(song);
     }
 
-    fn set_output(&self, device: Option<String>) -> Option<String> {
-        crate::player::set_output(device)
+    fn set_output(&self, songs: Option<String>, stations: Option<String>) -> Option<String> {
+        crate::player::set_output(songs, stations)
     }
 
     fn seed(&self) -> Option<Prepared> {

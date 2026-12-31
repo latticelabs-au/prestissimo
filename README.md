@@ -208,8 +208,9 @@ leaves out the clean edition so the original shows; a song with no rating stays)
 plugin's audio at once, is remembered, and while it is unplugged, asleep or turned off the system
 default plays and the status line says so; plugged back in, it plays again at once, with the window
 open or closed. A song or book that plays moves to the output you pick, or back, from where it is,
-without loading the song again, and a paused song stays ready for `Space`), and Windows' sound
-settings.
+without loading the song again, and a paused song stays ready for `Space`. On "System default" a
+song follows Windows' default output as it changes, with no part of it skipped, and a song whose
+output is unplugged goes on from where it stopped), and Windows' sound settings.
 Library: when it last synced, how many songs, Sync now, and
 Auto sync every 1, 6 or 24 hours. AI assistants: Claude Code, Codex, Claude Desktop and claude.ai,
 connected or not; `Enter` connects or disconnects one (claude.ai is set up in a terminal: `Enter`

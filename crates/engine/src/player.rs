@@ -398,19 +398,33 @@ pub fn plain_error(message: &str) -> Option<&'static str> {
     }
 }
 
-/// The audio endpoint tracks started from now on play on: its Windows id, or None for the default
-/// output. Set by [`set_output`], for the engine's life: crate::machine names the output chosen in
-/// Settings while Windows has it active, and the default otherwise.
-static OUTPUT: Mutex<Option<String>> = Mutex::new(None);
-
-/// Tracks started from now on play on this audio endpoint (see [`OUTPUT`]). Returns the one they
-/// played on until now.
-pub fn set_output(device: Option<String>) -> Option<String> {
-    std::mem::replace(&mut *OUTPUT.lock().unwrap_or_else(|e| e.into_inner()), device)
+/// The audio endpoints tracks started from now on play on (see [`OUTPUT`]).
+struct Endpoints {
+    /// A song's, or a radio episode's.
+    songs: Option<String>,
+    /// A live station's.
+    stations: Option<String>,
 }
 
-fn output() -> Option<String> {
-    OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+/// The audio endpoints tracks started from now on play on: Windows ids, or None for Windows' default
+/// stream, which Windows moves by itself as the default changes. Set by [`set_output`], for the
+/// engine's life: crate::machine names the output chosen in Settings while Windows has it active,
+/// else the default output by its id for songs, and the default stream for live stations (see its
+/// `Outputs`). Unset (a `play` run) both are the default stream.
+static OUTPUT: Mutex<Endpoints> = Mutex::new(Endpoints { songs: None, stations: None });
+
+/// Songs started from now on play on `songs`, and live stations on `stations` (see [`OUTPUT`]).
+/// Returns the endpoint songs played on until now.
+pub fn set_output(songs: Option<String>, stations: Option<String>) -> Option<String> {
+    let mut endpoints = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    endpoints.stations = stations;
+    std::mem::replace(&mut endpoints.songs, songs)
+}
+
+/// The endpoint a track started now plays on: a live station's, or a song's.
+fn output(live: bool) -> Option<String> {
+    let endpoints = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    if live { endpoints.stations.clone() } else { endpoints.songs.clone() }
 }
 
 /// Called (from a Media Foundation thread) whenever a track has engine events to poll.
@@ -447,7 +461,7 @@ pub struct Track {
     /// Where its audio begins, in seconds (see [`Track::begins_at`]).
     begins_at: f64,
     /// The output it was built for: the Windows id of the output tracks were built on then
-    /// ([`set_output`]), or None for the default (see [`Track::output`]).
+    /// ([`set_output`]), or None for Windows' default stream (see [`Track::output`]).
     output: Option<String>,
 }
 
@@ -675,7 +689,7 @@ impl Track {
         let stream_wake = wake.clone();
         let (etx, events) = forward_events(wake)?;
         let extension = protected_source::extension(source);
-        let device = output();
+        let device = output(live);
         let engine = engine_on_output(drm, etx, &extension, device.as_deref())?;
         start_engine(&engine, volume, position, autoplay)?;
         trace!("{} engine created ({}); queue: {}", p.catalog_id, if autoplay { "playing" } else { "preloading paused" }, feed.describe());
@@ -794,7 +808,7 @@ impl Track {
         let stream_wake = wake.clone();
         let (etx, events) = forward_events(wake)?;
         let extension = protected_source::extension(source);
-        let device = output();
+        let device = output(false);
         let engine = engine_on_output(drm, etx, &extension, device.as_deref())?;
         start_engine(&engine, volume, position, autoplay)?;
         let download = Arc::new(Download {
@@ -813,9 +827,10 @@ impl Track {
         });
         let streamer = song_streamer(client.cloned(), feed.clone(), self.playlist.clone(), download.clone(), reader, self.track_id, self.base, span.end, stream_wake);
         eprintln!(
-            "{} built again at {position:.1} s on {}: {fed} samples from {} segments it had, in {} ms",
+            "{} built again at {position:.1} s ({}) on {}: {fed} samples from {} segments it had, in {} ms",
             self.catalog_id,
-            if device.is_some() { "the output chosen" } else { "the default output" },
+            if autoplay { "playing" } else { "paused" },
+            if device.is_some() { "the output named by its id" } else { "Windows' default stream" },
             span.len(),
             started.elapsed().as_millis()
         );
@@ -845,7 +860,7 @@ impl Track {
     }
 
     /// The output it plays on, as the engine's loop reads it: the one it was built for (its Windows
-    /// id; None for the default), and None once that one went while it played
+    /// id; None for Windows' default stream), and None once that one went while it played
     /// ([`Track::output_went`]). One whose media engine would not take the output named, and plays
     /// on the default for it, still counts as built for that output, so it is not built again for
     /// it on every word of Windows.
@@ -853,9 +868,17 @@ impl Track {
         self.output.as_deref()
     }
 
-    /// The output it played on went, and Windows moved it to the default output by itself.
+    /// The output it played on went, and Windows moves it to the default output by itself (a live
+    /// station: crate::machine builds a song again itself).
     pub fn output_went(&mut self) {
         self.output = None;
+    }
+
+    /// Takes the licences `other` holds: a pipeline of the same song built again from it, so that the
+    /// one that plays holds them until a hand-off to the other (crate::machine's `Handoff`), and the
+    /// other from then on. A key is the module's, so either decrypts with them.
+    pub fn take_licences_from(&mut self, other: &mut Track) {
+        self.licences.append(&mut other.licences);
     }
 
     /// Whether [`Track::rebuild`] can build it again from what it holds: not a live station, nor
