@@ -317,6 +317,32 @@ Four executables, all built into `target\release` and expected to sit in one fol
       writes. Never the text, and nothing in `Debug` shows the text either. There is no `clip.exe`: it
       gave no reason for a failure, decoded piped text by the console code page and kept a byte order
       mark as a stray character.
+    - Apple Music's queue is kept between runs (`queue_file.rs`, `queue_keep.rs`, and the loop's
+      `Keeper` in `player.rs`). The file is `%LOCALAPPDATA%\prestissimo\queue.json` (version 1: the
+      songs in play order with their unshuffled places, the Autoplay songs, the current song, shuffle,
+      repeat, the algorithmic station and the live stations among the songs; never the place in the
+      song, never a plugin's place). `Queue::rev` counts every change, and `App::queue_stamp` (the
+      revision and a number for the station) is what the loop compares each pass: no timer runs while
+      it stays. A second after the last change (`SAVE_DELAY`, every change pushes it back) the loop
+      takes `App::take_queue_snapshot` (the queue's entries are an `Arc<Vec<Entry>>` shared with the
+      snapshot, copied by a change only while a writer still holds them, so a 50,000-song queue costs
+      a pointer) and hands it to `queue_file::Writer`, a thread of its own started with the first
+      snapshot that coalesces to the newest and writes a temporary file, then renames; as the loop
+      ends it hands over the last state once more (not when the player handed over: the player that
+      took over keeps what it was handed) and waits for the write after the engine and plugins have
+      shut down. It is restored as the player starts: `main.rs` starts `restore_in_background` (a
+      thread that reads and checks the file, and logs one line to `headless.log` for a file it
+      ignores) right after the pipe is served, and the result arrives as `Update::QueueRestored`, in
+      the first frame if it is read by then. Until it arrives (`App::expect_queue_restore`) the
+      engine is not warmed, so the warm-up is of the queue's song and not the library's first. The
+      queue comes back paused at the start of its current song with no track in the engine, as a
+      paused song after a take-over does, so the engine's Ready sends the held Prefetch (issue #101)
+      and Space plays it from 0:00. It is applied only to a player with an empty queue that has not
+      played, and never in a player that took a queue over (`handed`) or in the demo. Until a song
+      of it plays (`queue_idle`), it asks for no Autoplay songs and no more of a station's, and the
+      media overlay leaves it out (`App::overlay_playing`). Budgets the tests hold: the snapshot of
+      a 50,000-song queue within 16 ms (a pointer), the file of 50,000 songs read and checked within
+      500 ms (the hand-over's budget) and handed to the writer within 16 ms.
     - `tray.rs` is the icon by the clock. A left click opens a window (`launch::open_window_in_background`,
       as the Start menu entry does: Windows Terminal, or a console of its own). A right click shows
       Open, Play or Pause, Next, Previous and Quit, and the tooltip names what is heard. The mark
@@ -648,9 +674,9 @@ User data: `%APPDATA%\prestissimo\` holds `user-token.txt` (readable only by the
 (`settings.json`, the owner-only `secrets.json`, and `downloads\`: Audiobooks' downloaded books,
 one folder per book). The old compiled-in Audiobooks' `audiobookshelf.json` and `audiobooks.json`
 there are carried over once by the plugin and removed. `%LOCALAPPDATA%\prestissimo\` holds
-`library.db`, `headless.log`, `relay.log`, `plugins.log`, `plugin-index.json` (the plugin list,
-kept a day) and `plugins\` (the plugins, with `.incoming\` for downloads under way); its old
-`audiobooks\` folder is no longer read.
+`library.db`, `queue.json` (Apple Music's queue, see the player above), `headless.log`, `relay.log`,
+`plugins.log`, `plugin-index.json` (the plugin list, kept a day) and `plugins\` (the plugins, with
+`.incoming\` for downloads under way); its old `audiobooks\` folder is no longer read.
 
 ## Conventions
 
