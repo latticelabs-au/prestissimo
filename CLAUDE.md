@@ -495,11 +495,13 @@ Four executables, all built into `target\release` and expected to sit in one fol
     (`Pipeline::take_licences_from`), and both share the serial, so renewals go on by the one rule.
     A hand-off is let go when its song no longer plays there (Pause, Stop, another song, its end),
     on a seek, when the song moves elsewhere or its old output goes, when the old one has not
-    reached its place `HANDOFF_GRACE` (1 s) late (it stalled), at once when the old one says it
-    waits for data short of the place (`TrackEvent::Waiting`), and when its own pipeline fails as
+    reached its place `HANDOFF_GRACE` (1 s) late (it stalled), and when its own pipeline fails as
     it preloads (the loop reads it on each pass until it starts) or will not start; the song is
-    then built again at its place while the old one plays. Near its end (`HANDOFF_TAIL`) it is
-    built again at its place.
+    then built again at its place while the old one plays. One whose old pipeline says it waits for
+    data short of the place (`TrackEvent::Waiting`), and has not said it plays again by the next
+    pass (`Handoff::stalled`), is given up then: the old one is silenced and paused, and the song
+    built again at the place it reached, so nothing is heard twice. Near its end (`HANDOFF_TAIL`)
+    it is built again at its place.
   - The song that plays when the output it played on went (the chosen one pulled out, or the
     default, as Windows names another): at Windows' word the loop reads the place its pipeline
     holds (the media engine holds its clock while the device is gone), silences and pauses that
@@ -517,7 +519,8 @@ Four executables, all built into `target\release` and expected to sit in one fol
     order Windows speaks in. A song paused on an output that went, before Windows names another
     (`stranded`), is never started there: a Resume (or the player's late Play) puts it back in the
     hold, and the app hears it load, and that it waits for an output when there is none
-    (`machine::hold_again`).
+    (`machine::hold_again`). Next from such a song (or a held one) puts the song built ahead on
+    that output in the hold the same way, never starts it there.
   - A paused one is built again paused at its place, so Space is still a warm resume; the next song
     and the second song of a held set paused where their audio begins.
   Should a song's pipeline fail for want of its output before Windows says so (`is_no_output`), the
