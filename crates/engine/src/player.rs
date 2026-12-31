@@ -1776,7 +1776,10 @@ mod tests {
     /// asked of Apple and the licences and serial carried over, and play on: it decrypts with the
     /// carried licences, which a pipeline whose key the module did not hold could not. Then a renewal
     /// through the carried renewer must ask for one licence, be kept by the new pipeline, and the
-    /// song play on. It prints times and counts only.
+    /// song play on. Last, a hand-off, as the loop makes one while the old output is still there: the
+    /// song is built again paused a second ahead of its place while it plays on (the one that plays
+    /// keeping the licences), started as that one reaches the place, and the old one let go. It must
+    /// play from that place, with no licence asked, and play on. It prints times and counts only.
     ///
     /// Run by hand: it needs the sign-in (`PRESTISSIMO_USER_TOKEN`, or a saved one), the network and
     /// an active audio output, and runs alone, as it counts the licences the process asks for.
@@ -1834,7 +1837,50 @@ mod tests {
         assert_eq!(moved.licences.len(), licences + 1);
         plays_on(&mut moved, Duration::from_secs(3));
         eprintln!("licences: {licences} carried, {} after the renewal; licence requests during the move: 0", moved.licences.len());
+
+        // A hand-off, as the engine's loop makes one while the output the song plays on is still
+        // there (crate::machine's `Handoff`): built again paused a second ahead of its place while it
+        // plays on, the one that plays keeping the licences, and started as that one reaches the
+        // place, the old one let go at once.
+        let asked = LICENCES_ASKED.load(Relaxed);
+        let ahead_at = moved.position() + 1.0;
+        let called = Instant::now();
+        let mut ahead = moved.rebuild(Some(&client), &drm, 0.0, ahead_at, false, None).expect("built ahead from what it holds");
+        let built = called.elapsed();
+        moved.take_licences_from(&mut ahead);
+        while moved.position() < ahead_at - 0.010 {
+            assert!(called.elapsed() < Duration::from_secs(5), "the playing pipeline did not reach {ahead_at:.2} s: at {:.2} s", moved.position());
+            for e in moved.poll() {
+                if let TrackEvent::Error(m) = e {
+                    panic!("the playing pipeline failed as the other was built ahead: {m}");
+                }
+            }
+            for e in ahead.poll() {
+                if let TrackEvent::Error(m) = e {
+                    panic!("the pipeline built ahead failed as it preloaded: {m}");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let reached = moved.position();
+        ahead.take_licences_from(&mut moved);
+        let started = Instant::now();
+        ahead.resume().expect("the hand-off started");
         retire(moved);
+        let playing = playing_after(&mut ahead, started, Duration::from_secs(5)).expect("the handed-over song plays");
+        let heard_at = ahead.position();
+        eprintln!(
+            "handed over at {ahead_at:.2} s (the old pipeline at {reached:.2} s): built ahead in {} ms, playing {} ms after its start, from {heard_at:.2} s",
+            built.as_millis(),
+            playing.as_millis()
+        );
+        assert!((heard_at - ahead_at).abs() < 0.5, "it plays on from the place it was built at: {heard_at:.2} s for {ahead_at:.2} s");
+        assert_eq!(LICENCES_ASKED.load(Relaxed), asked, "no licence asked of Apple for the hand-off");
+        assert_eq!(ahead.licences.len(), licences + 1, "the licences went with the hand-off");
+        plays_on(&mut ahead, Duration::from_secs(3));
+        let later = ahead.position();
+        assert!(later >= heard_at + 2.0, "it played on from {heard_at:.1} s, to {later:.1} s");
+        retire(ahead);
         // The retiring threads tear the pipelines down before the process goes.
         std::thread::sleep(Duration::from_secs(1));
     }

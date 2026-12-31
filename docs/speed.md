@@ -156,18 +156,16 @@ none is chosen), so Windows never moves a song, and the engine moves it from wha
 - While the output it plays on is still there (another output picked, the chosen one plugged back
   in, another default with the old one still plugged in), the song is handed over: built on the new
   output paused, a second ahead of its place, while it plays on, and started as the old pipeline
-  reaches that place. The silence is the start of a pipeline built paused, as Next's, and nothing is
-  skipped or heard twice. Built again at its place instead (as this branch did first, and still does
+  reaches that place. Built again at its place instead (as this branch did first, and still does
   near a song's end), the old pipeline played on through the build, then the new one played from the
   place read before it: the build's time of the song heard twice, then silence until it played.
-- When the output it plays on went, the engine reads the place its pipeline holds at Windows' word
-  (the media engine holds its clock while the device is gone), silences and pauses that pipeline,
-  and builds the song again there at once, so Windows' own move (the clock jumping ahead to catch up)
-  is never heard. The silence is Windows' time to say the output went (about 2 s in the VM) and the
-  build's start.
+- When the output it plays on went, the engine reads the place its pipeline holds at Windows' word,
+  silences and pauses that pipeline, and builds the song again there at once, rather than leave it
+  to Windows' own move. Should Windows' first word still name the output that went the default, the
+  song is held silent and paused at its place until Windows names another.
 
 The stand-in tests in `crates/engine/src/machine.rs` hold the count of preparations for every move at
-zero and the places exact
+zero and the places the loop builds at exact
 (`the_song_that_plays_goes_where_the_player_names_at_its_place_with_no_preparation`,
 `a_hand_off_starts_the_new_pipeline_at_the_place_the_old_one_reached`,
 `a_song_whose_output_goes_is_built_again_at_the_place_it_holds_at_windows_word`,
@@ -182,27 +180,35 @@ The move itself is checked against Windows and Apple by a case run by hand,
 It plays a song at volume 0 for a few seconds, builds it again at its place from what its pipeline
 holds (`Track::rebuild`) on the default output, and times the call to the new pipeline playing
 (budget 1 s). It also checks that the song plays on from its place, that no licence was asked of
-Apple, and that a renewal through the carried renewer is kept and the song plays on. It needs the
-sign-in, the network and an active audio output, and runs alone (it counts the licences the process
-asks for); `PRESTISSIMO_MOVE_SONG` names the song, one of a minute or more:
+Apple, and that a renewal through the carried renewer is kept and the song plays on. Last it hands
+the song over as the engine's loop does: built again paused a second ahead while it plays on, the
+playing pipeline keeping the licences, and started as that one reaches the place; it checks that
+the song plays from that place with no licence asked. It needs the sign-in, the network and an
+active audio output, and runs alone (it counts the licences the process asks for);
+`PRESTISSIMO_MOVE_SONG` names the song, one of a minute or more:
 
 ```
 .\build.ps1 test --release -p prestissimo-engine a_real_song_moves '--' --ignored --nocapture --test-threads=1
 ```
 
-It prints `moved at N s: built in N ms, playing N ms after the call (budget 1000 ms), from N s`.
+It prints `moved at N s: built in N ms, playing N ms after the call (budget 1000 ms), from N s`, and
+for the hand-off `handed over at N s (the old pipeline at N s): built ahead in N ms, playing N ms
+after its start, from N s`.
 
-The After figures marked "this branch, first round" were measured in a Windows 11 virtual machine with
-two outputs (a QEMU USB audio device and a built-in HD Audio device) and the engine's place reported
-every 0.25 s, through this branch before the hand-off and the move at the held place, and through
-v0.3.5's engine. The rest are to be measured the same way on the real device check issue #6 waits on.
+The After figures below were measured in a Windows 11 virtual machine with two outputs (a QEMU USB
+audio device and a built-in HD Audio device) and the engine's place reported every 0.25 s, through
+this branch's first round (before the hand-off, the move at the place held and the hold) and
+through v0.3.5's engine. The hand-off, the move at the place held and the hold have not been
+measured against Windows yet, so no figure is given for them here. They are to be measured the same
+way: a hand-off from one output to the other, the USB device unplugged while a song plays on it,
+and a default change with nothing chosen, with the old default still there and with it gone.
 
-| Figure | Before | After |
+| Figure | Before | After (this branch, first round) |
 |---|---|---|
-| Building the song again from what it holds, to playing (the case above) | no such step: a move prepared the song again, 2 to 3 s | built in 112 ms, playing 548 ms after the call, from 6.00 s to 6.00 s (this branch, first round; budget 1 s) |
-| Plugged back in, or another output picked: what is heard | 2.4 s of silence (a preparation) | this branch, first round, built again at its place: builds of 75 to 229 ms, each at the right place; handed over (now): to be measured (the start of a pipeline built paused, nothing skipped or heard twice) |
-| Pulled out mid-song: the place lost | 4.3 s | this branch, first round, left to Windows' own move: 1.8, 1.95, 4.5, 5.4, 8.5 and 10 s skipped across runs; built again at the place it holds (now): to be measured (expected nothing skipped) |
-| Windows names another default mid-song, nothing chosen | v0.3.5: about 0.8 s of silence and about 2 s of the song skipped at each change (1.95 s when the default went, 1.9 s and 1.6 s when the USB device came back and was made the default again); this branch, first round: the same (4.5 s when the default went) | no part skipped, the silence of the move's start (handed over while the old output is still there, built again at the place it holds when it went): to be measured |
+| Building the song again from what it holds, to playing (the case above) | no such step: a move prepared the song again, 2 to 3 s | built in 112 ms, playing 548 ms after the call, from 6.00 s to 6.00 s (budget 1 s) |
+| Plugged back in, or another output picked: what is heard | 2.4 s of silence (a preparation) | built again at its place: builds of 75 to 229 ms, each at the right place |
+| Pulled out mid-song: the place lost | 4.3 s | left to Windows' own move: 1.8, 1.95, 4.5, 5.4, 8.5 and 10 s skipped across runs |
+| Windows names another default mid-song, nothing chosen: what is skipped | v0.3.5: about 0.8 s of silence and about 2 s of the song skipped at each change (1.95 s when the default went, 1.9 s and 1.6 s when the USB device came back and was made the default again) | left to Windows' own move, as in v0.3.5: 4.5 s skipped when the default went |
 
 ### In process, at 50,000 songs
 
