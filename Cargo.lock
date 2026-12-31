@@ -1695,6 +1695,7 @@ dependencies = [
  "prestissimo-apple",
  "prestissimo-library",
  "prestissimo-protocol",
+ "prestissimo-secrets",
  "prestissimo-sources",
  "rmcp",
  "rustls",

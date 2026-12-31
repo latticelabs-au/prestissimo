@@ -129,9 +129,11 @@ claude.ai calls connectors from Anthropic's servers, so it reaches prestissimo t
 all (docs/setup.md). `prestissimo-relay.exe` is the PC end, built from this crate (`src/bin/prestissimo-relay.rs`,
 `src/relay/`), against the fixed wire contract in docs/remote-mcp.md:
 
-- It reads `%APPDATA%\prestissimo\relay.json` (the Worker's address and the relay secret) and refuses to
-  run when other accounts can read that file. One it cannot read yet (a scanner holding it at
-  sign-in, say) is tried again on the backoff schedule below.
+- It reads `%APPDATA%\prestissimo\relay.json` (the Worker's address and the relay secret, encrypted to
+  the Windows account with DPAPI) and refuses to run when other accounts can open that file, or when
+  another account (or this one on another PC) encrypted it. A plain relay.json from an earlier
+  release that only the user can open is encrypted as it is read. One it cannot read yet (a scanner
+  holding it at sign-in, say) is tried again on the backoff schedule below.
 - It keeps a WebSocket to `wss://<worker>/relay/connect` up, authenticated with the relay secret
   as a bearer token (TLS with the Mozilla roots; plain `ws://` only for a Worker on this PC, such
   as `wrangler dev`). It sends `{"type":"ping"}` every 30 seconds, takes a link that has said

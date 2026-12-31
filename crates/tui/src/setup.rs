@@ -1665,34 +1665,26 @@ impl RelayFile {
     }
 }
 
-/// relay.json, if there is one, and whether only the user can read it.
+/// relay.json (or relay-setup.json), decrypted, if there is one, and whether only the user could
+/// read it. That is told before the file is read: a plain file from an earlier release is
+/// encrypted as it is read only when nobody else could open it, so secrets others may have seen
+/// are still told apart (and replaced by `prestissimo connect claude-web`).
 pub(crate) fn read_relay_file(path: &Path) -> Result<Option<(RelayFile, bool)>> {
-    let text = match fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(anyhow!(e).context(format!("reading {}", path.display()))),
+    let private = private::is_owner_only(path).unwrap_or(false);
+    let text = match prestissimo_secrets::read(path) {
+        Ok(Some(secret)) => secret.into_string().ok_or_else(|| anyhow!("{} is not a relay config", path.display()))?,
+        Ok(None) => return Ok(None),
+        Err(e) if e.is_not_this_account() => bail!("{e}"),
+        Err(e) => return Err(anyhow::Error::new(e)),
     };
     let file = RelayFile::parse(&text).ok_or_else(|| anyhow!("{} is not a relay config", path.display()))?;
-    Ok(Some((file, private::is_owner_only(path).unwrap_or(false))))
+    Ok(Some((file, private)))
 }
 
-/// Writes a file only the current user can open (from its creation on), flushed, then renamed
-/// over the old one.
-pub(crate) fn save_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).ok_or_else(|| anyhow!("{} has no folder", path.display()))?;
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let tmp = temp_sibling(path);
-    let written = (|| -> io::Result<()> {
-        let mut f = private::create_new(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written.with_context(|| format!("writing {}", path.display()))
+/// Saves a relay file encrypted to the Windows account, in a file only the current user can open
+/// (from its creation on), flushed, then renamed over the old one.
+pub(crate) fn save_secret(path: &Path, bytes: &[u8]) -> Result<()> {
+    prestissimo_secrets::write(path, bytes).with_context(|| format!("writing {}", path.display()))
 }
 
 // ---- secrets ----
@@ -1946,7 +1938,7 @@ pub(crate) fn connect_claude_web(places: &WebPlaces, programs: &dyn Programs, ru
     // it: `wrangler secret put` already creates the Worker, so a setup that fails after that
     // leaves no Worker whose name nobody knows, and a retry finishes the same one.
     if before.is_none() {
-        save_private(&places.unfinished(), draft.to_json().as_bytes())?;
+        save_secret(&places.unfinished(), draft.to_json().as_bytes())?;
     }
     let url = match deploy_worker(dir, npx, &draft, programs, out) {
         Ok(url) => url,
@@ -1955,7 +1947,7 @@ pub(crate) fn connect_claude_web(places: &WebPlaces, programs: &dyn Programs, ru
     };
 
     let file = RelayFile { url, ..draft };
-    save_private(&places.relay_json, file.to_json().as_bytes())?;
+    save_secret(&places.relay_json, file.to_json().as_bytes())?;
     // relay.json remembers the Worker from now on.
     let _ = fs::remove_file(places.unfinished());
     run_key.set(RUN_VALUE, &format!("\"{}\"", path_text(&places.relay_exe)?))?;
@@ -2106,7 +2098,7 @@ pub(crate) fn new_code_web(places: &WebPlaces, programs: &dyn Programs, out: &mu
         bail!("{}\nThe approval code did not change.", wrangler_failure(&format!("Setting APPROVAL_CODE on the Worker {}", file.worker), &said));
     }
     file.approval_code = code;
-    save_private(&places.relay_json, file.to_json().as_bytes())
+    save_secret(&places.relay_json, file.to_json().as_bytes())
         .context("The relay has a new approval code, but this PC could not save it: run `prestissimo connect claude-web --new-code` again")?;
     writeln!(out, "claude.ai: the relay has a new approval code; the old one no longer works.")?;
 
@@ -4757,6 +4749,12 @@ mod web_tests {
         }
     }
 
+    /// A relay file as saved: encrypted to this Windows account, and what it decrypts to.
+    fn relay_file(path: &Path) -> RelayFile {
+        assert!(prestissimo_secrets::is_encrypted_file(path).unwrap(), "{} is saved encrypted", path.display());
+        RelayFile::parse(&prestissimo_secrets::read(path).unwrap().expect("a relay file").into_string().unwrap()).unwrap()
+    }
+
     /// An installed prestissimo (prestissimo.exe, prestissimo-relay.exe and the relay folder) in a temporary folder.
     fn installed(temp: &Temp) -> WebPlaces {
         let programs = temp.0.join("Programs").join("prestissimo");
@@ -4991,7 +4989,7 @@ mod web_tests {
         let run_key = FakeRunKey::default();
         let out = connect_web(&places, &programs, &run_key).unwrap();
 
-        let file = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let file = relay_file(&places.relay_json);
         let worker = file.worker.clone();
         assert!(is_worker_name(&worker), "{worker}");
         assert_eq!(
@@ -5051,11 +5049,11 @@ mod web_tests {
         let first = FakePrograms::default();
         let run_key = FakeRunKey::default();
         connect_web(&places, &first, &run_key).unwrap();
-        let before = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let before = relay_file(&places.relay_json);
 
         let again = FakePrograms { running: Cell::new(true), ..FakePrograms::default() };
         let out = connect_web(&places, &again, &run_key).unwrap();
-        let after = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let after = relay_file(&places.relay_json);
         assert_eq!(after, before, "same Worker, secret and code");
         assert!(!again.lines().iter().any(|l| l.starts_with("npm") || l.contains("login")), "{:?}", again.lines());
         assert!(again.started.borrow().is_empty(), "the running prestissimo-relay picks up relay.json itself");
@@ -5083,7 +5081,7 @@ mod web_tests {
         drop(lock);
         let programs = FakePrograms::default();
         connect_web(&places, &programs, &FakeRunKey::default()).unwrap();
-        let new = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let new = relay_file(&places.relay_json);
         assert_eq!(new.worker, old.worker, "the same Worker");
         assert_ne!(new.relay_secret, old.relay_secret);
         assert_ne!(new.approval_code, old.approval_code);
@@ -5106,7 +5104,7 @@ mod web_tests {
         let run_key = FakeRunKey::default();
         let e = format!("{:#}", connect_web(&places, &programs, &run_key).unwrap_err());
         let code = programs.input_for("APPROVAL_CODE");
-        let worker = RelayFile::parse(&fs::read_to_string(places.unfinished()).unwrap()).unwrap().worker;
+        let worker = relay_file(&places.unfinished()).worker;
         assert!(e.contains(&format!("Setting APPROVAL_CODE on the Worker {worker} failed")), "{e}");
         assert!(e.contains("CLOUDFLARE_ACCOUNT_ID") && e.contains("More than one account"), "the hint reaches a failed secret put: {e}");
         assert!(!e.contains(&code), "the code Wrangler echoed is cut out: {e}");
@@ -5159,7 +5157,7 @@ mod web_tests {
             ..FakePrograms::default()
         };
         let e = format!("{:#}", connect_web(&places, &failing, &run_key).unwrap_err());
-        let pending = RelayFile::parse(&fs::read_to_string(places.unfinished()).unwrap()).unwrap();
+        let pending = relay_file(&places.unfinished());
         let worker = pending.worker.clone();
         assert!(is_worker_name(&worker), "{worker}");
         assert!(failing.lines().contains(&format!("npx.cmd wrangler secret put APPROVAL_CODE --name {worker}")), "{:?}", failing.lines());
@@ -5177,7 +5175,7 @@ mod web_tests {
         // The retry finishes the same Worker with the same secrets: no second Worker.
         let retry = FakePrograms::default();
         connect_web(&places, &retry, &run_key).unwrap();
-        let file = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let file = relay_file(&places.relay_json);
         assert_eq!(file.worker, worker, "the same Worker");
         assert_eq!((&file.relay_secret, &file.approval_code), (&pending.relay_secret, &pending.approval_code), "the same secrets");
         let named: Vec<String> = retry.lines().into_iter().filter(|l| l.contains("--name")).collect();
@@ -5193,7 +5191,7 @@ mod web_tests {
         let run_key = FakeRunKey::default();
         let failing = FakePrograms { deploy: Some((false, "X [ERROR] Something else went wrong".into())), ..FakePrograms::default() };
         connect_web(&places, &failing, &run_key).unwrap_err();
-        let worker = RelayFile::parse(&fs::read_to_string(places.unfinished()).unwrap()).unwrap().worker;
+        let worker = relay_file(&places.unfinished()).worker;
         let mut out = Vec::new();
         remove_web(&places, &failing, &run_key, &mut out).unwrap();
         let out = text(out);
@@ -5257,7 +5255,7 @@ mod web_tests {
         assert_eq!(web_status_line(&places, &programs, &run_key), "not set up: run `prestissimo connect claude-web`");
 
         connect_web(&places, &programs, &run_key).unwrap();
-        let file = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let file = relay_file(&places.relay_json);
 
         let mut out = Vec::new();
         show_code(&places, &mut out).unwrap();
@@ -5307,13 +5305,13 @@ mod web_tests {
         assert!(e.contains("not set up"), "{e}");
         assert!(programs.calls.borrow().is_empty(), "nothing runs before setup");
         connect_web(&places, &programs, &run_key).unwrap();
-        let before = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let before = relay_file(&places.relay_json);
 
         let programs = FakePrograms { running: Cell::new(true), ..FakePrograms::default() };
         let mut out = Vec::new();
         new_code_web(&places, &programs, &mut out).unwrap();
         let out = text(out);
-        let after = RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap();
+        let after = relay_file(&places.relay_json);
         assert!(is_approval_code(&after.approval_code), "{after:?}");
         assert_ne!(after.approval_code, before.approval_code, "a new code");
         assert_eq!(RelayFile { approval_code: before.approval_code.clone(), ..after.clone() }, before, "and nothing else changed");
@@ -5342,7 +5340,7 @@ mod web_tests {
         let e = format!("{:#}", new_code_web(&places, &refusing, &mut Vec::new()).unwrap_err());
         let tried = refusing.input_for("APPROVAL_CODE");
         assert!(e.contains("did not change") && !e.contains(&tried) && !e.contains(&after.approval_code), "{e}");
-        assert_eq!(RelayFile::parse(&fs::read_to_string(&places.relay_json).unwrap()).unwrap(), after, "relay.json is untouched");
+        assert_eq!(relay_file(&places.relay_json), after, "relay.json is untouched");
         assert!(!refusing.lines().iter().any(|l| l.contains("revoke-all")), "{:?}", refusing.lines());
 
         // A relay.json other accounts can read: a full setup replaces both secrets instead.
@@ -5352,6 +5350,41 @@ mod web_tests {
         let e = format!("{:#}", new_code_web(&places, &readable, &mut Vec::new()).unwrap_err());
         assert!(e.contains("Other accounts") && e.contains("prestissimo connect claude-web"), "{e}");
         assert!(readable.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_plain_relay_json_from_an_earlier_release_is_encrypted_and_keeps_its_secrets() {
+        let temp = Temp::new("plain");
+        let places = installed(&temp);
+        let old = RelayFile {
+            url: "https://prestissimo-relay-qwerty.jane-doe.workers.dev".into(),
+            relay_secret: "B".repeat(43),
+            approval_code: "ABCDEFGHJKMNPQRS".into(),
+            worker: "prestissimo-relay-qwerty".into(),
+        };
+        // As an earlier release wrote it: plain, in a file only this account can open.
+        fs::create_dir_all(places.relay_json.parent().unwrap()).unwrap();
+        let mut f = private::create_new(&places.relay_json).unwrap();
+        f.write_all(old.to_json().as_bytes()).unwrap();
+        drop(f);
+        let mut shown = Vec::new();
+        show_code(&places, &mut shown).unwrap();
+        let shown = text(shown);
+        assert!(shown.contains(&grouped_code(&old.approval_code)) && !shown.contains("Other accounts"), "{shown}");
+        assert_eq!(relay_file(&places.relay_json), old, "encrypted now, with the same secrets: nobody signs in again");
+        assert!(private::is_owner_only(&places.relay_json).unwrap());
+        assert_eq!(fs::read_dir(places.relay_json.parent().unwrap()).unwrap().count(), 1, "no temporary file is left");
+
+        // Encrypted by another account (a master key this account does not have): said in words,
+        // and a new setup starts afresh with new secrets.
+        let mut blob = fs::read(&places.relay_json).unwrap();
+        for b in &mut blob[24..40] {
+            *b ^= 0x5a;
+        }
+        fs::write(&places.relay_json, &blob).unwrap();
+        let e = format!("{:#}", show_code(&places, &mut Vec::new()).unwrap_err());
+        assert!(e.contains("was encrypted by another Windows account or on another PC"), "{e}");
+        assert!(web_status_line(&places, &FakePrograms::default(), &FakeRunKey::default()).contains("another Windows account"));
     }
 
     // -- prestissimo-relay's single-instance mutex, across processes ------------------------------------
