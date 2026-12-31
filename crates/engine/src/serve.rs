@@ -180,6 +180,10 @@ impl Media for Real {
         meter::default_output()
     }
 
+    fn output_active(&self, id: &str) -> bool {
+        meter::output_active(id)
+    }
+
     fn prepare(&self, id: String, position: f64) {
         let (client, drm, tx) = (self.client.clone(), self.drm.clone(), self.tx.clone());
         std::thread::spawn(move || {
@@ -280,7 +284,7 @@ pub fn serve() -> Result<()> {
     // goes), so nothing waiting for one needs a timer. Many at once are one message: the loop looks
     // once for all of them.
     let outputs_asked = Arc::new(AtomicBool::new(false));
-    let watch = meter::watch_outputs({
+    let watch = prestissimo_bookplayer::watch_devices({
         let (tx, asked) = (std::sync::Mutex::new(tx.clone()), outputs_asked.clone());
         move || {
             if !asked.swap(true, Ordering::AcqRel) {
@@ -289,10 +293,14 @@ pub fn serve() -> Result<()> {
                 }
             }
         }
-    });
-    if watch.is_none() {
-        eprintln!("Windows does not tell this engine when an audio output arrives: a Play waiting for one looks every 2 s");
-    }
+    })
+    .map_err(|e| {
+        eprintln!(
+            "Windows does not tell this engine when an audio output arrives ({}): a Play waiting for one looks every 2 s, and a chosen output is looked at as each song is built",
+            e.message()
+        )
+    })
+    .ok();
     // Warm from the seed at once: no network, no license, side by side with the Apple client. Not
     // with no output to play on (it would fail): it warms once one arrives.
     let output = meter::default_output();

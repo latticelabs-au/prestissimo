@@ -8,7 +8,7 @@ use windows::core::{implement, w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::MFAudioFormat_Float;
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, WaitForMultipleObjects,
 };
@@ -273,29 +273,33 @@ pub struct Device {
 }
 
 /// The active outputs, in Windows' order. Asks Windows, so never on the UI thread.
+///
+/// An endpoint that cannot be read as it is listed (one going away at that moment, as a device is
+/// unplugged) is left out, rather than failing the whole list: the change that takes it away is
+/// said ([`watch_devices`]), and the next list is whole again.
 pub fn devices() -> Result<Vec<Device>, Error> {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
     use windows::Win32::System::Com::STGM_READ;
     ensure_com();
     let failed = |e: windows::core::Error| output_error(&e, "The audio outputs could not be listed.");
-    // SAFETY: COM enumeration of the audio endpoints; strings are copied out before the call
-    // returns.
+    // SAFETY: COM enumeration of the audio endpoints; strings are copied out, and the ones Windows
+    // allocated freed ([`taken`]), before the call returns.
     unsafe {
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(failed)?;
         // No default (nothing is plugged in) is no output at all, not an error.
-        let default_id = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| d.GetId().ok()).and_then(|id| id.to_string().ok());
+        let default_id = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| d.GetId().ok()).and_then(|id| taken(id));
         let all = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).map_err(failed)?;
         let mut out = Vec::new();
         for i in 0..all.GetCount().map_err(failed)? {
-            let device = all.Item(i).map_err(failed)?;
-            let id = device.GetId().map_err(failed)?.to_string().map_err(|_| Error::new(ErrorKind::Output, "An audio output has an unreadable id."))?;
+            let Ok(device) = all.Item(i) else { continue };
+            let Some(id) = device.GetId().ok().and_then(|id| taken(id)) else { continue };
             let name = device
                 .OpenPropertyStore(STGM_READ)
                 .and_then(|props| props.GetValue(&PKEY_Device_FriendlyName))
                 .ok()
                 .and_then(|v| PropVariantToStringAlloc(&v).ok())
-                .and_then(|p| p.to_string().ok())
+                .and_then(|p| taken(p))
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "Audio output".to_owned());
             out.push(Device { default: default_id.as_deref() == Some(id.as_str()), id, name });
@@ -304,8 +308,22 @@ pub fn devices() -> Result<Vec<Device>, Error> {
     }
 }
 
+/// The text of a string Windows allocated for us (an endpoint's id, a property's value), which is
+/// then freed as Windows asks.
+///
+/// # Safety
+/// `text` is a string from `CoTaskMemAlloc` that nothing else frees.
+unsafe fn taken(text: windows::core::PWSTR) -> Option<String> {
+    // SAFETY: as the caller promises, read once, then freed once.
+    unsafe {
+        let copied = text.to_string().ok();
+        CoTaskMemFree(Some(text.0 as *const _));
+        copied
+    }
+}
+
 /// Windows' word when the audio outputs change, for as long as this lives (see [`watch_devices`]).
-/// Dropping it unregisters the callback.
+/// Dropping it unregisters the callback: after the drop returns, it is not called again.
 pub struct DeviceWatch {
     enumerator: IMMDeviceEnumerator,
     client: IMMNotificationClient,
@@ -338,6 +356,10 @@ impl std::fmt::Debug for DeviceWatch {
 /// changed. Windows calls `changed` on a thread of its own, often several times for one change,
 /// and nothing runs between changes (no timer). `changed` must return at once and never wait:
 /// Windows asks that of the callback. Registering asks Windows, so never on the UI thread.
+///
+/// This is the one listener for Windows' endpoint notifications in Prestissimo: the engine uses it
+/// to hear an output arrive (and its chosen output come and go), and the player to list the outputs
+/// again.
 pub fn watch_devices(changed: impl Fn() + Send + Sync + 'static) -> Result<DeviceWatch, Error> {
     ensure_com();
     let failed = |e: windows::core::Error| output_error(&e, "Windows does not say when the audio outputs change.");
@@ -384,5 +406,64 @@ impl IMMNotificationClient_Impl for Changes_Impl {
 
     fn OnPropertyValueChanged(&self, _device: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// What Windows says of an endpoint, straight to the client as Windows would call it: every
+    /// change that may bring, take or move an output is passed on, and nothing else (a property, a
+    /// microphone becoming the default recording device).
+    #[test]
+    fn every_change_that_may_bring_take_or_move_an_output_is_passed_on() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let client: IMMNotificationClient = Changes {
+            changed: Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+        }
+        .into();
+        let heard = |what: &str, before: usize, more: usize| assert_eq!(calls.load(Ordering::SeqCst), before + more, "{what}");
+        // SAFETY: calls on our own client, with strings that outlive each call.
+        unsafe {
+            client.OnDeviceAdded(w!("{a}")).unwrap();
+            heard("added", 0, 1);
+            client.OnDeviceStateChanged(w!("{a}"), DEVICE_STATE_UNPLUGGED).unwrap();
+            heard("unplugged", 1, 1);
+            client.OnDeviceRemoved(w!("{a}")).unwrap();
+            heard("removed", 2, 1);
+            client.OnDefaultDeviceChanged(eRender, eConsole, w!("{b}")).unwrap();
+            heard("a new default output", 3, 1);
+            client.OnDefaultDeviceChanged(eRender, eMultimedia, PCWSTR::null()).unwrap();
+            heard("no default output any more", 4, 1);
+            client.OnDefaultDeviceChanged(eCapture, eConsole, w!("{mic}")).unwrap();
+            heard("a microphone", 5, 0);
+            client.OnPropertyValueChanged(w!("{a}"), PROPERTYKEY::default()).unwrap();
+            heard("a property", 5, 0);
+        }
+    }
+
+    /// Registering with Windows and dropping the watch, which unregisters: both return at once. A
+    /// PC (or a CI runner) whose audio service is not running may refuse the callback: the test then
+    /// says so and passes, since there is nothing of ours to check.
+    #[test]
+    fn a_watch_registers_and_its_drop_unregisters() {
+        let started = std::time::Instant::now();
+        let watch = match watch_devices(|| {}) {
+            Ok(watch) => watch,
+            Err(e) => {
+                eprintln!("Windows would not take the callback here ({}): nothing to check", e.message());
+                return;
+            }
+        };
+        drop(watch);
+        assert!(started.elapsed() < Duration::from_secs(2), "registering and unregistering took {:?}", started.elapsed());
+        // A second watch after the first is gone registers again.
+        drop(watch_devices(|| {}).expect("registers again"));
     }
 }

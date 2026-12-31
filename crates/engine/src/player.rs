@@ -399,7 +399,8 @@ pub fn plain_error(message: &str) -> Option<&'static str> {
 }
 
 /// The audio endpoint tracks started from now on play on: its Windows id, or None for the default
-/// output. Set by [`set_output`], for the engine's life.
+/// output. Set by [`set_output`], for the engine's life: crate::machine names the output chosen in
+/// Settings while Windows has it active, and the default otherwise.
 static OUTPUT: Mutex<Option<String>> = Mutex::new(None);
 
 /// Tracks started from now on play on this audio endpoint (see [`OUTPUT`]). Returns the one they
@@ -521,12 +522,15 @@ impl Track {
             }
         })?;
         let extension = protected_source::extension(source);
+        // The output chosen in Settings, which the loop names only while Windows has it active
+        // (crate::machine's `Outputs`): the media engine takes an id that is not, and fails only
+        // later, as it makes its audio sink. A call that fails outright with an output named is
+        // tried once more on the default output.
         let device = output();
         let engine = match playready::protected_engine(&drm.cdm, etx.clone(), Some(&extension), None, device.as_deref()) {
             Ok(engine) => engine,
-            // An output that cannot be opened (unplugged since the choice): the default one plays.
             Err(e) if device.is_some() => {
-                trace!("the chosen output failed ({e}); the default output plays");
+                trace!("the media engine would not take the chosen output ({e}); the default output plays");
                 playready::protected_engine(&drm.cdm, etx, Some(&extension), None, None).context("protected media engine")?
             }
             Err(e) => return Err(e).context("protected media engine"),

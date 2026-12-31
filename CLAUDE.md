@@ -442,12 +442,24 @@ Four executables, all built into `target\release` and expected to sit in one fol
   Play, and taken from Windows' word that the default output went), says `NoOutputDevice` only to a
   Play that waits for one (once per Play: the app shows the wait until that Play plays, fails or is
   stopped, or the engine exits, so nothing else may set it), and builds again when Windows says an
-  output arrived or another became the default (`meter::watch_outputs`, an `IMMNotificationClient`;
-  no timer). That word covers every endpoint, microphones too, so the loop looks at the default
-  output (`meter::default_output`) and acts only when it changed (`Outputs::changed`). A build
-  ahead that fails any way is not prepared again until then, so no failure loops licence requests;
-  only one that lost its output while another is there is built again on that one, once
-  (`Outputs::build_failed`).
+  output arrived or another became the default (`prestissimo_bookplayer::watch_devices`, the one
+  `IMMNotificationClient` the engine and the player share; no timer). That word covers every
+  endpoint, microphones too, so the loop looks at the default output (`meter::default_output`) and
+  acts only when it changed (`Outputs::changed`). A build ahead that fails any way is not prepared
+  again until then, so no failure loops licence requests; only one that lost its output while
+  another is there is built again on that one, once (`Outputs::build_failed`).
+  The output chosen in Settings (`Command::SetOutput`, issue #6) is given to the media engine
+  (`IMFMediaEngineAudioEndpointId`, in `protected_engine`) only while Windows has it active
+  (`meter::output_active`: `GetDevice` and `GetState`). The media engine takes an id that is not
+  (unplugged, a headset asleep, turned off) and fails later, as it makes its audio sink, so the loop
+  builds on the default output instead, and logs it (`Outputs::choose`, `Outputs::target`). It
+  looks as SetOutput names the output and again on Windows' word (`Outputs::look_at_chosen`), never
+  on a Play, and nothing at all with no output chosen; without Windows' word it looks before each
+  build. When the builds move to another output (the chosen one back, or gone), what was built
+  ahead (the next song, the second song of a held set, a paused song, a licensed warm-up) is let go
+  and built again there, once (`let_go_of_builds_ahead`). The song that plays is the player's to
+  move (SetOutput and a Play at its place, on the same word), and a SetOutput naming where the
+  engine builds already changes nothing, so the two never build the same song twice.
   Licences (issue #106): Apple's licences run out 15 minutes after they are taken, and Windows says
   nothing as one does (no renewal message; the key reads "usable" past its end, and the pipeline
   fails with `0x8004C009` as it decrypts on). A fresh licence for the same key, taken in a new

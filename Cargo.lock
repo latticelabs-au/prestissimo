@@ -1667,6 +1667,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "prestissimo-apple",
+ "prestissimo-bookplayer",
  "prestissimo-media",
  "prestissimo-protocol",
  "prestissimo-secrets",
