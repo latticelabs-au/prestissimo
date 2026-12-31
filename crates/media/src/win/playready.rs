@@ -1052,6 +1052,34 @@ pub(crate) mod tests {
         }
     }
 
+    /// A protected media engine for the default audio output named by its Windows id, as the
+    /// engine builds one for an output chosen in Settings: `SetAudioEndpointId` takes the id, and
+    /// the engine is made (hardware DRM; run by hand).
+    #[test]
+    #[ignore]
+    fn protected_engine_on_an_output_named_by_its_id() {
+        use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+        use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
+        super::super::ensure_com();
+        // SAFETY: test code: COM activation of the device enumerator; the id Windows allocated is
+        // copied out, then freed.
+        let id = unsafe {
+            let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).expect("device enumerator");
+            let id = e.GetDefaultAudioEndpoint(eRender, eConsole).expect("a default output").GetId().expect("its id");
+            let text = id.to_string().expect("its id as text");
+            CoTaskMemFree(Some(id.0 as *const _));
+            text
+        };
+        let store = std::env::temp_dir().join("snowlark-playready-test");
+        let cdm = create(RECOMMENDATION_3000, true, "test-origin", &store).expect("module");
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let engine = protected_engine(&cdm, tx, None, None, Some(&id)).expect("an engine on the output named");
+        // SAFETY: test code: the engine made above, shut down once.
+        unsafe {
+            let _ = engine.Shutdown();
+        }
+    }
+
     /// The H.264 and AAC tracks of a fragmented, encrypted MP4 file into a source of ours, read
     /// by [`crate::fmp4::SampleReader`] in pieces as a `SourceBuffer` would get them.
     fn demux_into_source(

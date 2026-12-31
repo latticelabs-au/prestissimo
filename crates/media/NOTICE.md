@@ -20,4 +20,6 @@ Changes made to the vendored files (MPL-2.0 asks for them to be stated):
   `IMFMediaEngineAudioEndpointId::SetAudioEndpointId` right after it is created (the media engine
   ignores the renderer's `MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID`, which is also still set), and a
   one-line `default_key_id: None` in one of its tests. The engine is built inside that function,
-  so the endpoint cannot be set from outside it. Keep both when taking a newer copy from snowlark.
+  so the endpoint cannot be set from outside it. Its tests gain one more, ignored like the others
+  (run by hand): `protected_engine_on_an_output_named_by_its_id`, which builds the engine for the
+  default output named by its id. Keep all three when taking a newer copy from snowlark.
