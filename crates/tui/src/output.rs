@@ -13,8 +13,9 @@
 //! it, as well as whenever the app asks ([`crate::settings::Request::Outputs`]). Each list reaches
 //! the app through the inbox ([`crate::settings::Outcome::Outputs`]), with a window attached or not.
 //! So a chosen output that goes away mid-song, or comes back, is acted on then, not at the next
-//! song. Nothing runs between changes: no timer. Each time Windows' word is heard, the outputs it
-//! lists go to `headless.log`, by name.
+//! song. Nothing runs between changes: no timer. Each list Windows' word brings goes to
+//! `headless.log`, by name, when it differs from the one logged before ([`ListingLog`]): Windows says
+//! one change three or four times over.
 
 pub use prestissimo_pluginhost::OutputDevice;
 
@@ -53,12 +54,13 @@ impl Watch {
     /// outputs from [`prestissimo_pluginhost::output_devices`], each list to the app through
     /// `notifier`, and a line to `log` (headless.log) for each list Windows' word brought.
     pub fn start(notifier: Notifier, log: fn(&str)) -> Watch {
+        let mut logged = ListingLog::default();
         Watch::start_with(
             |word| prestissimo_pluginhost::watch_output_devices(word).map_err(|e| e.message().to_owned()),
             || prestissimo_pluginhost::output_devices().map_err(|e| e.message().to_owned()),
             move |list, windows| {
-                if windows {
-                    log(&listing_line(&list));
+                if let Some(line) = logged.line(&list, windows) {
+                    log(&line);
                 }
                 notifier.send(Update::Settings(crate::settings::Outcome::Outputs(list)));
             },
@@ -122,6 +124,30 @@ fn serve(rx: &Receiver<Ask>, list: &mut impl FnMut() -> Result<Vec<OutputDevice>
             return;
         }
         post(list(), asked.contains(&Ask::Windows));
+    }
+}
+
+/// What of the lists Windows' word brings goes to `headless.log`: a line only when it differs from
+/// the one logged before. Windows says one change three or four times over, and each word brought a
+/// list, and an identical line, of its own.
+#[derive(Debug, Default)]
+pub struct ListingLog {
+    last: Option<String>,
+}
+
+impl ListingLog {
+    /// The line to log for `list`, which Windows' word brought when `windows` (one the app asked for
+    /// is never logged): None when it is the line logged last.
+    pub fn line(&mut self, list: &Result<Vec<OutputDevice>, String>, windows: bool) -> Option<String> {
+        if !windows {
+            return None;
+        }
+        let line = listing_line(list);
+        if self.last.as_deref() == Some(line.as_str()) {
+            return None;
+        }
+        self.last = Some(line.clone());
+        Some(line)
     }
 }
 
@@ -447,6 +473,54 @@ mod tests {
         assert_eq!(*seen.logged.lock().unwrap(), [format!("Windows does not say when the audio outputs change. {WITHOUT_WORD}")]);
         drop(watch);
         assert!(!seen.let_go.load(std::sync::atomic::Ordering::SeqCst), "nothing to let go of");
+    }
+
+    /// Windows says one change three or four times over, and a list follows each word: they are the
+    /// same, and headless.log gets one line for them. A list that differs from the last line logged is
+    /// logged (back to the first one too), and one the app asked for never is.
+    #[test]
+    fn a_burst_of_identical_listings_logs_one_line() {
+        let speakers = vec![device("{a}", "Speakers (Realtek)")];
+        let mut log = ListingLog::default();
+        let lines: Vec<String> = (0..4).filter_map(|_| log.line(&Ok(speakers.clone()), true)).collect();
+        assert_eq!(lines, ["Windows says the audio outputs changed: Speakers (Realtek)"]);
+        assert_eq!(log.line(&Ok(two()), false), None, "asked for by the app");
+        assert_eq!(log.line(&Ok(two()), true).as_deref(), Some("Windows says the audio outputs changed: Speakers (Realtek), Headphones (USB)"));
+        assert_eq!(log.line(&Ok(two()), true), None);
+        assert_eq!(log.line(&Ok(speakers), true).as_deref(), Some("Windows says the audio outputs changed: Speakers (Realtek)"), "it differs from the last line");
+    }
+
+    /// The same through the outputs' thread, as [`Watch::start`] logs: four words of Windows, each
+    /// bringing a list of its own, one line.
+    #[test]
+    fn the_outputs_thread_logs_one_line_for_a_burst_of_windows_word() {
+        type Word = Box<dyn Fn() + Send + Sync>;
+        let word: std::sync::Arc<std::sync::Mutex<Option<Word>>> = Default::default();
+        let logged: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let (posted, posts) = mpsc::channel();
+        let (registered, lines) = (word.clone(), logged.clone());
+        let mut log = ListingLog::default();
+        let watch = Watch::start_with(
+            move |said| {
+                *registered.lock().unwrap() = Some(said);
+                Ok(())
+            },
+            || Ok(vec![device("{a}", "Speakers (Realtek)")]),
+            move |list, windows| {
+                if let Some(line) = log.line(&list, windows) {
+                    lines.lock().unwrap().push(line);
+                }
+                let _ = posted.send(());
+            },
+            |_| {},
+        );
+        watch.list();
+        posts.recv_timeout(Duration::from_secs(5)).expect("the app's list");
+        for _ in 0..4 {
+            (word.lock().unwrap().as_ref().expect("registered"))();
+            posts.recv_timeout(Duration::from_secs(5)).expect("a list for the word");
+        }
+        assert_eq!(*logged.lock().unwrap(), ["Windows says the audio outputs changed: Speakers (Realtek)"]);
     }
 
     /// What headless.log gets for a list Windows' word brought: the names, the default marked, and
