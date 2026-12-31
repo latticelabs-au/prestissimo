@@ -1051,6 +1051,10 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             for t in [next.take(), second.take()].into_iter().flatten() {
                                 media.retire(t);
                             }
+                            // A song this engine just started by itself plays on the old output:
+                            // the player's Play of it from now on moves it, so it is built again
+                            // on the new one, not taken for the player's word for that start.
+                            auto_advanced = None;
                         }
                     }
                     Command::SetVolume { volume: v } => {
@@ -2536,6 +2540,46 @@ mod tests {
         match exit {
             Exit::Leave(tracks) => assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["c1"]),
             Exit::Fatal { .. } => panic!("no fatal error"),
+        }
+    }
+
+    /// The engine starts the next song by itself as a song ends, on the output it was built for. The
+    /// player's Play of that song a moment later is its word for the same start, and the song plays
+    /// on. But when the output moved in between (the chosen output came back), that Play moves the
+    /// song: it is built again, at the Play's place, on the new output.
+    #[test]
+    fn a_play_of_the_song_the_engine_just_started_moves_it_when_the_output_moved_since() {
+        for moved in [false, true] {
+            let stand = Stand::new(true);
+            let mut script = vec![play_at("c0", None)];
+            script.extend(passes(2));
+            script.push(prefetch(&["c1"]));
+            script.push(dwell());
+            script.extend(passes(3));
+            script.push(Step::Check(Box::new(|s, _| {
+                assert_eq!(*s.built.borrow(), vec![("c0".to_string(), 0.0, true), ("c1".to_string(), 0.0, false)]);
+            })));
+            script.push(Step::Act(Box::new(|s| s.track_says("c0", TrackEvent::Ended))));
+            script.extend(passes(2));
+            script.push(Step::Check(Box::new(|_, heard| {
+                assert_eq!(heard.count(|e| matches!(e, Event::Loading { catalog_id } if catalog_id == "c1")), 1, "started by the engine as the song ended");
+            })));
+            if moved {
+                script.push(cmd(Command::SetOutput { device: Some("{usb}".into()) }));
+            }
+            script.push(play_at("c1", Some(0.5)));
+            script.extend(passes(3));
+            let (heard, exit) = drive(&stand, script);
+            let mut built = vec![("c0".to_string(), 0.0, true), ("c1".to_string(), 0.0, false)];
+            if moved {
+                built.push(("c1".to_string(), 0.5, true));
+            }
+            assert_eq!(*stand.built.borrow(), built, "moved: {moved}");
+            assert_eq!(heard.count(|e| matches!(e, Event::Loading { catalog_id } if catalog_id == "c1")), if moved { 2 } else { 1 }, "moved: {moved}");
+            match exit {
+                Exit::Leave(tracks) => assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["c1"], "moved: {moved}"),
+                Exit::Fatal { .. } => panic!("no fatal error"),
+            }
         }
     }
 
