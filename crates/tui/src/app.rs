@@ -411,6 +411,12 @@ enum ListRef {
 /// A Warm is not re-sent sooner than this (the engine takes a few seconds to come up).
 pub const WARM_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How many engines in a row that crashed (or were killed as hung) are warmed again at once, with no
+/// Play or window in between ([`App::on_engine_event`]): an engine that keeps crashing a while after
+/// its warm-up (a driver fault under a held pipeline, say) is then left for the person's next key,
+/// rather than started again, protected path and licences and all, for as long as the player runs.
+const CRASH_WARMS: u32 = 3;
+
 /// A library song as the control protocol carries it.
 pub fn song_info(s: &Song) -> prestissimo_protocol::control::SongInfo {
     use prestissimo_protocol::control::SongRating;
@@ -578,6 +584,9 @@ pub struct App<C, E> {
     /// where command sequences are asserted exactly; `main` turns it on).
     auto_warm: bool,
     last_warm: Option<Instant>,
+    /// Engines warmed again at once after a crash since the last Play or window (see
+    /// [`CRASH_WARMS`]).
+    crash_warms: u32,
     /// Also prefetch the song under the cursor (on in `main`, off in tests).
     prefetch_highlight: bool,
     /// Autoplay (key `o`, saved): when the queue is about to run out, songs like its last one
@@ -693,6 +702,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             lyrics_requested: None,
             auto_warm: false,
             last_warm: None,
+            crash_warms: 0,
             prefetch_highlight: false,
             autoplay: saved.autoplay,
             autoplay_source: None,
@@ -773,25 +783,26 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// Warms a stopped engine, at most once per [`WARM_RETRY`], unless it reported that no song
     /// can play. Not while a hand-over waits to be taken in (the song handed over is what to
     /// warm with), and never for the demo's songs. A kept queue that is being read does not hold
-    /// it: the warm-up starts at once, as it does with none kept ([`queue_keep`]).
-    fn maybe_warm(&mut self) {
+    /// it: the warm-up starts at once, as it does with none kept ([`queue_keep`]). Whether it asked
+    /// for a warm-up.
+    fn maybe_warm(&mut self) -> bool {
         if !self.auto_warm || self.player.engine_alive || self.player.halted || self.plugin_open() || self.hand_over_waiting || self.demo {
-            return;
+            return false;
         }
         if self.last_warm.is_some_and(|t| t.elapsed() < WARM_RETRY) {
-            return;
+            return false;
         }
-        if let Some(id) = self.warm_candidate() {
-            self.last_warm = Some(Instant::now());
-            if self.send(Command::Warm { catalog_id: id }) {
-                let generation = self.engine.generation();
-                if generation != self.engine_generation {
-                    // A fresh engine process: it has had no prefetch yet.
-                    self.engine_generation = generation;
-                    self.last_prefetch = None;
-                }
+        let Some(id) = self.warm_candidate() else { return false };
+        self.last_warm = Some(Instant::now());
+        if self.send(Command::Warm { catalog_id: id }) {
+            let generation = self.engine.generation();
+            if generation != self.engine_generation {
+                // A fresh engine process: it has had no prefetch yet.
+                self.engine_generation = generation;
+                self.last_prefetch = None;
             }
         }
+        true
     }
 
     /// The song to warm with: the current one, else the first playable song in the library.
@@ -874,6 +885,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.attach_pending = false;
         self.window = true;
         self.dirty = true;
+        // Someone is there: an engine that crashes from here on is warmed again at once (see
+        // CRASH_WARMS).
+        self.crash_warms = 0;
         // What failed while nobody looked is the first thing this window says, once.
         if let Some(failure) = self.unseen_failure.take() {
             self.status = Some(failure);
@@ -2504,6 +2518,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // player started at sign-in held it back.
         self.sign_in_declined = false;
         self.sign_in_quiet = false;
+        // An engine that crashes from here on is warmed again at once (see CRASH_WARMS).
+        self.crash_warms = 0;
         // Something plays: an Autoplay answer still on its way no longer starts playback, and
         // never brings this song back.
         self.autoplay_resume = false;
@@ -3128,7 +3144,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                 // An engine that crashed or was killed as hung is warmed again at once, as the person
                 // left it (Settings' warm-up on), not only on their next key: the next Play, or the
                 // paused song's resume, is then warm too. An engine that exited by itself (idle,
-                // shut down, a fatal error) is not.
+                // shut down, a fatal error) is not, and after CRASH_WARMS crashes in a row with no
+                // Play or window in between, neither is one that crashed: the next key warms it.
                 let crashed = reason == crate::engine::HUNG || reason == crate::engine::ENDED;
                 if busy && !p.retried && !p.halted {
                     let pos = p.shown;
@@ -3149,8 +3166,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                         self.status = Some(stopped);
                     }
                 }
-                if crashed {
-                    self.maybe_warm();
+                if crashed && self.crash_warms < CRASH_WARMS && self.maybe_warm() {
+                    self.crash_warms += 1;
                 }
             }
         }
@@ -4044,6 +4061,32 @@ mod tests {
         sent(&mut off);
         off.on_engine_event(Event::Exiting { reason: crate::engine::ENDED.into() });
         assert!(sent(&mut off).is_empty());
+        // Engines that keep crashing, each more than WARM_RETRY after the last warm-up (a fault that
+        // comes a minute in, say): warmed again at once CRASH_WARMS times in a row, then left for
+        // the person's next key. A window, or a Play, starts the count again.
+        fn crash(a: &mut TestApp) -> bool {
+            a.on_engine_event(Event::Ready { startup_ms: 1 });
+            a.last_warm = None; // as if WARM_RETRY had passed
+            sent(a);
+            a.on_engine_event(Event::Exiting { reason: crate::engine::ENDED.into() });
+            sent(a).contains(&warm("c0"))
+        }
+        let mut a = app(5);
+        a.enable_auto_warm();
+        let warmed: Vec<bool> = (0..CRASH_WARMS + 2).map(|_| crash(&mut a)).collect();
+        assert_eq!(warmed, [true, true, true, false, false]);
+        ch(&mut a, 'j');
+        assert!(sent(&mut a).contains(&warm("c0")), "the next key warms it");
+        assert!(!crash(&mut a), "and a key does not start the count again");
+        a.window_attached(None);
+        assert!(crash(&mut a), "a window does");
+        let mut a = app(5);
+        a.enable_auto_warm();
+        while crash(&mut a) {}
+        play_songs_from(&mut a, 0);
+        playing(&mut a, "c0", 1.0);
+        a.on_engine_event(Event::Paused { catalog_id: "c0".into(), position: 1.0 });
+        assert!(crash(&mut a), "so does a Play");
     }
 
     #[test]

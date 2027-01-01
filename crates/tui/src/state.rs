@@ -251,9 +251,28 @@ pub fn queue_path() -> PathBuf {
 /// The saved state, or defaults when the file is missing or unreadable. A field the file does not
 /// have (one written before it existed), or has in a form not understood, keeps its default.
 pub fn load(path: &Path) -> Saved {
+    read_json(path).map_or_else(Saved::default, |json| saved_of(&json))
+}
+
+/// The saved state and the audio output chosen, as [`load`] and [`load_output`] read them, from one
+/// read of the file: what the player reads before it serves its pipe (Settings' warm-up and the
+/// output, for its engine link), so its start parses the file once there.
+pub fn load_with_output(path: &Path) -> (Saved, Option<crate::output::Choice>) {
+    match read_json(path) {
+        Some(json) => (saved_of(&json), output_of(&json)),
+        None => (Saved::default(), None),
+    }
+}
+
+/// The file as JSON; None when it is missing or unreadable.
+fn read_json(path: &Path) -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<serde_json::Value>(&text).ok()
+}
+
+/// The saved state in the file's JSON (see [`load`]).
+fn saved_of(json: &serde_json::Value) -> Saved {
     let mut saved = Saved::default();
-    let Ok(text) = std::fs::read_to_string(path) else { return saved };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else { return saved };
     if let Some(v) = json.get("volume").and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
         saved.volume = v.clamp(0.0, 1.0);
     }
@@ -322,8 +341,11 @@ pub fn load_plugins_off(path: &Path) -> Vec<String> {
 /// The audio output chosen in Settings, or None for the system default (and when the file is
 /// missing or unreadable).
 pub fn load_output(path: &Path) -> Option<crate::output::Choice> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let json = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    output_of(&read_json(path)?)
+}
+
+/// The audio output chosen in the file's JSON (see [`load_output`]).
+fn output_of(json: &serde_json::Value) -> Option<crate::output::Choice> {
     let o = json.get("output")?;
     let id = o.get("id")?.as_str().filter(|id| !id.is_empty())?.to_owned();
     let name = o.get("name").and_then(|n| n.as_str()).filter(|n| !n.is_empty()).unwrap_or("The chosen output").to_owned();
@@ -585,6 +607,7 @@ mod tests {
         save_output(&path, Some(&choice)).unwrap();
         assert_eq!(load_output(&path), Some(choice.clone()));
         assert_eq!((load(&path), load_plugins_off(&path)), (s, vec!["x".to_string()]), "the rest stays");
+        assert_eq!(load_with_output(&path), (s, Some(choice.clone())), "both from one read");
         save(&path, &Saved { volume: 0.9, ..s }).unwrap();
         assert_eq!(load_output(&path), Some(choice), "saving the state keeps the choice");
         save_output(&path, None).unwrap();
@@ -593,6 +616,7 @@ mod tests {
         for text in [r#"{"output": "x"}"#, r#"{"output": {"id": 3}}"#, r#"{"output": {"id": ""}}"#, "not json"] {
             std::fs::write(&path, text).unwrap();
             assert_eq!(load_output(&path), None, "{text}");
+            assert_eq!(load_with_output(&path), (Saved::default(), None), "{text}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

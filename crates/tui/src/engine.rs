@@ -793,8 +793,14 @@ impl ProcessEngine {
     /// (`main.rs`). Nothing is told for the system default, which every engine starts on. Whether
     /// the output is there is the engine's to look at as it builds (crate::machine in
     /// prestissimo-engine): one that is not plays on the default meanwhile.
-    pub fn with_saved_output(mut self, state: &Path) -> Self {
-        if let Some(choice) = crate::state::load_output(state) {
+    pub fn with_saved_output(self, state: &Path) -> Self {
+        self.with_output(crate::state::load_output(state))
+    }
+
+    /// [`ProcessEngine::with_saved_output`] with the output already read (None: the system
+    /// default), as the player reads it with the rest of its state ([`crate::state::load_with_output`]).
+    pub fn with_output(mut self, choice: Option<crate::output::Choice>) -> Self {
+        if let Some(choice) = choice {
             self.output = Some(Some(choice.id));
         }
         self

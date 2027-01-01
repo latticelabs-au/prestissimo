@@ -1356,9 +1356,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     self.maybe_warm();
                 }
                 self.status = Some(if on {
-                    "Warm-up on: playback stays ready, so a song starts or resumes at once".into()
+                    "Keep playback warm on: playback stays ready, so a song starts or resumes at once".into()
                 } else {
-                    "Warm-up off: playback stops after 10 idle minutes, and starts a few seconds later then".into()
+                    "Keep playback warm off: playback stops after 10 idle minutes, and starts a few seconds later then".into()
                 });
             }
             Item::KeepPlaying => {
@@ -2643,12 +2643,13 @@ mod tests {
         app.engine_mut().take_sent();
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.engine().stay_warm, [false]);
-        assert!(app.status().is_some_and(|s| s.contains("10 idle minutes")));
+        assert!(app.status().is_some_and(|s| s.starts_with("Keep playback warm off") && s.contains("10 idle minutes")), "the status line names the setting");
         key(&mut app, KeyCode::Down);
         key(&mut app, KeyCode::Up);
         assert!(app.engine_mut().take_sent().iter().all(|c| !matches!(c, Command::Warm { .. })), "off: nothing warms");
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.engine().stay_warm, [false, true]);
+        assert!(app.status().is_some_and(|s| s.starts_with("Keep playback warm on")));
         assert!(app.engine_mut().take_sent().iter().any(|c| matches!(c, Command::Warm { .. })), "on: the stopped engine is warmed now");
     }
 

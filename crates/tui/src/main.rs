@@ -199,8 +199,10 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     // the first frame (an AI client's, a media key's) or a take-over's song is built on it too.
     let state_path = prestissimo_tui::state::state_path();
     // With Settings' warm-up on (the default) every engine stays up with nothing playing, so a
-    // song paused for any length of time resumes at once (issue #116).
-    let mut engine = ProcessEngine::new()?.with_saved_output(&state_path).staying_warm(prestissimo_tui::state::load(&state_path).warm_up);
+    // song paused for any length of time resumes at once (issue #116). The file is read once here,
+    // for both.
+    let (early, output) = prestissimo_tui::state::load_with_output(&state_path);
+    let mut engine = ProcessEngine::new()?.with_output(output).staying_warm(early.warm_up);
     let demo = cfg!(feature = "demo") || std::env::var_os("PRESTISSIMO_DEMO").is_some_and(|v| v == "1");
     let build = prestissimo_tui::build::id();
     let (started, prepared) = if demo {
@@ -261,6 +263,10 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         // The demo has no Apple Music, so no Home: it starts on its songs.
         let saved = prestissimo_tui::Saved { view: prestissimo_tui::View::Songs, ..start_state(&state_path) };
         let mut app = App::new(prestissimo_tui::FakeCatalog::demo(DEMO_SONGS), engine, saved);
+        // The state is read again once the pipe is served (a player that quit as this one started
+        // may have saved it meanwhile): the link's engines stay warm as it says now.
+        let warm_up = app.saved().warm_up;
+        app.engine_mut().stay_warm(warm_up);
         app.set_inbox(inbox);
         app.set_output_state(state_path.clone());
         // The demo's songs are not Apple Music's: no warm-up and no prefetch for them.
@@ -291,6 +297,10 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         _ => saved,
     };
     let mut app = App::new(library, engine, saved);
+    // The state is read again once the pipe is served (a player that quit as this one started may
+    // have saved it meanwhile): the link's engines stay warm as it says now.
+    let warm_up = app.saved().warm_up;
+    app.engine_mut().stay_warm(warm_up);
     app.set_inbox(inbox);
     // The audio output chosen, from the first: the engine link has it already, and the player
     // service gets it as it is made. The outputs' thread lists them once it runs (below), which
@@ -319,7 +329,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     // as any player does, so the first Play after sign-in is warm too; it opens no sign-in window
     // for it, should Apple refuse the sign-in, until something plays or a window shows Apple
     // Music's mode.
-    if saved.warm_up && handed.is_none() && !at_sign_in {
+    if warms_at_start(saved.warm_up, handed.is_some(), at_sign_in) {
         app.enable_auto_warm();
     }
     if at_sign_in {
@@ -437,6 +447,24 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     launch(app, Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on: open, relay: Some(relay) })
 }
 
+/// Whether a player warms its engine as it starts, before its first frame: with Settings' warm-up
+/// on (`warm_up`), unless a player of another build handed songs over (`handed`: the warm-up waits
+/// for the song handed over) or it was started at sign-in (`at_sign_in`). Those warm it after their
+/// first frame ([`warm_after_first_frame`]).
+fn warms_at_start(warm_up: bool, handed: bool, at_sign_in: bool) -> bool {
+    warm_up && !handed && !at_sign_in
+}
+
+/// What the player does for its engine after its first frame: with Settings' warm-up on it warms
+/// it, whatever started the player (a window, an AI client, a take-over, or the sign-in: that
+/// player's engine stays warm too, issue #116, so the first Play after sign-in is warm). A player
+/// that warmed as it started has its engine up, and nothing more is sent.
+fn warm_after_first_frame<C: Catalog, E: EngineLink>(app: &mut App<C, E>) {
+    if app.saved().warm_up {
+        app.enable_auto_warm();
+    }
+}
+
 /// The saved state the player starts with: the volume, Autoplay, the sidebar and Settings' choices
 /// as they were, on the screen Settings' "Open on" names (Home, as the web app starts, unless
 /// changed).
@@ -478,7 +506,6 @@ fn launch<C: Catalog + 'static, E: EngineLink + 'static>(mut app: App<C, E>, sta
     // engine stays warm too, so the first Play after sign-in is warm). What could not load goes to
     // headless.log, which Settings shows too, once a window opens.
     let places = plugin_places(&state_path);
-    let warm = app.saved().warm_up;
     let stopping = relay.clone();
     let parts = Parts {
         link: link.clone(),
@@ -490,9 +517,7 @@ fn launch<C: Catalog + 'static, E: EngineLink + 'static>(mut app: App<C, E>, sta
             for line in start_window_plugins(app, &notifier, &places, start_on.as_deref(), handed) {
                 log_headless(&line);
             }
-            if warm {
-                app.enable_auto_warm();
-            }
+            warm_after_first_frame(app);
             // The relay starts on a thread of its own, and reads relay.json there: with claude.ai
             // not connected it ends at once.
             if let Some(relay) = relay {
@@ -735,6 +760,32 @@ fn iso8601_to_unix(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A player started at sign-in warms nothing before its first frame, and warms its engine after
+    /// it as any player does, with Settings' warm-up on (issue #116); with it off it warms nothing.
+    /// A player started any other way warms at once, and one that took songs over after its first
+    /// frame.
+    #[test]
+    fn a_player_started_at_sign_in_warms_its_engine_after_its_first_frame() {
+        use prestissimo_protocol::Command;
+        for warm_up in [true, false] {
+            let saved = prestissimo_tui::Saved { warm_up, ..prestissimo_tui::Saved::default() };
+            let mut app = App::new(prestissimo_tui::FakeCatalog::demo(30), prestissimo_tui::RecordingEngine::default(), saved);
+            // The volume, as every app starts.
+            app.engine_mut().take_sent();
+            app.hold_sign_in_window();
+            if warms_at_start(app.saved().warm_up, false, true) {
+                app.enable_auto_warm();
+            }
+            assert!(app.engine_mut().take_sent().is_empty(), "nothing before its first frame: warm-up {warm_up}");
+            warm_after_first_frame(&mut app);
+            let warms = app.engine_mut().take_sent().iter().filter(|c| matches!(c, Command::Warm { .. })).count();
+            assert_eq!(warms, usize::from(warm_up), "after it: warm-up {warm_up}");
+        }
+        assert!(warms_at_start(true, false, false), "any other start warms at once");
+        assert!(!warms_at_start(true, true, false), "a take-over warms after its first frame");
+        assert!(!warms_at_start(false, false, false), "warm-up off");
+    }
 
     #[test]
     fn iso8601_parses_utc_timestamps() {
