@@ -696,8 +696,12 @@ pub fn player_args(ready_event: &str, open: Option<&str>) -> Vec<String> {
     args
 }
 
-/// What a window told a player on its command line (see [`player_args`]). A player started by hand,
-/// or for an AI client, has neither.
+/// The flag of a player started when the person signs in to Windows, with claude.ai connected
+/// (`prestissimo-start`, from the Run value `prestissimo connect claude-web` sets).
+pub const AT_SIGN_IN: &str = "--at-sign-in";
+
+/// What a window told a player on its command line (see [`player_args`]), or that it was started at
+/// sign-in ([`AT_SIGN_IN`]). A player started by hand, or for an AI client, has none of these.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlayerFlags {
     /// The named event to set once the pipe is served ([`signal_ready`]).
@@ -705,6 +709,10 @@ pub struct PlayerFlags {
     /// The plugin whose mode the window opens in: a start straight into it asks nothing of Apple
     /// Music (no sign-in, no library sync) until Apple Music's mode comes on screen.
     pub open: Option<String>,
+    /// Started at sign-in, for claude.ai: nobody asked for music yet, so the player starts quietly.
+    /// It asks nothing of Apple Music (no sign-in window, no library sync) until a window shows
+    /// Apple Music's mode, and warms no engine until a window opens or something plays.
+    pub at_sign_in: bool,
 }
 
 impl PlayerFlags {
@@ -712,7 +720,7 @@ impl PlayerFlags {
     /// is no flag.
     pub fn parse(args: &[String]) -> PlayerFlags {
         let value = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
-        PlayerFlags { ready: value("--ready"), open: value("--open") }
+        PlayerFlags { ready: value("--ready"), open: value("--open"), at_sign_in: args.iter().any(|a| a == AT_SIGN_IN) }
     }
 }
 
@@ -1159,6 +1167,32 @@ fn decode_request(line: &[u8]) -> std::result::Result<ControlRequest, ControlRes
         Ok(text) => prestissimo_protocol::decode::<ControlRequest>(text).map_err(|e| ControlResponse::Error { message: format!("malformed request: {e}") }),
         Err(_) => Err(ControlResponse::Error { message: "malformed request: not UTF-8".into() }),
     }
+}
+
+/// One request through the player's loop and back, as a request over the pipe goes: the claude.ai
+/// relay in the player asks this way, on its own threads, waiting at most [`REPLY_TIMEOUT`] for the
+/// answer (the loop never waits on the relay). A loop that has ended, or that stopped taking
+/// requests, is told at once ([`SHUTTING_DOWN`]).
+pub(crate) fn ask_loop(request: ControlRequest, notifier: &Notifier) -> ControlResponse {
+    ask(request, notifier, REPLY_TIMEOUT)
+}
+
+/// How long [`ask_player`] gives the player serving the pipe, connecting and answering.
+pub const ASK_WAIT: Duration = CONNECT_WAIT.saturating_add(REPLY_TIMEOUT).saturating_add(Duration::from_secs(1));
+
+/// One request to the player that serves `name`, from another process (`prestissimo connect
+/// claude-web` asking it to start its relay): its answer, or None when no player serves the pipe.
+/// It waits while every instance of the pipe is busy, and at most [`ASK_WAIT`] in all.
+pub fn ask_player(name: &str, request: ControlRequest) -> Result<Option<ControlResponse>> {
+    let name = name.to_owned();
+    ask_within("ask-player", ASK_WAIT, move || {
+        let pipe = match open_when_free(&name, 0) {
+            Ok(pipe) => pipe,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(anyhow!(e).context("connecting to the player")),
+        };
+        exchange(&pipe, &request, PEEK_LINE).map(Some)
+    })
 }
 
 /// One request through the UI loop and back.
@@ -1842,8 +1876,10 @@ mod tests {
     fn a_player_reads_from_its_command_line_what_its_window_gave_it() {
         assert_eq!(player_args("ready-1", None), ["--headless", "--ready", "ready-1"]);
         assert_eq!(player_args("ready-1", Some("books")), ["--headless", "--ready", "ready-1", "--open", "books"]);
-        assert_eq!(PlayerFlags::parse(&player_args("ready-1", Some("books"))), PlayerFlags { ready: Some("ready-1".into()), open: Some("books".into()) });
-        assert_eq!(PlayerFlags::parse(&player_args("ready-1", None)), PlayerFlags { ready: Some("ready-1".into()), open: None });
+        assert_eq!(PlayerFlags::parse(&player_args("ready-1", Some("books"))), PlayerFlags { ready: Some("ready-1".into()), open: Some("books".into()), at_sign_in: false });
+        assert_eq!(PlayerFlags::parse(&player_args("ready-1", None)), PlayerFlags { ready: Some("ready-1".into()), open: None, at_sign_in: false });
+        // Started at sign-in (for claude.ai): quietly, and by nobody waiting for it.
+        assert_eq!(PlayerFlags::parse(&["--headless".to_owned(), AT_SIGN_IN.to_owned()]), PlayerFlags { ready: None, open: None, at_sign_in: true });
         // A player started by hand, or for an AI client, has neither; a flag with nothing after it
         // is no flag.
         assert_eq!(PlayerFlags::parse(&["--headless".to_owned()]), PlayerFlags::default());

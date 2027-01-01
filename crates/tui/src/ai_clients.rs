@@ -150,7 +150,7 @@ pub(crate) fn status(a: Assistant, places: &Places, mcp: Option<&Path>, runner: 
             }
             all
         }
-        Assistant::ClaudeWeb => Status::Unknown("asked through prestissimo-relay".into()),
+        Assistant::ClaudeWeb => Status::Unknown("asked of your relay Worker".into()),
     }
 }
 
@@ -210,7 +210,7 @@ pub(crate) fn disconnect_one(a: Assistant, places: &Places, runner: &dyn Runner,
                 Ok(())
             })
         }
-        Assistant::ClaudeWeb => Err(anyhow!("claude.ai is unlinked through prestissimo-relay")),
+        Assistant::ClaudeWeb => Err(anyhow!("claude.ai is unlinked with `prestissimo connect claude-web --remove`")),
     };
     done.map_err(|e| one_line(&format!("{e:#}")))?;
     Ok(summary(&out))
@@ -362,7 +362,8 @@ pub(crate) fn desktop_without_prestissimo(text: &str) -> Result<Option<String>, 
 // ---- the real PC ----
 
 /// Every assistant's status on this PC: `claude mcp get`, the Codex and Claude Desktop configs,
-/// and prestissimo-relay for claude.ai. Slow (it runs programs): the settings worker calls it.
+/// and the relay Worker for claude.ai. Slow (it runs programs and asks the Worker): the settings
+/// worker calls it.
 pub(crate) fn system_statuses() -> Vec<(Assistant, Status)> {
     let places = Places::from_system();
     let mcp = mcp_exe_path().ok();
@@ -582,7 +583,7 @@ mod tests {
     fn claude_ai_status_comes_from_the_list_line_and_output_becomes_one_line() {
         assert_eq!(web_status("linked: https://prestissimo-relay-abc.workers.dev/mcp (1 sign-in)"), Status::Connected);
         assert_eq!(web_status("not set up: run `prestissimo connect claude-web`"), Status::NotConnected);
-        assert!(matches!(web_status("set up, but this PC is not linked: is prestissimo-relay running?"), Status::Unknown(_)));
+        assert!(matches!(web_status("set up, but this PC is not linked: the relay runs inside Prestissimo, so open it"), Status::Unknown(_)));
         assert!(Status::OtherCopy("x".into()).connected() && Status::Connected.connected() && !Status::NotConnected.connected());
         assert_eq!(summary(b"A: first\nB: second\n"), "B: second");
         assert_eq!(summary(b"Claude Code: run this:\n  claude mcp add x\n"), "Claude Code: run this: claude mcp add x");

@@ -13,6 +13,13 @@ path = "src/lib.rs"
 name = "prestissimo"
 path = "src/main.rs"
 
+# Starts the player with no window when the person signs in while claude.ai is connected (the Run
+# value `prestissimo connect claude-web` sets), and exits: a console program started from the Run
+# key would open a console window.
+[[bin]]
+name = "prestissimo-start"
+path = "src/bin/prestissimo-start.rs"
+
 [features]
 # Start with the generated 50,000-song demo library instead of the real one.
 demo = []
@@ -29,6 +36,9 @@ prestissimo-secrets = { path = "../secrets" }
 # The library and the catalogue as plugins search them (crates/sources).
 prestissimo-sources = { path = "../sources" }
 prestissimo-protocol = { path = "../protocol" }
+# The claude.ai relay, which the player runs on threads of its own while claude.ai is connected,
+# with the MCP handler prestissimo-mcp serves over stdio (crates/mcp).
+prestissimo-mcp = { path = "../mcp" }
 anyhow = "1"
 crossterm = "0.29"
 ratatui = "0.30"

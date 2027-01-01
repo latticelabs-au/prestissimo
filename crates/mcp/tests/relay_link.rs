@@ -1,15 +1,17 @@
-//! prestissimo-relay against a fake Worker on this PC that speaks the v1 wire contract
-//! (docs/remote-mcp.md): the link and its bearer secret, rpc envelopes and their replies,
-//! notifications, malformed frames, the keepalive, a 1,000-envelope burst, dropped and replaced
-//! links, a Worker gone silent, a new relay.json, a removed one, one that cannot be read yet, one
-//! others can read (encrypted as it is read, and refused until new secrets are saved), a plain one
-//! from an earlier release (encrypted as it is read), one another account encrypted, a refused
-//! secret, and the built prestissimo-relay's admin commands.
+//! The relay (which runs inside the player) against a fake Worker on this PC that speaks the v1
+//! wire contract (docs/remote-mcp.md): the link and its bearer secret, rpc envelopes and their
+//! replies, notifications, malformed frames, the keepalive, a 1,000-envelope burst, dropped and
+//! replaced links, a Worker gone silent, a new relay.json, a removed one, one that cannot be read
+//! yet, one others can read (encrypted as it is read, and refused until new secrets are saved), a
+//! plain one from an earlier release (encrypted as it is read), one another account encrypted, a
+//! refused secret, the admin calls, and the relay as the player holds it ([`Host`]): started once,
+//! nothing without relay.json, stopped as the player quits or hands over (the link closed with
+//! code 1001), and the relay of the player that took over linking after it.
 
 mod common;
 
-use prestissimo_mcp::relay::cli;
-use prestissimo_mcp::relay::link::LinkSettings;
+use prestissimo_mcp::relay::host::{self, Host};
+use prestissimo_mcp::relay::link::{self, stop_signal, Admin, Ended, LinkSettings, Stop, GOING_AWAY};
 use prestissimo_mcp::relay::log::Log;
 use prestissimo_mcp::relay::sys;
 use common::fake_server;
@@ -282,17 +284,33 @@ fn fast() -> LinkSettings {
 }
 
 /// Runs the relay for `temp`'s relay.json on a thread of its own (it builds its own runtime, as
-/// prestissimo-relay does).
-fn start_relay(temp: &Temp, settings: LinkSettings) -> std::thread::JoinHandle<anyhow::Result<prestissimo_mcp::relay::link::Ended>> {
+/// the relay's thread in the player does), until relay.json goes.
+fn start_relay(temp: &Temp, settings: LinkSettings) -> std::thread::JoinHandle<anyhow::Result<Ended>> {
+    start_relay_until(temp, settings, Stop::never())
+}
+
+/// [`start_relay`], stopped by `stop` too.
+fn start_relay_until(temp: &Temp, settings: LinkSettings, stop: Stop) -> std::thread::JoinHandle<anyhow::Result<Ended>> {
     let (path, log) = (temp.relay_json(), temp.log());
     std::thread::spawn(move || {
         let (server, _) = fake_server();
-        cli::run_with(&path, server, &settings, &Log::new(log))
+        host::run_with(&path, server, &settings, &Log::new(log), stop)
     })
 }
 
+/// A host for `temp`'s relay.json, as the player makes one, holding the mutex `instance`.
+fn host_for(temp: &Temp, settings: LinkSettings, instance: &str) -> Host {
+    Host::new(temp.relay_json(), Log::new(temp.log()), settings, instance.to_string(), || fake_server().0)
+}
+
+/// A mutex name of this test's own, so tests running at once do not share one.
+fn instance_name(tag: &str) -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    format!("Local\\prestissimo-relay-test-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+}
+
 /// Waits (bounded) for the relay thread to end.
-async fn ended(relay: std::thread::JoinHandle<anyhow::Result<prestissimo_mcp::relay::link::Ended>>, within: Duration) -> anyhow::Result<prestissimo_mcp::relay::link::Ended> {
+async fn ended(relay: std::thread::JoinHandle<anyhow::Result<Ended>>, within: Duration) -> anyhow::Result<Ended> {
     let deadline = Instant::now() + within;
     while !relay.is_finished() {
         assert!(Instant::now() < deadline, "the relay did not stop within {within:?}");
@@ -409,7 +427,7 @@ async fn the_link_answers_rpcs_and_survives_drops_replacement_and_a_new_secret()
     std::fs::remove_file(temp.relay_json()).unwrap();
     assert_eq!(link.closed_by_pc().await, Some(1000));
     let result = ended(relay, Duration::from_secs(5)).await;
-    assert!(matches!(result, Ok(prestissimo_mcp::relay::link::Ended::Removed)), "{result:?}");
+    assert!(matches!(result, Ok(Ended::Removed)), "{result:?}");
     eprintln!("stopped {:?} after relay.json was removed", removed_at.elapsed());
     worker.no_link_within(Duration::from_millis(300)).await;
 
@@ -459,12 +477,12 @@ async fn a_relay_json_other_accounts_can_read_is_refused() {
     link.rpc("e1", request(1, "ping", json!({}))).await;
     assert_eq!(link.next_reply().await["id"], "e1");
     std::fs::remove_file(temp.relay_json()).unwrap();
-    assert!(matches!(ended(relay, Duration::from_secs(5)).await, Ok(prestissimo_mcp::relay::link::Ended::Removed)));
+    assert!(matches!(ended(relay, Duration::from_secs(5)).await, Ok(Ended::Removed)));
 
     // No relay.json at all: nothing to do, and a clean end.
     let empty = Temp::new("none");
     let result = ended(start_relay(&empty, fast()), Duration::from_secs(5)).await;
-    assert!(matches!(result, Ok(prestissimo_mcp::relay::link::Ended::Removed)), "{result:?}");
+    assert!(matches!(result, Ok(Ended::Removed)), "{result:?}");
 }
 
 #[cfg(windows)]
@@ -499,13 +517,13 @@ async fn a_relay_json_that_cannot_be_read_yet_is_tried_again_until_it_can() {
     let temp = Temp::new("locked");
     let mut worker = Worker::start(SECRET).await;
     write_relay_json(&temp.relay_json(), &relay_json_text(worker.addr, SECRET));
-    // Held open with no sharing, as a virus scanner might at sign-in: prestissimo-relay sees the file but
+    // Held open with no sharing, as a virus scanner might at sign-in: the relay sees the file but
     // cannot read it yet.
     let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(temp.relay_json()).unwrap();
     assert!(std::fs::read_to_string(temp.relay_json()).is_err(), "the lock keeps readers out");
     let relay = start_relay(&temp, fast());
     worker.no_link_within(Duration::from_millis(700)).await;
-    assert!(!relay.is_finished(), "a relay.json that cannot be read yet does not stop prestissimo-relay");
+    assert!(!relay.is_finished(), "a relay.json that cannot be read yet does not stop the relay");
 
     let readable = Instant::now();
     drop(lock);
@@ -518,7 +536,7 @@ async fn a_relay_json_that_cannot_be_read_yet_is_tried_again_until_it_can() {
 
     std::fs::remove_file(temp.relay_json()).unwrap();
     let result = ended(relay, Duration::from_secs(5)).await;
-    assert!(matches!(result, Ok(prestissimo_mcp::relay::link::Ended::Removed)), "{result:?}");
+    assert!(matches!(result, Ok(Ended::Removed)), "{result:?}");
     let log = std::fs::read_to_string(temp.log()).unwrap();
     assert!(log.contains("relay.json could not be read") && log.contains("linked to"), "{log}");
     assert!(!log.contains(SECRET), "{log}");
@@ -557,7 +575,7 @@ async fn a_worker_gone_silent_is_dropped_at_the_silence_limit_not_at_the_next_pi
 
     std::fs::remove_file(temp.relay_json()).unwrap();
     assert_eq!(link.closed_by_pc().await, Some(1000));
-    assert!(matches!(ended(relay, Duration::from_secs(5)).await, Ok(prestissimo_mcp::relay::link::Ended::Removed)));
+    assert!(matches!(ended(relay, Duration::from_secs(5)).await, Ok(Ended::Removed)));
     let log = std::fs::read_to_string(temp.log()).unwrap();
     assert!(log.contains("nothing from the Worker for 0."), "{log}");
 }
@@ -590,40 +608,195 @@ async fn a_refused_secret_is_tried_again_on_the_backoff_schedule() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_built_relay_answers_its_admin_commands_on_redirected_output() {
-    let temp = Temp::new("admin");
+async fn the_admin_calls_reach_the_worker_and_never_show_the_secret() {
     let worker = Worker::start(SECRET).await;
-    let run = |args: &[&str]| {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_prestissimo-relay"))
-            .args(args)
-            .env("APPDATA", temp.appdata())
-            .env("LOCALAPPDATA", temp.local())
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
-    };
-
-    let (code, _, err) = tokio::task::block_in_place(|| run(&["status"]));
-    assert_eq!(code, Some(cli::EXIT_NOT_SET_UP as i32), "{err}");
-    assert!(err.contains("prestissimo connect claude-web"), "{err}");
-
-    write_relay_json(&temp.relay_json(), &relay_json_text(worker.addr, SECRET));
-    let (code, out, err) = tokio::task::block_in_place(|| run(&["status"]));
-    assert_eq!(code, Some(0), "{err}");
-    assert_eq!(serde_json::from_str::<Value>(out.trim()).unwrap(), json!({ "linked": false, "grants": 2 }));
-    let (code, out, err) = tokio::task::block_in_place(|| run(&["revoke-all"]));
-    assert_eq!(code, Some(0), "{err}");
-    assert_eq!(serde_json::from_str::<Value>(out.trim()).unwrap(), json!({ "revoked": 2 }));
+    let config = link_config(worker.addr, SECRET);
+    let call = |config: prestissimo_mcp::relay::config::RelayConfig, what: Admin| tokio::task::spawn_blocking(move || link::admin(&config, what));
+    let status = call(config.clone(), Admin::Status).await.unwrap().unwrap();
+    assert_eq!(status, json!({ "linked": false, "grants": 2 }), "only the contract's fields");
+    let revoked = call(config.clone(), Admin::RevokeAll).await.unwrap().unwrap();
+    assert_eq!(revoked, json!({ "revoked": 2 }));
 
     *worker.secret.lock().unwrap() = NEW_SECRET.to_string();
-    let (code, out, err) = tokio::task::block_in_place(|| run(&["status"]));
-    assert_eq!(code, Some(1));
-    assert!(err.contains("401") && !err.contains(SECRET) && !out.contains(SECRET), "{err}");
+    let e = format!("{:#}", call(config, Admin::Status).await.unwrap().unwrap_err());
+    assert!(e.contains("401") && e.contains("prestissimo connect claude-web") && !e.contains(SECRET), "{e}");
+}
 
-    let (code, _, err) = tokio::task::block_in_place(|| run(&["bogus"]));
-    assert_eq!(code, Some(2));
-    assert!(err.contains("prestissimo-relay status"), "{err}");
+/// relay.json's config for a Worker at `addr`.
+fn link_config(addr: SocketAddr, secret: &str) -> prestissimo_mcp::relay::config::RelayConfig {
+    prestissimo_mcp::relay::config::RelayConfig::parse(&relay_json_text(addr, secret)).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_told_to_stop_closes_its_link_going_away_and_links_no_more() {
+    let temp = Temp::new("stop");
+    let mut worker = Worker::start(SECRET).await;
+    write_relay_json(&temp.relay_json(), &relay_json_text(worker.addr, SECRET));
+    let (stopper, stop) = stop_signal();
+    let relay = start_relay_until(&temp, fast(), stop);
+    let mut link = worker.next_link().await;
+    link.rpc("e1", request(1, "ping", json!({}))).await;
+    assert_eq!(link.next_reply().await["id"], "e1");
+
+    // The player quits (or hands over): told from another thread, which does not wait.
+    let t = Instant::now();
+    stopper.stop();
+    assert!(t.elapsed() < Duration::from_millis(50), "telling the relay to stop waits for nothing");
+    assert_eq!(link.closed_by_pc().await, Some(GOING_AWAY), "the Worker hears that the PC went, at once");
+    let result = ended(relay, Duration::from_secs(3)).await;
+    assert!(matches!(result, Ok(Ended::Stopped)), "{result:?}");
+    eprintln!("the relay stopped {:?} after it was told", t.elapsed());
+    worker.no_link_within(Duration::from_millis(500)).await;
+    let log = std::fs::read_to_string(temp.log()).unwrap();
+    assert!(log.contains("quitting or handing over"), "{log}");
+    assert!(!log.contains(SECRET), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_waiting_to_link_again_stops_at_once_when_told() {
+    let temp = Temp::new("stop-backoff");
+    // A refused secret: the relay waits out its backoff, here a long one.
+    let worker = Worker::start("not-the-secret-the-pc-has-at-all-000000000").await;
+    write_relay_json(&temp.relay_json(), &relay_json_text(worker.addr, SECRET));
+    let settings = LinkSettings { backoff_unit: Duration::from_secs(30), backoff_cap: Duration::from_secs(60), ..fast() };
+    let (stopper, stop) = stop_signal();
+    let relay = start_relay_until(&temp, settings, stop);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.attempts.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "the relay never tried to link");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let t = Instant::now();
+    stopper.stop();
+    let result = ended(relay, Duration::from_secs(2)).await;
+    assert!(matches!(result, Ok(Ended::Stopped)), "{result:?}");
+    assert!(t.elapsed() < Duration::from_secs(1), "stopped after {:?}, in the middle of a 30 s wait", t.elapsed());
+    assert_eq!(worker.attempts.lock().unwrap().len(), 1, "no attempt after the stop");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_starts_one_relay_and_stops_it_as_the_player_goes() {
+    let temp = Temp::new("host");
+    let mut worker = Worker::start(SECRET).await;
+    save_relay_json(&temp.relay_json(), &relay_json_text(worker.addr, SECRET));
+    let host = host_for(&temp, fast(), &instance_name("host"));
+    let t = Instant::now();
+    assert!(host.start(), "the relay starts");
+    assert!(t.elapsed() < Duration::from_millis(50), "starting waits for nothing (the relay reads relay.json on its own thread)");
+    let mut link = worker.next_link().await;
+    assert_eq!(link.auth, format!("Bearer {SECRET}"));
+    link.rpc("e1", request(1, "tools/call", json!({ "name": "now_playing", "arguments": {} }))).await;
+    let reply = link.next_reply().await;
+    assert!(reply["message"]["result"]["content"][0]["text"].as_str().unwrap().contains("Bohemian Rhapsody"), "{reply}");
+
+    // Asked again (`prestissimo connect claude-web` with the player running): still one link.
+    assert!(host.start());
+    assert!(host.clone().start(), "a clone is the same relay");
+    worker.no_link_within(Duration::from_millis(400)).await;
+    link.rpc("e2", request(2, "ping", json!({}))).await;
+    assert_eq!(link.next_reply().await["id"], "e2", "the first link is still the one");
+
+    // The player quits.
+    host.stop();
+    assert_eq!(link.closed_by_pc().await, Some(GOING_AWAY));
+    assert!(host.wait_ended(Duration::from_secs(3)), "the relay's thread ends");
+    assert!(!host.start(), "a stopped host starts nothing more");
+    worker.no_link_within(Duration::from_millis(400)).await;
+    let log = std::fs::read_to_string(temp.log()).unwrap();
+    assert_eq!(log.matches("started in the player").count(), 1, "{log}");
+    for never in [SECRET, "now_playing", "Bohemian", "rpc_result"] {
+        assert!(!log.contains(never), "the log shows {never}:\n{log}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_player_that_hands_over_stops_its_relay_and_the_player_that_took_over_links_its_own() {
+    let temp = Temp::new("hand-over");
+    let mut worker = Worker::start(SECRET).await;
+    save_relay_json(&temp.relay_json(), &relay_json_text(worker.addr, SECRET));
+    // Two players of the same account: the mutex is the account's.
+    let instance = instance_name("hand-over");
+    let old = host_for(&temp, fast(), &instance);
+    assert!(old.start());
+    let mut old_link = worker.next_link().await;
+
+    // The new player, before the old one has gone: it leaves the link to the relay that runs.
+    let early = host_for(&temp, fast(), &instance);
+    assert!(early.start());
+    assert!(early.wait_ended(Duration::from_secs(3)), "a second relay of the account does not run");
+    worker.no_link_within(Duration::from_millis(300)).await;
+
+    // The old player hands over: its relay stops as its loop ends, and the player that took over
+    // starts its own after its first frame.
+    old.stop();
+    assert_eq!(old_link.closed_by_pc().await, Some(GOING_AWAY));
+    assert!(old.wait_ended(Duration::from_secs(3)));
+    let new = host_for(&temp, fast(), &instance);
+    let t = Instant::now();
+    assert!(new.start());
+    let mut link = worker.next_link().await;
+    eprintln!("the new player's relay linked {:?} after it started", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(2), "claude.ai reaches the new player within seconds");
+    link.rpc("after", request(1, "ping", json!({}))).await;
+    assert_eq!(link.next_reply().await["id"], "after");
+    let log = std::fs::read_to_string(temp.log()).unwrap();
+    assert!(log.contains("another relay runs for this account"), "{log}");
+    new.stop();
+    assert!(new.wait_ended(Duration::from_secs(3)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_relay_json_the_host_starts_nothing_and_writes_nothing() {
+    let temp = Temp::new("host-none");
+    let mut worker = Worker::start(SECRET).await;
+    let host = host_for(&temp, fast(), &instance_name("none"));
+    assert!(host.start());
+    assert!(host.wait_ended(Duration::from_secs(2)), "claude.ai is not connected: the relay's thread ends at once");
+    assert!(!temp.log().exists(), "nothing is written to relay.log for a player with claude.ai not connected");
+    worker.no_link_within(Duration::from_millis(200)).await;
+
+    // `prestissimo connect claude-web` saves relay.json and asks the player to start its relay.
+    save_relay_json(&temp.relay_json(), &relay_json_text(worker.addr, SECRET));
+    assert!(host.start());
+    let mut link = worker.next_link().await;
+    link.rpc("e1", request(1, "ping", json!({}))).await;
+    assert_eq!(link.next_reply().await["id"], "e1");
+
+    // `--remove`: relay.json goes, the relay with it, and a later start finds nothing again.
+    std::fs::remove_file(temp.relay_json()).unwrap();
+    assert_eq!(link.closed_by_pc().await, Some(1000));
+    assert!(host.wait_ended(Duration::from_secs(3)));
+    assert!(host.start());
+    assert!(host.wait_ended(Duration::from_secs(2)));
+    worker.no_link_within(Duration::from_millis(200)).await;
+    host.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_host_refuses_a_relay_json_others_could_read_until_new_secrets_are_saved() {
+    let temp = Temp::new("host-readable");
+    let mut worker = Worker::start(SECRET).await;
+    let sddl = format!("D:P(A;;FA;;;{})(A;;FR;;;WD)", sys::user_sid().unwrap());
+    let mut f = sys::create_with_sddl(&temp.relay_json(), &sddl).unwrap();
+    f.write_all(relay_json_text(worker.addr, SECRET).as_bytes()).unwrap();
+    drop(f);
+    let host = host_for(&temp, fast(), &instance_name("readable"));
+    assert!(host.start());
+    assert!(host.wait_ended(Duration::from_secs(3)), "a refused relay.json stops the relay, never the player");
+    worker.no_link_within(Duration::from_millis(300)).await;
+    let log = std::fs::read_to_string(temp.log()).unwrap();
+    assert!(log.contains("other accounts") && !log.contains(SECRET), "{log}");
+    assert!(prestissimo_secrets::may_have_been_seen(&temp.relay_json()));
+
+    // New secrets, and the player is asked to start its relay again.
+    prestissimo_secrets::write(&temp.relay_json(), relay_json_text(worker.addr, SECRET).as_bytes()).unwrap();
+    assert!(host.start());
+    let mut link = worker.next_link().await;
+    link.rpc("e1", request(1, "ping", json!({}))).await;
+    assert_eq!(link.next_reply().await["id"], "e1");
+    host.stop();
+    assert!(host.wait_ended(Duration::from_secs(3)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

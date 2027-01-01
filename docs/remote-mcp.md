@@ -14,7 +14,7 @@ users and their music.
 ## The design: a relay each user deploys to their own Cloudflare account
 
 ```
-claude.ai  --HTTPS + OAuth-->  Worker (user's own *.workers.dev)  <--outbound WebSocket--  prestissimo-relay  -->  the player (prestissimo --headless)
+claude.ai  --HTTPS + OAuth-->  Worker (user's own *.workers.dev)  <--outbound WebSocket--  the relay, inside the player (prestissimo --headless)
 ```
 
 - **Worker** (`relay/`, TypeScript, Cloudflare free plan): terminates MCP Streamable HTTP at
@@ -23,13 +23,15 @@ claude.ai  --HTTPS + OAuth-->  Worker (user's own *.workers.dev)  <--outbound We
   registration, as claude.ai's connector expects). One Durable Object holds the WebSocket from
   the user's PC and forwards each JSON-RPC message to it, matching replies by id.
 - **`prestissimo connect claude-web`** deploys the Worker to the user's own account with Wrangler, sets its
-  two secrets, and starts `prestissimo-relay`. A "Deploy to Cloudflare" button (relay/README.md) is the
+  two secrets, and starts the relay in the player. A "Deploy to Cloudflare" button (relay/README.md) is the
   alternative for people without Node.js.
-- **`prestissimo-relay`** (no console window, started at sign-in): connects out to the Worker over a
-  WebSocket authenticated with the relay secret and serves the same tools as `prestissimo-mcp` over stdio.
-  Outbound only, so it works behind any NAT or carrier network. Like `prestissimo-mcp`, it drives
-  the player, starting one with no window when none runs. A window opened later shows that same
-  player, with nothing interrupted.
+- **The relay** runs inside the player (`prestissimo --headless`), on threads of its own, while
+  claude.ai is connected; Windows starts the player at sign-in, with no window, through
+  `prestissimo-start`. It connects out to the Worker over a WebSocket authenticated with the relay
+  secret and serves the same tools as `prestissimo-mcp` over stdio. Outbound only, so it works
+  behind any NAT or carrier network. It drives the player it runs in, and a window opened later
+  shows that same player, with nothing interrupted. After Prestissimo is quit, claude.ai reaches
+  the PC again once Prestissimo is opened or at the next sign-in.
 - **Approval**: the OAuth consent page asks for an approval code that only the PC shows
   (`prestissimo connect claude-web --code`), so only the person at the PC can let an AI client in.
   `--revoke` signs every client out; tokens expire.
@@ -50,7 +52,7 @@ stores nothing but OAuth grants (in its KV) and holds no music data.
 
 ## Wire contract (v1)
 
-The Worker (`relay/`) and the PC side (`prestissimo-relay`, crates/mcp) build against exactly this.
+The Worker (`relay/`) and the PC side (the relay in the player, crates/mcp) build against exactly this.
 
 ### Secrets
 
@@ -112,22 +114,25 @@ public or confidential. A relay-side failure on `/mcp` is JSON-RPC `-32603` with
 
 ### Running the PC side
 
-`prestissimo-relay.exe` (no console window) keeps the link up. `prestissimo connect claude-web` sets the two
+The player (`prestissimo --headless`) keeps the link up, on threads of its own, while claude.ai is
+connected. `prestissimo connect claude-web` sets the two
 secrets with `wrangler secret put` (which creates the Worker on a first setup; Wrangler refuses a
 first deploy of a Worker that declares required secrets, so the Worker declares none and answers
 503 until both exist), then deploys it to the user's own Cloudflare account (after `wrangler
-login` in the browser), stores `relay.json`, starts `prestissimo-relay.exe` at sign-in through the
-`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key, starts it now, and prints the connector
-URL (`https://<worker>/mcp`) and the approval code for claude.ai (Settings, Connectors, Add custom
-connector). `prestissimo connect claude-web --new-code` replaces the approval code; `--revoke` revokes every grant; `--remove` also stops prestissimo-relay
-and removes the Run entry (the Worker stays in the user's account; deleting it is
-`wrangler delete`).
+login` in the browser), stores `relay.json`, has Windows start the player at sign-in through the
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key (`prestissimo-start.exe`, which starts it
+with no window), starts the relay now (in the player that runs, or in one it starts), and prints
+the connector URL (`https://<worker>/mcp`) and the approval code for claude.ai (Settings,
+Connectors, Add custom connector). `prestissimo connect claude-web --new-code` replaces the
+approval code; `--revoke` revokes every grant; `--remove` also stops the relay (the player plays
+on) and removes the Run entry (the Worker stays in the user's account; deleting it is `wrangler
+delete`).
 
 ## Status
 
 1. `prestissimo-mcp` over stdio: done.
-2. `prestissimo-relay` (the PC side) and `prestissimo connect claude-web`: done, tested against a local fake Worker
-   and against the real Worker under `wrangler dev`.
+2. The PC side (the relay, inside the player) and `prestissimo connect claude-web`: done, tested against a
+   local fake Worker and against the real Worker under `wrangler dev`.
 3. The Worker (`relay/`) with OAuth, PKCE, approval code, lockout and limits: done (vitest).
 4. Not yet: a deploy to a real Cloudflare account, which each user does with
    `prestissimo connect claude-web`.

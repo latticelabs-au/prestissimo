@@ -119,13 +119,71 @@ fn in_background(open: impl FnOnce() -> std::io::Result<()> + Send + 'static, fa
     }
 }
 
+/// How long the starter watches the player it started at sign-in: a player that cannot load (a
+/// DLL it needs is missing) ends within this, and its exit code is put in `headless.log`, since
+/// nobody is there to be told.
+pub const SIGN_IN_WATCH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The player `prestissimo-start` starts: `PRESTISSIMO_PLAYER` (as for prestissimo-mcp), else
+/// `prestissimo.exe` next to `starter`.
+pub fn player_for_starter(player_var: Option<OsString>, starter: &Path) -> PathBuf {
+    match player_var {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => starter.with_file_name(format!("prestissimo{}", std::env::consts::EXE_SUFFIX)),
+    }
+}
+
+/// What `prestissimo-start` does when Windows runs it at sign-in (the Run value `prestissimo connect
+/// claude-web` sets): starts the player, `prestissimo --headless --at-sign-in`, detached and with no
+/// window, as a window and prestissimo-mcp start one, so the claude.ai relay inside it links. A
+/// player that ends at once is told in `headless.log` in the words the window uses (one that found
+/// its own build serving the pipe is no failure). Whether the player was started.
+pub fn start_player_at_sign_in(player: &Path) -> bool {
+    use prestissimo_protocol::failure;
+    let dir = player.parent().filter(|d| !d.as_os_str().is_empty());
+    let mut spawned = match prestissimo_protocol::spawn::spawn_detached(player, &["--headless", crate::control::AT_SIGN_IN], dir) {
+        Ok(spawned) => spawned,
+        Err(e) => {
+            sign_in_log(&format!("could not start the player at sign-in: {}", failure::spawn_error_sentence(&e)));
+            return false;
+        }
+    };
+    // Asleep on the process until it ends or the watch is over.
+    match prestissimo_protocol::spawn::exit_code(&mut spawned.process, SIGN_IN_WATCH) {
+        Some(code) if code != 0 && code != failure::EXIT_SAME_BUILD as u32 => {
+            sign_in_log(&format!("the player started at sign-in ended at once: {}", failure::player_exit_sentence(code)));
+        }
+        _ => {}
+    }
+    true
+}
+
+/// One line in `%LOCALAPPDATA%\prestissimo\headless.log`, from the starter.
+fn sign_in_log(what: &str) {
+    let log = crate::state::local_dir().join("headless.log");
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    crate::engine::log_line(&log, &format!("{now} prestissimo-start (pid {}): {what}", std::process::id()));
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{hand_over_command, in_background, open_command, should_relaunch};
+    use super::{hand_over_command, in_background, open_command, player_for_starter, should_relaunch};
     use std::ffi::OsString;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn the_starter_starts_the_prestissimo_next_to_it_unless_told_another() {
+        let starter = Path::new(r"C:\Programs\prestissimo\prestissimo-start.exe");
+        let next_to = PathBuf::from(r"C:\Programs\prestissimo\prestissimo.exe");
+        assert_eq!(player_for_starter(None, starter), next_to);
+        assert_eq!(player_for_starter(Some(OsString::new()), starter), next_to, "an empty variable is none");
+        assert_eq!(player_for_starter(Some(r"D:\build\prestissimo.exe".into()), starter), PathBuf::from(r"D:\build\prestissimo.exe"));
+    }
 
     #[test]
     fn the_hand_over_is_the_start_menu_command_with_the_start_arguments_after_it() {

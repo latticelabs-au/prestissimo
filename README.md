@@ -420,7 +420,9 @@ then shows that same player in a window: the queue, the place and the plugins ar
 and nothing is interrupted. Measured: handshake 3 ms, library search 3 ms, next song
 42 ms. Lyrics are never exposed to AI clients. Setup: `prestissimo connect claude-code` (or `codex`,
 `claude-desktop`); details in crates/mcp/README.md. Access from claude.ai
-(web and mobile) is experimental: `prestissimo connect claude-web`, see docs/remote-mcp.md.
+(web and mobile) is experimental: `prestissimo connect claude-web`, see docs/remote-mcp.md. Its
+relay runs inside the player, with no program of its own, and Windows starts the player at
+sign-in, with no window, while claude.ai is connected.
 
 ## Development
 

@@ -1,7 +1,7 @@
 //! Files only the current user can open: the access list names the current user, full control,
 //! and nobody else, with nothing inherited from the folder, from the moment the file exists.
-//! Every secret file is made this way, and the player, `prestissimo connect` and prestissimo-relay
-//! check files with the same rule.
+//! Every secret file is made this way, and the player (with the claude.ai relay inside it) and
+//! `prestissimo connect` check files with the same rule.
 
 /// Whether an SDDL access list (`D:` part) lets exactly one account do everything, with nothing
 /// inherited, and `is_me` says that account is the current user. Windows writes some accounts as

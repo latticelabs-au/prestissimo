@@ -180,14 +180,21 @@ Running and diagnostics:
   new player, detached and with the installer's environment, and it takes over from the old one.
   It does so only for a `--headless` player running from the install folder, and never as an
   administrator (it would run as one too): then it only says to open Prestissimo, which starts a
-  player of the new build that takes over the same way. Before it says Prestissimo is installed it
-  starts each installed program once with a quick command that runs no player (`prestissimo plugin
-  list`, `prestissimo-engine` with no command, `prestissimo-mcp` with its input closed,
-  `prestissimo-relay --help`), and a program that cannot start stops the install, named, with the
-  sentence for its exit code or for the error Windows gave when it would not create the process
+  player of the new build that takes over the same way. A `prestissimo-relay` an older release
+  runs from the install folder is stopped and its program removed (the claude.ai relay runs inside
+  the player now; a copy that fails before the programs are all in place starts it again, as it
+  was), its Run value is replaced by the player's (`Update-PrestissimoRunValue`, only for a value
+  that starts this install's `prestissimo-relay.exe`), and with no player running the new one is
+  started through `prestissimo-start`, as at sign-in, so claude.ai stays linked. The Worker's folder
+  (`relay`) is copied as before. Before it says Prestissimo is installed it starts each installed
+  program once with a quick command that runs no player (`prestissimo plugin list`,
+  `prestissimo-engine` with no command, `prestissimo-mcp` with its input closed, `prestissimo-start
+  --check`), and a program that cannot start stops the install, named, with the sentence for its
+  exit code or for the error Windows gave when it would not create the process
   (`Get-PrestissimoStartProblem`; the words are `failure.rs`' own, copied). Only a code that has a
-  sentence of its own counts for the engine, MCP server and relay, since their ordinary exits are
-  not 0.
+  sentence of its own counts for the engine and the MCP server, since their ordinary exits are not
+  0. `-Uninstall` removes the player's Run value and an older release's, and the programs,
+  `prestissimo-relay.exe` among them.
 - `powershell -ExecutionPolicy Bypass -File plugins\audiobooks\install-dev.ps1` builds the
   Audiobooks plugin and copies `manifest.toml` and `audiobooks.dll` into
   `%LOCALAPPDATA%\prestissimo\plugins\audiobooks\`. It refuses while any Prestissimo runs
@@ -204,7 +211,8 @@ Running and diagnostics:
 
 ## Architecture
 
-Four executables, all built into `target\release` and expected to sit in one folder:
+Three programs, and a starter for sign-in, all built into `target\release` and expected to sit in
+one folder:
 
 - **`prestissimo`** (`crates/tui`): the player and the window that shows it, one program with two
   roles. Subcommands `setup`, `connect`, `signin` and `plugin` branch off in `main.rs`.
@@ -237,7 +245,8 @@ Four executables, all built into `target\release` and expected to sit in one fol
     of waiting behind the system's "code execution cannot proceed" box.
   - **The player** is `prestissimo --headless` (`player.rs`, `screen.rs`, `tray.rs`): the one process
     that plays, with a window open or not. It owns the engine, the plugins, the control pipe, the
-    library, the state file, the media keys and the icon by the clock. It runs until Quit (`q`,
+    library, the state file, the media keys, the icon by the clock and, while claude.ai is
+    connected, the claude.ai relay. It runs until Quit (`q`,
     Ctrl+C answered yes, the icon's Quit, or the window closing with Settings' `keep_playing` off),
     with no idle exit while its icon shows: only a player whose icon could not be added exits, after
     `IDLE_EXIT` (15 minutes with no window, nothing playing and no request). Its failures go to
@@ -401,6 +410,29 @@ Four executables, all built into `target\release` and expected to sit in one fol
       the window that attaches next, once. The balloon's words have no key to press (the status
       line's say to press space). A balloon the icon could not show (no icon yet, the shell refused)
       stays queued and is shown as the icon shows; its cause is used up only by a balloon that was shown.
+    - The claude.ai relay (`relay.rs`, over `prestissimo_mcp::relay::host::Host`, issue #115). The
+      player that serves the pipe keeps the link to the user's own Worker on threads of its own
+      while claude.ai is connected (a valid `relay.json` with no `.exposed` note): a thread that
+      holds the per-user mutex `Local\prestissimo-relay-<SID>` and drives a current-thread tokio
+      runtime, each tool call on a blocking thread, answered with `dispatch.rs`' handler, the one
+      `prestissimo-mcp` serves over stdio (`parity.rs`). It starts after the first frame, in
+      `Parts::after_first_pass` after the plugins, and when `prestissimo connect claude-web` asks
+      (`ControlRequest::StartRelay`, `App::set_relay_starter`); with claude.ai not connected its
+      thread reads relay.json and ends, writing nothing. The tools reach the player through its own
+      loop, not the pipe (`LoopPlayer`: `control::ask_loop`, the pipe server's `ask`, with its
+      `REPLY_TIMEOUT` and `SHUTTING_DOWN`), so the loop never waits on the relay and the relay never
+      starts another player; searches read `library.db` and ask Apple off the loop, and a search
+      that needs a sign-in opens the player's own sign-in window (`signin::request`, Background).
+      It is told to stop as the loop ends (`Parts::on_loop_end`, before the plugins quit, never
+      waited for): the link closes with code 1001 and a player that took over starts its own after
+      its first frame. relay.log, the backoff and the refusals (an `.exposed` note, a relay.json
+      others can open, one another account encrypted) are the relay's as before. The demo runs
+      none (`NO_RELAY`). The keepalive (a ping every 30 s, the wire contract's) is the relay
+      runtime's one timer while linked; the loop never wakes for it.
+    - A player started at sign-in (`--at-sign-in`, from `prestissimo-start`) starts quietly: like a
+      start in a plugin's mode it asks nothing of Apple Music (no sign-in window, the library sync
+      held back until a window shows Apple Music's mode, `App::window_attached` lets it go), and it
+      warms no engine until a window opens or something plays.
   - **Taking over** is only for a player that replaces one of another build. A build is the
     program's version plus its file's size and write time (`build.rs`; `prs.exe` is a hard link, so
     the same build), and `Attach` and `HandOver` carry it: a window and a player pair only when their
@@ -412,7 +444,8 @@ Four executables, all built into `target\release` and expected to sit in one fol
     its plugins quit and exits (its window, if one is open, is told `Bye::Replaced` and says so).
     The new player waits for that process to end, asleep on its handle,
     then serves the pipe, loads the plugins and plays on, and the plugin named hears `Event::PlayOn`
-    after `Started`. A new player
+    after `Started`. The old player's claude.ai relay stopped as its loop ended, and the new one
+    starts its own after its first frame, so claude.ai reconnects within seconds. A new player
     that finds its own build serving the pipe exits at once (`EXIT_SAME_BUILD`; the running player
     answers `SAME_BUILD` and keeps the pipe), and the window attaches to the running player. One
     that finds a window of its own holding the pipe (a release from before the window became a
@@ -582,11 +615,26 @@ Four executables, all built into `target\release` and expected to sit in one fol
   not create gives it by the error (`failure::spawn_error_sentence`); a player that runs but never
   serves says the window's own `failure::DID_NOT_START`. There is no lyrics tool,
   on purpose.
-- **`prestissimo-relay`** (`crates/mcp/src/bin`, `crates/mcp/src/relay`): the PC end of claude.ai
-  access. It holds an outbound WebSocket to the user's own Worker (`relay/`) and answers each message
-  with the same handler the stdio server uses (`crates/mcp/src/dispatch.rs`). `tests/parity.rs`
-  requires stdio and relay answers to be identical. The wire contract in `docs/remote-mcp.md` is fixed;
-  the Worker and the PC side change together.
+- **`prestissimo-start`** (`crates/tui/src/bin/prestissimo-start.rs`, GUI subsystem): what the Run
+  value `prestissimo` runs at sign-in while claude.ai is connected (`prestissimo connect claude-web`
+  sets it to `"<install folder>\prestissimo-start.exe"`, `--remove` removes it, and it replaces the
+  `prestissimo-relay` value an older release left). It starts `prestissimo --headless --at-sign-in`
+  detached (`launch::start_player_at_sign_in`, `PRESTISSIMO_PLAYER` overrides the player), watches
+  it for `SIGN_IN_WATCH` (5 s) and writes an exit code that says it could not load to
+  `headless.log`, then exits. It exists because `prestissimo.exe` is a console program, and one
+  started from the Run key gets a console window (or a Windows Terminal window) of its own; it
+  never runs at rest. `--check` starts nothing (the installer's check).
+
+The claude.ai relay (`crates/mcp/src/relay`, run by the player, see above) is the PC end of
+claude.ai access: it holds an outbound WebSocket to the user's own Worker (`relay/`) and answers
+each message with the same handler the stdio server uses (`crates/mcp/src/dispatch.rs`).
+`tests/parity.rs` requires stdio and relay answers to be identical, and `tests/relay_link.rs`
+drives the link and `relay::host::Host` against a fake Worker. There is no `prestissimo-relay`
+program any more. The wire contract in `docs/remote-mcp.md` is fixed; the Worker and the PC side
+change together. `prestissimo connect claude-web` makes the Worker's admin calls (status,
+revoke-all) in its own process with the relay's client (`link::admin`), starts the relay in the
+player that runs (or starts a player), and `prestissimo connect --list` and `setup --check` say
+that the relay runs inside Prestissimo.
 
 Library crates:
 
@@ -630,8 +678,8 @@ Library crates:
   plugin host's `private_file.rs` re-export). `read` decrypts; a plain file from an earlier
   release is read as it is and rewritten encrypted, whoever could open it. When others could, a
   note beside it (`<name>.exposed`, `may_have_been_seen`) is written first, since its secret may
-  have been seen: prestissimo-relay refuses such a relay.json until `prestissimo connect claude-web`
-  saves new secrets, and `prestissimo setup --check` says the token may have been seen. `write`
+  have been seen: the relay in the player refuses such a relay.json until `prestissimo connect
+  claude-web` saves new secrets, and `prestissimo setup --check` says the token may have been seen. `write`
   removes the note just before its rename, and puts it back should the rename fail, so its Err
   always means nothing was saved and a secret it saved never has a note beside it; `remove`
   deletes the file, then the note if it can (beside no file a note says nothing). The plain file
@@ -642,15 +690,15 @@ Library crates:
   (`encrypt_plain_secrets`), those of plugins turned off or removed included. A file this account
   cannot decrypt (DPAPI's NTE_BAD_KEY_STATE, ERROR_INVALID_DATA or NTE_BAD_DATA) is
   `Error::NotThisAccount`, told in a plain sentence: the token's readers then count no token (the
-  app opens the sign-in), prestissimo-relay stops, and the plugin host moves `secrets.json` aside
+  app opens the sign-in), the relay stops (the player plays on), and the plugin host moves `secrets.json` aside
   to `.bad`. A file this account cannot read for good (access denied, as for a profile moved with
   another account's access lists, or a folder in its place) is `Error::Unreadable`: the token's
   readers count no token either, and say to sign in again (the sign-in's save goes over it);
-  prestissimo-relay tries again on its backoff, and the plugin host keeps the file, never moving
+  the relay tries again on its backoff, and the plugin host keeps the file, never moving
   it aside unasked. Only a failure that may pass is `Error::Io` (`Error::may_pass`): a failure to
   decrypt other than those three, or to read that Windows may allow in a moment (`READ_MAY_PASS`:
   another program holding the file unshared or locked, the disk not ready, a redirected AppData's
-  network, no memory or resources). The token still counts then, prestissimo-relay tries again on
+  network, no memory or resources). The token still counts then, the relay tries again on
   its backoff, and the plugin host keeps the file. Off Windows nothing is encrypted (its own tests
   use a stand-in cipher).
 - `prestissimo-media`: fMP4 and CENC parsing plus Windows PlayReady and a protected Media Foundation

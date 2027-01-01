@@ -13,7 +13,7 @@ cd prestissimo
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-`install.ps1` builds prestissimo, copies `prestissimo.exe`, `prestissimo-engine.exe`, `prestissimo-mcp.exe` and `prestissimo-relay.exe`
+`install.ps1` builds prestissimo, copies `prestissimo.exe`, `prestissimo-engine.exe`, `prestissimo-mcp.exe` and `prestissimo-start.exe`
 to `%LOCALAPPDATA%\Programs\prestissimo` (with the claude.ai relay's source in a `relay` folder next to
 them), and adds that folder to your user PATH. It needs no admin rights
 and never changes the machine-wide PATH. At the end it checks your Apple Music token and prints
@@ -170,7 +170,8 @@ rough edges, and please report them.
 
 claude.ai calls connectors from Anthropic's servers, so it cannot start a program on your PC. prestissimo
 solves that with a small relay you deploy to your own Cloudflare account (the free plan is
-enough): claude.ai talks to the relay, and `prestissimo-relay` on your PC keeps a link to it open. The link
+enough): claude.ai talks to the relay, and Prestissimo on your PC keeps a link to it open (the player runs
+it on threads of its own, with no program or window of its own). The link
 goes out from your PC, so no router ports are opened, and there is no server run by the prestissimo
 project in between. Only tool calls and their results cross it (now playing, the queue, search
 results, playlists, playback commands): never your Apple Music token, never audio, never lyrics.
@@ -193,23 +194,27 @@ It does everything in one go:
    command line, and are kept in `%APPDATA%\prestissimo\relay.json`, encrypted to your Windows
    account in a file only your account can open.
 4. Deploys the relay as `prestissimo-relay-` plus six random letters (`npx wrangler deploy`).
-5. Starts `prestissimo-relay` (it has no window) and has Windows start it when you sign in (the
-   `prestissimo-relay` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+5. Starts the relay in the player (the one that runs, or one it starts with no window) and has
+   Windows start the player when you sign in (the `prestissimo` value under
+   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, which runs `prestissimo-start.exe`: it
+   starts the player with no window, quietly, and exits). A `prestissimo-relay` value an older
+   version left there is replaced.
 6. Prints the connector URL and the approval code.
 
 Then, in claude.ai: **Settings**, **Connectors**, **Add custom connector**. Name it `prestissimo` and
 paste the connector URL (`https://prestissimo-relay-<letters>.<your subdomain>.workers.dev/mcp`). claude.ai
 sends you to the relay's sign-in page, which shows which client is asking; enter the approval code
 there. The connector then works in claude.ai on the web and in the Claude mobile apps, whenever
-your PC is on. If prestissimo is not open, a playback request starts the player in the background, as it
-does for the other AI clients.
+your PC is on and Prestissimo runs, which it does from the time you sign in to Windows. A window
+you open shows that same player. After you quit Prestissimo (`q`, or Quit on its icon), claude.ai
+cannot reach it until you open Prestissimo again or next sign in.
 
 ```powershell
 prestissimo connect claude-web --code       # show the approval code (and the connector URL) again
 prestissimo connect claude-web --revoke     # sign out every AI client; each must enter the code again
 prestissimo connect claude-web --new-code   # make a new approval code (the old one stops working) and sign everyone out
-prestissimo connect claude-web --remove     # sign everyone out, stop prestissimo-relay, remove it from sign-in and forget relay.json
-prestissimo connect --list                  # includes a claude.ai line: linked or not, and how many sign-ins
+prestissimo connect claude-web --remove     # sign everyone out, stop the relay (the player plays on), remove it from sign-in and forget relay.json
+prestissimo connect --list                  # includes a claude.ai line: linked or not, how many sign-ins, and that the relay runs inside Prestissimo
 ```
 
 Running `prestissimo connect claude-web` again (after a prestissimo update, say) updates the relay in place: the
@@ -230,9 +235,10 @@ only the new code signs one in again.
 Workers & Pages in the Cloudflare dashboard. Remove the connector in claude.ai too. After a setup
 that did not finish, `--remove` names the Worker it may have left.
 
-`prestissimo-relay` writes a short log to `%LOCALAPPDATA%\prestissimo\relay.log` (when it linked, why a link
+The relay writes a short log to `%LOCALAPPDATA%\prestissimo\relay.log` (when it linked, why a link
 dropped, when it tries again; never a message, a song or a secret). It reconnects by itself after
-a dropped link, waiting 1 second, then 2, 4 and so on up to a minute.
+a dropped link, waiting 1 second, then 2, 4 and so on up to a minute. `prestissimo setup --check`
+also says whether claude.ai is connected and whether its relay runs now.
 
 ## Uninstall
 
@@ -241,8 +247,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 ```
 
 Quit Prestissimo first (`q`, or Quit on its icon by the clock: closing the window leaves the player
-running), as Windows does not remove a program that runs. This stops `prestissimo-relay`, removes its
-sign-in entry, the programs, the `relay` folder and the PATH entry. Your token, settings and library stay in
+running), as Windows does not remove a program that runs. This removes the sign-in entry for
+claude.ai, the programs, the `relay` folder and the PATH entry. Your token, settings and library stay in
 `%APPDATA%\prestissimo` and `%LOCALAPPDATA%\prestissimo`; add `-RemoveData` to delete them too:
 
 ```powershell
@@ -307,8 +313,8 @@ before uninstalling, and remove the connector in claude.ai.
 - **The sign-in window does not open**: `prestissimo setup` says why and asks for the token instead (see
   "If the window cannot open"). Installing the Microsoft Edge WebView2 Runtime brings the window
   back.
-- **"prestissimo-mcp.exe is not next to prestissimo.exe"** (or prestissimo-relay.exe): keep the four programs (`prestissimo`,
-  `prestissimo-engine`, `prestissimo-mcp`, `prestissimo-relay`) in one folder; reinstall with `install.ps1`.
+- **"prestissimo-mcp.exe is not next to prestissimo.exe"** (or prestissimo-start.exe): keep the four programs (`prestissimo`,
+  `prestissimo-engine`, `prestissimo-mcp`, `prestissimo-start`) in one folder; reinstall with `install.ps1`.
 - **`prestissimo` is not found**: open a new terminal window (the one you installed from keeps its old
   PATH), or check that `%LOCALAPPDATA%\Programs\prestissimo` is on your user PATH.
 - **The install says a file is in use**: quit prestissimo (`q`, or Quit on its icon by the clock:
@@ -322,18 +328,22 @@ before uninstalling, and remove the connector in claude.ai.
 - **"no workers.dev subdomain"**: a new Cloudflare account has none until you choose one. Open
   Workers & Pages in the Cloudflare dashboard once, then run `prestissimo connect claude-web` again; it
   finishes the Worker it started.
-- **An update with `install.ps1` failed**: a running `prestissimo-relay` is started again even then; fix
-  what the install said and run it again.
-- **claude.ai says prestissimo is not running on your PC**: the PC is off or `prestissimo-relay` is not linked.
+- **An update with `install.ps1` failed**: fix what the install said and run it again. An older
+  version's `prestissimo-relay` it stopped is started again when the programs could not be copied.
+- **claude.ai says prestissimo is not running on your PC**: the PC is off, Prestissimo is not running
+  (it was quit: open it, and the relay inside it links again), or the relay is not linked.
   `prestissimo connect --list` shows the claude.ai link; `%LOCALAPPDATA%\prestissimo\relay.log` says why it is
   down. `prestissimo connect claude-web` repairs a broken setup.
-- **prestissimo-relay's log says relay.json "can be read by other accounts"**: prestissimo-relay refuses such a file.
+- **The relay's log says relay.json "can be read by other accounts"**: the relay refuses such a file.
   Run `prestissimo connect claude-web` to write it again, readable only by you.
-- **prestissimo-relay's log says relay.json "was kept in plain text that other accounts on this PC could open"**:
+- **The relay's log says relay.json "was kept in plain text that other accounts on this PC could open"**:
   an earlier version left it in plain text where others could read it. prestissimo encrypted it,
-  but its secrets may have been seen, so prestissimo-relay does not use them. Run
+  but its secrets may have been seen, so the relay does not use them. Run
   `prestissimo connect claude-web`, which makes new ones (the note `relay.json.exposed` beside it
   then goes).
-- **prestissimo-relay's log says relay.json "was encrypted by another Windows account or on another PC"**:
+- **The relay's log says "another relay runs for this account"**: a `prestissimo-relay` from an
+  older version still runs (from another folder than the install's, say). End it in Task Manager,
+  then open Prestissimo again.
+- **The relay's log says relay.json "was encrypted by another Windows account or on another PC"**:
   it came from another account or PC, and this one cannot read it. Run `prestissimo connect claude-web`
   to set the relay up again with new secrets.

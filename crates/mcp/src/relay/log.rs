@@ -1,4 +1,4 @@
-//! prestissimo-relay's log, `%LOCALAPPDATA%\prestissimo\relay.log`: one line per event (linked, dropped and
+//! The relay's log, `%LOCALAPPDATA%\prestissimo\relay.log`: one line per event (linked, dropped and
 //! why, retrying when), never a message body, a tool argument or a secret. When it passes
 //! [`MAX_BYTES`] it becomes `relay.log.1` (replacing the older one) and a new log starts, so the
 //! two never take more than twice that.

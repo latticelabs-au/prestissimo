@@ -75,7 +75,7 @@ jobs:
       - name: Keep the four programs
         run: |
           mkdir release-programs
-          for program in prestissimo prestissimo-engine prestissimo-mcp prestissimo-relay; do
+          for program in prestissimo prestissimo-engine prestissimo-mcp prestissimo-start; do
             cp "target/release/$program.exe" release-programs/
           done
 
@@ -126,7 +126,7 @@ jobs:
             release-programs/prestissimo.exe
             release-programs/prestissimo-engine.exe
             release-programs/prestissimo-mcp.exe
-            release-programs/prestissimo-relay.exe
+            release-programs/prestissimo-start.exe
 
       - name: Publish the release
         env:

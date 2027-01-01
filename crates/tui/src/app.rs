@@ -104,6 +104,8 @@ pub const RESUME_GRACE: Duration = Duration::from_secs(2);
 /// An engine that exits mid-song is restarted only if it reported this recently: after a long
 /// silence the song was already gone, and starting it again would surprise the listener.
 pub const RETRY_WINDOW: Duration = Duration::from_secs(2);
+/// What a player that runs no claude.ai relay (the demo) answers a request to start one.
+pub const NO_RELAY: &str = "This player runs no claude.ai relay.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -557,6 +559,10 @@ pub struct App<C, E> {
     sign_in: Option<Box<dyn FnMut()>>,
     /// Opens a window for the icon by the clock ([`App::set_window_opener`]).
     window_opener: Option<Box<dyn FnMut()>>,
+    /// Starts the claude.ai relay ([`App::set_relay_starter`]).
+    relay_starter: Option<Box<dyn FnMut()>>,
+    /// Whether the claude.ai relay runs ([`App::set_relay_running`]).
+    relay_running: Option<Box<dyn Fn() -> bool>>,
     /// Asks the window attached to put a text on the clipboard through its terminal, and says
     /// whether it took the request ([`App::set_window_copier`]).
     window_copier: Option<Box<dyn FnMut(String) -> bool>>,
@@ -675,6 +681,8 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             album_fetcher: None,
             sign_in: None,
             window_opener: None,
+            relay_starter: None,
+            relay_running: None,
             window_copier: None,
             sign_in_open: false,
             sign_in_declined: false,
@@ -860,6 +868,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             self.auto_warm = true;
             self.maybe_warm();
         }
+        // A player that started quietly (at sign-in, or straight into a plugin's mode) held Apple
+        // Music's library sync back until Apple Music's mode comes on screen: a window that shows
+        // it lets the sync go.
+        if !waiting && self.plugin.is_none() {
+            self.release_deferred_sync();
+        }
         if !self.demo {
             self.enable_highlight_prefetch();
         }
@@ -907,6 +921,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.icon_shown
     }
 
+    /// What says whether the claude.ai relay runs: a player that runs it is there for claude.ai, so
+    /// it never exits idle (only a player whose icon could not be added would). Asked once a pass,
+    /// and it never waits.
+    pub fn set_relay_running(&mut self, running: impl Fn() -> bool + 'static) {
+        self.relay_running = Some(Box::new(running));
+    }
+
+    /// Whether the claude.ai relay runs in this player (see [`App::set_relay_running`]).
+    pub fn relay_runs(&self) -> bool {
+        self.relay_running.as_ref().is_some_and(|running| running())
+    }
+
     /// Called with a catalogue id whenever the lyrics pane needs lyrics it does not have; the
     /// fetch runs elsewhere and answers with [`crate::inbox::Update::Lyrics`].
     pub fn set_lyrics_fetcher(&mut self, fetch: impl FnMut(String) + 'static) {
@@ -929,6 +955,14 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     /// it Open does nothing.
     pub fn set_window_opener(&mut self, open: impl FnMut() + 'static) {
         self.window_opener = Some(Box::new(open));
+    }
+
+    /// What starts the claude.ai relay when `prestissimo connect claude-web` asks
+    /// ([`prestissimo_protocol::control::ControlRequest::StartRelay`]): it starts the relay's thread,
+    /// unless it runs, and never waits (see [`crate::relay`]). A player without one (the demo)
+    /// answers that it runs no relay.
+    pub fn set_relay_starter(&mut self, start: impl FnMut() + 'static) {
+        self.relay_starter = Some(Box::new(start));
     }
 
     /// What asks the window attached to put a text on the clipboard through its terminal (OSC 52),
@@ -1381,6 +1415,15 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Req::Queue { limit } => return self.control_queue(limit),
             Req::HandOver { build } => return self.hand_over(build.as_deref()),
             Req::Attach { build, .. } => return self.attach_answer(&build),
+            Req::StartRelay => {
+                return match self.relay_starter.as_mut() {
+                    Some(start) => {
+                        start();
+                        Resp::Ok
+                    }
+                    None => Resp::Error { message: NO_RELAY.into() },
+                }
+            }
             _ if self.plugin_takes(&request) => return self.plugin_control(request),
             _ => {}
         }
@@ -1430,7 +1473,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     Ok(())
                 }
             }
-            Req::NowPlaying | Req::Queue { .. } | Req::HandOver { .. } | Req::Attach { .. } => Ok(()),
+            Req::NowPlaying | Req::Queue { .. } | Req::HandOver { .. } | Req::Attach { .. } | Req::StartRelay => Ok(()),
         };
         self.maybe_autoplay();
         match done {

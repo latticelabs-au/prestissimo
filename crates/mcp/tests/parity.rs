@@ -1,7 +1,7 @@
 //! The relay answers exactly as the stdio server does. Two servers over identical fakes get the
 //! same messages: one through an rmcp stdio session (handshake first, over an in-memory pipe,
 //! the same transport `prestissimo-mcp` runs on its stdin and stdout), the other one message at a time
-//! through [`prestissimo_mcp::dispatch::answer`], as prestissimo-relay answers claude.ai. Every answer, and every
+//! through [`prestissimo_mcp::dispatch::answer`], as the relay in the player answers claude.ai. Every answer, and every
 //! command the players were given, must be identical.
 
 mod common;

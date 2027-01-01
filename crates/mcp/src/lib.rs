@@ -1,5 +1,5 @@
-//! prestissimo-mcp as a library: the tools, the MCP server, and the claude.ai relay link, shared by the
-//! `prestissimo-mcp` (stdio) and `prestissimo-relay` binaries.
+//! prestissimo-mcp as a library: the tools, the MCP server, and the claude.ai relay link, shared by
+//! `prestissimo-mcp` (stdio) and the player (`prestissimo --headless`), which runs the relay.
 
 pub mod dispatch;
 pub mod player;

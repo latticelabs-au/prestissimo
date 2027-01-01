@@ -8,10 +8,13 @@
 //! - The PC sends `{"type":"ping"}` every 30 s; the Worker answers `{"type":"pong"}`. A link that
 //!   has said nothing for [`LinkSettings::silence_limit`] is taken as dead.
 //! - A dropped link is tried again after 1 s, doubling to 60 s, with jitter ([`backoff`]). A link
-//!   closed with code 4000 was replaced by another prestissimo-relay: this one waits the longest step.
+//!   closed with code 4000 was replaced by another link (another PC, or an older relay still
+//!   running): this one waits the longest step.
 //!
 //! relay.json is read again before each attempt and whenever it changes: a new secret or URL
-//! relinks at once, and a removed relay.json ends the link (and prestissimo-relay).
+//! relinks at once, and a removed relay.json ends the link (and the relay). The player stops its
+//! relay as it quits or hands over ([`Stop`]): the link is closed with code 1001 and not tried
+//! again.
 
 use super::config::{self, RelayConfig};
 use super::log::Log;
@@ -141,27 +144,88 @@ impl Default for LinkSettings {
 pub enum Ended {
     /// relay.json was removed (`prestissimo connect claude-web --remove`).
     Removed,
+    /// The relay was told to stop: the player quits or hands over to another ([`Stop`]).
+    Stopped,
+}
+
+/// The close code of a link the player closes as it quits or hands over ("going away").
+pub const GOING_AWAY: u16 = 1001;
+
+/// Tells a running relay to stop, from any thread, without waiting for it: the player's loop says
+/// so as it ends. A relay told to stop closes its link (code [`GOING_AWAY`]) and tries nothing
+/// more. Dropping the last [`Stopper`] stops the relay too.
+pub struct Stopper(tokio::sync::watch::Sender<bool>);
+
+impl Stopper {
+    pub fn stop(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// What a relay listens to for [`Stopper::stop`].
+#[derive(Clone)]
+pub struct Stop(Option<tokio::sync::watch::Receiver<bool>>);
+
+/// A stopper and what it stops.
+pub fn stop_signal() -> (Stopper, Stop) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    (Stopper(tx), Stop(Some(rx)))
+}
+
+impl Stop {
+    /// A stop that never comes (tests that end the relay by removing relay.json).
+    pub fn never() -> Stop {
+        Stop(None)
+    }
+
+    /// Whether the relay was told to stop (or its stopper is gone).
+    pub fn is_set(&self) -> bool {
+        match &self.0 {
+            Some(rx) => *rx.borrow() || rx.has_changed().is_err(),
+            None => false,
+        }
+    }
+
+    /// Returns once the relay is told to stop (or its stopper is gone); never, for [`Stop::never`].
+    pub async fn wait(&mut self) {
+        let Some(rx) = self.0.as_mut() else { return std::future::pending().await };
+        loop {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 enum LinkEnd {
     Dropped(String),
     Replaced,
     Changed,
+    Stopped,
 }
 
-/// Keeps the link up until relay.json is removed. `changes` gets a message whenever relay.json
-/// may have changed (None: no watch; relay.json is then read before each attempt only). An Err
-/// is a relay.json other accounts can open (or could while it was plain text), or one this
-/// account cannot decrypt: the relay refuses to run with it.
+/// Keeps the link up until relay.json is removed or the relay is told to stop (`stop`).
+/// `changes` gets a message whenever relay.json may have changed (None: no watch; relay.json is
+/// then read before each attempt only). An Err is a relay.json other accounts can open (or could
+/// while it was plain text), or one this account cannot decrypt: the relay refuses to run with
+/// it.
 pub async fn run_link(
     config_path: &Path,
     server: &AmServer,
     settings: &LinkSettings,
     mut changes: Option<mpsc::UnboundedReceiver<()>>,
     log: &Log,
+    mut stop: Stop,
 ) -> Result<Ended> {
     let mut attempt: u32 = 0;
     loop {
+        if stop.is_set() {
+            log.line(STOPPING);
+            return Ok(Ended::Stopped);
+        }
         let config = match config::load(config_path) {
             Ok(Some(c)) => Some(c),
             Ok(None) => {
@@ -180,13 +244,20 @@ pub async fn run_link(
         };
         if let Some(config) = config {
             let host = config.host().to_string();
-            match tokio::time::timeout(settings.connect_timeout, connect(&config)).await {
+            let attempt_link = tokio::select! {
+                attempted = tokio::time::timeout(settings.connect_timeout, connect(&config)) => attempted,
+                () = stop.wait() => {
+                    log.line(STOPPING);
+                    return Ok(Ended::Stopped);
+                }
+            };
+            match attempt_link {
                 Err(_) => log.line(&format!("no answer from {host} within {} s", settings.connect_timeout.as_secs())),
                 Ok(Err(why)) => log.line(&format!("could not link to {host}: {why}")),
                 Ok(Ok(link)) => {
                     log.line(&format!("linked to {host}"));
                     let since = Instant::now();
-                    let end = serve_link(link, server, settings, &config, config_path, &mut changes).await;
+                    let end = serve_link(link, server, settings, &config, config_path, &mut changes, &mut stop).await;
                     if since.elapsed() >= settings.stable_after {
                         attempt = 0;
                     }
@@ -196,8 +267,12 @@ pub async fn run_link(
                             attempt = 0;
                             continue;
                         }
+                        LinkEnd::Stopped => {
+                            log.line(STOPPING);
+                            return Ok(Ended::Stopped);
+                        }
                         LinkEnd::Replaced => {
-                            log.line("another prestissimo-relay took over the link (code 4000): trying again later");
+                            log.line("another link took over (code 4000): trying again later");
                             attempt = LONGEST;
                         }
                         LinkEnd::Dropped(why) => log.line(&format!("link dropped after {} s: {why}", since.elapsed().as_secs())),
@@ -211,6 +286,10 @@ pub async fn run_link(
         let changed = tokio::select! {
             _ = tokio::time::sleep(delay) => false,
             _ = next_change(&mut changes) => true,
+            () = stop.wait() => {
+                log.line(STOPPING);
+                return Ok(Ended::Stopped);
+            }
         };
         if changed {
             // A new relay.json (or none): look at it right away.
@@ -232,6 +311,9 @@ async fn next_change(changes: &mut Option<mpsc::UnboundedReceiver<()>>) {
     }
 }
 
+/// What the log says as the relay stops for the player.
+const STOPPING: &str = "the player is quitting or handing over: the relay stops";
+
 async fn serve_link(
     link: Link,
     server: &AmServer,
@@ -239,6 +321,7 @@ async fn serve_link(
     current: &RelayConfig,
     config_path: &Path,
     changes: &mut Option<mpsc::UnboundedReceiver<()>>,
+    stop: &mut Stop,
 ) -> LinkEnd {
     let (mut sink, mut stream) = link.split();
     let (out, mut replies) = mpsc::channel::<String>(256);
@@ -306,6 +389,12 @@ async fn serve_link(
                 let bye = CloseFrame { code: CloseCode::Normal, reason: "relay.json changed".into() };
                 let _ = tokio::time::timeout(Duration::from_secs(2), sink.send(Message::Close(Some(bye)))).await;
                 return LinkEnd::Changed;
+            }
+            () = stop.wait() => {
+                // The Worker hears at once that this PC went, rather than when the link times out.
+                let bye = CloseFrame { code: CloseCode::from(GOING_AWAY), reason: "Prestissimo is quitting".into() };
+                let _ = tokio::time::timeout(Duration::from_secs(1), sink.send(Message::Close(Some(bye)))).await;
+                return LinkEnd::Stopped;
             }
         }
     }

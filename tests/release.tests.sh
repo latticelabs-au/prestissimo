@@ -127,7 +127,7 @@ printf '# Vendored code\n\nFiles under the MPL.\n' > "$fake_repo/crates/media/NO
 printf '{"name":"relay"}\n' > "$fake_repo/relay/package.json"
 printf 'export default {};\n' > "$fake_repo/relay/src/index.ts"
 printf 'SECRET=1\n' > "$fake_repo/relay/.dev.vars.example"
-for program in prestissimo prestissimo-engine prestissimo-mcp prestissimo-relay; do
+for program in prestissimo prestissimo-engine prestissimo-mcp prestissimo-start; do
   printf 'MZ stand-in for %s\n' "$program" > "$work/programs/$program.exe"
 done
 git -C "$fake_repo" init -q
@@ -147,7 +147,7 @@ names_of() { # the zip's names, one a line, sorted
 }
 
 check "package: a repository packages" package "$fake_repo" "$work/out"
-expected_names=$(printf '%s\n' LICENSE NOTICE-MPL.md README.md install.ps1 prestissimo-engine.exe prestissimo-mcp.exe prestissimo-relay.exe prestissimo.exe relay/.dev.vars.example relay/package.json relay/src/index.ts | LC_ALL=C sort)
+expected_names=$(printf '%s\n' LICENSE NOTICE-MPL.md README.md install.ps1 prestissimo-engine.exe prestissimo-mcp.exe prestissimo-start.exe prestissimo.exe relay/.dev.vars.example relay/package.json relay/src/index.ts | LC_ALL=C sort)
 actual_names=$(names_of "$work/out/prestissimo-windows-x64.zip" | LC_ALL=C sort)
 if [ "$actual_names" = "$expected_names" ]; then
   pass "package: the zip holds the four programs, the five files and the tracked relay files, no node_modules, no .dev.vars"
@@ -197,9 +197,11 @@ else
   cat "$work/real-out.log"
 fi
 real_names=$(names_of "$work/real-out/prestissimo-windows-x64.zip")
-for needed in prestissimo.exe prestissimo-engine.exe prestissimo-mcp.exe prestissimo-relay.exe install.ps1 README.md LICENSE NOTICE-MPL.md relay/package.json; do
+for needed in prestissimo.exe prestissimo-engine.exe prestissimo-mcp.exe prestissimo-start.exe install.ps1 README.md LICENSE NOTICE-MPL.md relay/package.json; do
   if printf '%s\n' "$real_names" | grep -qx "$needed"; then pass "real: the zip holds $needed"; else flunk "real: the zip lacks $needed"; fi
 done
+# The claude.ai relay runs inside the player: the zip carries no program of its own for it.
+if printf '%s\n' "$real_names" | grep -qx 'prestissimo-relay.exe'; then flunk "real: the zip still holds prestissimo-relay.exe"; else pass "real: the zip holds no prestissimo-relay.exe"; fi
 if printf '%s\n' "$real_names" | grep -q 'node_modules'; then flunk "real: the zip holds node_modules"; else pass "real: the zip holds no node_modules"; fi
 tracked_relay=$(git ls-files relay | LC_ALL=C sort)
 zipped_relay=$(printf '%s\n' "$real_names" | grep '^relay/' | LC_ALL=C sort)

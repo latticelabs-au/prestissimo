@@ -112,7 +112,7 @@ fn heard_at(lines: &[String], kind: &str) -> Vec<usize> {
 fn run_player<E: EngineLink>(app: App<FakeCatalog, E>) -> anyhow::Result<player::Exit> {
     let link = WindowLink::new();
     let terminal = Terminal::new(WindowBackend::new(link.clone()))?;
-    player::run(app, terminal, Parts { link, state_path: None, queue_path: None, media_keys: None, after_first_pass: None })
+    player::run(app, terminal, Parts { link, state_path: None, queue_path: None, media_keys: None, after_first_pass: None, on_loop_end: None })
 }
 
 /// A headless player with the folder's stand-in running, loaded as `add_dll_plugins` loads it,
@@ -1407,4 +1407,89 @@ fn a_new_build_prepares_nothing_for_a_player_that_does_not_say_its_build() {
     assert!(matches!(started, PlayerStart::OlderWindow), "{started:?}");
     assert!(heard.is_empty() && commands(&new).is_empty(), "nothing was prepared: {heard:?} {:?}", commands(&new));
     assert!(took < Duration::from_secs(1), "the refusal came after {took:?}");
+}
+
+/// The claude.ai relay goes with the player that serves the pipe, as the player's start wires it
+/// (`main.rs`): it starts after the player's first frame and is told to stop as its loop ends.
+/// In a take-over, the player that hands over stops its relay before it lets the pipe go, and the
+/// player that took over starts its own only after that, once its own first frame is out. The
+/// relay here is a record of when each was told.
+#[test]
+fn the_relay_stops_as_a_player_hands_over_and_starts_in_the_player_that_took_over() {
+    type Events = Arc<Mutex<Vec<&'static str>>>;
+    let name = unique_name();
+    let events: Events = Arc::default();
+    // Runs a player's loop, as `--headless` does, with a relay told to start and stop.
+    fn run_with_relay(app: TestApp, events: &Events, started: &'static str, stopped: &'static str) -> anyhow::Result<player::Exit> {
+        let (on_start, on_stop) = (Arc::clone(events), Arc::clone(events));
+        let link = WindowLink::new();
+        let terminal = Terminal::new(WindowBackend::new(link.clone())).unwrap();
+        let parts = Parts {
+            link,
+            state_path: None,
+            queue_path: None,
+            media_keys: None,
+            after_first_pass: Some(Box::new(move |_: &mut TestApp| on_start.lock().unwrap().push(started))),
+            on_loop_end: Some(Box::new(move || on_stop.lock().unwrap().push(stopped))),
+        };
+        player::run(app, terminal, parts)
+    }
+
+    // The headless player of the other build, with its relay running.
+    let (ready, is_ready) = channel();
+    let headless = {
+        let name = name.clone();
+        let events = Arc::clone(&events);
+        std::thread::spawn(move || {
+            let (n, inbox) = inbox();
+            let serving = control::serve_player_on(&name, n.clone(), WindowLink::new()).unwrap();
+            let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+            app.set_inbox(inbox);
+            app.set_headless();
+            app.set_build(SERVING);
+            assert_eq!(app.handle_control(ControlRequest::Play { songs: ten_songs(), start: 0 }), ControlResponse::Ok);
+            ready.send(()).unwrap();
+            let exit = run_with_relay(app, &events, "old relay started", "old relay stopped");
+            // Its process would exit now, and the pipe with it.
+            events.lock().unwrap().push("old player let the pipe go");
+            serving.stop();
+            exit
+        })
+    };
+    is_ready.recv_timeout(Duration::from_secs(5)).expect("the headless player started");
+    let started = Instant::now();
+    while !events.lock().unwrap().contains(&"old relay started") {
+        assert!(started.elapsed() < Duration::from_secs(5), "the headless player's relay never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // A player of this build starts and takes over, then runs its loop, and is quit from its icon.
+    let (n, inbox) = inbox();
+    let PlayerStart::Serving { serving, handed } = control::start_player(&name, &n, STARTING, WindowLink::new()) else {
+        panic!("the starting player serves the pipe")
+    };
+    assert!(handed.is_some(), "the headless player handed over");
+    assert_eq!(headless.join().unwrap().unwrap(), player::Exit::HandedOver);
+    let mut app = App::new(FakeCatalog::demo(100), RecordingEngine::default(), Saved::default());
+    app.set_inbox(inbox);
+    app.set_build(STARTING);
+    let quitter = {
+        let (n, events) = (n.clone(), Arc::clone(&events));
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            while !events.lock().unwrap().contains(&"new relay started") {
+                assert!(started.elapsed() < Duration::from_secs(5), "the new player's relay never started");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            n.send(Update::Tray(prestissimo_tui::tray::TrayAction::Quit));
+        })
+    };
+    assert_eq!(run_with_relay(app, &events, "new relay started", "new relay stopped").unwrap(), player::Exit::Quit);
+    quitter.join().unwrap();
+    serving.stop();
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["old relay started", "old relay stopped", "old player let the pipe go", "new relay started", "new relay stopped"],
+        "one relay at a time, and the new player's after the old one stopped"
+    );
 }

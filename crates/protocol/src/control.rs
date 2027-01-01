@@ -1,6 +1,7 @@
 //! Remote control of a running player (`prestissimo --headless`, which a window shows) over a local named pipe,
 //! one JSON object per line: a [`ControlRequest`] in, a [`ControlResponse`] out. `prestissimo-mcp` uses it
-//! to let AI clients (Claude Code, Codex, Claude Desktop, claude.ai) drive playback.
+//! to let AI clients (Claude Code, Codex, Claude Desktop) drive playback. The claude.ai relay runs
+//! inside the player and hands the same requests to the player's loop without the pipe.
 //!
 //! Only player and queue operations go through the player: library search (SQLite, read
 //! concurrently), catalogue search and other Apple queries are done by the client itself, so the
@@ -116,6 +117,12 @@ pub enum ControlRequest {
         #[serde(default)]
         session: Option<u32>,
     },
+    /// claude.ai was just connected on this PC (`prestissimo connect claude-web` saved
+    /// relay.json): the player starts its claude.ai relay, which runs on threads of its own inside
+    /// the player while claude.ai is connected. A relay that runs already reads the new relay.json
+    /// by itself. The player answers [`ControlResponse::Ok`], or an error when it runs no relay (the
+    /// demo). A player too old to know the request answers that it could not read it.
+    StartRelay,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -278,6 +285,13 @@ mod tests {
         assert_eq!(serde_json::from_str::<ControlRequest>(&serde_json::to_string(&a).unwrap()).unwrap(), a);
         assert!(matches!(serde_json::from_str::<ControlRequest>(r#"{"op":"attach","build":"b","width":1,"height":1}"#).unwrap(), ControlRequest::Attach { open: None, session: None, .. }));
         assert!(matches!(serde_json::from_str::<ControlRequest>(r#"{"op":"attach","build":"b","width":1,"height":1,"session":3}"#).unwrap(), ControlRequest::Attach { session: Some(3), .. }));
+    }
+
+    #[test]
+    fn start_relay_round_trips_as_one_word() {
+        let line = serde_json::to_string(&ControlRequest::StartRelay).unwrap();
+        assert_eq!(line, r#"{"op":"start_relay"}"#);
+        assert_eq!(serde_json::from_str::<ControlRequest>(&line).unwrap(), ControlRequest::StartRelay);
     }
 
     #[test]

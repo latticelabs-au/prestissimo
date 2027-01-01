@@ -12,8 +12,9 @@
 //! encrypted as it is read, whoever could open it, so nobody has to sign in again and no secret
 //! stays in plain text. When other accounts could open that plain file, its secret may have been
 //! seen already: that is written down first, in a note beside it (`<name>.exposed`), which
-//! [`may_have_been_seen`] reads, so the program that uses the secret can act on it (prestissimo-relay
-//! refuses such a relay.json until `prestissimo connect claude-web` makes new secrets). Saving a new
+//! [`may_have_been_seen`] reads, so the program that uses the secret can act on it (the claude.ai
+//! relay in the player refuses such a relay.json until `prestissimo connect claude-web` makes new
+//! secrets). Saving a new
 //! secret removes the note, before the new file takes the old one's place: a save that fails leaves
 //! the old secret and its note as they were, and one that is reported saved has no note beside it.
 //!

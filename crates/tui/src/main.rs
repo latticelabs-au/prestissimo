@@ -41,6 +41,12 @@
 //!
 //! `prestissimo plugin install, update, remove and list` manage that folder (see
 //! [`prestissimo_tui::plugin_cli`]).
+//!
+//! The player that serves the control pipe also runs the claude.ai relay while claude.ai is
+//! connected ([`prestissimo_tui::relay`]): on threads of its own, started after its first frame as
+//! the plugins are, and stopped as its loop ends. With claude.ai connected, Windows starts the
+//! player at sign-in (`prestissimo-start`, which starts `prestissimo --headless --at-sign-in`); such
+//! a player starts quietly (see [`control::PlayerFlags::at_sign_in`]).
 
 use prestissimo_protocol::Event;
 use prestissimo_tui::control::{self, HandedOver, PlayerStart};
@@ -170,7 +176,7 @@ fn begin<C: Catalog, E: EngineLink>(app: &mut App<C, E>, handed: Option<&HandedO
 /// the pipe is served, and `flags.open` the plugin whose mode the window that started this player
 /// opens in.
 fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
-    let control::PlayerFlags { ready, open } = flags;
+    let control::PlayerFlags { ready, open, at_sign_in } = flags;
     // A window started this player, and attaches as soon as the pipe is served: its first frame is
     // the player's first frame (see [`App::expect_window`]).
     let window_started_it = ready.is_some();
@@ -261,7 +267,8 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         if window_started_it {
             app.expect_window();
         }
-        return launch(app, Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on: open });
+        // The demo runs no claude.ai relay: its songs are not Apple Music's.
+        return launch(app, Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on: open, quiet: at_sign_in, relay: None });
     }
 
     let lib_path = prestissimo_library::default_path();
@@ -296,14 +303,17 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     }
     // Started for a window that opens in a plugin's mode: Apple Music's sign-in and library sync
     // wait for its own mode. The plugin loads after the first frame ([`launch`]); should it not,
-    // Apple Music's mode is what is on screen, and the sync is let go then.
+    // Apple Music's mode is what is on screen, and the sync is let go then. A player started at
+    // sign-in for claude.ai waits the same way, for a window that shows Apple Music's mode: nobody
+    // asked for music yet, so no sign-in window opens and no sync runs as Windows starts.
     let plugin_start = open.is_some();
+    let quiet = plugin_start || at_sign_in;
     // Warm the engine right away, silently: Windows' protected playback path takes seconds to
     // warm up the first time, and this pays that before the first Play instead of on it (unless
     // Settings turned the warm-up off). With a song handed over, it waits for that song
     // (see launch), so it never starts the engine for nothing. A window that attaches warms a
-    // stopped engine too.
-    if saved.warm_up && handed.is_none() {
+    // stopped engine too. A player started at sign-in warms nothing until then.
+    if saved.warm_up && handed.is_none() && !at_sign_in {
         app.enable_auto_warm();
     }
     // The song under the cursor is prepared too, so Enter on it starts like a skip to the next
@@ -357,16 +367,17 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     app.set_settings_worker(move |request| {
         let _ = settings.send(request);
     });
-    let sync = !plugin_start && (empty || stale);
-    if plugin_start {
+    let sync = !quiet && (empty || stale);
+    if quiet {
         // Apple Music's library sync (at launch and by the clock) waits until Apple Music's mode
-        // first comes on screen: a start straight into a plugin asks nothing of Apple Music.
+        // first comes on screen: a start straight into a plugin, or at sign-in, asks nothing of
+        // Apple Music.
         app.defer_library_sync(empty || stale);
     }
     if empty && sync {
         app.set_status("Syncing your Apple Music library...");
     }
-    let (lyrics, resync) = start_background(notifier.clone(), lib_path, sync, plugin_start);
+    let (lyrics, resync) = start_background(notifier.clone(), lib_path, sync, quiet);
     // Settings' Sync now and Auto sync take the same path; the timer sleeps until a sync is due.
     // The one player syncs by the clock: it is the one that has the library.
     let (now, timed) = (resync.clone(), resync.clone());
@@ -388,7 +399,21 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     app.set_lyrics_fetcher(move |id| {
         let _ = lyrics.send(id);
     });
-    launch(app, Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on: open })
+    // The claude.ai relay: nothing runs until it starts after the first frame ([`launch`]), and
+    // then only while claude.ai is connected. `prestissimo connect claude-web` asks for it too.
+    let relay = prestissimo_tui::relay::host(notifier.clone());
+    {
+        let relay = relay.clone();
+        app.set_relay_starter(move || {
+            relay.start();
+        });
+    }
+    {
+        // A player that runs the relay is there for claude.ai: it never exits idle.
+        let relay = relay.clone();
+        app.set_relay_running(move || relay.running());
+    }
+    launch(app, Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on: open, quiet: at_sign_in, relay: Some(relay) })
 }
 
 /// The saved state the player starts with: the volume, Autoplay, the sidebar and Settings' choices
@@ -411,11 +436,16 @@ struct Launch {
     handed: Option<HandedOver>,
     /// The plugin whose mode the player starts in (`--open`), once its plugins have loaded.
     start_on: Option<String>,
+    /// Started at sign-in: no warm-up until a window opens or something plays.
+    quiet: bool,
+    /// The claude.ai relay: started after the first frame, stopped as the loop ends. None for the
+    /// demo.
+    relay: Option<prestissimo_mcp::relay::host::Host>,
 }
 
 /// Runs the built app as the player: its one loop draws for whichever window attaches to its link.
 fn launch<C: Catalog + 'static, E: EngineLink + 'static>(mut app: App<C, E>, start: Launch) -> anyhow::Result<()> {
-    let Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on } = start;
+    let Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on, quiet, relay } = start;
     // A copy the player could not make on the clipboard (or that went to another Windows session's
     // clipboard than the window's) goes to the window's terminal (OSC 52): the link queues it for
     // the window's writer, and never waits.
@@ -428,7 +458,8 @@ fn launch<C: Catalog + 'static, E: EngineLink + 'static>(mut app: App<C, E>, sta
     // handed over, follows it. What could not load goes to headless.log, which Settings shows
     // too, once a window opens.
     let places = plugin_places(&state_path);
-    let warm = app.saved().warm_up;
+    let warm = app.saved().warm_up && !quiet;
+    let stopping = relay.clone();
     let parts = Parts {
         link: link.clone(),
         state_path: Some(state_path),
@@ -442,7 +473,15 @@ fn launch<C: Catalog + 'static, E: EngineLink + 'static>(mut app: App<C, E>, sta
             if warm {
                 app.enable_auto_warm();
             }
+            // The relay starts on a thread of its own, and reads relay.json there: with claude.ai
+            // not connected it ends at once.
+            if let Some(relay) = relay {
+                relay.start();
+            }
         })),
+        // It stops as the loop ends (the player quits or hands over), without being waited for: the
+        // player that takes over starts its own.
+        on_loop_end: stopping.map(|relay| Box::new(move || relay.stop()) as Box<dyn FnOnce()>),
     };
     let terminal = Terminal::new(WindowBackend::new(link))?;
     player::run(app, terminal, parts).map(|_| ())
@@ -462,7 +501,7 @@ fn log_headless(what: &str) {
 /// sign-in window closed, or offline): a later resync (Sync now after Sign in again, say) connects
 /// then. Its clients are made afresh once the sign-in changed ([`Kept`]), so a sync after a
 /// sign-out never syncs the old account.
-fn start_background(n: Notifier, lib_path: PathBuf, sync: bool, plugin_start: bool) -> (mpsc::Sender<String>, mpsc::Sender<()>) {
+fn start_background(n: Notifier, lib_path: PathBuf, sync: bool, quiet: bool) -> (mpsc::Sender<String>, mpsc::Sender<()>) {
     let (tx, requests) = mpsc::channel::<String>();
     let (resync, resyncs) = mpsc::channel::<()>();
     std::thread::Builder::new()
@@ -471,9 +510,9 @@ fn start_background(n: Notifier, lib_path: PathBuf, sync: bool, plugin_start: bo
             let mut client: Kept<prestissimo_apple::Client> = Kept::default();
             // Not signed in, or Apple refused the sign-in: wait for Apple's sign-in window, then go on.
             let first = loop {
-                // A start in a plugin's mode needs no Apple Music sign-in. A later
-                // library sync or lyrics request can open its own client.
-                if plugin_start {
+                // A start in a plugin's mode, or at sign-in, needs no Apple Music sign-in. A
+                // later library sync or lyrics request can open its own client.
+                if quiet {
                     break None;
                 }
                 match client.take_or(prestissimo_apple::Client::new) {

@@ -1,13 +1,16 @@
-//! What prestissimo-relay asks of Windows, through plain Win32 calls (this crate has no Windows
-//! bindings): one prestissimo-relay per user, and word when relay.json changes. Who may open a file
-//! is prestissimo-secrets' rule, the one every secret file is written by.
+//! What the relay asks of Windows, through plain Win32 calls (this crate has no Windows bindings):
+//! one relay per user, and word when relay.json changes. Who may open a file is
+//! prestissimo-secrets' rule, the one every secret file is written by.
 
 pub use prestissimo_secrets::owner_only::{create_new as create_owner_only, is_owner_only, owner_only, user_sid};
 #[cfg(windows)]
 pub use prestissimo_secrets::owner_only::create_with_sddl;
 
-/// The name of prestissimo-relay's single-instance mutex for the current user:
-/// `Local\prestissimo-relay-<SID>` (`prestissimo connect claude-web --remove` waits on the same name).
+/// The name of the relay's single-instance mutex for the current user:
+/// `Local\prestissimo-relay-<SID>`, held by the relay's thread in the player while it runs
+/// (`prestissimo connect claude-web --remove` waits on the same name). Releases before the relay
+/// moved into the player held it in `prestissimo-relay.exe`, so one of those still running keeps
+/// the link to itself.
 pub fn instance_name() -> String {
     let who = user_sid().unwrap_or_else(|_| {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
@@ -46,6 +49,8 @@ mod windows_impl {
         ) -> Handle;
         fn CloseHandle(handle: Handle) -> i32;
         fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> Handle;
+        fn ReleaseMutex(handle: Handle) -> i32;
+        fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
         fn GetLastError() -> u32;
         fn ReadDirectoryChangesW(
             directory: Handle,
@@ -69,27 +74,36 @@ mod windows_impl {
     const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x10;
     const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x80;
 
     fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(Some(0)).collect()
     }
 
-    /// Held for as long as this prestissimo-relay runs; the mutex goes with the process.
+    /// Held for as long as the relay runs. Dropped on the thread that made it, it releases the
+    /// mutex, so whoever waits on it wakes at once; that thread ending, or the process, lets it go
+    /// too (abandoned).
     pub struct SingleInstance(Handle);
 
-    // SAFETY: a mutex handle may be closed from any thread.
+    // SAFETY: a mutex handle may be closed from any thread (it is released only by the thread
+    // that owns it; ReleaseMutex on another fails and changes nothing).
     unsafe impl Send for SingleInstance {}
 
     impl Drop for SingleInstance {
         fn drop(&mut self) {
-            // SAFETY: our handle, closed once.
-            unsafe { CloseHandle(self.0) };
+            // SAFETY: our handle, released (when this thread owns it) and closed once.
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
         }
     }
 
-    /// The named mutex `name`, unless another process has it already (Ok(None)). This thread
-    /// owns it until it ends, so a process waiting on it (`prestissimo connect claude-web --remove`)
-    /// wakes when prestissimo-relay exits, without polling.
+    /// The named mutex `name`, unless another thread or process has it already (Ok(None)). The
+    /// calling thread owns it until the guard is dropped there or the thread ends, so a process
+    /// waiting on it (`prestissimo connect claude-web --remove`) wakes when the relay stops,
+    /// without polling.
     pub fn single_instance(name: &str) -> io::Result<Option<SingleInstance>> {
         let wide_name = wide(OsStr::new(name));
         // SAFETY: a NUL-terminated name; the handle is owned by the returned guard.
@@ -101,8 +115,16 @@ mod windows_impl {
                 return if err == ERROR_ACCESS_DENIED { Ok(None) } else { Err(io::Error::from_raw_os_error(err as i32)) };
             }
             if err == ERROR_ALREADY_EXISTS {
-                CloseHandle(h);
-                return Ok(None);
+                // Opened, not owned (initial ownership is not taken for a mutex that exists):
+                // another holds it, or nobody does and someone only has it open (a look at whether
+                // the relay runs, or a wait for it to stop that ended). Taken when nobody holds it.
+                match WaitForSingleObject(h, 0) {
+                    WAIT_OBJECT_0 | WAIT_ABANDONED => return Ok(Some(SingleInstance(h))),
+                    _ => {
+                        CloseHandle(h);
+                        return Ok(None);
+                    }
+                }
             }
             Ok(Some(SingleInstance(h)))
         }
@@ -256,9 +278,49 @@ mod windows_impl {
         fn one_instance_per_name() {
             let name = format!("Local\\prestissimo-relay-test-{}-{:?}", std::process::id(), std::thread::current().id());
             let first = single_instance(&name).unwrap().expect("the first one runs");
-            assert!(single_instance(&name).unwrap().is_none(), "a second one does not");
+            // Another thread of the same process does not (the relay runs in the player now, and
+            // any other process would be told the same).
+            let other = name.clone();
+            assert!(std::thread::spawn(move || single_instance(&other).unwrap().is_none()).join().unwrap(), "a second one does not");
             drop(first);
             assert!(single_instance(&name).unwrap().is_some(), "once the first is gone, another may run");
+            // A holder on a thread that drops it while the thread goes on: it is free at once.
+            let (held, release) = (std::sync::mpsc::channel::<()>(), std::sync::mpsc::channel::<()>());
+            let (held_tx, held_rx) = held;
+            let (release_tx, release_rx) = release;
+            let n = name.clone();
+            let holder = std::thread::spawn(move || {
+                let guard = single_instance(&n).unwrap().expect("free");
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                drop(guard);
+                held_tx.send(()).unwrap();
+                // The thread goes on after the drop.
+                release_rx.recv().unwrap();
+            });
+            held_rx.recv().unwrap();
+            assert!(single_instance(&name).unwrap().is_none(), "held by the other thread");
+            release_tx.send(()).unwrap();
+            held_rx.recv().unwrap();
+            assert!(single_instance(&name).unwrap().is_some(), "released by the drop, while that thread still runs");
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            // A mutex someone only has open (a look at whether the relay runs) is taken all the same.
+            let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: a NUL-terminated name; the handle is closed below.
+            let looking = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+            assert!(!looking.is_null());
+            let taken = single_instance(&name).unwrap();
+            assert!(taken.is_some(), "a mutex nobody holds is taken though it is open elsewhere");
+            assert!(std::thread::spawn({
+                let n = name.clone();
+                move || single_instance(&n).unwrap().is_none()
+            })
+            .join()
+            .unwrap(), "and then it is held");
+            drop(taken);
+            // SAFETY: the handle made above, closed once.
+            unsafe { CloseHandle(looking) };
         }
 
         #[test]

@@ -31,7 +31,7 @@ import zipfile
 from pathlib import Path
 
 PACKAGE = "prestissimo-windows-x64.zip"
-PROGRAMS = ("prestissimo.exe", "prestissimo-engine.exe", "prestissimo-mcp.exe", "prestissimo-relay.exe")
+PROGRAMS = ("prestissimo.exe", "prestissimo-engine.exe", "prestissimo-mcp.exe", "prestissimo-start.exe")
 # Taken as they are from the committed revision.
 ROOT_FILES = ("install.ps1", "README.md", "LICENSE")
 NOTICE_SOURCE = "crates/media/NOTICE.md"

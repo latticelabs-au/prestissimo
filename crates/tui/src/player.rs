@@ -109,6 +109,10 @@ pub struct Parts<C, E> {
     /// later, and is waited for, see [`ATTACH_WAIT`]). The plugins load here, and what a player of
     /// another build handed over is taken on.
     pub after_first_pass: Option<Box<dyn FnOnce(&mut App<C, E>)>>,
+    /// Runs once, the moment the loop ends (the app quit, idled out or handed over), before the
+    /// plugins quit and the engine shuts down: the claude.ai relay is told to stop here, and must
+    /// not wait for it.
+    pub on_loop_end: Option<Box<dyn FnOnce()>>,
 }
 
 /// What the loop did, for tests: frames drawn, wake-ups, progress ticks, state file writes, and
@@ -217,7 +221,8 @@ fn wire<C: Catalog, E: EngineLink>(app: &mut App<C, E>, link: &WindowLink) -> Wi
 /// Remote control reaches it through the app's inbox: set one with [`App::set_inbox`] and serve
 /// the matching notifier with [`crate::control::start_player`].
 ///
-/// As it goes, the window attached is told ([`Bye::Quit`], or [`Bye::Replaced`] when a player of
+/// As it goes, what goes with the loop is told ([`Parts::on_loop_end`]: the claude.ai relay), the
+/// window attached is told ([`Bye::Quit`], or [`Bye::Replaced`] when a player of
 /// another build took over), the state is written (unless the
 /// player handed over: the player that took over keeps it), the terminal drops (a backend that
 /// owns a console gives it back then, at once), the app drops (its engine shuts down and each
@@ -237,6 +242,11 @@ where
     let wiring = wire(&mut app, &parts.link);
     let mut keeper = Keeper::new(parts.queue_path.take());
     let result = pass_loop(&mut app, &mut terminal, &wiring, &mut parts, idle_exit, &mut keeper).map(|stats| stats.exit);
+    // What goes with the loop is told now (the claude.ai relay), not after the plugins have quit
+    // and the engine has exited: the player that takes over starts its own.
+    if let Some(end) = parts.on_loop_end.take() {
+        end();
+    }
     // The icon by the clock goes as the loop ends, not after the plugins have quit and the engine
     // has exited (which can take a few seconds): a player that quit shows no icon to click.
     drop(parts.media_keys.take());
@@ -370,9 +380,10 @@ where
         let now = Instant::now();
         keeper.note(app, now);
         keeper.hand_over_if_due(app, now);
-        // A window open, a plugin playing (through the player service, or its own audio) and the
-        // icon by the clock showing all count: nobody then needs the player to exit.
-        let busy = matches!(app.player().state, PlayState::Playing | PlayState::Loading) || app.plugin_heard() || attached || app.icon_shown();
+        // A window open, a plugin playing (through the player service, or its own audio), the
+        // icon by the clock showing and the claude.ai relay running all count: nobody then needs
+        // the player to exit.
+        let busy = matches!(app.player().state, PlayState::Playing | PlayState::Loading) || app.plugin_heard() || attached || app.icon_shown() || app.relay_runs();
         let activity = app.inbox_ref().is_some_and(|inbox| inbox.take_activity());
         if busy || activity {
             idle_since = None;
@@ -502,7 +513,7 @@ mod tests {
     }
 
     fn parts<C, E>(link: &WindowLink) -> Parts<C, E> {
-        Parts { link: link.clone(), state_path: None, queue_path: None, media_keys: None, after_first_pass: None }
+        Parts { link: link.clone(), state_path: None, queue_path: None, media_keys: None, after_first_pass: None, on_loop_end: None }
     }
 
     /// The loop as `run` runs it, without its end: what the app is left in can be looked at.
@@ -1155,6 +1166,120 @@ mod tests {
         assert!(exited >= Duration::from_millis(800), "the plugin held the exit up: {exited:?}");
         assert!(matches!(answered, Err(RecvTimeoutError::Disconnected)), "{answered:?}");
         assert!(waited < Duration::from_millis(50), "told at once, while the player was still exiting: {waited:?}");
+    }
+
+    /// What goes with the loop (the claude.ai relay) is told as the loop ends, however it ends,
+    /// before the plugins quit: a player that quits, idles out or hands over stops its relay at
+    /// once, and the player that takes over starts its own.
+    #[test]
+    fn what_goes_with_the_loop_is_told_as_it_ends_before_the_plugins_quit() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Quit,
+            Idle,
+            HandedOver,
+        }
+        for end in [End::Quit, End::Idle, End::HandedOver] {
+            let (mut app, n) = app_with_inbox(10);
+            app.set_headless();
+            app.set_build("a");
+            app.add_plugin(Box::new(SlowToQuit(Duration::from_millis(400))), &n);
+            let told: Arc<std::sync::Mutex<Vec<Instant>>> = Arc::default();
+            let recorded = Arc::clone(&told);
+            let link = WindowLink::new();
+            let terminal = Terminal::new(WindowBackend::new(link.clone())).unwrap();
+            let asker = match end {
+                End::Quit => {
+                    quit_from_icon(&n);
+                    None
+                }
+                End::Idle => None,
+                End::HandedOver => {
+                    let n = n.clone();
+                    Some(std::thread::spawn(move || {
+                        let (reply, answer) = mpsc::channel();
+                        n.send(Update::HandOver { claim: crate::control::HandOverClaim::new(), build: Some("b".into()), reply });
+                        let answer = answer.recv_timeout(Duration::from_secs(5)).expect("the loop answers");
+                        assert!(matches!(answer, ControlResponse::HandedOver { .. }), "{answer:?}");
+                        n.send(Update::HandOverSent);
+                    }))
+                }
+            };
+            let parts = Parts { on_loop_end: Some(Box::new(move || recorded.lock().unwrap().push(Instant::now()))), ..parts(&link) };
+            let t = Instant::now();
+            let exit = run_for(app, terminal, parts, Duration::from_millis(150)).unwrap();
+            let exited = Instant::now();
+            if let Some(asker) = asker {
+                asker.join().unwrap();
+            }
+            let told = told.lock().unwrap().clone();
+            assert_eq!(told.len(), 1, "told once ({end:?})");
+            let expected = match end {
+                End::Quit => Exit::Quit,
+                End::Idle => Exit::Idle,
+                End::HandedOver => Exit::HandedOver,
+            };
+            assert_eq!(exit, expected);
+            // The plugin takes 400 ms to quit, and that comes after.
+            assert!(exited.duration_since(told[0]) >= Duration::from_millis(350), "told before the plugins quit ({end:?}): {:?}", exited.duration_since(told[0]));
+            let limit = if end == End::Idle { Duration::from_millis(150 + 150) } else { Duration::from_millis(150) };
+            assert!(told[0].duration_since(t) < limit, "told as the loop ended ({end:?}): {:?}", told[0].duration_since(t));
+        }
+    }
+
+    /// A player whose icon could not be added exits idle, but not while it runs the claude.ai
+    /// relay: it is there for claude.ai, as a player with an icon is there for whoever clicks it.
+    #[test]
+    fn a_player_that_runs_the_relay_never_exits_idle() {
+        let (mut app, n) = app_with_inbox(10);
+        let relay = Arc::new(AtomicBool::new(true));
+        let running = Arc::clone(&relay);
+        app.set_relay_running(move || running.load(Ordering::SeqCst));
+        let link = WindowLink::new();
+        let mut term = terminal(120, 40);
+        let ends = {
+            let relay = Arc::clone(&relay);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                // relay.json goes, and with it the relay; the loop hears of it at its next wake.
+                relay.store(false, Ordering::SeqCst);
+                n.send(Update::Status("the relay stopped".into()));
+            })
+        };
+        let t = Instant::now();
+        let stats = drive(&mut app, &mut term, parts(&link), Duration::from_millis(100));
+        let took = t.elapsed();
+        ends.join().unwrap();
+        assert_eq!(stats.exit, Exit::Idle);
+        assert!(took >= Duration::from_millis(550), "it idled out while the relay ran: {took:?}");
+        assert!(stats.wakes <= 3, "no timer while it waited: {stats:?}");
+    }
+
+    /// `prestissimo connect claude-web` asks the player to start its claude.ai relay: the loop
+    /// hands the request to what starts it, which never waits, and answers Ok. A player that runs
+    /// none (the demo) says so.
+    #[test]
+    fn a_request_to_start_the_relay_reaches_its_starter_through_the_loop() {
+        let (mut app, n) = app_with_inbox(10);
+        let started = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&started);
+        app.set_relay_starter(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let link = WindowLink::new();
+        let mut term = terminal(120, 40);
+        let client = std::thread::spawn(move || {
+            let answers = [ask(&n, ControlRequest::StartRelay), ask(&n, ControlRequest::StartRelay)];
+            quit_from_icon(&n);
+            answers
+        });
+        let stats = drive(&mut app, &mut term, parts(&link), NEVER);
+        assert_eq!(client.join().unwrap(), [ControlResponse::Ok, ControlResponse::Ok]);
+        assert_eq!(started.load(Ordering::SeqCst), 2, "asked twice: the relay's host runs one relay however often it is asked");
+        assert_eq!(stats.exit, Exit::Quit);
+
+        let (mut demo, _) = app_with_inbox(10);
+        assert_eq!(demo.handle_control(ControlRequest::StartRelay), ControlResponse::Error { message: crate::app::NO_RELAY.into() });
     }
 
     /// A plugins folder for a test, under the temp folder, with a copy of the stand-in plugin's
@@ -1973,7 +2098,7 @@ mod tests {
                 app.set_headless();
                 app.set_build("b");
                 let terminal = Terminal::new(WindowBackend::new(link.clone())).unwrap();
-                run(app, terminal, Parts { link, state_path: None, queue_path: None, media_keys: None, after_first_pass: None })
+                run(app, terminal, Parts { link, state_path: None, queue_path: None, media_keys: None, after_first_pass: None, on_loop_end: None })
             })
         };
         let (done, finished) = mpsc::channel();

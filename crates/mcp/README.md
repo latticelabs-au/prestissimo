@@ -6,8 +6,8 @@ skip, seek, change the volume, look at the queue, and search your library or the
 catalogue.
 
 It speaks MCP over stdio. The client starts it; you never run it by hand. For claude.ai (web and
-mobile), `prestissimo-relay` serves the same tools through a relay in your own Cloudflare account; see
-"claude.ai: prestissimo-relay" below.
+mobile), the player itself serves the same tools through a relay in your own Cloudflare account,
+with this crate's relay link; see "claude.ai: the relay in the player" below.
 
 ## How it works
 
@@ -62,13 +62,13 @@ When both `query` and `catalog_id` are given, `catalog_id` is used.
 ## Install
 
 `install.ps1` at the repository root builds everything and puts `prestissimo`, `prestissimo-engine`, `prestissimo-mcp`
-and `prestissimo-relay` on your PATH; see docs/setup.md. To build by hand, from the repository root:
+and `prestissimo-start` on your PATH; see docs/setup.md. To build by hand, from the repository root:
 
 ```powershell
 .\build.ps1 build --release
 ```
 
-This puts `prestissimo.exe`, `prestissimo-engine.exe`, `prestissimo-mcp.exe` and `prestissimo-relay.exe` together in
+This puts `prestissimo.exe`, `prestissimo-engine.exe`, `prestissimo-mcp.exe` and `prestissimo-start.exe` together in
 `target\release`. Keep them in one folder (or set `PRESTISSIMO_PLAYER` to the full path of `prestissimo.exe`).
 
 ## Register it
@@ -122,12 +122,13 @@ Claude Desktop:
 
 Backslashes are doubled in JSON.
 
-## claude.ai: prestissimo-relay
+## claude.ai: the relay in the player
 
 claude.ai calls connectors from Anthropic's servers, so it reaches prestissimo through a relay Worker
 (`relay/`) that each user deploys to their own Cloudflare account; `prestissimo connect claude-web` does it
-all (docs/setup.md). `prestissimo-relay.exe` is the PC end, built from this crate (`src/bin/prestissimo-relay.rs`,
-`src/relay/`), against the fixed wire contract in docs/remote-mcp.md:
+all (docs/setup.md). The PC end is this crate's `src/relay/`, run by the player (`prestissimo
+--headless`) on threads of its own while claude.ai is connected (`relay::host::Host`; there is no
+program of its own for it), against the fixed wire contract in docs/remote-mcp.md:
 
 - It reads `%APPDATA%\prestissimo\relay.json` (the Worker's address and the relay secret, encrypted to
   the Windows account with DPAPI) and refuses to run when other accounts can open that file, or when
@@ -140,21 +141,24 @@ all (docs/setup.md). `prestissimo-relay.exe` is the PC end, built from this crat
   as a bearer token (TLS with the Mozilla roots; plain `ws://` only for a Worker on this PC, such
   as `wrangler dev`). It sends `{"type":"ping"}` every 30 seconds, takes a link that has said
   nothing for 75 seconds as dead, and reconnects after 1 second, doubling to 60, with jitter. A
-  link closed with code 4000 (replaced by another prestissimo-relay) waits the longest step.
+  link closed with code 4000 (replaced by another link) waits the longest step. The player tells
+  it to stop as the player quits or hands over (`link::Stop`): the link is closed with code 1001.
 - Each `{"type":"rpc","id":...,"message":...}` is answered on its own, with the same id, by the
   same handler the stdio server runs (`src/dispatch.rs`: the message is fed to a fresh rmcp
   service over an in-memory pipe, served without a handshake), so tools, results, errors and
   protocol version negotiation are exactly those of stdio. Notifications get no answer; frames
   that are not part of the contract are ignored. At most 16 messages are worked on at once.
-- It starts the player when a playback tool needs one, as prestissimo-mcp does (`prestissimo.exe` next to it).
-- One runs per user (the mutex `Local\prestissimo-relay-<SID>`). It watches relay.json's folder
-  (ReadDirectoryChangesW, no polling): a new relay.json relinks at once, and a removed one ends
-  the link and the process.
+- The player it runs in answers its playback tools through its own loop (the player's
+  `relay::LoopPlayer`, the same requests the control pipe carries), so it never starts another
+  player; searches read `library.db` and ask Apple, as prestissimo-mcp does.
+- One runs per user (the mutex `Local\prestissimo-relay-<SID>`, held by the relay's thread). It
+  watches relay.json's folder (ReadDirectoryChangesW, no polling): a new relay.json relinks at
+  once, and a removed one ends the link and the relay (the player plays on). With no relay.json
+  (claude.ai not connected) it starts nothing and writes nothing.
 - It logs to `%LOCALAPPDATA%\prestissimo\relay.log` (rotated at 256 KB): links, drops and their
   reasons, retries. Never a message body, a tool argument, or a secret.
-- It has no window. `prestissimo-relay status` and `prestissimo-relay revoke-all` (used by `prestissimo connect`) print the
-  Worker's answer as one line of JSON when their output is redirected; exit code 3 means there is
-  no relay.json.
+- The Worker's admin calls (`link::admin`: status, revoke-all) are made by `prestissimo connect`
+  in its own process.
 
 ## Apple Music token
 
@@ -196,7 +200,10 @@ identical answers and identical player commands, plus 1,000 messages within a bu
 ids, notifications, malformed frames, the keepalive, a 1,000-envelope burst within a budget,
 dropped and replaced links, a Worker gone silent dropped at the silence limit, a new relay.json,
 a removed one, one that cannot be read yet at start (tried again, not given up on), a readable
-one refused, the backoff schedule against a refused secret, and the built prestissimo-relay's admin
-commands). One more,
+one refused, the backoff schedule against a refused secret, the admin calls, a stop closing the link
+with 1001 and ending a backoff at once, and `relay::host::Host` as the player holds it: one relay
+however often it is started, nothing without relay.json, a second relay of the account leaving
+the link to the first, and the relay of a player that took over linking after the old one
+stopped). One more,
 `tests/wrangler_dev.rs`, is ignored by default: it drives the real Worker under `wrangler dev`
 (Node and `npm ci` in `relay/` needed): `.\build.ps1 test --release -p prestissimo-mcp --test wrangler_dev '--' --ignored`.

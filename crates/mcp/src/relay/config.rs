@@ -1,6 +1,6 @@
 //! `%APPDATA%\prestissimo\relay.json`: where the user's relay Worker is and the secret that opens its
 //! PC link. `prestissimo connect claude-web` writes it (encrypted to the Windows account, openable only
-//! by the user, replaced atomically: prestissimo-secrets); prestissimo-relay reads it through the same
+//! by the user, replaced atomically: prestissimo-secrets); the relay in the player reads it through the same
 //! helper, and refuses one that other accounts can open or that this account cannot decrypt. A
 //! plain relay.json from an earlier release is encrypted as it is read, whoever could open it; one
 //! other accounts could open is noted first as maybe seen, and refused from then on, until
@@ -32,7 +32,7 @@ pub const FILE_NAME: &str = "relay.json";
 /// relay.json is a few hundred bytes; anything far larger is not one.
 const MAX_FILE: u64 = 64 * 1024;
 
-/// What prestissimo-relay needs from relay.json.
+/// What the relay needs from relay.json.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RelayConfig {
     origin: String,
@@ -190,7 +190,7 @@ impl std::fmt::Display for NotThisAccount {
 
 impl std::error::Error for NotThisAccount {}
 
-/// Whether `e` is a relay.json prestissimo-relay must never use, however long it waits: one other
+/// Whether `e` is a relay.json the relay must never use, however long it waits: one other
 /// accounts can open ([`NotPrivate`]) or could while it was plain ([`Seen`]), or one this account
 /// cannot decrypt ([`NotThisAccount`]).
 pub fn is_refused(e: &anyhow::Error) -> bool {

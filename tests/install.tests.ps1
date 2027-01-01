@@ -25,14 +25,16 @@ $script:RealGetRunningPlayer = ${function:Get-PrestissimoRunningPlayer}
 $script:RealQuickCommand = ${function:Invoke-PrestissimoQuickCommand}
 
 # Safety net: nothing below may write the real PATH, touch the Run key or a running prestissimo-relay,
-# or look for or start a player.
+# or look for or start a player or the starter.
 function Set-PrestissimoUserPath { throw 'a test tried to write the user PATH' }
 function Get-PrestissimoUserPath { throw 'a test tried to read the user PATH' }
 function Send-PrestissimoEnvironmentChange { throw 'a test tried to broadcast an environment change' }
 function Get-PrestissimoRunValue { throw 'a test tried to read the Run key' }
+function Set-PrestissimoRunValue { throw 'a test tried to change the Run key' }
 function Remove-PrestissimoRunValue { throw 'a test tried to change the Run key' }
 function Stop-PrestissimoRelay { throw 'a test tried to stop prestissimo-relay' }
 function Start-PrestissimoRelay { throw 'a test tried to start prestissimo-relay' }
+function Start-PrestissimoStarter { throw 'a test tried to start the player for claude.ai' }
 function Get-PrestissimoRunningPlayer { throw 'a test tried to look for a running player' }
 function Start-PrestissimoPlayer { throw 'a test tried to start the player' }
 function Start-PrestissimoDetached { throw 'a test tried to start a program' }
@@ -87,7 +89,7 @@ function New-TestFolder {
 
 function New-FakePrograms {
     param([string]$Dir, [string]$Content)
-    foreach ($name in @('prestissimo.exe', 'prestissimo-engine.exe', 'prestissimo-mcp.exe', 'prestissimo-relay.exe')) {
+    foreach ($name in @('prestissimo.exe', 'prestissimo-engine.exe', 'prestissimo-mcp.exe', 'prestissimo-start.exe')) {
         [IO.File]::WriteAllText((Join-Path $Dir $name), "$Content $name")
     }
 }
@@ -186,7 +188,7 @@ try {
     # Only a program other than prestissimo.exe is newer: a remote build that relinked mcp alone.
     (Get-Item -LiteralPath (Join-Path $remoteDir 'prestissimo-mcp.exe')).LastWriteTimeUtc = [datetime]'2026-01-04T00:00:00Z'
     Assert-Equal $remoteDir (Get-PrestissimoSourceDir $checkout) 'a remote build that only relinked another program is the newer one'
-    Remove-Item -LiteralPath (Join-Path $localDir 'prestissimo-relay.exe')
+    Remove-Item -LiteralPath (Join-Path $localDir 'prestissimo-start.exe')
     Assert-Equal $remoteDir (Get-PrestissimoSourceDir $checkout) 'a folder missing a program is not used'
     Remove-Item -LiteralPath $localDir, $remoteDir -Recurse -Force
 
@@ -194,10 +196,14 @@ try {
     $source = New-TestFolder 'source'
     $target = Join-Path $script:TempRoot 'Programs\prestissimo'
     New-FakePrograms $source 'v1'
+    # An older release's prestissimo-relay.exe is in the folder: this release has none.
+    New-Item -ItemType Directory -Force -Path $target | Out-Null
+    [IO.File]::WriteAllText((Join-Path $target 'prestissimo-relay.exe'), 'v0 prestissimo-relay.exe')
     Install-PrestissimoFiles -SourceDir $source -TargetDir $target
-    foreach ($name in @('prestissimo.exe', 'prestissimo-engine.exe', 'prestissimo-mcp.exe', 'prestissimo-relay.exe')) {
+    foreach ($name in @('prestissimo.exe', 'prestissimo-engine.exe', 'prestissimo-mcp.exe', 'prestissimo-start.exe')) {
         Assert-Equal "v1 $name" ([IO.File]::ReadAllText((Join-Path $target $name))) "$name is installed"
     }
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $target 'prestissimo-relay.exe'))) 'an older release''s prestissimo-relay.exe is removed: the relay runs inside the player'
     New-FakePrograms $source 'v2'
     [IO.File]::WriteAllText((Join-Path $target 'prestissimo.exe.old-20260101000000000'), 'leftover')
     Install-PrestissimoFiles -SourceDir $source -TargetDir $target
@@ -295,62 +301,140 @@ try {
     Assert-Equal 301 @(Get-ChildItem -LiteralPath (Join-Path $bigTarget 'relay') -Recurse -File).Count 'every source file and no package file is installed'
     Assert-True ($watch.ElapsedMilliseconds -lt 10000) "installing the relay beside 5,000 package files took $($watch.ElapsedMilliseconds) ms (budget 10000 ms)"
 
-    # -- the Run value prestissimo connect claude-web adds ------------------------------------------
+    # -- the Run values: the player's for claude.ai, and the one an older release left for prestissimo-relay
     $dir = 'C:\Users\Jane Doe\AppData\Local\Programs\prestissimo'
-    Assert-True (Test-PrestissimoRunValueOurs "`"$dir\prestissimo-relay.exe`"" $dir) 'the quoted prestissimo-relay.exe of this install is ours'
-    Assert-True (Test-PrestissimoRunValueOurs "`"$($dir.ToUpper())\PRESTISSIMO-RELAY.EXE`"" $dir) 'case does not matter'
-    Assert-True (Test-PrestissimoRunValueOurs 'C:\prestissimo\prestissimo-relay.exe --flag' 'C:\prestissimo') 'an unquoted path with arguments'
-    Assert-True (-not (Test-PrestissimoRunValueOurs "`"D:\other\prestissimo-relay.exe`"" $dir)) 'another install is not ours'
+    Assert-True (Test-PrestissimoRunValueOurs "`"$dir\prestissimo-start.exe`"" $dir) 'the quoted prestissimo-start.exe of this install is ours'
+    Assert-True (Test-PrestissimoRunValueOurs "`"$($dir.ToUpper())\PRESTISSIMO-START.EXE`"" $dir) 'case does not matter'
+    Assert-True (Test-PrestissimoRunValueOurs 'C:\prestissimo\prestissimo-start.exe --flag' 'C:\prestissimo') 'an unquoted path with arguments'
+    Assert-True (-not (Test-PrestissimoRunValueOurs "`"D:\other\prestissimo-start.exe`"" $dir)) 'another install is not ours'
     Assert-True (-not (Test-PrestissimoRunValueOurs "`"$dir\prestissimo.exe`"" $dir)) 'another program is not ours'
     Assert-True (-not (Test-PrestissimoRunValueOurs '' $dir)) 'no value is not ours'
-    Assert-True (-not (Test-PrestissimoRunValueOurs "`"$dir\prestissimo-relay.exe" $dir)) 'a broken quote is not ours'
+    Assert-True (-not (Test-PrestissimoRunValueOurs "`"$dir\prestissimo-start.exe" $dir)) 'a broken quote is not ours'
+    Assert-True (Test-PrestissimoRunValueOurs "`"$dir\prestissimo-relay.exe`"" $dir 'prestissimo-relay.exe') 'an older release''s value for prestissimo-relay.exe of this install is told the same way'
+    Assert-True (-not (Test-PrestissimoRunValueOurs "`"$dir\prestissimo-relay.exe`"" $dir)) 'and is not the player''s'
+    Assert-Equal "`"$dir\prestissimo-start.exe`"" (Get-PrestissimoRunCommand -TargetDir $dir) 'the player''s value runs the starter, quoted'
+    Assert-Equal 'prestissimo' $script:PrestissimoRunValue 'the value prestissimo connect claude-web sets (crates/tui/src/setup.rs, RUN_VALUE)'
+    Assert-Equal 'prestissimo-relay' $script:PrestissimoOldRunValue 'the value an older release set (OLD_RUN_VALUE)'
 
-    # -- an update while prestissimo-relay runs ----------------------------------------------------
-    # Stop-PrestissimoRelay and Start-PrestissimoRelay are replaced, inside each block only, by stubs that
-    # record what happened (no real prestissimo-relay is stopped or started).
+    # An older release's value for this install's prestissimo-relay is replaced by the player's; one for
+    # another folder's, or none, is left alone. The registry is a table here.
+    $script:RunTable = @{}
+    & {
+        function Get-PrestissimoRunValue { param([string]$Name) return $script:RunTable[$Name] }
+        function Set-PrestissimoRunValue { param([string]$Name, [string]$Value) $script:RunTable[$Name] = $Value }
+        function Remove-PrestissimoRunValue { param([string]$Name) $script:RunTable.Remove($Name) }
+        Assert-True (-not (Update-PrestissimoRunValue -TargetDir $dir)) 'no older value, nothing to replace'
+        Assert-Equal 0 $script:RunTable.Count 'and nothing is set'
+        $script:RunTable['prestissimo-relay'] = '"D:\other\prestissimo-relay.exe"'
+        Assert-True (-not (Update-PrestissimoRunValue -TargetDir $dir)) 'another folder''s value is left alone'
+        Assert-Equal '"D:\other\prestissimo-relay.exe"' $script:RunTable['prestissimo-relay'] 'as it was'
+        $script:RunTable['prestissimo-relay'] = "`"$dir\prestissimo-relay.exe`""
+        Assert-True (Update-PrestissimoRunValue -TargetDir $dir) 'this install''s older value is replaced'
+        Assert-True (-not $script:RunTable.ContainsKey('prestissimo-relay')) 'the older value is gone'
+        Assert-Equal "`"$dir\prestissimo-start.exe`"" $script:RunTable['prestissimo'] 'and Windows starts the player at sign-in instead'
+    }
+
+    # -- an update while an older release's prestissimo-relay runs -------------------------------
+    # Stop-PrestissimoRelay, Start-PrestissimoRelay, Start-PrestissimoStarter and Update-PrestissimoRunValue
+    # are replaced, inside each block only, by stubs that record what happened (no real
+    # prestissimo-relay is stopped or started, and no Run value is touched).
     $update = New-TestFolder 'update-source'
     New-FakePrograms $update 'v3'
     $updateTarget = Join-Path $script:TempRoot 'Programs\update-target'
+    New-Item -ItemType Directory -Force -Path $updateTarget | Out-Null
+    [IO.File]::WriteAllText((Join-Path $updateTarget 'prestissimo-relay.exe'), 'v2 prestissimo-relay.exe')
     $events = New-Object System.Collections.Generic.List[string]
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) $events.Add('stop'); return $true }
-        function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start') }
+        function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start-relay') }
+        function Update-PrestissimoRunValue { param([string]$TargetDir) $events.Add('run-value'); return $true }
         function Get-PrestissimoRunningPlayer { param([string]$TargetDir) return @() }
+        function Test-PrestissimoElevated { return $false }
+        function Start-PrestissimoStarter { param([string]$TargetDir) $events.Add('start-player-for-claude') }
         Update-PrestissimoInstallFolder -SourceDir $update -TargetDir $updateTarget -RelaySource $relaySource | Out-Null
     }
-    Assert-Equal 'stop,start' ($events -join ',') 'a running prestissimo-relay is stopped for the copy and started again after'
-    Assert-Equal 'v3 prestissimo-relay.exe' ([IO.File]::ReadAllText((Join-Path $updateTarget 'prestissimo-relay.exe'))) 'the new prestissimo-relay is in place'
+    Assert-Equal 'stop,run-value,start-player-for-claude' ($events -join ',') 'an older prestissimo-relay is stopped, its sign-in entry replaced, and the player started for claude.ai'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $updateTarget 'prestissimo-relay.exe'))) 'its program is removed'
+    Assert-Equal 'v3 prestissimo-start.exe' ([IO.File]::ReadAllText((Join-Path $updateTarget 'prestissimo-start.exe'))) 'the starter is in place'
     Assert-True (Test-Path -LiteralPath (Join-Path $updateTarget 'relay\package.json') -PathType Leaf) 'and the relay Worker'
 
+    # With a player running too: the new player takes over from it (and starts its relay); nothing
+    # else is started.
     $events.Clear()
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) $events.Add('stop'); return $true }
-        function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start') }
+        function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start-relay') }
+        function Update-PrestissimoRunValue { param([string]$TargetDir) $events.Add('run-value'); return $false }
+        function Get-PrestissimoRunningPlayer { param([string]$TargetDir) return @(1234) }
+        function Test-PrestissimoElevated { return $false }
+        function Start-PrestissimoPlayer { param([string]$TargetDir) $events.Add('start-player') }
+        function Start-PrestissimoStarter { param([string]$TargetDir) $events.Add('start-player-for-claude') }
+        Update-PrestissimoInstallFolder -SourceDir $update -TargetDir $updateTarget -RelaySource '' | Out-Null
+    }
+    Assert-Equal 'stop,run-value,start-player' ($events -join ',') 'with a player running, the new player takes over and runs the relay'
+
+    # A copy that fails before the programs are all in place starts the older prestissimo-relay again,
+    # as it was, and no player.
+    [IO.File]::WriteAllText((Join-Path $updateTarget 'prestissimo-relay.exe'), 'v2 prestissimo-relay.exe')
+    $events.Clear()
+    & {
+        function Stop-PrestissimoRelay { param([string]$TargetDir) $events.Add('stop'); return $true }
+        function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start-relay') }
+        function Update-PrestissimoRunValue { param([string]$TargetDir) $events.Add('run-value'); return $false }
         function Get-PrestissimoRunningPlayer { param([string]$TargetDir) return @() }
-        function Install-PrestissimoRelay { param([string]$SourceDir, [string]$TargetDir) throw 'the relay copy failed' }
+        function Install-PrestissimoFiles { param([string]$SourceDir, [string]$TargetDir) throw 'the copy failed' }
+        function Start-PrestissimoStarter { param([string]$TargetDir) $events.Add('start-player-for-claude') }
         try { Update-PrestissimoInstallFolder -SourceDir $update -TargetDir $updateTarget -RelaySource $relaySource | Out-Null }
         catch { $events.Add("threw: $($_.Exception.Message)") }
     }
-    Assert-Equal 'stop,start,threw: the relay copy failed' ($events -join ',') 'a copy that fails part way still starts prestissimo-relay again, then reports the failure'
+    Assert-Equal 'stop,start-relay,threw: the copy failed' ($events -join ',') 'a failed copy leaves claude.ai linked through the older prestissimo-relay, then reports the failure'
+
+    # The programs are in place but the relay Worker's copy fails: the player is started all the same.
+    $events.Clear()
+    & {
+        function Stop-PrestissimoRelay { param([string]$TargetDir) $events.Add('stop'); return $true }
+        function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start-relay') }
+        function Update-PrestissimoRunValue { param([string]$TargetDir) return $false }
+        function Get-PrestissimoRunningPlayer { param([string]$TargetDir) return @() }
+        function Test-PrestissimoElevated { return $false }
+        function Install-PrestissimoRelay { param([string]$SourceDir, [string]$TargetDir) throw 'the relay copy failed' }
+        function Start-PrestissimoStarter { param([string]$TargetDir) $events.Add('start-player-for-claude') }
+        try { Update-PrestissimoInstallFolder -SourceDir $update -TargetDir $updateTarget -RelaySource $relaySource | Out-Null }
+        catch { $events.Add("threw: $($_.Exception.Message)") }
+    }
+    Assert-Equal 'stop,start-player-for-claude,threw: the relay copy failed' ($events -join ',') 'a failed relay Worker copy still starts the player for claude.ai, then reports the failure'
 
     $events.Clear()
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) $events.Add('stop'); return $true }
-        function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start') }
+        function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start-relay') }
         function Get-PrestissimoRunningPlayer { param([string]$TargetDir) return @() }
         try { Update-PrestissimoInstallFolder -SourceDir $incomplete -TargetDir $updateTarget -RelaySource $relaySource | Out-Null }
         catch { $events.Add("threw: $($_.Exception.Message)") }
     }
     Assert-True (($events -join ',') -like 'threw: prestissimo-engine.exe is missing*') "a missing program stops the update before prestissimo-relay is touched ($($events -join ','))"
 
+    # No older prestissimo-relay running and no player: nothing is started.
     $events.Clear()
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) $events.Add('stop'); return $false }
-        function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start') }
+        function Start-PrestissimoRelay { param([string]$TargetDir) $events.Add('start-relay') }
+        function Update-PrestissimoRunValue { param([string]$TargetDir) $events.Add('run-value'); return $false }
+        function Get-PrestissimoRunningPlayer { param([string]$TargetDir) return @() }
+        function Start-PrestissimoStarter { param([string]$TargetDir) $events.Add('start-player-for-claude') }
+        Update-PrestissimoInstallFolder -SourceDir $update -TargetDir $updateTarget -RelaySource '' | Out-Null
+    }
+    Assert-Equal 'stop,run-value' ($events -join ',') 'with nothing running, nothing is started'
+
+    # A Run value that cannot be updated does not fail the install.
+    $events.Clear()
+    & {
+        function Stop-PrestissimoRelay { param([string]$TargetDir) return $false }
+        function Update-PrestissimoRunValue { param([string]$TargetDir) $events.Add('run-value'); throw 'access denied' }
         function Get-PrestissimoRunningPlayer { param([string]$TargetDir) return @() }
         Update-PrestissimoInstallFolder -SourceDir $update -TargetDir $updateTarget -RelaySource '' | Out-Null
     }
-    Assert-Equal 'stop' ($events -join ',') 'a prestissimo-relay that was not running is not started'
+    Assert-Equal 'run-value' ($events -join ',') 'a Run value that cannot be updated is said, and the install goes on'
 
     # -- which processes are players of this install ------------------------------------------
     # The rule runs on plain records (Name, ExecutablePath, CommandLine); no real process is looked at.
@@ -393,6 +477,7 @@ try {
     $events.Clear()
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) return $false }
+        function Update-PrestissimoRunValue { param([string]$TargetDir) return $false }
         function Get-PrestissimoRunningPlayer { param([string]$TargetDir) $events.Add('find'); return @(1234) }
         function Install-PrestissimoFiles { param([string]$SourceDir, [string]$TargetDir) $events.Add('install') }
         function Test-PrestissimoElevated { return $false }
@@ -404,6 +489,7 @@ try {
     $events.Clear()
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) return $false }
+        function Update-PrestissimoRunValue { param([string]$TargetDir) return $false }
         function Get-PrestissimoRunningPlayer { param([string]$TargetDir) $events.Add('find'); return @() }
         function Install-PrestissimoFiles { param([string]$SourceDir, [string]$TargetDir) $events.Add('install') }
         function Start-PrestissimoPlayer { param([string]$TargetDir) $events.Add('start-player') }
@@ -414,6 +500,7 @@ try {
     $events.Clear()
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) return $false }
+        function Update-PrestissimoRunValue { param([string]$TargetDir) return $false }
         function Get-PrestissimoRunningPlayer { param([string]$TargetDir) $events.Add('find'); return @(1234) }
         function Install-PrestissimoFiles { param([string]$SourceDir, [string]$TargetDir) $events.Add('install'); throw 'the copy failed' }
         function Test-PrestissimoElevated { return $false }
@@ -426,6 +513,7 @@ try {
     $events.Clear()
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) return $false }
+        function Update-PrestissimoRunValue { param([string]$TargetDir) return $false }
         function Get-PrestissimoRunningPlayer { param([string]$TargetDir) $events.Add('find'); return @(1234) }
         function Install-PrestissimoFiles { param([string]$SourceDir, [string]$TargetDir) $events.Add('install') }
         function Install-PrestissimoRelay { param([string]$SourceDir, [string]$TargetDir) $events.Add('relay-source'); throw 'the relay copy failed' }
@@ -439,6 +527,7 @@ try {
     $events.Clear()
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) return $false }
+        function Update-PrestissimoRunValue { param([string]$TargetDir) return $false }
         function Get-PrestissimoRunningPlayer { param([string]$TargetDir) $events.Add('find'); return @(1234) }
         function Install-PrestissimoFiles { param([string]$SourceDir, [string]$TargetDir) $events.Add('install') }
         function Test-PrestissimoElevated { $events.Add('elevated?'); return $true }
@@ -450,6 +539,7 @@ try {
     $events.Clear()
     & {
         function Stop-PrestissimoRelay { param([string]$TargetDir) return $false }
+        function Update-PrestissimoRunValue { param([string]$TargetDir) return $false }
         function Get-PrestissimoRunningPlayer { param([string]$TargetDir) $events.Add('find'); return @(1234) }
         function Install-PrestissimoFiles { param([string]$SourceDir, [string]$TargetDir) $events.Add('install') }
         function Test-PrestissimoElevated { return $false }
@@ -676,10 +766,12 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $target 'relay\node_modules\wrangler') | Out-Null
     [IO.File]::WriteAllText((Join-Path $target 'relay\node_modules\wrangler\package.json'), '{}')
     [IO.File]::WriteAllText((Join-Path $target 'notes.txt'), 'the user put this here')
+    [IO.File]::WriteAllText((Join-Path $target 'prestissimo-relay.exe'), 'left by an older release')
     Assert-True (-not (Uninstall-PrestissimoFiles -TargetDir $target)) 'a folder holding other files stays'
     Assert-True (Test-Path -LiteralPath (Join-Path $target 'notes.txt')) 'files prestissimo did not put there are kept'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $target 'prestissimo.exe'))) 'the programs are removed'
-    Assert-True (-not (Test-Path -LiteralPath (Join-Path $target 'prestissimo-relay.exe'))) 'prestissimo-relay is removed'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $target 'prestissimo-start.exe'))) 'the starter is removed'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $target 'prestissimo-relay.exe'))) 'an older release''s prestissimo-relay is removed too'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $target 'relay'))) 'the relay folder (its packages too) is removed'
     Remove-Item -LiteralPath (Join-Path $target 'notes.txt')
     Assert-True (Uninstall-PrestissimoFiles -TargetDir $target) 'an emptied folder is removed'
@@ -826,7 +918,7 @@ try {
     Assert-Equal "$checkDir\prestissimo.exe plugin list" $script:QuickCalls[0] 'prestissimo runs its plugin list'
     Assert-Equal "$checkDir\prestissimo-engine.exe" $script:QuickCalls[1] 'the engine runs with no command, which only says its usage'
     Assert-Equal "$checkDir\prestissimo-mcp.exe" $script:QuickCalls[2] 'the MCP server runs, and ends as its input is closed'
-    Assert-Equal "$checkDir\prestissimo-relay.exe --help" $script:QuickCalls[3] 'the relay runs its help, which starts nothing'
+    Assert-Equal "$checkDir\prestissimo-start.exe --check" $script:QuickCalls[3] 'the starter runs its check, which starts nothing'
     Assert-True ((@($script:PrestissimoStartChecks | ForEach-Object { $_.Name }) -join ',') -eq (@($script:PrestissimoPrograms) -join ','))  'the checks are the installed programs, in order'
 
     $script:QuickResult = @{ 'prestissimo.exe' = -1073741515 }
@@ -839,10 +931,13 @@ try {
     Assert-True ((Get-PrestissimoStartProblem -TargetDir $checkDir).StartsWith('prestissimo.exe would not start. Prestissimo stopped with code 0x00000001. ')) 'any other non-zero exit of prestissimo gives its code'
 
     # The other programs are named when they cannot load, and left alone when they end with a code
-    # of their own (the engine says its usage and exits 1; the MCP server finds no client).
-    $script:QuickResult = @{ 'prestissimo-engine.exe' = 1; 'prestissimo-mcp.exe' = 1; 'prestissimo-relay.exe' = 2 }
+    # of their own (the engine says its usage and exits 1; the MCP server finds no client). The
+    # starter's check ends with 0 when all is well, so any other code is a problem.
+    $script:QuickResult = @{ 'prestissimo-engine.exe' = 1; 'prestissimo-mcp.exe' = 1 }
     Assert-Equal '' (Get-PrestissimoStartProblem -TargetDir $checkDir) 'an ordinary exit of the other programs is no problem'
-    foreach ($name in @('prestissimo-engine.exe', 'prestissimo-mcp.exe', 'prestissimo-relay.exe')) {
+    $script:QuickResult = @{ 'prestissimo-start.exe' = 2 }
+    Assert-True ((Get-PrestissimoStartProblem -TargetDir $checkDir).StartsWith('prestissimo-start.exe would not start. Prestissimo stopped with code 0x00000002. ')) 'a starter that refuses its check gives its code'
+    foreach ($name in @('prestissimo-engine.exe', 'prestissimo-mcp.exe', 'prestissimo-start.exe')) {
         $script:QuickResult = @{ $name = -1073741515 }
         Assert-Equal "$name would not start. $($rustSentence['MISSING_DLL'])" (Get-PrestissimoStartProblem -TargetDir $checkDir) "$name that cannot find a DLL is named"
         $script:QuickResult = @{ $name = -1073741819 }

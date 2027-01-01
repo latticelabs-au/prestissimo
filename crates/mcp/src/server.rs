@@ -2,7 +2,8 @@
 //! (pipe, SQLite and HTTP calls all block) so the transport never stalls.
 //!
 //! This handler is the only implementation of the protocol: `prestissimo-mcp` serves it over stdio and
-//! `prestissimo-relay` serves the same handler for each message from claude.ai (see [`crate::dispatch`]).
+//! the claude.ai relay in the player serves the same handler for each message from claude.ai (see
+//! [`crate::dispatch`] and [`crate::relay::host`]).
 
 use crate::player::{PipeClient, Player};
 use prestissimo_sources::{AppleCatalogue, Catalogue, Library, LocalLibrary};

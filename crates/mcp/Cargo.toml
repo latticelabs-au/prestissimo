@@ -13,11 +13,6 @@ path = "src/lib.rs"
 name = "prestissimo-mcp"
 path = "src/main.rs"
 
-# The claude.ai relay link (docs/remote-mcp.md): no console window, started at sign-in.
-[[bin]]
-name = "prestissimo-relay"
-path = "src/bin/prestissimo-relay.rs"
-
 [dependencies]
 prestissimo-apple = { path = "../apple" }
 prestissimo-library = { path = "../library" }

@@ -45,6 +45,8 @@ pub mod plugins_dll;
 pub mod queue;
 /// Apple Music's queue on disk: kept as it changes, restored as the player starts.
 pub mod queue_file;
+/// The claude.ai relay, run by the player on threads of its own while claude.ai is connected.
+pub mod relay;
 pub mod rng;
 /// The window attached to the player: what the player draws into, and how it gets there.
 pub mod screen;

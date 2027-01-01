@@ -47,7 +47,8 @@ Usage:
   prestissimo setup                 sign in to Apple Music in Apple's own sign-in window; prestissimo picks up
                            your token, checks it and saves it
   prestissimo setup --paste         paste the token yourself instead (it stays hidden)
-  prestissimo setup --check         tell whether a token is set up and Apple Music accepts it
+  prestissimo setup --check         tell whether a token is set up and Apple Music accepts it, and
+                           whether claude.ai is connected
   prestissimo setup --token-stdin   read the token from standard input, for scripts
   prestissimo setup --no-check      save the token without asking Apple Music first (offline)
   prestissimo setup --sign-out      sign out: delete the saved token and the sign-in window's data
@@ -64,7 +65,7 @@ Usage:
   prestissimo connect claude-web --revoke     sign out every AI client connected through the relay
   prestissimo connect claude-web --new-code   make a new approval code (the old one stops working) and
                                      sign out every AI client
-  prestissimo connect claude-web --remove     unlink this PC: sign everyone out, stop prestissimo-relay, forget it
+  prestissimo connect claude-web --remove     unlink this PC: sign everyone out, stop the relay, forget it
   prestissimo connect --list           show which AI clients are found and connected
 ";
 
@@ -135,7 +136,13 @@ fn setup_command(args: &[&str]) -> Result<()> {
     let path = token_path()?;
     let mut out = io::stdout().lock();
     if check {
-        return check_token(env_token(), &path, &mut out, &apple_check);
+        let checked = check_token(env_token(), &path, &mut out, &apple_check);
+        // And claude.ai, whichever way the token went: whether it is connected, and where its relay
+        // runs now (inside Prestissimo).
+        if let Ok(places) = WebPlaces::from_system() {
+            writeln!(out, "{}", web_check_line(&places, &SystemPrograms, &SystemRunKey))?;
+        }
+        return checked;
     }
     let checker: Option<&Checker<'_>> = if ask_apple { Some(&apple_check) } else { None };
     let stdin = io::stdin();
@@ -1486,26 +1493,38 @@ pub mod ai_clients;
 // ---------------------------------------------------------------------------------------------
 //
 // claude.ai reaches MCP servers from Anthropic's side, so prestissimo needs a public HTTPS address. Each
-// user deploys the relay Worker (`relay/`) to their own Cloudflare account with Wrangler, and
-// prestissimo-relay.exe on the PC keeps an outbound WebSocket to it. Shared with prestissimo-relay (crates/mcp):
-// relay.json's place and fields, the Run value's name, prestissimo-relay's single-instance mutex
-// (`Local\prestissimo-relay-<SID>`, owned by prestissimo-relay's main thread) and its `status` / `revoke-all`
-// commands (one line of JSON on standard output).
+// user deploys the relay Worker (`relay/`) to their own Cloudflare account with Wrangler, and the
+// player on the PC keeps an outbound WebSocket to it, on threads of its own, while claude.ai is
+// connected (crate::relay, crates/mcp's `relay::host`). Shared with the relay: relay.json's place
+// and fields, and its single-instance mutex (`Local\prestissimo-relay-<SID>`, owned by the relay's
+// thread in the player while it runs). The Worker's admin calls (status, revoke-all) are made here,
+// in this process, with the relay's own client.
+//
+// Windows starts the player at sign-in while claude.ai is connected: the Run value [`RUN_VALUE`]
+// runs `prestissimo-start`, which starts `prestissimo --headless --at-sign-in` with no window (a
+// console program started from the Run key would open a console, or a Windows Terminal window).
 //
 // The secrets never appear on a command line or in any output: they reach Wrangler on its
 // standard input, and relay.json is readable only by the user from the moment it exists.
 
-/// The `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value that starts prestissimo-relay at sign-in.
-pub(crate) const RUN_VALUE: &str = "prestissimo-relay";
+/// The `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value that starts the player at
+/// sign-in while claude.ai is connected (it runs [`STARTER`]).
+pub(crate) const RUN_VALUE: &str = "prestissimo";
+/// The Run value a release from before the relay moved into the player left: it started
+/// `prestissimo-relay.exe`, which is gone. `prestissimo connect claude-web` replaces it with
+/// [`RUN_VALUE`], and `--remove` removes either.
+pub(crate) const OLD_RUN_VALUE: &str = "prestissimo-relay";
+/// The program the Run value runs: it starts the player with no window and exits.
+pub(crate) const STARTER: &str = "prestissimo-start";
 const RELAY_JSON: &str = "relay.json";
 /// Next to relay.json: the Worker name and secrets of a first setup that has not finished, saved
 /// before Cloudflare first hears of that Worker, so a retry finishes the same Worker instead of
-/// leaving one nobody recorded. prestissimo-relay never reads it.
+/// leaving one nobody recorded. The relay never reads it.
 const RELAY_SETUP_JSON: &str = "relay-setup.json";
 const WORKER_PREFIX: &str = "prestissimo-relay-";
 /// Crockford's base32 alphabet: no I, L, O or U, so a code read or typed is not misread.
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-/// How long `--remove` waits for prestissimo-relay to stop.
+/// How long `--remove` waits for the relay to stop.
 const RELAY_STOP_WAIT: Duration = Duration::from_secs(5);
 /// How many times setup asks whether the new link is up, a second apart.
 const LINK_CHECKS: usize = 10;
@@ -1522,8 +1541,10 @@ pub(crate) fn is_claude_web(name: &str) -> bool {
 pub(crate) struct WebPlaces {
     /// `%APPDATA%\prestissimo\relay.json`.
     pub relay_json: PathBuf,
-    /// prestissimo-relay.exe next to prestissimo.exe.
-    pub relay_exe: PathBuf,
+    /// prestissimo.exe: the player, which runs the relay.
+    pub player: PathBuf,
+    /// prestissimo-start.exe next to it: what the Run value runs at sign-in.
+    pub starter: PathBuf,
     /// The Worker's source: `relay` next to prestissimo.exe (installed), or the checkout's `relay`.
     pub worker_dir: Option<PathBuf>,
     pub npx: Option<PathBuf>,
@@ -1539,7 +1560,8 @@ impl WebPlaces {
         let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
         Ok(WebPlaces {
             relay_json: PathBuf::from(appdata).join("prestissimo").join(RELAY_JSON),
-            relay_exe: dir.join(format!("prestissimo-relay{}", std::env::consts::EXE_SUFFIX)),
+            player: dir.join(format!("prestissimo{}", std::env::consts::EXE_SUFFIX)),
+            starter: dir.join(format!("{STARTER}{}", std::env::consts::EXE_SUFFIX)),
             worker_dir: worker_dir_near(dir),
             npx: find_program("npx", &path, &pathext),
             npm: find_program("npm", &path, &pathext),
@@ -1608,21 +1630,37 @@ pub(crate) fn login_link(line: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
-/// The programs `prestissimo connect claude-web` runs (fakes in tests: no real Wrangler, npm or prestissimo-relay
-/// is ever run by them).
+/// What `prestissimo connect claude-web` runs and asks (fakes in tests: no real Wrangler, npm,
+/// player or Worker is ever reached by them).
 pub(crate) trait Programs {
     /// Runs `program` to its end, in `dir`: whether it succeeded, and its output (standard
     /// output, then standard error; nothing for [`Io::Terminal`]).
     fn run(&self, program: &Path, args: &[&str], dir: Option<&Path>, io: Io<'_>) -> Result<(bool, String)>;
-    /// Starts `program` detached (no window, none of our handles) and returns at once.
-    fn start(&self, program: &Path) -> Result<()>;
-    /// Whether a prestissimo-relay runs for this user.
+    /// Starts the claude.ai relay now: asks the player that serves the control pipe to start it,
+    /// or starts the player at `player` (`--headless`), which starts it after its first frame,
+    /// when none runs. Returns at once.
+    fn start_relay(&self, player: &Path) -> Result<RelayStart>;
+    /// Asks the Worker that the relay.json at `relay_json` names: its checked answer.
+    fn admin(&self, relay_json: &Path, what: Admin) -> Result<Value>;
+    /// Whether the relay runs for this user (in the player, or an older prestissimo-relay).
     fn relay_running(&self) -> bool;
-    /// Waits up to `limit` for prestissimo-relay to stop; whether it did.
+    /// Waits up to `limit` for the relay to stop; whether it did.
     fn wait_relay_stopped(&self, limit: Duration) -> bool;
     /// Waits a moment between two checks of the new link.
     fn pause(&self, d: Duration);
 }
+
+/// How [`Programs::start_relay`] got the relay going.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelayStart {
+    /// The player that runs was asked, and starts it (or has it running).
+    Asked,
+    /// No player ran: one was started, and starts the relay after its first frame.
+    PlayerStarted,
+}
+
+/// The Worker's admin calls, as the relay makes them.
+pub(crate) use prestissimo_mcp::relay::link::Admin;
 
 /// The user's Run key (a fake in tests: the real registry is never touched by them).
 pub(crate) trait RunKey {
@@ -1632,7 +1670,7 @@ pub(crate) trait RunKey {
     fn remove(&self, name: &str) -> Result<bool>;
 }
 
-/// relay.json as `prestissimo connect` writes it and prestissimo-relay reads it.
+/// relay.json as `prestissimo connect` writes it and the relay reads it.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RelayFile {
     /// The Worker's origin, `https://prestissimo-relay-abcdef.you.workers.dev`.
@@ -1911,11 +1949,11 @@ fn usable_relay_file(path: &Path, out: &mut dyn Write) -> Result<Option<(RelayFi
 /// and approval code, so AI clients already connected keep working. A first setup that stopped
 /// part way is finished on the same Worker.
 pub(crate) fn connect_claude_web(places: &WebPlaces, programs: &dyn Programs, run_key: &dyn RunKey, out: &mut dyn Write) -> Result<()> {
-    if !places.relay_exe.is_file() {
+    if !places.starter.is_file() {
         bail!(
-            "prestissimo-relay.exe is not next to prestissimo.exe ({}). Reinstall prestissimo with install.ps1 (or build it with \
+            "{STARTER}.exe is not next to prestissimo.exe ({}). Reinstall prestissimo with install.ps1 (or build it with \
              `.\\build.ps1 build --release`).",
-            places.relay_exe.display()
+            places.starter.display()
         );
     }
     let (dir, npx, npm) = wrangler_places(places)?;
@@ -1963,10 +2001,16 @@ pub(crate) fn connect_claude_web(places: &WebPlaces, programs: &dyn Programs, ru
     save_secret(&places.relay_json, file.to_json().as_bytes())?;
     // relay.json remembers the Worker from now on.
     let _ = prestissimo_secrets::remove(&places.unfinished());
-    run_key.set(RUN_VALUE, &format!("\"{}\"", path_text(&places.relay_exe)?))?;
-    // A running prestissimo-relay sees the new relay.json by itself and links again.
-    if !programs.relay_running() {
-        programs.start(&places.relay_exe)?;
+    // Windows starts the player at sign-in from now on, and no longer the prestissimo-relay an older
+    // release set up (it is gone).
+    run_key.set(RUN_VALUE, &format!("\"{}\"", path_text(&places.starter)?))?;
+    run_key.remove(OLD_RUN_VALUE)?;
+    // The relay starts now, in the player: the one that runs (a relay running there reads the new
+    // relay.json by itself), or one started for it. Should that fail, the setup is still done: the
+    // relay starts with the player when Prestissimo is next opened, or at the next sign-in.
+    let started = programs.start_relay(&places.player);
+    if let Err(e) = &started {
+        writeln!(out, "The relay could not be started now ({e:#}). It starts with Prestissimo: open it, or sign in to Windows again.")?;
     }
 
     let mut linked = false;
@@ -1986,7 +2030,7 @@ pub(crate) fn connect_claude_web(places: &WebPlaces, programs: &dyn Programs, ru
         writeln!(
             out,
             "claude.ai: your relay is ready, but this PC is not linked to it yet. Check again in a minute with \
-             `prestissimo connect --list` (prestissimo-relay's log: %LOCALAPPDATA%\\prestissimo\\relay.log)."
+             `prestissimo connect --list` (the relay's log: %LOCALAPPDATA%\\prestissimo\\relay.log)."
         )?;
     }
     writeln!(out)?;
@@ -1997,8 +2041,9 @@ pub(crate) fn connect_claude_web(places: &WebPlaces, programs: &dyn Programs, ru
         out,
         "In claude.ai open Settings, then Connectors, and choose Add custom connector. Name it prestissimo and paste\n\
          the connector URL. When the relay's sign-in page asks for it, enter the approval code. Treat the\n\
-         code like a password; `prestissimo connect claude-web --code` shows it again. prestissimo-relay keeps the link up in\n\
-         the background and starts when you sign in to Windows, so claude.ai can play music while this PC is on."
+         code like a password; `prestissimo connect claude-web --code` shows it again. Prestissimo keeps the link up\n\
+         (the relay runs inside it, with no window) and Windows starts it when you sign in, so claude.ai can play music\n\
+         while this PC is on. After you quit Prestissimo, claude.ai reaches this PC again once you open it or sign in."
     )?;
     Ok(())
 }
@@ -2037,16 +2082,12 @@ fn deploy_worker(dir: &Path, npx: &Path, draft: &RelayFile, programs: &dyn Progr
     }
 }
 
-/// Asks the Worker, through prestissimo-relay, whether this PC is linked: (linked, grants).
+/// Asks the Worker whether this PC is linked: (linked, grants).
 fn relay_status(places: &WebPlaces, programs: &dyn Programs) -> Result<(bool, u64)> {
-    let (ok, text) = programs.run(&places.relay_exe, &["status"], None, Io::Capture)?;
-    let answer = text.lines().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(Value::is_object));
-    match answer {
-        Some(v) if ok => match (v["linked"].as_bool(), v["grants"].as_u64()) {
-            (Some(linked), Some(grants)) => Ok((linked, grants)),
-            _ => bail!("prestissimo-relay gave an unexpected answer"),
-        },
-        _ => bail!("{}", clip(text.trim(), 400)),
+    let v = programs.admin(&places.relay_json, Admin::Status)?;
+    match (v["linked"].as_bool(), v["grants"].as_u64()) {
+        (Some(linked), Some(grants)) => Ok((linked, grants)),
+        _ => bail!("the Worker gave an unexpected answer"),
     }
 }
 
@@ -2060,7 +2101,7 @@ pub(crate) fn show_code(places: &WebPlaces, out: &mut dyn Write) -> Result<()> {
     if !private {
         writeln!(
             out,
-            "Other accounts on this PC can open {}, or could while it was plain text, so prestissimo-relay will not use it: run \
+            "Other accounts on this PC can open {}, or could while it was plain text, so the relay will not use it: run \
              `prestissimo connect claude-web` to make new secrets.",
             places.relay_json.display()
         )?;
@@ -2133,12 +2174,8 @@ pub(crate) fn new_code_web(places: &WebPlaces, programs: &dyn Programs, out: &mu
 }
 
 fn revoke_all(places: &WebPlaces, programs: &dyn Programs) -> Result<u64> {
-    let (ok, text) = programs.run(&places.relay_exe, &["revoke-all"], None, Io::Capture)?;
-    let answer = text.lines().find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().filter(Value::is_object));
-    match answer.and_then(|v| v["revoked"].as_u64()) {
-        Some(n) if ok => Ok(n),
-        _ => bail!("revoking failed: {}", clip(text.trim(), 400)),
-    }
+    let v = programs.admin(&places.relay_json, Admin::RevokeAll).context("revoking failed")?;
+    v["revoked"].as_u64().ok_or_else(|| anyhow!("revoking failed: the Worker gave an unexpected answer"))
 }
 
 fn grants_revoked(n: u64) -> String {
@@ -2149,10 +2186,11 @@ fn grants_revoked(n: u64) -> String {
     }
 }
 
-/// `prestissimo connect claude-web --remove`: signs everyone out, removes the Run value and relay.json
-/// (prestissimo-relay ends by itself when relay.json goes) and waits for prestissimo-relay to stop. The Worker
-/// stays in the user's Cloudflare account. What a first setup that did not finish wrote down
-/// goes too, after naming its Worker.
+/// `prestissimo connect claude-web --remove`: signs everyone out, removes the Run value (and one an
+/// older release left for prestissimo-relay) and relay.json (the relay in the player ends by itself
+/// when relay.json goes) and waits for the relay to stop. The player plays on. The Worker stays in
+/// the user's Cloudflare account. What a first setup that did not finish wrote down goes too, after
+/// naming its Worker.
 pub(crate) fn remove_web(places: &WebPlaces, programs: &dyn Programs, run_key: &dyn RunKey, out: &mut dyn Write) -> Result<()> {
     let file = match read_relay_file(&places.relay_json) {
         Ok(f) => f.map(|(f, _)| f),
@@ -2168,14 +2206,15 @@ pub(crate) fn remove_web(places: &WebPlaces, programs: &dyn Programs, run_key: &
     if let Err(e) = prestissimo_secrets::remove(&places.unfinished()) {
         return Err(anyhow!(e).context(format!("removing {}", places.unfinished().display())));
     }
-    if file.is_some() && places.relay_exe.is_file() {
+    if file.is_some() {
         match revoke_all(places, programs) {
             Ok(n) => writeln!(out, "claude.ai: signed out every AI client ({}).", grants_revoked(n))?,
             Err(e) => writeln!(out, "claude.ai: AI clients could not be signed out ({e:#}). Remove the prestissimo connector in claude.ai yourself.")?,
         }
     }
-    if run_key.remove(RUN_VALUE)? {
-        writeln!(out, "prestissimo-relay no longer starts when you sign in to Windows.")?;
+    let removed = run_key.remove(RUN_VALUE)?;
+    if run_key.remove(OLD_RUN_VALUE)? || removed {
+        writeln!(out, "Prestissimo no longer starts for claude.ai when you sign in to Windows.")?;
     }
     match prestissimo_secrets::remove(&places.relay_json) {
         Ok(true) => writeln!(out, "Removed {}.", places.relay_json.display())?,
@@ -2184,9 +2223,9 @@ pub(crate) fn remove_web(places: &WebPlaces, programs: &dyn Programs, run_key: &
     }
     if programs.relay_running() {
         if programs.wait_relay_stopped(RELAY_STOP_WAIT) {
-            writeln!(out, "prestissimo-relay stopped.")?;
+            writeln!(out, "The relay stopped; Prestissimo plays on.")?;
         } else {
-            writeln!(out, "prestissimo-relay is still running; it stops within a minute (or end it in Task Manager).")?;
+            writeln!(out, "The relay is still running; it stops within a minute (or quit Prestissimo).")?;
         }
     }
     let folder = places.worker_dir.as_deref().map_or_else(|| "the relay folder".to_string(), |d| d.display().to_string());
@@ -2206,7 +2245,22 @@ pub(crate) fn remove_web(places: &WebPlaces, programs: &dyn Programs, run_key: &
     Ok(())
 }
 
-/// The `claude.ai` line of `prestissimo connect --list`.
+/// What is wrong with how Windows starts the relay at sign-in, as a note for a status line (empty
+/// when the player starts then, through this install's [`STARTER`]).
+fn sign_in_note(places: &WebPlaces, run_key: &dyn RunKey) -> &'static str {
+    if matches!(run_key.get(OLD_RUN_VALUE), Ok(Some(_))) {
+        return " (an older release's prestissimo-relay is still set to start at sign-in, and it is gone: run `prestissimo connect claude-web`)";
+    }
+    match run_key.get(RUN_VALUE) {
+        Ok(Some(v)) if path_text(&places.starter).is_ok_and(|p| same_path(&v, &p)) => "",
+        Ok(_) => " (Prestissimo does not start for claude.ai at sign-in: run `prestissimo connect claude-web`)",
+        Err(_) => "",
+    }
+}
+
+/// The `claude.ai` line of `prestissimo connect --list`: whether this PC is linked (the Worker is
+/// asked), where the relay runs (inside Prestissimo's player), and a note when Windows does not
+/// start the player at sign-in for it.
 pub(crate) fn web_status_line(places: &WebPlaces, programs: &dyn Programs, run_key: &dyn RunKey) -> String {
     let file = match read_relay_file(&places.relay_json) {
         Ok(Some((file, _))) => file,
@@ -2214,18 +2268,35 @@ pub(crate) fn web_status_line(places: &WebPlaces, programs: &dyn Programs, run_k
         Ok(None) => return "not set up: run `prestissimo connect claude-web`".into(),
         Err(e) => return format!("{e:#}: run `prestissimo connect claude-web`"),
     };
-    let at_sign_in = match run_key.get(RUN_VALUE) {
-        Ok(Some(v)) if path_text(&places.relay_exe).is_ok_and(|p| same_path(&v, &p)) => "",
-        Ok(_) => " (prestissimo-relay does not start at sign-in: run `prestissimo connect claude-web`)",
-        Err(_) => "",
-    };
+    let at_sign_in = sign_in_note(places, run_key);
     match relay_status(places, programs) {
         Ok((true, grants)) => {
             let sign_ins = if grants == 1 { "1 sign-in".to_string() } else { format!("{grants} sign-ins") };
-            format!("linked: {} ({sign_ins}){at_sign_in}", file.mcp_url())
+            format!("linked: {} ({sign_ins}), through the relay inside Prestissimo{at_sign_in}", file.mcp_url())
         }
-        Ok((false, _)) => format!("set up, but this PC is not linked: is prestissimo-relay running? (log: %LOCALAPPDATA%\\prestissimo\\relay.log){at_sign_in}"),
+        Ok((false, _)) => format!(
+            "set up, but this PC is not linked: the relay runs inside Prestissimo, so open it (log: %LOCALAPPDATA%\\prestissimo\\relay.log){at_sign_in}"
+        ),
         Err(e) => format!("set up; the relay could not be asked: {e:#}{at_sign_in}"),
+    }
+}
+
+/// The `claude.ai` line of `prestissimo setup --check`, asking nothing of the network: whether
+/// claude.ai is connected, and that its relay runs inside Prestissimo (running now or not), which
+/// Windows starts at sign-in.
+pub(crate) fn web_check_line(places: &WebPlaces, programs: &dyn Programs, run_key: &dyn RunKey) -> String {
+    match read_relay_file(&places.relay_json) {
+        Ok(None) => "claude.ai: not connected (optional: `prestissimo connect claude-web`).".into(),
+        Err(e) => format!("claude.ai: {e:#}: run `prestissimo connect claude-web`."),
+        Ok(Some((_, false))) => "claude.ai: connected, but other accounts on this PC can open relay.json, or could while it was plain text, so the \
+                                 relay will not use it: run `prestissimo connect claude-web` to make new secrets."
+            .into(),
+        Ok(Some((_, true))) => {
+            let now = if programs.relay_running() { "running now" } else { "not running now: open Prestissimo to start it" };
+            let note = sign_in_note(places, run_key);
+            let start = if note.is_empty() { ", which Windows starts when you sign in" } else { note };
+            format!("claude.ai: connected. The relay runs inside Prestissimo ({now}){start}.")
+        }
     }
 }
 
@@ -2290,8 +2361,31 @@ impl Programs for SystemPrograms {
         }
     }
 
-    fn start(&self, program: &Path) -> Result<()> {
-        web_sys::start_detached(program).with_context(|| format!("starting {}", program.display()))
+    fn start_relay(&self, player: &Path) -> Result<RelayStart> {
+        use prestissimo_protocol::control::{pipe_name, ControlRequest, ControlResponse};
+        match crate::control::ask_player(&pipe_name(), ControlRequest::StartRelay) {
+            Ok(Some(ControlResponse::Ok)) => Ok(RelayStart::Asked),
+            Ok(Some(ControlResponse::Error { message })) => {
+                bail!("the Prestissimo that runs did not start it: {message}. Quit Prestissimo (q in its window, or Quit on its icon) and open it again")
+            }
+            Ok(Some(_)) => bail!("the Prestissimo that runs gave an unexpected answer"),
+            // No player runs: one is started, with no window, and starts the relay after its first
+            // frame, as any player does.
+            Ok(None) => {
+                let dir = player.parent().filter(|d| !d.as_os_str().is_empty());
+                prestissimo_protocol::spawn::spawn_detached(player, &["--headless"], dir)
+                    .map(|_| RelayStart::PlayerStarted)
+                    .map_err(|e| anyhow!("{}", prestissimo_protocol::failure::spawn_error_sentence(&e)))
+            }
+            Err(e) => Err(e.context("asking Prestissimo to start the relay")),
+        }
+    }
+
+    fn admin(&self, relay_json: &Path, what: Admin) -> Result<Value> {
+        match prestissimo_mcp::relay::config::load(relay_json)? {
+            Some(config) => prestissimo_mcp::relay::link::admin(&config, what),
+            None => bail!("claude.ai is not set up on this PC: run `prestissimo connect claude-web`"),
+        }
     }
 
     fn relay_running(&self) -> bool {
@@ -2321,61 +2415,18 @@ impl RunKey for SystemRunKey {
     }
 }
 
-/// Starting prestissimo-relay, finding it running, and the Run key, through plain Win32 calls.
+/// Finding the relay running, waiting for it to stop, and the Run key, through plain Win32 calls.
 #[cfg(windows)]
 mod web_sys {
     use std::ffi::{c_void, OsStr};
     use std::io;
     use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
     use std::time::Duration;
 
     type Handle = *mut c_void;
 
-    #[repr(C)]
-    struct StartupInfoW {
-        cb: u32,
-        reserved: *mut u16,
-        desktop: *mut u16,
-        title: *mut u16,
-        x: u32,
-        y: u32,
-        x_size: u32,
-        y_size: u32,
-        x_count_chars: u32,
-        y_count_chars: u32,
-        fill_attribute: u32,
-        flags: u32,
-        show_window: u16,
-        reserved2_len: u16,
-        reserved2: *mut u8,
-        std_input: Handle,
-        std_output: Handle,
-        std_error: Handle,
-    }
-
-    #[repr(C)]
-    struct ProcessInformation {
-        process: Handle,
-        thread: Handle,
-        process_id: u32,
-        thread_id: u32,
-    }
-
     #[link(name = "kernel32")]
     extern "system" {
-        fn CreateProcessW(
-            application: *const u16,
-            command_line: *mut u16,
-            process_attributes: *const c_void,
-            thread_attributes: *const c_void,
-            inherit_handles: i32,
-            creation_flags: u32,
-            environment: *const c_void,
-            current_directory: *const u16,
-            startup_info: *const StartupInfoW,
-            process_information: *mut ProcessInformation,
-        ) -> i32;
         fn CloseHandle(handle: Handle) -> i32;
         fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> Handle;
         fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
@@ -2402,10 +2453,6 @@ mod web_sys {
         fn RegCloseKey(key: Handle) -> i32;
     }
 
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const WAIT_OBJECT_0: u32 = 0;
@@ -2425,64 +2472,14 @@ mod web_sys {
         0x8000_0001u32 as i32 as isize as Handle
     }
 
-    /// Starts `program` inheriting no handle of ours at all (it needs none: it has no console),
-    /// in its own process group and, when the job we run in allows it, outside that job, so it
-    /// outlives this command and never holds the pipes a script ran `prestissimo connect` with.
-    pub fn start_detached(program: &Path) -> io::Result<()> {
-        let application = wide(program.as_os_str());
-        let mut line = std::ffi::OsString::from("\"");
-        line.push(program.as_os_str());
-        line.push("\"");
-        let line = wide(&line);
-        let dir = program.parent().map(|d| wide(d.as_os_str()));
-        let spawn = |flags: u32| -> io::Result<()> {
-            let mut command_line = line.clone();
-            // SAFETY: all-zero is a valid STARTUPINFOW and PROCESS_INFORMATION to fill in.
-            let mut info: StartupInfoW = unsafe { std::mem::zeroed() };
-            info.cb = std::mem::size_of::<StartupInfoW>() as u32;
-            let mut process: ProcessInformation = unsafe { std::mem::zeroed() };
-            // SAFETY: valid NUL-terminated strings and a writable command line; nothing is
-            // inherited.
-            let created = unsafe {
-                CreateProcessW(
-                    application.as_ptr(),
-                    command_line.as_mut_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0,
-                    flags,
-                    std::ptr::null(),
-                    dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
-                    &info,
-                    &mut process,
-                )
-            };
-            if created == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: handles CreateProcessW gave us, closed once.
-            unsafe {
-                CloseHandle(process.thread);
-                CloseHandle(process.process);
-            }
-            Ok(())
-        };
-        let flags = CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS;
-        match spawn(flags | CREATE_BREAKAWAY_FROM_JOB) {
-            // A job that forbids breaking away refuses the flag: start it inside the job then.
-            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => spawn(flags),
-            other => other,
-        }
-    }
-
-    /// prestissimo-relay's single-instance mutex for this user, `Local\prestissimo-relay-<SID>`
-    /// (crates/mcp/src/relay/sys.rs, `instance_name`).
+    /// The relay's single-instance mutex for this user, `Local\prestissimo-relay-<SID>`
+    /// (crates/mcp/src/relay/sys.rs, `instance_name`), held by the relay's thread in the player.
     pub fn relay_mutex_name() -> Option<String> {
         let sid = super::private::user_sid().ok()?;
         Some(format!("Local\\prestissimo-relay-{sid}"))
     }
 
-    /// Whether the mutex `name` exists: some process (prestissimo-relay) holds it.
+    /// Whether the mutex `name` exists: the relay holds it (or someone looks at it just now).
     pub fn relay_running(name: &str) -> bool {
         let name = wide(OsStr::new(name));
         // SAFETY: a NUL-terminated name; the handle is closed here.
@@ -2497,9 +2494,10 @@ mod web_sys {
     }
 
     /// Waits up to `limit` for whoever owns the mutex `name` to let it go; whether it did (or
-    /// there is no such mutex). prestissimo-relay's main thread owns its mutex, so this wait ends (the
-    /// mutex abandoned) the moment prestissimo-relay exits: no polling. A won mutex is released at once
-    /// (that needs no more access than SYNCHRONIZE), so it never stays owned by this thread.
+    /// there is no such mutex). The relay's thread owns it, and releases it as the relay stops (or
+    /// it is abandoned as that thread or its process ends), so this wait ends then: no polling. A
+    /// won mutex is released at once (that needs no more access than SYNCHRONIZE), so it never
+    /// stays owned by this thread.
     pub fn wait_relay_stopped(name: &str, limit: Duration) -> bool {
         let name = wide(OsStr::new(name));
         // SAFETY: a NUL-terminated name; the handle is released (when won) and closed here.
@@ -2518,8 +2516,8 @@ mod web_sys {
         }
     }
 
-    /// What the mutex tests need besides the functions above: a mutex made and owned the way
-    /// prestissimo-relay makes its own, and a second look at one from another thread.
+    /// What the mutex tests need besides the functions above: a mutex made and owned the way the
+    /// relay makes its own, and a second look at one from another thread.
     #[cfg(test)]
     pub mod testing {
         use super::*;
@@ -2531,7 +2529,7 @@ mod web_sys {
 
         const WAIT_TIMEOUT: u32 = 0x102;
 
-        /// Creates the mutex `name` owned by this thread, as prestissimo-relay does (`CreateMutexW` with
+        /// Creates the mutex `name` owned by this thread, as the relay does (`CreateMutexW` with
         /// initial ownership); the handle as a number. Never released or closed: the process
         /// ending abandons it.
         pub fn hold(name: &str) -> usize {
@@ -2658,14 +2656,10 @@ mod web_sys {
 #[cfg(not(windows))]
 mod web_sys {
     use std::io;
-    use std::path::Path;
     use std::time::Duration;
 
     fn unsupported() -> io::Error {
         io::Error::new(io::ErrorKind::Unsupported, "the claude.ai relay runs on Windows only")
-    }
-    pub fn start_detached(_program: &Path) -> io::Result<()> {
-        Err(unsupported())
     }
     pub fn relay_mutex_name() -> Option<String> {
         None
@@ -4763,8 +4757,9 @@ mod tests {
 
 #[cfg(test)]
 mod web_tests {
-    //! `prestissimo connect claude-web` with a fake Wrangler, npm and prestissimo-relay, and a fake Run key: no real
-    //! program is run, no registry is touched, and every file lives in a temporary folder.
+    //! `prestissimo connect claude-web` with a fake Wrangler, npm, player and Worker, and a fake Run
+    //! key: no real program is run, no Worker is asked, no registry is touched, and every file lives
+    //! in a temporary folder.
 
     use super::*;
     use std::cell::{Cell, RefCell};
@@ -4795,12 +4790,12 @@ mod web_tests {
         RelayFile::parse(&prestissimo_secrets::read(path).unwrap().expect("a relay file").into_string().unwrap()).unwrap()
     }
 
-    /// An installed prestissimo (prestissimo.exe, prestissimo-relay.exe and the relay folder) in a temporary folder.
+    /// An installed prestissimo (prestissimo.exe, prestissimo-start.exe and the relay folder) in a temporary folder.
     fn installed(temp: &Temp) -> WebPlaces {
         let programs = temp.0.join("Programs").join("prestissimo");
         let worker = programs.join("relay");
         fs::create_dir_all(&worker).unwrap();
-        for f in ["prestissimo.exe", "prestissimo-relay.exe"] {
+        for f in ["prestissimo.exe", "prestissimo-start.exe"] {
             fs::write(programs.join(f), "").unwrap();
         }
         fs::write(worker.join("package.json"), "{}").unwrap();
@@ -4808,7 +4803,8 @@ mod web_tests {
         fs::write(worker.join("package-lock.json"), "{}").unwrap();
         WebPlaces {
             relay_json: temp.0.join("Roaming").join("prestissimo").join(RELAY_JSON),
-            relay_exe: programs.join("prestissimo-relay.exe"),
+            player: programs.join("prestissimo.exe"),
+            starter: programs.join("prestissimo-start.exe"),
             worker_dir: worker_dir_near(&programs),
             npx: Some(PathBuf::from(r"C:\nodejs\npx.cmd")),
             npm: Some(PathBuf::from(r"C:\nodejs\npm.cmd")),
@@ -4869,8 +4865,16 @@ mod web_tests {
         secret_says: &'static str,
         /// How many status checks answer "not linked" before "linked".
         unlinked_checks: Cell<usize>,
+        /// Whether the relay runs (in the player).
         running: Cell<bool>,
-        started: RefCell<Vec<PathBuf>>,
+        /// Whether a player runs, to be asked to start the relay.
+        player_running: Cell<bool>,
+        /// What the relay's start was: the player that runs asked, or a player started.
+        started: RefCell<Vec<RelayStart>>,
+        /// The player started, when none ran.
+        players: RefCell<Vec<PathBuf>>,
+        /// The relay cannot be started now.
+        start_fails: bool,
         pauses: Cell<usize>,
         status_fails: bool,
     }
@@ -4887,7 +4891,10 @@ mod web_tests {
                 secret_says: "X [ERROR] A request to the Cloudflare API failed.",
                 unlinked_checks: Cell::new(0),
                 running: Cell::new(false),
+                player_running: Cell::new(false),
                 started: RefCell::default(),
+                players: RefCell::default(),
+                start_fails: false,
                 pauses: Cell::new(0),
                 status_fails: false,
             }
@@ -4949,21 +4956,43 @@ mod web_tests {
                     Some(answer) => answer.clone(),
                     None => (true, deploy_output(worker)),
                 },
-                ("prestissimo-relay.exe", ["status"]) if self.status_fails => (false, "could not reach the Worker at x.workers.dev: timed out".into()),
-                ("prestissimo-relay.exe", ["status"]) => {
-                    let unlinked = self.unlinked_checks.get();
-                    self.unlinked_checks.set(unlinked.saturating_sub(1));
-                    (true, format!("{{\"grants\":2,\"linked\":{}}}\n", unlinked == 0 && self.running.get()))
-                }
-                ("prestissimo-relay.exe", ["revoke-all"]) => (true, "{\"revoked\":3}\n".into()),
                 _ => panic!("unexpected program: {name} {args:?}"),
             })
         }
 
-        fn start(&self, program: &Path) -> Result<()> {
-            self.started.borrow_mut().push(program.to_path_buf());
+        fn start_relay(&self, player: &Path) -> Result<RelayStart> {
+            if self.start_fails {
+                bail!("the Prestissimo that runs did not start it: it is busy");
+            }
+            let how = if self.player_running.get() {
+                RelayStart::Asked
+            } else {
+                self.players.borrow_mut().push(player.to_path_buf());
+                self.player_running.set(true);
+                RelayStart::PlayerStarted
+            };
+            self.started.borrow_mut().push(how);
             self.running.set(true);
-            Ok(())
+            Ok(how)
+        }
+
+        fn admin(&self, relay_json: &Path, what: Admin) -> Result<Value> {
+            let word = match what {
+                Admin::Status => "status",
+                Admin::RevokeAll => "revoke-all",
+            };
+            self.calls.borrow_mut().push(Call { program: "relay".into(), args: vec![word.into()], dir: None, io: "admin", input: None });
+            // The Worker is the one relay.json names: there must be one.
+            read_relay_file(relay_json)?.ok_or_else(|| anyhow!("claude.ai is not set up on this PC"))?;
+            match what {
+                Admin::Status if self.status_fails => bail!("could not reach the Worker at x.workers.dev: timed out"),
+                Admin::Status => {
+                    let unlinked = self.unlinked_checks.get();
+                    self.unlinked_checks.set(unlinked.saturating_sub(1));
+                    Ok(json!({ "grants": 2, "linked": unlinked == 0 && self.running.get() }))
+                }
+                Admin::RevokeAll => Ok(json!({ "revoked": 3 })),
+            }
         }
 
         fn relay_running(&self) -> bool {
@@ -5042,13 +5071,13 @@ mod web_tests {
                 format!("npx.cmd wrangler secret put APPROVAL_CODE --name {worker}"),
                 format!("npx.cmd wrangler secret put RELAY_SECRET --name {worker}"),
                 format!("npx.cmd wrangler deploy --name {worker}"),
-                "prestissimo-relay.exe status".into(),
+                "relay status".into(),
             ]
         );
         let calls = programs.calls.borrow().clone();
         let worker_dir = places.worker_dir.clone().unwrap();
         for c in &calls {
-            if c.program != "prestissimo-relay.exe" {
+            if c.program != "relay" {
                 assert_eq!(c.dir.as_deref(), Some(worker_dir.as_path()), "{} runs in the relay folder", c.line());
             }
         }
@@ -5069,9 +5098,13 @@ mod web_tests {
         let keys: Vec<String> = serde_json::from_str::<Value>(&file.to_json()).unwrap().as_object().unwrap().keys().cloned().collect();
         assert_eq!(keys.len(), 4, "{keys:?}");
 
-        // Started now and at every sign-in.
-        assert_eq!(*programs.started.borrow(), [places.relay_exe.clone()]);
-        assert_eq!(run_key.get(RUN_VALUE).unwrap(), Some(format!("\"{}\"", places.relay_exe.display())));
+        // The relay runs in the player: no player ran, so one was started, which starts it. And
+        // Windows starts the player at every sign-in, through the starter (no window).
+        assert_eq!(*programs.started.borrow(), [RelayStart::PlayerStarted]);
+        assert_eq!(*programs.players.borrow(), [places.player.clone()]);
+        assert_eq!(run_key.get(RUN_VALUE).unwrap(), Some(format!("\"{}\"", places.starter.display())));
+        assert_eq!(run_key.0.borrow().len(), 1, "one Run value: {:?}", run_key.0.borrow());
+        assert!(out.contains("the relay runs inside it") && out.contains("sign in"), "{out}");
 
         // The user sees the connector URL and the code, never the relay secret.
         assert!(out.contains(&format!("Connector URL:  https://{worker}.jane-doe.workers.dev/mcp")), "{out}");
@@ -5091,12 +5124,13 @@ mod web_tests {
         connect_web(&places, &first, &run_key).unwrap();
         let before = relay_file(&places.relay_json);
 
-        let again = FakePrograms { running: Cell::new(true), ..FakePrograms::default() };
+        let again = FakePrograms { running: Cell::new(true), player_running: Cell::new(true), ..FakePrograms::default() };
         let out = connect_web(&places, &again, &run_key).unwrap();
         let after = relay_file(&places.relay_json);
         assert_eq!(after, before, "same Worker, secret and code");
         assert!(!again.lines().iter().any(|l| l.starts_with("npm") || l.contains("login")), "{:?}", again.lines());
-        assert!(again.started.borrow().is_empty(), "the running prestissimo-relay picks up relay.json itself");
+        assert_eq!(*again.started.borrow(), [RelayStart::Asked], "the player that runs is asked (a relay running there reads relay.json itself)");
+        assert!(again.players.borrow().is_empty(), "no second player");
         assert_eq!(again.input_for("RELAY_SECRET"), before.relay_secret, "the Worker gets the same secret again");
         assert!(out.contains("linked to it"), "{out}");
     }
@@ -5115,7 +5149,7 @@ mod web_tests {
         fs::create_dir_all(places.relay_json.parent().unwrap()).unwrap();
         // A plain file takes its folder's access list: not owner-only.
         fs::write(&places.relay_json, old.to_json()).unwrap();
-        // The first read (prestissimo-relay's at sign-in, or this one) encrypts it, and notes
+        // The first read (the relay's in the player, or this one) encrypts it, and notes
         // that its secrets may have been seen, so they are still told apart once it is encrypted.
         let mut shown = Vec::new();
         show_code(&places, &mut shown).unwrap();
@@ -5218,7 +5252,7 @@ mod web_tests {
         assert_eq!(failing.input_for("RELAY_SECRET"), pending.relay_secret, "what was written down is what Cloudflare got");
         assert_eq!(failing.input_for("APPROVAL_CODE"), pending.approval_code);
         assert!(private::is_owner_only(&places.unfinished()).unwrap(), "the secrets written down are readable by the user alone");
-        assert!(!places.relay_json.exists(), "prestissimo-relay gets nothing until the deploy worked");
+        assert!(!places.relay_json.exists(), "the relay gets nothing until the deploy worked");
         assert!(run_key.0.borrow().is_empty() && failing.started.borrow().is_empty());
         assert_eq!(web_status_line(&places, &failing, &run_key), "setup did not finish: run `prestissimo connect claude-web` again");
 
@@ -5265,9 +5299,9 @@ mod web_tests {
         let e = connect_web(&no_worker, &programs, &run_key).unwrap_err();
         assert!(format!("{e:#}").contains("relay"), "{e:#}");
 
-        let no_relay = WebPlaces { relay_exe: temp.0.join("nowhere").join("prestissimo-relay.exe"), ..places.clone() };
-        let e = connect_web(&no_relay, &programs, &run_key).unwrap_err();
-        assert!(format!("{e:#}").contains("prestissimo-relay.exe is not next to prestissimo.exe"), "{e:#}");
+        let no_starter = WebPlaces { starter: temp.0.join("nowhere").join("prestissimo-start.exe"), ..places.clone() };
+        let e = connect_web(&no_starter, &programs, &run_key).unwrap_err();
+        assert!(format!("{e:#}").contains("prestissimo-start.exe is not next to prestissimo.exe"), "{e:#}");
         assert!(programs.calls.borrow().is_empty(), "nothing was run");
     }
 
@@ -5314,23 +5348,31 @@ mod web_tests {
         assert!(!out.contains(&file.relay_secret));
 
         let line = web_status_line(&places, &programs, &run_key);
-        assert_eq!(line, format!("linked: {} (2 sign-ins)", file.mcp_url()));
+        assert_eq!(line, format!("linked: {} (2 sign-ins), through the relay inside Prestissimo", file.mcp_url()));
         let unlinked = FakePrograms { unlinked_checks: Cell::new(1), ..FakePrograms::default() };
-        assert!(web_status_line(&places, &unlinked, &run_key).starts_with("set up, but this PC is not linked"));
+        let line = web_status_line(&places, &unlinked, &run_key);
+        assert!(line.starts_with("set up, but this PC is not linked") && line.contains("the relay runs inside Prestissimo, so open it"), "{line}");
         let down = FakePrograms { status_fails: true, ..FakePrograms::default() };
         assert!(web_status_line(&places, &down, &run_key).contains("could not be asked: could not reach the Worker"));
         let no_run = FakeRunKey::default();
-        assert!(web_status_line(&places, &programs, &no_run).contains("does not start at sign-in"));
+        assert!(web_status_line(&places, &programs, &no_run).contains("does not start for claude.ai at sign-in"));
+        // `setup --check` says the same without asking the Worker.
+        let check = web_check_line(&places, &programs, &run_key);
+        assert_eq!(check, "claude.ai: connected. The relay runs inside Prestissimo (running now), which Windows starts when you sign in.");
+        let quiet = FakePrograms::default();
+        assert!(web_check_line(&places, &quiet, &run_key).contains("(not running now: open Prestissimo to start it)"));
+        assert!(web_check_line(&places, &programs, &no_run).contains("does not start for claude.ai at sign-in"));
+        assert_eq!(quiet.calls.borrow().len(), 0, "the check asks nothing of the Worker");
 
         let mut out = Vec::new();
         revoke_web(&places, &programs, &mut out).unwrap();
         assert!(text(out).contains("3 grants revoked"));
-        assert!(programs.lines().last().unwrap().ends_with("prestissimo-relay.exe revoke-all"));
+        assert!(programs.lines().last().unwrap().ends_with("relay revoke-all"));
 
         let mut out = Vec::new();
         remove_web(&places, &programs, &run_key, &mut out).unwrap();
         let out = text(out);
-        assert!(out.contains("3 grants revoked") && out.contains("no longer starts") && out.contains("prestissimo-relay stopped"), "{out}");
+        assert!(out.contains("3 grants revoked") && out.contains("no longer starts") && out.contains("The relay stopped; Prestissimo plays on"), "{out}");
         assert!(out.contains(&format!("npx wrangler delete --name {}", file.worker)), "{out}");
         assert!(!places.relay_json.exists());
         assert!(run_key.0.borrow().is_empty());
@@ -5342,6 +5384,46 @@ mod web_tests {
         remove_web(&places, &programs, &run_key, &mut out).unwrap();
         assert!(text(out).contains("was not set up"));
         assert_eq!(web_status_line(&places, &programs, &run_key), "not set up: run `prestissimo connect claude-web`");
+        assert_eq!(web_check_line(&places, &programs, &run_key), "claude.ai: not connected (optional: `prestissimo connect claude-web`).");
+    }
+
+    #[test]
+    fn the_run_value_an_older_release_left_for_prestissimo_relay_is_replaced_and_removed() {
+        let temp = Temp::new("old-run");
+        let places = installed(&temp);
+        install_packages(places.worker_dir.as_ref().unwrap());
+        let old = format!("\"{}\"", places.player.with_file_name("prestissimo-relay.exe").display());
+        let run_key = FakeRunKey::default();
+        run_key.set(OLD_RUN_VALUE, &old).unwrap();
+        // Before the next setup, the status line says the old value starts a program that is gone.
+        let programs = FakePrograms::default();
+        connect_web(&places, &programs, &run_key).unwrap();
+        assert_eq!(run_key.get(OLD_RUN_VALUE).unwrap(), None, "the old value is gone");
+        assert_eq!(run_key.get(RUN_VALUE).unwrap(), Some(format!("\"{}\"", places.starter.display())));
+        assert!(!web_status_line(&places, &programs, &run_key).contains("older release"));
+
+        // An older value set again (an older release's setup run meanwhile): said, and removed with the rest.
+        run_key.set(OLD_RUN_VALUE, &old).unwrap();
+        assert!(web_status_line(&places, &programs, &run_key).contains("an older release's prestissimo-relay is still set to start at sign-in"));
+        run_key.remove(RUN_VALUE).unwrap();
+        let mut out = Vec::new();
+        remove_web(&places, &programs, &run_key, &mut out).unwrap();
+        assert!(text(out).contains("no longer starts"));
+        assert!(run_key.0.borrow().is_empty(), "{:?}", run_key.0.borrow());
+    }
+
+    #[test]
+    fn a_relay_that_cannot_start_now_leaves_the_setup_done_and_says_when_it_starts() {
+        let temp = Temp::new("start-fails");
+        let places = installed(&temp);
+        install_packages(places.worker_dir.as_ref().unwrap());
+        let run_key = FakeRunKey::default();
+        let programs = FakePrograms { start_fails: true, unlinked_checks: Cell::new(100), ..FakePrograms::default() };
+        let out = connect_web(&places, &programs, &run_key).unwrap();
+        assert!(out.contains("The relay could not be started now") && out.contains("it is busy") && out.contains("open it, or sign in"), "{out}");
+        assert!(places.relay_json.exists(), "relay.json is saved");
+        assert_eq!(run_key.get(RUN_VALUE).unwrap(), Some(format!("\"{}\"", places.starter.display())), "and Windows starts the player at sign-in");
+        assert!(out.contains("Approval code:"), "{out}");
     }
 
     #[test]
@@ -5370,7 +5452,7 @@ mod web_tests {
             [
                 "npx.cmd wrangler whoami".to_string(),
                 format!("npx.cmd wrangler secret put APPROVAL_CODE --name {}", before.worker),
-                "prestissimo-relay.exe revoke-all".into(),
+                "relay revoke-all".into(),
             ]
         );
         assert_eq!(programs.input_for("APPROVAL_CODE"), after.approval_code, "the new code reached Wrangler on its input");
@@ -5437,13 +5519,13 @@ mod web_tests {
         assert!(web_status_line(&places, &FakePrograms::default(), &FakeRunKey::default()).contains("another Windows account"));
     }
 
-    // -- prestissimo-relay's single-instance mutex, across processes ------------------------------------
+    // -- the relay's single-instance mutex, across processes ---------------------------------------------
 
     #[cfg(windows)]
     const MUTEX_HELD: &str = "prestissimo-test-mutex-held";
 
     /// The other half of the test below, which runs this test binary again for this test alone:
-    /// it makes the mutex named in PRESTISSIMO_TEST_MUTEX as prestissimo-relay makes its own (owned from the
+    /// it makes the mutex named in PRESTISSIMO_TEST_MUTEX as the relay makes its own (owned from the
     /// start), says so, and exits still holding it once its input closes. Run any other way, it
     /// does nothing.
     #[cfg(windows)]
@@ -5455,7 +5537,7 @@ mod web_tests {
         println!("{MUTEX_HELD}");
         io::stdout().flush().unwrap();
         let _ = io::stdin().read_to_end(&mut Vec::new());
-        // Never released: Windows abandons it when the process ends, as when prestissimo-relay exits.
+        // Never released: Windows abandons it when the process ends, as when a player exits with its relay.
         std::process::exit(0);
     }
 
@@ -5466,7 +5548,7 @@ mod web_tests {
         use std::process::{Command, Stdio};
         static N: AtomicU32 = AtomicU32::new(0);
         let name = format!("Local\\prestissimo-relay-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
-        assert!(!web_sys::relay_running(&name), "no mutex, no prestissimo-relay");
+        assert!(!web_sys::relay_running(&name), "no mutex, no relay");
         assert!(web_sys::wait_relay_stopped(&name, Duration::from_secs(5)), "no mutex: nothing to wait for");
 
         let mut child = Command::new(std::env::current_exe().unwrap())
@@ -5479,7 +5561,7 @@ mod web_tests {
             .unwrap();
         let mut lines = io::BufReader::new(child.stdout.take().unwrap()).lines();
         assert!(lines.any(|l| l.is_ok_and(|l| l.contains(MUTEX_HELD))), "the child made the mutex");
-        assert!(web_sys::relay_running(&name), "a held mutex is a running prestissimo-relay");
+        assert!(web_sys::relay_running(&name), "a held mutex is a running relay");
         let t = Instant::now();
         assert!(!web_sys::wait_relay_stopped(&name, Duration::from_millis(200)), "it is still held");
         assert!(t.elapsed() >= Duration::from_millis(150), "the wait gave up after {:?}", t.elapsed());
@@ -5498,7 +5580,7 @@ mod web_tests {
         let free = std::thread::spawn(move || web_sys::testing::free_now(observer)).join().unwrap();
         assert!(free, "the mutex stayed owned by the thread that waited");
         web_sys::testing::close(observer);
-        assert!(!web_sys::relay_running(&name), "no prestissimo-relay once its mutex is gone");
+        assert!(!web_sys::relay_running(&name), "no relay once its mutex is gone");
         drop(lines);
     }
 
@@ -5548,7 +5630,7 @@ mod web_tests {
                        \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\n  \"approval_code\": \"ABCDEFGHJKMNPQRS\",\n  \
                        \"worker\": \"prestissimo-relay-abcdef\"\n}\n";
         let file = RelayFile::parse(fixture).unwrap();
-        assert_eq!(file.to_json(), fixture, "written exactly as prestissimo-relay's test reads it");
+        assert_eq!(file.to_json(), fixture, "written exactly as the relay's test reads it");
         assert_eq!(base64url(&(0u8..32).collect::<Vec<_>>()), file.relay_secret);
         assert!(!format!("{file:?}").contains(&file.relay_secret) && !format!("{file:?}").contains(&file.approval_code));
         assert_eq!(file.mcp_url(), "https://prestissimo-relay-abcdef.jane.workers.dev/mcp");

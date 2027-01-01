@@ -13,9 +13,9 @@
 
 mod common;
 
-use prestissimo_mcp::relay::cli;
+use prestissimo_mcp::relay::host;
 use prestissimo_mcp::relay::config::RelayConfig;
-use prestissimo_mcp::relay::link::{self, Admin, LinkSettings};
+use prestissimo_mcp::relay::link::{self, Admin, LinkSettings, Stop};
 use prestissimo_mcp::relay::log::Log;
 use prestissimo_mcp::relay::sys;
 use serde_json::{json, Value};
@@ -175,7 +175,7 @@ fn the_real_worker_reaches_the_relay_end_to_end() {
     wait_for("wrangler dev serving", Duration::from_secs(120), || http.get(&format!("{origin}/")).call().is_ok_and(|r| r.status() == 200));
     eprintln!("wrangler dev up after {:?}", started.elapsed());
 
-    // The PC side: relay.json and prestissimo-relay's link, in-process, over a fake player.
+    // The PC side: relay.json and the relay's link, in-process as in the player, over a fake player.
     let relay_json = temp.join("prestissimo").join("relay.json");
     let text = json!({ "url": origin, "relay_secret": SECRET, "approval_code": CODE, "worker": "prestissimo-relay-devtst" }).to_string();
     let mut f = sys::create_owner_only(&relay_json).unwrap();
@@ -185,7 +185,7 @@ fn the_real_worker_reaches_the_relay_end_to_end() {
     let (path, log_path) = (relay_json.clone(), temp.join("relay.log"));
     let relay = std::thread::spawn(move || {
         let (server, _) = common::fake_server();
-        cli::run_with(&path, server, &LinkSettings::default(), &Log::new(log_path))
+        host::run_with(&path, server, &LinkSettings::default(), &Log::new(log_path), Stop::never())
     });
     wait_for("the PC link", Duration::from_secs(30), || link::admin(&config, Admin::Status).is_ok_and(|s| s["linked"] == true));
 

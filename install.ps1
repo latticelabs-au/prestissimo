@@ -4,14 +4,16 @@
 
 .DESCRIPTION
     From a source checkout this builds prestissimo first (.\build.ps1 build --release; Rust must be
-    installed). It then copies prestissimo.exe, prestissimo-engine.exe, prestissimo-mcp.exe and prestissimo-relay.exe to
+    installed). It then copies prestissimo.exe, prestissimo-engine.exe, prestissimo-mcp.exe and prestissimo-start.exe to
     %LOCALAPPDATA%\Programs\prestissimo, with the claude.ai relay Worker's source (relay, without its
     installed packages or any local secrets file) next to them, adds that folder to your user
     PATH (the machine PATH is never touched) and checks your Apple Music token with
-    `prestissimo setup --check`.
+    `prestissimo setup --check`. The claude.ai relay runs inside the player; a prestissimo-relay.exe
+    an older release installed is stopped and removed, and its sign-in entry is replaced by the
+    player's.
 
-    -Uninstall stops prestissimo-relay, removes its sign-in entry, the programs, the relay folder and the
-    PATH entry. Your token, settings and library (%APPDATA%\prestissimo and %LOCALAPPDATA%\prestissimo) stay
+    -Uninstall removes the sign-in entry for claude.ai, the programs, the relay folder and the PATH
+    entry. Your token, settings and library (%APPDATA%\prestissimo and %LOCALAPPDATA%\prestissimo) stay
     unless you add -RemoveData.
 
 .PARAMETER Uninstall
@@ -51,12 +53,19 @@ $script:PrestissimoReleaseBase = if ($env:PRESTISSIMO_RELEASE_BASE) { $env:PREST
 $script:PrestissimoPackage = 'prestissimo-windows-x64.zip'
 # Set when run as `irm ... | iex`: the install then also serves the window it runs in.
 $script:PrestissimoSameWindow = $false
-$script:PrestissimoPrograms = @('prestissimo.exe', 'prestissimo-engine.exe', 'prestissimo-mcp.exe', 'prestissimo-relay.exe')
+$script:PrestissimoPrograms = @('prestissimo.exe', 'prestissimo-engine.exe', 'prestissimo-mcp.exe', 'prestissimo-start.exe')
+# Programs an older release installed that this one no longer has: the claude.ai relay runs inside
+# the player now. An install removes them from the install folder (stopped first), and so does an
+# uninstall.
+$script:PrestissimoRetiredPrograms = @('prestissimo-relay.exe')
 # The claude.ai relay Worker's folder in the install folder (`prestissimo connect claude-web` deploys it).
 $script:PrestissimoRelayFolder = 'relay'
-# The HKCU Run value `prestissimo connect claude-web` adds so prestissimo-relay starts at sign-in.
+# The HKCU Run value `prestissimo connect claude-web` adds so the player starts at sign-in (through
+# prestissimo-start.exe, which has no window), and the one an older release added for
+# prestissimo-relay.exe, which an install replaces with it.
 $script:PrestissimoRunKey = 'Software\Microsoft\Windows\CurrentVersion\Run'
-$script:PrestissimoRunValue = 'prestissimo-relay'
+$script:PrestissimoRunValue = 'prestissimo'
+$script:PrestissimoOldRunValue = 'prestissimo-relay'
 
 function Get-PrestissimoDefaultInstallDir {
     return (Join-Path $env:LOCALAPPDATA 'Programs\prestissimo')
@@ -182,7 +191,7 @@ function Get-PrestissimoExpectedHash {
 }
 
 # Downloads the release package and its checksum, checks it, unpacks it into a fresh temporary
-# folder and returns that folder (the four programs, the relay folder and the notices).
+# folder and returns that folder (the programs, the relay folder and the notices).
 function Get-PrestissimoRelease {
     param([string]$Base = $script:PrestissimoReleaseBase)
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -235,7 +244,7 @@ function Test-PrestissimoSourceCheckout {
         (Test-Path -LiteralPath (Join-Path $Root 'build.ps1') -PathType Leaf))
 }
 
-# Throws unless all four programs (prestissimo, prestissimo-engine, prestissimo-mcp, prestissimo-relay) are in the folder.
+# Throws unless all four programs (prestissimo, prestissimo-engine, prestissimo-mcp, prestissimo-start) are in the folder.
 function Assert-PrestissimoProgramsPresent {
     param([string]$SourceDir)
     foreach ($name in $script:PrestissimoPrograms) {
@@ -245,9 +254,10 @@ function Assert-PrestissimoProgramsPresent {
     }
 }
 
-# Copies the four programs (prestissimo, prestissimo-engine, prestissimo-mcp, prestissimo-relay) into the install folder. A program
+# Copies the four programs (prestissimo, prestissimo-engine, prestissimo-mcp, prestissimo-start) into the install folder. A program
 # that is running cannot be replaced, but it can be renamed out of the way; such leftovers
-# (*.old-*) are deleted by the next install.
+# (*.old-*) are deleted by the next install. A program an older release installed and this one
+# does not have (prestissimo-relay.exe) is removed the same way.
 function Install-PrestissimoFiles {
     param([string]$SourceDir, [string]$TargetDir)
     Assert-PrestissimoProgramsPresent -SourceDir $SourceDir
@@ -268,7 +278,25 @@ function Install-PrestissimoFiles {
         }
         Copy-Item -LiteralPath (Join-Path $SourceDir $name) -Destination $target -Force -ErrorAction Stop
     }
+    Remove-PrestissimoRetiredPrograms -TargetDir $TargetDir
     Install-PrestissimoShortName -TargetDir $TargetDir
+}
+
+# Removes from the install folder the programs an older release installed that this one no longer
+# has, renaming one that still runs out of the way (the next install deletes it).
+function Remove-PrestissimoRetiredPrograms {
+    param([string]$TargetDir)
+    foreach ($name in $script:PrestissimoRetiredPrograms) {
+        $target = Join-Path $TargetDir $name
+        if (-not (Test-Path -LiteralPath $target)) { continue }
+        try {
+            Remove-Item -LiteralPath $target -Force -ErrorAction Stop
+        }
+        catch {
+            $stamp = (Get-Date).ToString('yyyyMMddHHmmssfff')
+            Move-Item -LiteralPath $target -Destination "$target.old-$stamp" -Force -ErrorAction Stop
+        }
+    }
 }
 
 # `prs`, the short name: a hard link to prestissimo.exe (the same file under a second name, so it
@@ -338,9 +366,10 @@ function Install-PrestissimoRelay {
     Copy-PrestissimoRelayTree -From $SourceDir -To $target
 }
 
-# Whether a Run value starts prestissimo-relay.exe from the install folder (so it is ours to remove).
+# Whether a Run value starts the program $FileName (prestissimo-start.exe, or an older release's
+# prestissimo-relay.exe) from the install folder, so it is ours to replace or remove.
 function Test-PrestissimoRunValueOurs {
-    param([string]$Value, [string]$TargetDir)
+    param([string]$Value, [string]$TargetDir, [string]$FileName = 'prestissimo-start.exe')
     if ([string]::IsNullOrEmpty($Value) -or [string]::IsNullOrEmpty($TargetDir)) { return $false }
     $v = $Value.Trim()
     if ($v.StartsWith('"')) {
@@ -351,27 +380,54 @@ function Test-PrestissimoRunValueOurs {
     else {
         $program = ($v -split '\s+')[0]
     }
-    $expected = Join-Path $TargetDir 'prestissimo-relay.exe'
+    $expected = Join-Path $TargetDir $FileName
     return ((ConvertTo-PrestissimoPathKey $program) -eq (ConvertTo-PrestissimoPathKey $expected))
 }
 
-# The Run value that starts prestissimo-relay at sign-in, or $null.
+# The Run value $Name, or $null.
 function Get-PrestissimoRunValue {
+    param([string]$Name)
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($script:PrestissimoRunKey, $false)
     if ($null -eq $key) { return $null }
-    try { return $key.GetValue($script:PrestissimoRunValue, $null) }
+    try { return $key.GetValue($Name, $null) }
+    finally { $key.Close() }
+}
+
+function Set-PrestissimoRunValue {
+    param([string]$Name, [string]$Value)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($script:PrestissimoRunKey)
+    try { $key.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]::String) }
     finally { $key.Close() }
 }
 
 function Remove-PrestissimoRunValue {
+    param([string]$Name)
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($script:PrestissimoRunKey, $true)
     if ($null -eq $key) { return }
-    try { $key.DeleteValue($script:PrestissimoRunValue, $false) }
+    try { $key.DeleteValue($Name, $false) }
     finally { $key.Close() }
 }
 
-# Stops the prestissimo-relay that runs from the install folder (a reinstall replaces it; an uninstall
-# removes it). Returns $true when one was running.
+# The Run value that starts the player at sign-in through this install's prestissimo-start.exe.
+function Get-PrestissimoRunCommand {
+    param([string]$TargetDir)
+    return ('"' + (Join-Path $TargetDir 'prestissimo-start.exe') + '"')
+}
+
+# Replaces the Run value an older release of this install left for its prestissimo-relay.exe
+# (claude.ai was connected) with the one that starts the player at sign-in, which runs the relay
+# now. A value that starts another folder's program is left alone. Returns $true when it replaced one.
+function Update-PrestissimoRunValue {
+    param([string]$TargetDir)
+    $old = Get-PrestissimoRunValue -Name $script:PrestissimoOldRunValue
+    if (-not (Test-PrestissimoRunValueOurs $old $TargetDir 'prestissimo-relay.exe')) { return $false }
+    Set-PrestissimoRunValue -Name $script:PrestissimoRunValue -Value (Get-PrestissimoRunCommand -TargetDir $TargetDir)
+    Remove-PrestissimoRunValue -Name $script:PrestissimoOldRunValue
+    return $true
+}
+
+# Stops the prestissimo-relay an older release runs from the install folder (the relay runs inside
+# the player now, so an install removes it, as does an uninstall). Returns $true when one was running.
 function Stop-PrestissimoRelay {
     param([string]$TargetDir)
     $expected = ConvertTo-PrestissimoPathKey (Join-Path $TargetDir 'prestissimo-relay.exe')
@@ -439,10 +495,20 @@ function Start-PrestissimoDetached {
     if ($result.ReturnValue -ne 0) { throw "Windows did not start $FilePath (code $($result.ReturnValue))" }
 }
 
-# Starts prestissimo-relay (it has no window) after a reinstall replaced a running one.
+# Starts an older release's prestissimo-relay again (it has no window) after an update that
+# stopped it failed before the new programs were all in place: claude.ai stays linked until the
+# install is run again.
 function Start-PrestissimoRelay {
     param([string]$TargetDir)
     Start-PrestissimoDetached -FilePath (Join-Path $TargetDir 'prestissimo-relay.exe') -WorkingDirectory $TargetDir
+}
+
+# Starts the player for claude.ai as Windows does at sign-in: prestissimo-start.exe (it has no
+# window) starts it quietly, and the player starts the relay. After an install that stopped an
+# older release's prestissimo-relay with no player running, so claude.ai stays linked.
+function Start-PrestissimoStarter {
+    param([string]$TargetDir)
+    Start-PrestissimoDetached -FilePath (Join-Path $TargetDir 'prestissimo-start.exe') -WorkingDirectory $TargetDir
 }
 
 # Which of these process records (Name, ExecutablePath, CommandLine) are players of this install: the
@@ -493,12 +559,15 @@ function Test-PrestissimoElevated {
 }
 
 # Puts the programs and the relay Worker's source ($RelaySource, or none) in the install folder.
-# The source is checked before anything is stopped. A running prestissimo-relay is stopped so its program
-# can be replaced, and started again afterwards even when the copy fails part way, so a failed
-# update never leaves claude.ai unlinked until the next sign-in. A running headless player is noted
-# first, and the new one is started after the programs are replaced; it takes over from the old one.
-# A copy that failed before the programs were all in place leaves the old player alone, and an
-# installer that runs as an administrator starts no player (it would run as one too).
+# The source is checked before anything is stopped. The prestissimo-relay an older release runs
+# from the install folder is stopped and its program removed: the claude.ai relay runs inside the
+# player now, and its sign-in entry is replaced by the player's. A running headless player is noted
+# first, and the new one is started after the programs are replaced; it takes over from the old one
+# and starts its relay. With no player running but an older prestissimo-relay that was, the new
+# player is started quietly for claude.ai, as at sign-in, so claude.ai stays linked. A copy that
+# failed before the programs were all in place starts the older prestissimo-relay again, as it
+# was, and no player; an installer that runs as an administrator starts no player (it would run as
+# one too).
 function Update-PrestissimoInstallFolder {
     param([string]$SourceDir, [string]$TargetDir, [string]$RelaySource)
     Assert-PrestissimoProgramsPresent -SourceDir $SourceDir
@@ -509,6 +578,15 @@ function Update-PrestissimoInstallFolder {
         Install-PrestissimoFiles -SourceDir $SourceDir -TargetDir $TargetDir
         $programsReplaced = $true
         Write-Host "Copied $($script:PrestissimoPrograms -join ', ') to $TargetDir"
+        if ($relayWasRunning) {
+            Write-Host 'Stopped prestissimo-relay from an older release: the claude.ai relay runs inside the player now.'
+        }
+        try {
+            if (Update-PrestissimoRunValue -TargetDir $TargetDir) {
+                Write-Host 'For claude.ai, Windows now starts the player when you sign in (it runs the relay), instead of prestissimo-relay.'
+            }
+        }
+        catch { Write-Host ('The sign-in entry for claude.ai could not be updated (' + $_.Exception.Message + '); run `prestissimo connect claude-web` to set it.') }
         if (-not [string]::IsNullOrEmpty($RelaySource)) {
             Install-PrestissimoRelay -SourceDir $RelaySource -TargetDir $TargetDir
             Write-Host "Copied the claude.ai relay Worker to $(Join-Path $TargetDir $script:PrestissimoRelayFolder)"
@@ -518,17 +596,21 @@ function Update-PrestissimoInstallFolder {
         }
     }
     finally {
-        if ($relayWasRunning -and (Test-Path -LiteralPath (Join-Path $TargetDir 'prestissimo-relay.exe') -PathType Leaf)) {
+        if ($relayWasRunning -and -not $programsReplaced -and (Test-Path -LiteralPath (Join-Path $TargetDir 'prestissimo-relay.exe') -PathType Leaf)) {
             try { Start-PrestissimoRelay -TargetDir $TargetDir }
             catch { Write-Host "prestissimo-relay could not be started again ($($_.Exception.Message)); it starts when you next sign in." }
         }
-        if ($playerWasRunning -and $programsReplaced) {
+        if (($playerWasRunning -or $relayWasRunning) -and $programsReplaced) {
             if (Test-PrestissimoElevated) {
                 Write-Host 'This window runs as an administrator, so it does not start the player (it would run as one too); open Prestissimo to start it.'
             }
-            else {
+            elseif ($playerWasRunning) {
                 try { Start-PrestissimoPlayer -TargetDir $TargetDir }
                 catch { Write-Host "The new player could not be started ($($_.Exception.Message)); open Prestissimo to start it." }
+            }
+            else {
+                try { Start-PrestissimoStarter -TargetDir $TargetDir }
+                catch { Write-Host "The player could not be started for claude.ai ($($_.Exception.Message)); it starts when you open Prestissimo or sign in." }
             }
         }
     }
@@ -541,7 +623,7 @@ function Uninstall-PrestissimoFiles {
     param([string]$TargetDir)
     if (-not (Test-Path -LiteralPath $TargetDir -PathType Container)) { return $true }
     foreach ($file in @(Get-ChildItem -LiteralPath $TargetDir -File -Force)) {
-        $ours = ($script:PrestissimoPrograms -contains $file.Name) -or ($file.Name -eq 'prs.exe') -or ($file.Name -like '*.old-*')
+        $ours = ($script:PrestissimoPrograms -contains $file.Name) -or ($script:PrestissimoRetiredPrograms -contains $file.Name) -or ($file.Name -eq 'prs.exe') -or ($file.Name -like '*.old-*')
         if ($ours) { Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop }
     }
     $relay = Join-Path $TargetDir $script:PrestissimoRelayFolder
@@ -745,13 +827,14 @@ function Get-PrestissimoProgramProblem {
 
 # The installed programs, each started once with a command that runs no player and reaches no
 # network: `prestissimo plugin list`, `prestissimo-engine` with no command (it says its usage), the
-# MCP server with its input closed and `prestissimo-relay --help`. Every program loads its DLLs
-# before it reads its command, so each of these tells whether the program can start.
+# MCP server with its input closed and `prestissimo-start --check` (it starts nothing and says 0).
+# Every program loads its DLLs before it reads its command, so each of these tells whether the
+# program can start.
 $script:PrestissimoStartChecks = @(
     [pscustomobject]@{ Name = 'prestissimo.exe'; Arguments = @('plugin', 'list'); AnyExit = $true }
     [pscustomobject]@{ Name = 'prestissimo-engine.exe'; Arguments = @(); AnyExit = $false }
     [pscustomobject]@{ Name = 'prestissimo-mcp.exe'; Arguments = @(); AnyExit = $false }
-    [pscustomobject]@{ Name = 'prestissimo-relay.exe'; Arguments = @('--help'); AnyExit = $false }
+    [pscustomobject]@{ Name = 'prestissimo-start.exe'; Arguments = @('--check'); AnyExit = $true }
 )
 
 # Starts the installed programs once each and says which would not start and why: '' when all ran,
@@ -871,9 +954,13 @@ function Remove-PrestissimoShortcut {
 function Invoke-PrestissimoUninstall {
     param([string]$TargetDir, [switch]$WithData)
     $ErrorActionPreference = 'Stop'
-    if (Stop-PrestissimoRelay -TargetDir $TargetDir) { Write-Host 'Stopped prestissimo-relay.' }
-    if (Test-PrestissimoRunValueOurs (Get-PrestissimoRunValue) $TargetDir) {
-        Remove-PrestissimoRunValue
+    if (Stop-PrestissimoRelay -TargetDir $TargetDir) { Write-Host 'Stopped prestissimo-relay from an older release.' }
+    if (Test-PrestissimoRunValueOurs (Get-PrestissimoRunValue -Name $script:PrestissimoRunValue) $TargetDir) {
+        Remove-PrestissimoRunValue -Name $script:PrestissimoRunValue
+        Write-Host 'Prestissimo no longer starts for claude.ai when you sign in.'
+    }
+    if (Test-PrestissimoRunValueOurs (Get-PrestissimoRunValue -Name $script:PrestissimoOldRunValue) $TargetDir 'prestissimo-relay.exe') {
+        Remove-PrestissimoRunValue -Name $script:PrestissimoOldRunValue
         Write-Host 'prestissimo-relay no longer starts when you sign in.'
     }
     try {
