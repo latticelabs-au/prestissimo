@@ -16,7 +16,7 @@
 use crate::apple::radio::RadioStream;
 use crate::apple::Client;
 use crate::drm::{Drm, License};
-use crate::fatal::{check_token, fatal_of, Call};
+use crate::fatal::{fatal_of, fresh_dev_token, with_fresh_dev_token, Call};
 use crate::hls::{join, MediaPlaylist, Segment};
 use crate::player::Prepared;
 use anyhow::{anyhow, bail, Context, Result};
@@ -450,12 +450,29 @@ pub fn fetch_part(client: &Client, part: &Part) -> Result<Vec<u8>> {
 
 // ---- preparing ---------------------------------------------------------------------------------
 
+/// A station's or an episode's stream lookup, made by `lookup` (prestissimo-apple's
+/// `Client::radio_stream`), and what its failure means (see crate::fatal): a 401 has `refresh` load a
+/// fresh developer token ([`fresh_dev_token`]; an engine that stays up for days outlives the one it
+/// took as it started) and the lookup is made once more; only a 401 after that, or a 403, is a
+/// refused sign-in.
+fn look_up(lookup: impl FnMut() -> Result<RadioStream>, refresh: impl FnOnce() -> bool) -> Result<RadioStream> {
+    with_fresh_dev_token(Call::RadioStream, lookup, refresh)
+}
+
+/// A licence from a radio stream's key server, asked for by `post` (prestissimo-apple's
+/// `Client::radio_license`), as [`look_up`] makes the lookup: once more with a fresh developer token
+/// after a 401. The first licence of a station or an episode, the renewals of an episode's, and
+/// those of a live station's keys all come this way.
+fn license_key(post: impl FnMut() -> Result<Vec<u8>>, refresh: impl FnOnce() -> bool) -> Result<Vec<u8>> {
+    with_fresh_dev_token(Call::RadioLicense, post, refresh)
+}
+
 /// Stream lookup, license and the first audio bytes of a live station or an episode (`id`, an
 /// `ra.` id), starting at `position` seconds into an episode (a live station joins its live edge
 /// whatever the position).
 pub fn prepare(client: &Client, drm: &Arc<Drm>, id: &str, position: f64) -> Result<Prepared> {
     let t0 = Instant::now();
-    let stream = client.radio_stream(id).map_err(|e| check_token(e, Call::WebPlayback))?;
+    let stream = look_up(|| client.radio_stream(id), || fresh_dev_token(client))?;
     let master = client.get_text(&stream.url)?;
     let media_url = match pick(&variants(&master, &stream.url)) {
         Some(v) => v.url.clone(),
@@ -473,7 +490,7 @@ pub fn prepare(client: &Client, drm: &Arc<Drm>, id: &str, position: f64) -> Resu
     let relicense: Relicense = {
         let (client, drm, stream): (Client, Arc<Drm>, RadioStream) = (client.clone(), drm.clone(), stream.clone());
         Arc::new(move |key: &StreamKey| {
-            drm.license_for_object(&key.object, |challenge| client.radio_license(&stream, &key.uri, challenge).map_err(|e| check_token(e, Call::License)))
+            drm.license_for_object(&key.object, |challenge| license_key(|| client.radio_license(&stream, &key.uri, challenge), || fresh_dev_token(&client)))
         })
     };
     // First bytes on another thread while the key is licensed here.
@@ -861,5 +878,72 @@ seg104.mp4
         let took = t.elapsed();
         assert_eq!((a.segments.len(), b.segments.len()), (900, 225));
         assert!(took < Duration::from_millis(250), "{took:?}");
+    }
+
+
+    /// What a radio call did in a test: how many times it was made, and whether a fresh developer
+    /// token was loaded.
+    fn calls<T>(call: impl FnOnce(&mut dyn FnMut() -> Result<T>, &mut dyn FnMut() -> bool) -> Result<T>, answers: Vec<Result<T>>, loads: bool) -> (Result<T>, usize, usize) {
+        let (mut made, mut loaded) = (0, 0);
+        let mut answers = answers.into_iter();
+        let r = call(
+            &mut || {
+                made += 1;
+                answers.next().expect("asked no more than it was told")
+            },
+            &mut || {
+                loaded += 1;
+                loads
+            },
+        );
+        (r, made, loaded)
+    }
+
+    fn stream() -> RadioStream {
+        RadioStream { station_id: "ra.1578046585".into(), url: "https://h.apple.com/p.m3u8".into(), key_server: "https://k.apple.com/".into(), live: true }
+    }
+
+    /// A station's stream lookup that Apple answers 401 (the developer token expired in an engine
+    /// that ran for days) is made once more with a fresh one, for either of its two requests, and
+    /// only a 401 after that, or a 403, is a refused sign-in. Any other failure is about the station,
+    /// with nothing loaded.
+    #[test]
+    fn a_radio_stream_lookup_refused_with_401_is_made_once_more_with_a_fresh_developer_token() {
+        let look = |lookup: &mut dyn FnMut() -> Result<RadioStream>, refresh: &mut dyn FnMut() -> bool| look_up(lookup, refresh);
+        for refused in ["GET /v1/catalog/us/stations/ra.1578046585: HTTP 401: ", "GET /v1/play/assets: HTTP 401: "] {
+            let (r, made, loaded) = calls(look, vec![Err(anyhow!("{refused}")), Ok(stream())], true);
+            assert_eq!((r.unwrap().station_id, made, loaded), ("ra.1578046585".to_string(), 2, 1), "{refused}");
+            let (r, made, loaded) = calls(look, vec![Err(anyhow!("{refused}")), Err(anyhow!("{refused}"))], true);
+            assert_eq!((fatal_of(&r.unwrap_err()).cloned(), made, loaded), (Some(crate::fatal::Fatal::TokenRefused { status: 401 }), 2, 1), "{refused}");
+        }
+        let (r, made, loaded) = calls(look, vec![Err(anyhow!("GET /v1/play/assets: HTTP 403: "))], true);
+        assert_eq!((fatal_of(&r.unwrap_err()).cloned(), made, loaded), (Some(crate::fatal::Fatal::TokenRefused { status: 403 }), 1, 0));
+        for other in ["Apple Music has no such station", "GET /v1/play/assets: HTTP 500: busy", "this station plays songs, not a stream"] {
+            let (r, made, loaded) = calls(look, vec![Err(anyhow!("{other}"))], true);
+            assert_eq!((fatal_of(&r.unwrap_err()).cloned(), made, loaded), (None, 1, 0), "{other}");
+        }
+    }
+
+    /// A radio stream's key server that answers 401 is asked once more with a fresh developer token:
+    /// the first licence of a station or an episode, an episode's renewals and a live station's keys'
+    /// alike, so a live station does not stop once the token the engine started with expires. Only a
+    /// 401 after that, or a 403, is a refused sign-in, which ends the engine (`renew_keys`).
+    #[test]
+    fn a_radio_license_refused_with_401_is_asked_once_more_with_a_fresh_developer_token() {
+        let license = |post: &mut dyn FnMut() -> Result<Vec<u8>>, refresh: &mut dyn FnMut() -> bool| license_key(post, refresh);
+        for refused in ["radio license HTTP 401: <html>", "radio license HTTP 401: Apple Music refused it (status -1)"] {
+            let (r, made, loaded) = calls(license, vec![Err(anyhow!("{refused}")), Ok(vec![7])], true);
+            assert_eq!((r.unwrap(), made, loaded), (vec![7], 2, 1), "{refused}");
+            let (r, made, loaded) = calls(license, vec![Err(anyhow!("{refused}"))], false);
+            assert_eq!((fatal_of(&r.unwrap_err()).cloned(), made, loaded), (Some(crate::fatal::Fatal::TokenRefused { status: 401 }), 1, 1), "none to load: {refused}");
+        }
+        for other in ["Apple Music is playing on too many devices right now", "radio license HTTP 500: busy", "radio license: the license is not base64"] {
+            let (r, made, loaded) = calls(license, vec![Err(anyhow!("{other}"))], true);
+            assert_eq!((fatal_of(&r.unwrap_err()).cloned(), made, loaded), (None, 1, 0), "{other}");
+        }
+        // A live station's key whose renewal Apple refuses for good ends the engine with the cause.
+        let refused = anyhow!("radio license HTTP 403: Apple Music refused it (status -1)");
+        let e = license_key(|| Err(anyhow!("{refused}")), || true).unwrap_err();
+        assert_eq!(fatal_of(&e), Some(&crate::fatal::Fatal::TokenRefused { status: 403 }));
     }
 }

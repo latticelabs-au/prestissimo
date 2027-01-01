@@ -26,7 +26,7 @@
 use crate::apple::Client;
 use crate::drm::{Drm, License};
 use crate::fatal::{fatal_of, forget_dev_token, playready_unavailable, start_client, user_token_present, Fatal};
-use crate::machine::{run, Exit, Media, Msg, Pipeline, Say, Song, Start, LAPSED_WAIT, RENEW_MARGIN};
+use crate::machine::{run, Exit, Media, Msg, Pipeline, Say, Song, Start, LAPSED_WAIT, RENEW_MARGIN, RENEW_PAST_END, UNBUILDABLE_FOR};
 use crate::meter;
 use crate::outbox::Outbox;
 use crate::player::{load_seed, prepare, retire, save_seed, Prepared, Track, TrackEvent, Waker};
@@ -411,6 +411,8 @@ pub fn serve() -> Result<()> {
         notified: watch.is_some(),
         renew_margin: RENEW_MARGIN,
         lapsed_wait: LAPSED_WAIT,
+        renew_past_end: RENEW_PAST_END,
+        unbuildable_for: UNBUILDABLE_FOR,
     };
     let exit = run(&media, &out, next_msg, start);
     drop(watch);

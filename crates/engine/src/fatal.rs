@@ -4,17 +4,18 @@
 //! is about one song.
 //!
 //! A refused token is told by its HTTP status (401 or 403) alone, never by the words Apple sent
-//! with it, and only for the calls that carry the token (the storefront check, webPlayback and
-//! the license server; segment downloads carry none). prestissimo-apple reports a status as text in front
-//! of the body ("license HTTP 401: ..."), so the status is read from that fixed prefix of the
-//! exact call that failed, where the engine makes the call. A test reads prestissimo-apple's source to
-//! check that wording, so a rewording there fails here instead of silently making refused
-//! tokens per-song again.
+//! with it, and only for the calls that carry the token (the storefront check, webPlayback, the
+//! license server, and a radio station's or episode's stream lookup and key server; segment
+//! downloads carry none). prestissimo-apple reports a status as text in front of the body ("license
+//! HTTP 401: ..."), so the status is read from that fixed prefix of the exact call that failed,
+//! where the engine makes the call. A test reads prestissimo-apple's source to check that wording,
+//! so a rewording there fails here instead of silently making refused tokens per-song again.
 //!
 //! The developer token goes with those calls too, and Apple refuses one that expired with 401. The
 //! engine takes it once, as it starts, and may run for days (Settings' warm-up keeps it up), so a 401
-//! from the stream lookup or the license server has a fresh developer token loaded and the call
-//! made once more before it counts as a refused sign-in ([`with_fresh_dev_token`]).
+//! from a stream lookup or a license server, a song's or a radio stream's, has a fresh developer
+//! token loaded and the call made once more before it counts as a refused sign-in
+//! ([`with_fresh_dev_token`]).
 
 use std::fmt;
 use std::path::Path;
@@ -69,14 +70,54 @@ pub enum Call {
     WebPlayback,
     /// The license server.
     License,
+    /// A radio station's or episode's stream lookup (`Client::radio_stream`): the station's play
+    /// parameters (GET /v1/catalog/{storefront}/stations/{id}), then its stream (GET
+    /// /v1/play/assets).
+    RadioStream,
+    /// A radio stream's key server (`Client::radio_license`).
+    RadioLicense,
 }
 
 impl Call {
-    fn prefix(self) -> &'static str {
+    /// The fixed words in front of this call's status; None for a radio stream lookup, whose words
+    /// hold the path of the request that failed.
+    fn prefix(self) -> Option<&'static str> {
         match self {
-            Call::Storefront => "GET /v1/me/storefront: HTTP ",
-            Call::WebPlayback => "webPlayback HTTP ",
-            Call::License => "license HTTP ",
+            Call::Storefront => Some("GET /v1/me/storefront: HTTP "),
+            Call::WebPlayback => Some("webPlayback HTTP "),
+            Call::License => Some("license HTTP "),
+            Call::RadioLicense => Some("radio license HTTP "),
+            Call::RadioStream => None,
+        }
+    }
+
+    /// The rest of a failure's text after the words prestissimo-apple puts in front of this call's
+    /// status, when the text starts with them. For a radio stream lookup, "GET " and one of its two
+    /// requests' paths: the status of any other request does not count.
+    fn after_prefix(self, text: &str) -> Option<&str> {
+        if let Some(prefix) = self.prefix() {
+            return text.strip_prefix(prefix);
+        }
+        let (path, rest) = text.strip_prefix("GET ")?.split_once(": HTTP ")?;
+        let station = path.strip_prefix("/v1/catalog/").is_some_and(|p| p.contains("/stations/"));
+        ((station || path == "/v1/play/assets") && !path.contains(char::is_whitespace)).then_some(rest)
+    }
+
+    /// How much of a failure's text holds the call's words and its status (three digits and a
+    /// colon). A radio stream lookup's words hold a station's path, whose id is 128 characters at
+    /// most.
+    fn head_len(self) -> usize {
+        self.prefix().map_or(256, |p| p.len() + 4)
+    }
+
+    /// The call as the log names it.
+    fn name(self) -> &'static str {
+        match self {
+            Call::Storefront => "the storefront check",
+            Call::WebPlayback => "webPlayback",
+            Call::License => "the license server",
+            Call::RadioStream => "the radio stream lookup",
+            Call::RadioLicense => "the radio key server",
         }
     }
 }
@@ -86,8 +127,8 @@ impl Call {
 /// in one of its causes.
 pub fn http_status(e: &anyhow::Error, call: Call) -> Option<u16> {
     e.chain().find_map(|cause| {
-        let text = head(cause, call.prefix().len() + 4);
-        let rest = text.strip_prefix(call.prefix())?;
+        let text = head(cause, call.head_len());
+        let rest = call.after_prefix(&text)?;
         let digits = rest.get(..3)?;
         if !digits.bytes().all(|b| b.is_ascii_digit()) || !rest[3..].starts_with(':') {
             return None;
@@ -133,7 +174,7 @@ pub fn check_token(e: anyhow::Error, call: Call) -> anyhow::Error {
     }
 }
 
-/// Makes `request`, a `call` that carries the developer token (the stream lookup, or the license
+/// Makes `request`, a `call` that carries the developer token (a stream lookup, or a license
 /// server), and tells what its failure means as [`check_token`] does, with one more try first:
 /// when Apple answered it 401, which is how it refuses a developer token that expired, `refresh`
 /// loads a fresh one (see [`fresh_dev_token`]) and, when it did, `request` is made once more. Only a
@@ -144,7 +185,7 @@ pub fn with_fresh_dev_token<T>(call: Call, mut request: impl FnMut() -> anyhow::
         Err(e) => e,
     };
     if http_status(&e, call) == Some(401) && refresh() {
-        eprintln!("{}401: trying once more with a fresh developer token", call.prefix());
+        eprintln!("{} answered HTTP 401: trying once more with a fresh developer token", call.name());
         return request().map_err(|e| check_token(e, call));
     }
     Err(check_token(e, call))
@@ -263,6 +304,19 @@ mod tests {
             (anyhow!("license HTTP 200: no license (said: license HTTP 401: x)"), Call::License, Some(200)),
             (anyhow!("license HTTP 4011: odd"), Call::License, None),
             (anyhow!("license HTTP 40: odd"), Call::License, None),
+            // A radio stream lookup: either of its two requests, by its own path, and no other.
+            (anyhow!("GET /v1/catalog/us/stations/ra.1578046585: HTTP 401: "), Call::RadioStream, Some(401)),
+            (anyhow!("GET /v1/play/assets: HTTP 403: denied"), Call::RadioStream, Some(403)),
+            (anyhow!("GET /v1/play/assets: HTTP 404: "), Call::RadioStream, Some(404)),
+            (anyhow!("GET /v1/me/storefront: HTTP 401: "), Call::RadioStream, None),
+            (anyhow!("GET /v1/catalog/us/songs/1: HTTP 401: "), Call::RadioStream, None),
+            (anyhow!("GET /v1/play/assets extra: HTTP 401: "), Call::RadioStream, None),
+            (anyhow!("timed out").context("GET /v1/play/assets"), Call::RadioStream, None),
+            // A radio stream's key server.
+            (anyhow!("radio license HTTP 401: <html>"), Call::RadioLicense, Some(401)),
+            (anyhow!("radio license HTTP 200: Apple Music refused it (status -1)"), Call::RadioLicense, Some(200)),
+            (anyhow!("license HTTP 401: x"), Call::RadioLicense, None),
+            (anyhow!("radio license HTTP 401: x"), Call::License, None),
         ];
         for (e, call, want) in cases {
             assert_eq!(http_status(&e, call), want, "{e:#}");
@@ -371,6 +425,26 @@ mod tests {
         // The storefront check is the request `Client::new` makes with the token, through the
         // call whose wording is checked above.
         assert!(src.contains("api_get(\"/v1/me/storefront\""), "Client::new no longer checks the storefront");
+        // A radio stream lookup makes its two requests through `get_opt`, which words a failure with
+        // the request's path; a radio key server's answer is read by `license_of`.
+        let requests = include_str!("../../apple/src/requests.rs");
+        let radio = include_str!("../../apple/src/radio.rs");
+        assert!(requests.contains("pub(crate) fn get_opt"), "prestissimo-apple's get_opt is gone: update fatal::Call::RadioStream");
+        let template = "\"GET {path}: HTTP {status}: {}\"";
+        assert!(requests.contains(template), "get_opt no longer words a failed request as {template}: update fatal::Call::RadioStream");
+        for (request, path) in [
+            ("get_opt(&format!(\"/v1/catalog/{}/stations/{id}\", storefront(self)?)", "/v1/catalog/us/stations/ra.1578046585"),
+            ("get_opt(\"/v1/play/assets\"", "/v1/play/assets"),
+        ] {
+            assert!(radio.contains(request), "Client::radio_stream no longer asks {path} through get_opt: update fatal::Call::RadioStream");
+            let filled = template.trim_matches('"').replace("{path}", path).replace("{status}", "403").replace("{}", "body");
+            assert_eq!(http_status(&anyhow!("{filled}"), Call::RadioStream), Some(403), "{filled}");
+        }
+        for template in ["\"radio license HTTP {status}: {}\"", "\"radio license HTTP {status}: Apple Music refused it (status {c})\""] {
+            assert!(radio.contains(template), "prestissimo-apple no longer words a failed radio license as {template}: update fatal::Call");
+            let filled = template.trim_matches('"').replace("{status}", "403").replace("{}", "body").replace("{c}", "3");
+            assert_eq!(http_status(&anyhow!("{filled}"), Call::RadioLicense), Some(403), "{filled}");
+        }
     }
 
     /// `start_client` with a scripted series of `Client::new` results; the number of calls made.
@@ -532,7 +606,7 @@ mod tests {
         }
         let t = std::time::Instant::now();
         for _ in 0..10 {
-            for call in [Call::Storefront, Call::WebPlayback, Call::License] {
+            for call in [Call::Storefront, Call::WebPlayback, Call::License, Call::RadioStream, Call::RadioLicense] {
                 assert_eq!(http_status(&e, call), None);
             }
         }
