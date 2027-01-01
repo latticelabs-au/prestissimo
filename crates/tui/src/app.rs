@@ -570,6 +570,9 @@ pub struct App<C, E> {
     sign_in_open: bool,
     /// The user closed the sign-in window unsigned: not opened again until their next play.
     sign_in_declined: bool,
+    /// A player started at sign-in ([`App::hold_sign_in_window`]): an engine's refused sign-in opens
+    /// no window until something plays or a window shows Apple Music's mode.
+    sign_in_quiet: bool,
     lyrics_requested: Option<String>,
     /// Keep the engine warm: Warm it at startup and again on a key after it exited (off in tests,
     /// where command sequences are asserted exactly; `main` turns it on).
@@ -686,6 +689,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             window_copier: None,
             sign_in_open: false,
             sign_in_declined: false,
+            sign_in_quiet: false,
             lyrics_requested: None,
             auto_warm: false,
             last_warm: None,
@@ -714,9 +718,16 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         app
     }
 
+    /// Started at sign-in (issue #115): nobody asked for music yet, so an engine's refused sign-in
+    /// (found by the warm-up, say) opens no Apple sign-in window until something plays or a window
+    /// shows Apple Music's mode. The status line says to play something to sign in meanwhile.
+    pub fn hold_sign_in_window(&mut self) {
+        self.sign_in_quiet = true;
+    }
+
     /// Keeps the engine warm from now on: warms it at once (Windows' protected-path warm-up takes
     /// seconds and is paid once per engine process, silently, at volume 0), and again on the next
-    /// key after the engine exited.
+    /// key after the engine exited, and at once after one that crashed.
     pub fn enable_auto_warm(&mut self) {
         self.auto_warm = true;
         self.maybe_warm();
@@ -819,15 +830,23 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// The person is back at the PC: the session was unlocked or connected to, the PC woke from
-    /// sleep, the display came on, or the window gained focus. A song paused with no engine (it
-    /// exited after its idle limit) is warmed for, so the engine comes up and builds the song at its
-    /// place ([`App::send_prefetch`] on its Ready), and Space starts it at once (issue #101). If
-    /// nothing plays, the engine exits again after its idle limit.
+    /// sleep, the display came on, or the window gained focus.
     ///
-    /// Only for a paused song (never while it or a plugin plays, never radio), and only as any
-    /// warm-up is ([`App::maybe_warm`]): at most once per [`WARM_RETRY`], never while halted, in
-    /// the demo or while a plugin's mode is open, and not with Settings' warm-up off.
+    /// A running engine hears it ([`EngineLink::person_back`]): with Settings' warm-up on it lives
+    /// through the PC's sleep, holding the paused song and the songs built ahead, whose licences
+    /// may have run out meanwhile, and it renews them at once (issue #116). Not after a fatal error:
+    /// no song can play until the person acts.
+    ///
+    /// A song paused with no engine (it ended, or exited after its idle limit with warm-up off) is
+    /// warmed for, so the engine comes up and builds the song at its place ([`App::send_prefetch`]
+    /// on its Ready), and Space starts it at once (issue #101). Only for a paused song (never while
+    /// it or a plugin plays, never radio), and only as any warm-up is ([`App::maybe_warm`]): at most
+    /// once per [`WARM_RETRY`], never while halted, in the demo or while a plugin's mode is open,
+    /// and not with Settings' warm-up off.
     pub fn person_back(&mut self) {
+        if self.player.engine_alive && !self.player.halted {
+            self.engine.person_back();
+        }
         if self.paused_without_track().is_some() && !self.plugin_heard() {
             self.maybe_warm();
         }
@@ -2481,8 +2500,10 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         // A Play while halted is the user's (the app makes no restart or advance of its own then,
         // and the halted song's reports are stale): the app may act on its own again.
         p.halted = false;
-        // The user's play may open the sign-in window again after they closed one.
+        // The user's play may open the sign-in window again after they closed one, or after a
+        // player started at sign-in held it back.
         self.sign_in_declined = false;
+        self.sign_in_quiet = false;
         // Something plays: an Autoplay answer still on its way no longer starts playback, and
         // never brings this song back.
         self.autoplay_resume = false;
@@ -3029,7 +3050,7 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     message
                 } else if self.sign_in_open {
                     "Apple Music needs you to sign in: Apple's sign-in window is open.".into()
-                } else if self.sign_in_declined {
+                } else if self.sign_in_declined || self.sign_in_quiet {
                     "Not signed in to Apple Music: play something to sign in.".into()
                 } else {
                     self.sign_in_open = true;
@@ -3104,6 +3125,11 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                     }
                     _ => false,
                 };
+                // An engine that crashed or was killed as hung is warmed again at once, as the person
+                // left it (Settings' warm-up on), not only on their next key: the next Play, or the
+                // paused song's resume, is then warm too. An engine that exited by itself (idle,
+                // shut down, a fatal error) is not.
+                let crashed = reason == crate::engine::HUNG || reason == crate::engine::ENDED;
                 if busy && !p.retried && !p.halted {
                     let pos = p.shown;
                     p.retried = true;
@@ -3122,6 +3148,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
                         let stopped = self.tell_engine_stopped(&reason);
                         self.status = Some(stopped);
                     }
+                }
+                if crashed {
+                    self.maybe_warm();
                 }
             }
         }
@@ -3961,6 +3990,60 @@ mod tests {
         let mut off = paused_after_the_engine_idled_out(false);
         off.person_back();
         assert!(sent(&mut off).is_empty(), "Settings' warm-up is off");
+    }
+
+    /// The person coming back tells a running engine (it may have lived through the PC's sleep, its
+    /// licences run out meanwhile), whatever plays, and nothing else goes with it. An engine that is
+    /// not running, or that said no song can play, is told nothing (issue #116).
+    #[test]
+    fn the_person_coming_back_tells_a_running_engine_so_it_renews_what_ran_out() {
+        let mut a = app(5);
+        play_songs_from(&mut a, 0);
+        playing(&mut a, "c0", 10.0);
+        sent(&mut a);
+        a.person_back();
+        assert_eq!(a.engine().persons_back, 1, "playing");
+        assert!(sent(&mut a).is_empty(), "no command goes with it");
+        ch(&mut a, ' ');
+        a.on_engine_event(Event::Paused { catalog_id: "c0".into(), position: 10.0 });
+        a.window_input(prestissimo_protocol::window::WindowInput::Focused);
+        assert_eq!(a.engine().persons_back, 2, "paused, and the window gained focus");
+        a.on_engine_event(Event::Exiting { reason: "idle for 600 s".into() });
+        a.person_back();
+        assert_eq!(a.engine().persons_back, 2, "no engine runs");
+
+        let mut halted = app(5);
+        play_songs_from(&mut halted, 0);
+        halted.on_engine_event(Event::Error { catalog_id: None, message: "PlayReady is not available on this PC".into(), fatal: true });
+        halted.person_back();
+        assert_eq!(halted.engine().persons_back, 0, "no song can play");
+    }
+
+    /// An engine that crashed, or that the link killed as hung, is warmed again at once with
+    /// Settings' warm-up on, as the person left it: not only on their next key. One that exited by
+    /// itself (idle, shut down) is not, and the warm-up's once per WARM_RETRY still holds.
+    #[test]
+    fn an_engine_that_crashed_or_hung_is_warmed_again_at_once() {
+        for (reason, warms) in [(crate::engine::ENDED, true), (crate::engine::HUNG, true), ("idle for 600 s", false), ("shutdown", false)] {
+            let mut a = app(5);
+            a.enable_auto_warm();
+            a.on_engine_event(Event::Ready { startup_ms: 1 });
+            a.last_warm = None;
+            sent(&mut a);
+            a.on_engine_event(Event::Exiting { reason: reason.into() });
+            assert_eq!(sent(&mut a).contains(&warm("c0")), warms, "{reason}");
+        }
+        // Once per WARM_RETRY: an engine that ends again at once is not warmed again at once.
+        let mut a = app(5);
+        a.enable_auto_warm();
+        a.on_engine_event(Event::Ready { startup_ms: 1 });
+        a.on_engine_event(Event::Exiting { reason: crate::engine::ENDED.into() });
+        assert!(sent(&mut a).iter().filter(|c| matches!(c, Command::Warm { .. })).count() == 1, "the start's own warm-up only");
+        // Without the warm-up, nothing.
+        let mut off = app(5);
+        sent(&mut off);
+        off.on_engine_event(Event::Exiting { reason: crate::engine::ENDED.into() });
+        assert!(sent(&mut off).is_empty());
     }
 
     #[test]
@@ -5176,6 +5259,37 @@ mod tests {
         use crate::engine::{HUNG, POSITION_LIMIT};
 
         const REFUSED: &str = prestissimo_protocol::SIGN_IN_REFUSED;
+
+        /// A player started at sign-in holds Apple's sign-in window back when its engine finds the
+        /// sign-in refused (its warm-up, with nobody there): the status line says to play something
+        /// to sign in. A play lets the window open again, and so does a window that shows Apple
+        /// Music's mode.
+        #[test]
+        fn a_player_started_at_sign_in_opens_no_sign_in_window_for_its_warm_up() {
+            use std::cell::Cell;
+            use std::rc::Rc;
+            for lets_go in ["a play", "a window"] {
+                let opened = Rc::new(Cell::new(0));
+                let mut a = live_app(10);
+                {
+                    let opened = opened.clone();
+                    a.set_sign_in(move || opened.set(opened.get() + 1));
+                }
+                a.hold_sign_in_window();
+                a.on_engine_event(fatal(REFUSED));
+                a.on_engine_event(Event::Exiting { reason: "Apple Music refused the sign-in token (HTTP 403)".into() });
+                assert_eq!(opened.get(), 0, "no window opens by itself: {lets_go}");
+                assert!(!a.sign_in_open());
+                assert!(a.problem().is_some_and(|p| p.contains("play something to sign in")), "{lets_go}");
+                if lets_go == "a play" {
+                    play_songs_from(&mut a, 0);
+                } else {
+                    a.window_attached(None);
+                }
+                a.on_engine_event(fatal(REFUSED));
+                assert_eq!(opened.get(), 1, "{lets_go} lets it open");
+            }
+        }
 
         #[test]
         fn not_signed_in_opens_apples_window_once_and_a_sign_in_plays_the_song_on() {

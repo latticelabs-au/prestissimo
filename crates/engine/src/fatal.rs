@@ -10,6 +10,11 @@
 //! exact call that failed, where the engine makes the call. A test reads prestissimo-apple's source to
 //! check that wording, so a rewording there fails here instead of silently making refused
 //! tokens per-song again.
+//!
+//! The developer token goes with those calls too, and Apple refuses one that expired with 401. The
+//! engine takes it once, as it starts, and may run for days (Settings' warm-up keeps it up), so a 401
+//! from the stream lookup or the license server has a fresh developer token loaded and the call
+//! made once more before it counts as a refused sign-in ([`with_fresh_dev_token`]).
 
 use std::fmt;
 use std::path::Path;
@@ -128,6 +133,33 @@ pub fn check_token(e: anyhow::Error, call: Call) -> anyhow::Error {
     }
 }
 
+/// Makes `request`, a `call` that carries the developer token (the stream lookup, or the license
+/// server), and tells what its failure means as [`check_token`] does, with one more try first:
+/// when Apple answered it 401, which is how it refuses a developer token that expired, `refresh`
+/// loads a fresh one (see [`fresh_dev_token`]) and, when it did, `request` is made once more. Only a
+/// 401 after that, or a 403 (a refused user token), is a refused sign-in.
+pub fn with_fresh_dev_token<T>(call: Call, mut request: impl FnMut() -> anyhow::Result<T>, refresh: impl FnOnce() -> bool) -> anyhow::Result<T> {
+    let e = match request() {
+        Ok(answer) => return Ok(answer),
+        Err(e) => e,
+    };
+    if http_status(&e, call) == Some(401) && refresh() {
+        eprintln!("{}401: trying once more with a fresh developer token", call.prefix());
+        return request().map_err(|e| check_token(e, call));
+    }
+    Err(check_token(e, call))
+}
+
+/// Loads a fresh developer token into `client` and every clone of it (prestissimo-apple's
+/// `Client::refresh_dev_token`): whether there is one to try. A failure to load one goes to the log
+/// (it names no token) and counts as none.
+pub fn fresh_dev_token(client: &crate::apple::Client) -> bool {
+    client.refresh_dev_token().unwrap_or_else(|e| {
+        eprintln!("loading a fresh developer token failed: {e:#}");
+        false
+    })
+}
+
 /// The fatal verdict an error carries, if any (through any context added on top).
 pub fn fatal_of(e: &anyhow::Error) -> Option<&Fatal> {
     e.downcast_ref::<Fatal>()
@@ -241,6 +273,57 @@ mod tests {
         assert_eq!(http_status(&e, Call::WebPlayback), Some(401));
         let e = e.context("preparing 1097863108");
         assert_eq!(http_status(&e, Call::WebPlayback), Some(401));
+    }
+
+    /// A call Apple answers 401 has a fresh developer token loaded and is made once more, and only a
+    /// 401 after that (or none to load) is a refused sign-in; a 403 is one at once, and any other
+    /// failure is about the song, with nothing loaded.
+    #[test]
+    fn a_401_is_tried_once_more_with_a_fresh_developer_token_before_it_is_fatal() {
+        use std::cell::Cell;
+        let run = |answers: Vec<anyhow::Result<u8>>, loads: bool| {
+            let (made, loaded) = (Cell::new(0), Cell::new(0));
+            let mut answers = answers.into_iter();
+            let r = with_fresh_dev_token(
+                Call::License,
+                || {
+                    made.set(made.get() + 1);
+                    answers.next().expect("asked no more than it was told")
+                },
+                || {
+                    loaded.set(loaded.get() + 1);
+                    loads
+                },
+            );
+            (r, made.get(), loaded.get())
+        };
+        let refused = || Err(anyhow!("license HTTP 401: no license (status -1, errorCode 3)"));
+        let (r, made, loaded) = run(vec![refused(), Ok(7)], true);
+        assert_eq!((r.unwrap(), made, loaded), (7, 2, 1), "the second try works");
+        let (r, made, loaded) = run(vec![refused(), refused()], true);
+        assert_eq!((fatal_of(&r.unwrap_err()).cloned(), made, loaded), (Some(Fatal::TokenRefused { status: 401 }), 2, 1));
+        let (r, made, loaded) = run(vec![refused()], false);
+        assert_eq!((fatal_of(&r.unwrap_err()).cloned(), made, loaded), (Some(Fatal::TokenRefused { status: 401 }), 1, 1), "none to load");
+        let (r, made, loaded) = run(vec![Err(anyhow!("license HTTP 403: no license"))], true);
+        assert_eq!((fatal_of(&r.unwrap_err()).cloned(), made, loaded), (Some(Fatal::TokenRefused { status: 403 }), 1, 0), "a refused user token");
+        for other in ["license HTTP 500: busy", "timed out"] {
+            let (r, made, loaded) = run(vec![Err(anyhow!("{other}"))], true);
+            assert_eq!((fatal_of(&r.unwrap_err()).cloned(), made, loaded), (None, 1, 0), "{other}");
+        }
+        // The stream lookup's 401, in its own words, is tried again too.
+        let (made, loaded) = (Cell::new(0), Cell::new(false));
+        let r = with_fresh_dev_token(
+            Call::WebPlayback,
+            || {
+                made.set(made.get() + 1);
+                if made.get() == 1 { Err(anyhow!("webPlayback HTTP 401: <html>")) } else { Ok(()) }
+            },
+            || {
+                loaded.set(true);
+                true
+            },
+        );
+        assert!(r.is_ok() && loaded.get());
     }
 
     #[test]

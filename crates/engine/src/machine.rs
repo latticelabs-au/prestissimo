@@ -1,8 +1,9 @@
 //! The engine's control loop ([`run`]): one thread owns the tracks and answers commands. It sleeps
 //! on a single channel: commands, finished preparations and pipeline events all wake it at once,
-//! and its only timers are the 4 Hz position report while playing and the idle exit. Network work
-//! (stream lookup, license, first bytes) runs on worker threads, so a Play for a prefetched track
-//! needs no round trip.
+//! and its timers ([`Timers`]) are set only while they can change anything: the 4 Hz position
+//! report while playing, the idle exit, licence renewals, and the few others listed there. Network
+//! work (stream lookup, license, first bytes) runs on worker threads, so a Play for a prefetched
+//! track needs no round trip.
 //!
 //! While a track plays, the next one (the first id of the last Prefetch) is built paused with
 //! preload, so skipping to it is just "start", and when a track ends the engine starts it at
@@ -44,8 +45,8 @@
 //! see [`Outputs::told`]), and builds again when Windows says an output arrived or another became
 //! the default ([`Msg::Outputs`], from the endpoint notifications the real engine registers for),
 //! never on a timer. A song whose build ahead failed in any other way is not prepared ahead again
-//! until then either, so no failure can loop; one that lost its output while another is there is
-//! built again on that one, once.
+//! until then either, nor for ten minutes ([`UNBUILDABLE_FOR`]), so no failure can loop; one that
+//! lost its output while another is there is built again on that one, once.
 //!
 //! The output chosen in Settings (Command::SetOutput, issue #6) is where songs are built only while
 //! Windows has it active ([`Media::output_active`]): one unplugged, a Bluetooth headset asleep, or one
@@ -124,21 +125,54 @@
 //! built again on another output takes over the licences and the serial of the one it replaces, so
 //! their renewals go on by the same rule, a renewal under way included.
 //!
+//! An engine that stays up for days (issue #116): with Settings' warm-up on the player starts it with
+//! no idle limit ([`Start::idle_limit`], and Command::StayWarm as the setting changes), so a paused
+//! song stays built at its place however long the pause. What such an engine meets:
+//!
+//! - The PC sleeps. The timers the loop sleeps on do not count the time it slept, so a licence can
+//!   run out unrenewed meanwhile. The player says the person came back as the PC wakes
+//!   (Command::PersonBack): what ran out or came due is renewed on that pass, and a renewal that
+//!   failed is tried again at once, as the network may take a few seconds to come back. A Resume
+//!   (or the Play that starts a song built for it) never starts a pipeline whose licence ran out: it
+//!   waits for the renewal ([`Awaiting`]), and prepares the song again at its place if none comes in
+//!   time. A song that fails as it plays on for a licence that ran out (0x8004C009), which the loop
+//!   could not know, is joined again at its place rather than told as an error, once per ask of the
+//!   app's (a Play, a Resume, or the person coming back), so it cannot loop.
+//! - Nothing plays for hours. A wanted song that is only prepared, not built (the queue's second
+//!   next song, the song under the cursor), goes stale after [`PREPARED_TTL`]: while nothing plays
+//!   or waits it is not prepared again until the app next asks for something (a Prefetch, a Play or
+//!   a Resume), as a song whose build ahead failed is not after [`UNBUILDABLE_FOR`], so a paused
+//!   engine asks Apple for no licence but those it renews.
+//! - Apple's developer token expires (see crate::fatal: a 401 loads a fresh one and the call is made
+//!   once more).
+//!
 //! The loop does nothing to Windows or Apple itself: it asks a [`Media`] (the real one in
 //! crate::serve builds protected pipelines and prepares songs over the network), and says what
 //! happens through a [`Say`]. So a test drives the very loop the engine runs, with a stand-in for
 //! the audio output, the pipelines and Apple, and counts what it is asked to do.
 
 use crate::fatal::{fatal_of, Fatal};
-use crate::player::{is_no_license, is_no_output, TrackEvent};
+use crate::player::{is_licence_expired, is_no_license, is_no_output, TrackEvent};
 use anyhow::Result;
 use prestissimo_protocol::{Command, Event};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Prepared tracks older than this are dropped: their licence runs out 15 minutes after it was
-/// taken, and only a built pipeline's licence is renewed (see the module docs).
+/// taken, and only a built pipeline's licence is renewed (see the module docs). While nothing plays
+/// or waits, one that goes stale is not prepared again until the app next asks for something (see
+/// `went_stale` in [`run`]).
 const PREPARED_TTL: Duration = Duration::from_secs(600);
+/// How long a Resume of a song whose licence ran out waits for the renewal that brings a fresh one
+/// ([`Awaiting`]) before the song is prepared again at its place instead: the network may take a
+/// few seconds to come back after the PC wakes, and a renewal failed meanwhile is tried again after
+/// 0.5, 1, 2 and 4 s.
+pub(crate) const LAPSED_WAIT: Duration = Duration::from_secs(10);
+/// A song whose build ahead failed is not prepared or built ahead again for this long
+/// ([`Outputs::cannot_build`]), unless an output arrives first: long enough that a build that keeps
+/// failing asks Apple for a licence a few times an hour at most, and short enough that one failure
+/// does not keep the song from being built ahead while the player runs.
+const UNBUILDABLE_FOR: Duration = Duration::from_secs(600);
 /// How long before a licence runs out the engine takes a fresh one ([`Start::renew_margin`]): about
 /// 13.5 minutes into one of Apple's, with time for several tries should the network fail.
 pub(crate) const RENEW_MARGIN: Duration = Duration::from_secs(90);
@@ -210,6 +244,8 @@ struct Timers {
     renew: Option<Instant>,
     /// When the hand-off under way starts or is given up, while there is one ([`Handoff::due`]).
     handoff: Option<Instant>,
+    /// When a Resume that waits for its licence's renewal gives up on it ([`Awaiting`]).
+    lapse: Option<Instant>,
 }
 
 impl Timers {
@@ -242,11 +278,12 @@ impl Timers {
             idle: (!busy).then_some(idle_at),
             renew: renew_dues.min(),
             handoff: None,
+            lapse: None,
         }
     }
 
     fn earliest(&self) -> Option<Instant> {
-        [self.position, self.device, self.dwell, self.warm, self.idle, self.renew, self.handoff].into_iter().flatten().min()
+        [self.position, self.device, self.dwell, self.warm, self.idle, self.renew, self.handoff, self.lapse].into_iter().flatten().min()
     }
 }
 
@@ -380,6 +417,24 @@ impl Renewals {
     /// Returns how many failed in a row.
     fn answered(&mut self, serial: u64, ok: bool, now: Instant) -> u32 {
         self.by_serial.entry(serial).or_default().answered(ok, now)
+    }
+
+    /// Has the licence of the pipeline `serial` renewed at once, rather than after the pause its last
+    /// failure set (a Resume waits for it: [`Awaiting`]). One under way is left to answer.
+    fn hurry(&mut self, serial: u64) {
+        if let Some(r) = self.by_serial.get_mut(&serial).filter(|r| !r.asked) {
+            r.failures = 0;
+            r.retry_at = None;
+        }
+    }
+
+    /// [`Renewals::hurry`] for every held pipeline (the person came back to the PC, and the network
+    /// that failed the renewals may be back).
+    fn hurry_all(&mut self) {
+        for r in self.by_serial.values_mut().filter(|r| !r.asked) {
+            r.failures = 0;
+            r.retry_at = None;
+        }
     }
 
     /// Forgets the pipelines that went: only the `held` serials are kept.
@@ -520,8 +575,9 @@ enum TrackEnd {
 }
 
 /// The wanted ids to start preparing now, in order: not prepared, not in flight, not playing or
-/// pre-built, not failed within [`FAILED_BACKOFF`], not a song whose build ahead failed (`unbuildable`,
-/// see [`Outputs`]), and only as many as free worker slots.
+/// pre-built, not failed within [`FAILED_BACKOFF`], not held back (`held_back`: a song whose build
+/// ahead failed, see [`Outputs::cannot_build`], or one whose preparation went stale while nothing
+/// played, see [`run`]), and only as many as free worker slots.
 #[allow(clippy::too_many_arguments)]
 fn to_prefetch<'a>(
     wanted: &'a [String],
@@ -530,14 +586,14 @@ fn to_prefetch<'a>(
     inflight: &HashSet<String>,
     live: &[&str],
     failed: &HashMap<String, Instant>,
-    unbuildable: &HashSet<String>,
+    held_back: impl Fn(&str) -> bool,
     now: Instant,
     max_workers: usize,
 ) -> Vec<&'a String> {
     let free = max_workers.saturating_sub(inflight.len());
     wanted
         .iter()
-        .filter(|id| dwelled(id) && !is_prepared(id) && !inflight.contains(*id) && !live.contains(&id.as_str()) && !unbuildable.contains(*id))
+        .filter(|id| dwelled(id) && !is_prepared(id) && !inflight.contains(*id) && !live.contains(&id.as_str()) && !held_back(id))
         .filter(|id| failed.get(*id).is_none_or(|at| now.duration_since(*at) >= FAILED_BACKOFF))
         .take(free)
         .collect()
@@ -561,13 +617,14 @@ struct Outputs {
     /// not take the warning back when an output arrives, and would say playback waits when nothing
     /// does.
     told: bool,
-    /// Songs whose build ahead failed, for want of an output or any other way: not prepared or built
-    /// ahead again until an output arrives, so a build that keeps failing cannot ask Apple for a
-    /// license each time.
-    unbuildable: HashSet<String>,
+    /// Songs whose build ahead failed, for want of an output or any other way, and when: not
+    /// prepared or built ahead again for [`UNBUILDABLE_FOR`], or until an output arrives, so a build
+    /// that keeps failing cannot ask Apple for a license each time ([`Outputs::forget_failures`]).
+    unbuildable: HashMap<String, Instant>,
     /// Songs whose build ahead failed for want of an output while another was there already (the
     /// one it was built on went, and another is the default): built once more, on that one, and
-    /// unbuildable if that fails too. Forgotten when an output arrives, as `unbuildable` is.
+    /// unbuildable if that fails too. Forgotten when an output arrives, as `unbuildable` is, and as
+    /// the song's failure is ([`Outputs::forget_failures`]).
     rebuilt: HashSet<String>,
     /// The output the player chose (Command::SetOutput: its Windows id; None for the default).
     chosen: Option<String>,
@@ -719,7 +776,29 @@ impl Outputs {
                 self.went_away();
             }
         }
-        self.unbuildable.insert(id.to_string());
+        self.unbuildable.insert(id.to_string(), Instant::now());
+    }
+
+    /// Forgets the songs whose build ahead failed [`UNBUILDABLE_FOR`] ago or more, as of `now`: they
+    /// may be prepared and built ahead again. Returns them.
+    fn forget_failures(&mut self, now: Instant) -> Vec<String> {
+        let mut forgotten = Vec::new();
+        self.unbuildable.retain(|id, at| {
+            let keep = now.saturating_duration_since(*at) < UNBUILDABLE_FOR;
+            if !keep {
+                forgotten.push(id.clone());
+            }
+            keep
+        });
+        for id in &forgotten {
+            self.rebuilt.remove(id);
+        }
+        forgotten
+    }
+
+    /// Whether the build ahead of `id` failed, and is not tried again yet.
+    fn cannot_build(&self, id: &str) -> bool {
+        self.unbuildable.contains_key(id)
     }
 }
 
@@ -941,13 +1020,36 @@ fn handoff_place(at: f64, duration: f64) -> Option<f64> {
     (at.is_finite() && at >= 0.0 && duration > 0.0 && ahead + HANDOFF_TAIL <= duration).then_some(ahead)
 }
 
+/// Whether `t`'s licence has run out by `now`: started, it would fail as it decrypts (see the module
+/// docs). False for a pipeline whose licence the loop does not look after (the seed, a live station).
+fn lapsed(t: &impl Pipeline, now: Instant) -> bool {
+    t.licence_expires().is_some_and(|expires| expires <= now)
+}
+
+/// A Resume (or a Play that starts the song built for it) of a song whose licence ran out: the PC
+/// slept past its end, or its renewals failed while the network was gone. Started, the pipeline
+/// would fail as it decrypts, so it stays paused: the app hears the song load, its renewal is asked
+/// for at once ([`Renewals::hurry`]), and it starts as the fresh licence comes. After
+/// [`Start::lapsed_wait`] ([`LAPSED_WAIT`]) with none, the pipeline is let go and the song prepared
+/// again at its place, as a Play there is. A Pause, a Stop or another song ends the wait.
+struct Awaiting {
+    /// The pipeline that waits ([`Pipeline::serial`]).
+    serial: u64,
+    /// When it is given up for a preparation.
+    give_up: Instant,
+}
+
 /// What the loop starts with.
 pub(crate) struct Start<T> {
     /// The seed warm-up, started as the engine started, and when.
     pub seed: Option<(T, Instant)>,
     /// The engine exits after this long with nothing to do (`PRESTISSIMO_ENGINE_IDLE_SECS`); None
-    /// when it never does (the player's engine with Settings' warm-up on: it stays warm).
+    /// when it never does (the player's engine with Settings' warm-up on: it stays warm). A limit too
+    /// long to add to the clock is none.
     pub idle_limit: Option<Duration>,
+    /// The idle limit from a Command::StayWarm that turns staying warm off: the one it was started
+    /// with, or 600 s for an engine started to stay warm.
+    pub cold_limit: Duration,
     /// How often a playing track's place is reported (`PRESTISSIMO_POSITION_MS`).
     pub position_every: Duration,
     /// The default output as the engine started (its Windows id); None when there was none, so the
@@ -960,6 +1062,9 @@ pub(crate) struct Start<T> {
     /// How long before a held pipeline's licence runs out it is renewed ([`RENEW_MARGIN`]; tests
     /// shorten it).
     pub renew_margin: Duration,
+    /// How long a Resume of a song whose licence ran out waits for its renewal ([`LAPSED_WAIT`];
+    /// tests shorten it).
+    pub lapsed_wait: Duration,
 }
 
 /// How the loop ended. It has said `Exiting` already, except for a fatal error, which the caller
@@ -1246,6 +1351,16 @@ fn prepare_to_play<M: Media>(media: &M, prepared: &mut HashMap<String, M::Song>,
     }
 }
 
+/// `t`, whose licence ran out, waits paused for the renewal that brings a fresh one (see
+/// [`Awaiting`]), which is asked for at once.
+fn await_renewal<T: Pipeline>(t: &T, renewals: &mut Renewals, wait: Duration) -> Awaiting {
+    let now = Instant::now();
+    let ago = t.licence_expires().map_or(0.0, |e| -secs_until(e, now));
+    eprintln!("the licence of {} ran out {ago:.0} s ago: it plays once its renewal brings a fresh one", t.id());
+    renewals.hurry(t.serial());
+    Awaiting { serial: t.serial(), give_up: now + wait }
+}
+
 /// Seconds from `now` to `at` (negative once past), for the log.
 fn secs_until(at: Instant, now: Instant) -> f64 {
     if at >= now {
@@ -1259,7 +1374,7 @@ fn secs_until(at: Instant, now: Instant) -> f64 {
 /// given (for ever with None) and gives None when that time came first: the real one reads the
 /// engine's channel, and a test's plays a script.
 pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut(Option<Instant>) -> Option<Msg<M::Song, Licence<M>>>, start: Start<M::Track>) -> Exit<M::Track> {
-    let Start { seed, idle_limit, position_every, output, notified, renew_margin } = start;
+    let Start { seed, mut idle_limit, cold_limit, position_every, output, notified, renew_margin, lapsed_wait } = start;
     let (mut warm_track, mut warming): (Option<M::Track>, Option<(String, Instant)>) = match seed {
         Some((t, since)) => (Some(t), Some(("seed".to_string(), since))),
         None => (None, None),
@@ -1328,6 +1443,18 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
     // on (a Pause ended its hold, or Windows named no output at all): a Resume puts it back in the
     // hold, never starts it there (see [`hold_again`]).
     let mut stranded: Option<u64> = None;
+    // A Resume of a song whose licence ran out, waiting for the renewal (see [`Awaiting`]).
+    let mut awaiting: Option<Awaiting> = None;
+    // The app asked for a song to play (a Play or a Resume), or said the person came back to the PC,
+    // since the loop last joined a song again by itself: a failure of the song that plays for a
+    // licence that ran out joins it again at its place rather than going to the app. Once per ask,
+    // so a licence that runs out at once (a clock far off, say) cannot loop.
+    let mut lapse_rescue = false;
+    // Wanted songs whose preparation went stale, or whose build ahead failed long enough ago to be
+    // tried again, while nothing played or waited: not prepared again until the next Prefetch, Play
+    // or Resume. An engine that stays up under a paused song (Settings' warm-up) would otherwise ask
+    // Apple for their licences again every ten minutes for as long as it waits.
+    let mut went_stale: HashSet<String> = HashSet::new();
 
     loop {
         // Sleep until a message or the earliest timer (see Timers::at).
@@ -1338,9 +1465,10 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         let now = Instant::now();
         // A paused song that waits to be built (for a seek, see Command::Seek) keeps it no busier than
         // a paused track would: nothing waits to play.
-        let busy = playing || held_song || pending.as_ref().is_some_and(|q| !q.paused) || !inflight.is_empty() || warming.is_some();
-        // While nothing keeps the engine busy, nothing is renewed for after its idle exit.
-        let idle_at = if busy { None } else { idle_limit.map(|limit| last_active + limit) };
+        let busy = playing || held_song || pending.as_ref().is_some_and(|q| !q.paused) || awaiting.is_some() || !inflight.is_empty() || warming.is_some();
+        // While nothing keeps the engine busy, nothing is renewed for after its idle exit. A limit too
+        // long to add to the clock is none.
+        let idle_at = if busy { None } else { idle_limit.and_then(|limit| last_active.checked_add(limit)) };
         let renew_dues = [&track, &next, &second, &warm_track].into_iter().flatten().filter_map(|t| renewals.due(t)).filter(|due| idle_at.is_none_or(|idle| *due < idle));
         let timers = Timers::at(
             now,
@@ -1359,16 +1487,24 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 .map(|(_, since)| *since + DWELL),
             warming.as_ref().map(|(_, asked)| *asked),
             // With no idle limit nothing idles out: as busy as a playing engine, for the idle timer.
-            busy || idle_limit.is_none(),
-            last_active + idle_limit.unwrap_or_default(),
+            idle_at.is_none(),
+            idle_at.unwrap_or(now),
             renew_dues,
         );
-        let timers = Timers { handoff: handoff.as_ref().zip(track.as_ref()).map(|(h, t)| h.due(t, now)), ..timers };
+        let timers = Timers {
+            handoff: handoff.as_ref().zip(track.as_ref()).map(|(h, t)| h.due(t, now)),
+            lapse: awaiting.as_ref().map(|a| a.give_up),
+            ..timers
+        };
         let msg = next_msg(timers.earliest());
 
         match msg {
             Some(Msg::Cmd(cmd)) => {
-                last_active = Instant::now();
+                // The person coming back asks nothing of the engine: it does not hold off its idle
+                // exit (with Settings' warm-up off), as a window gaining focus did not before.
+                if cmd != Command::PersonBack {
+                    last_active = Instant::now();
+                }
                 match cmd {
                     Command::Play { catalog_id, position } => {
                         // The user's choice wins over any warm-up. Playing the very song being
@@ -1377,8 +1513,12 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         // warming the protected path.
                         let position = position.unwrap_or(0.0).max(0.0);
                         // The app's own choice: whatever the loop did for a song that lost its output
-                        // is over, and this Play's song gets the same help should its output go.
+                        // is over, and this Play's song gets the same help should its output go, or
+                        // its licence run out as it plays. The wanted songs held back while nothing
+                        // played may be prepared again.
                         rescue = None;
+                        lapse_rescue = true;
+                        went_stale.clear();
                         // A held song is held no longer: a song plays now. A Play of a song after it
                         // (Next) leaves it, and any song before the one played, behind: they are not
                         // prepared again before the app's Prefetch names what comes next.
@@ -1502,6 +1642,12 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                                     hold_again(t, &mut holding, &mut outputs, out);
                                     Ok(())
                                 }
+                                // Its licence ran out (the PC slept past its end, say): it starts once
+                                // its renewal brings a fresh one (see [`Awaiting`]).
+                                Some(t) if lapsed(t, Instant::now()) => {
+                                    awaiting = Some(await_renewal(t, &mut renewals, lapsed_wait));
+                                    Ok(())
+                                }
                                 t => t.map_or(Ok(()), |t| t.resume()),
                             };
                             if let Some(o) = old {
@@ -1540,6 +1686,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         // silenced it), so its Resume is heard once it is there; paused, nothing is
                         // heard meanwhile. Until then it sits on an output that went (`stranded`).
                         let held = holding.take();
+                        // A Resume that waited for its licence's renewal waits no more.
+                        awaiting = None;
                         if let Some(t) = track.as_mut() {
                             match t.pause() {
                                 Ok(()) => out.emit(Event::Paused { catalog_id: t.id().to_string(), position: t.position() }),
@@ -1558,6 +1706,10 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         }
                     }
                     Command::Resume => {
+                        // As a Play: a licence that runs out as the song plays on joins it again, and
+                        // the wanted songs held back while nothing played may be prepared again.
+                        lapse_rescue = true;
+                        went_stale.clear();
                         // A song held while its output went plays, for the app, and stays held:
                         // started there, silenced, Windows' late move of it could jump it on. It is
                         // built again playing as Windows names another default (see [`follow_output`]).
@@ -1572,7 +1724,14 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             if built_paused.take() == Some(t.serial()) {
                                 play_asked = Instant::now();
                             }
-                            if let Err(e) = t.resume() {
+                            if !t.is_playing() && lapsed(t, Instant::now()) {
+                                // Its licence ran out (the PC slept past its end, say): started, it
+                                // would fail as it decrypts. The app hears it load, and it plays once
+                                // its renewal brings a fresh licence (see [`Awaiting`]).
+                                out.emit(Event::Loading { catalog_id: t.id().to_string() });
+                                play_asked = Instant::now();
+                                awaiting = Some(await_renewal(t, &mut renewals, lapsed_wait));
+                            } else if let Err(e) = t.resume() {
                                 out.emit(Event::Error { catalog_id: Some(t.id().to_string()), message: format!("resume: {e:#}"), fatal: false });
                             }
                         } else if let Some(q) = pending.as_mut().filter(|q| q.paused) {
@@ -1648,8 +1807,11 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         }
                         pending = None;
                         rescue = None;
+                        awaiting = None;
                     }
                     Command::Prefetch { catalog_ids, from, held: holds } => {
+                        // The wanted songs held back while nothing played may be prepared again.
+                        went_stale.clear();
                         // Radio is prepared on Play only: a live window moves on, and a prepared
                         // one would start behind it.
                         wanted = catalog_ids.into_iter().filter(|id| !crate::apple::radio::is_radio_id(id)).collect();
@@ -1711,6 +1873,25 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                                 }
                                 warming = Some((catalog_id, Instant::now()));
                             }
+                        }
+                    }
+                    Command::PersonBack => {
+                        // The PC may have slept: the licences that ran out or came due meanwhile are
+                        // renewed on this pass (the timers the loop slept on do not count the time the
+                        // PC slept), a renewal that failed is tried again now (the network may be
+                        // back), and a song whose licence ran out that fails as it plays on is joined
+                        // again at its place.
+                        renewals.hurry_all();
+                        lapse_rescue = true;
+                    }
+                    Command::StayWarm { on } => {
+                        // Settings' warm-up, changed while this engine runs: on, it never idles out;
+                        // off, it exits after its limit with nothing playing, counted from now.
+                        idle_limit = (!on).then_some(cold_limit);
+                        if on {
+                            eprintln!("staying warm: no idle exit");
+                        } else {
+                            eprintln!("no longer staying warm: exiting after {} s with nothing playing", cold_limit.as_secs());
                         }
                     }
                     Command::Shutdown => {
@@ -1813,6 +1994,15 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             eprintln!("renewing the licence of {} failed ({failures} in a row, {left:.0} s left; {again}): {e:#}", t.id());
                         }
                     },
+                }
+                // A Resume that waited for this renewal (see [`Awaiting`]): the song plays now, with
+                // the fresh licence. One that brought a licence that ran out already waits on.
+                if let Some(t) = track.as_mut().filter(|t| t.serial() == serial && awaiting.as_ref().is_some_and(|a| a.serial == serial) && !lapsed(*t, now)) {
+                    awaiting = None;
+                    eprintln!("{} has a fresh licence: it plays", t.id());
+                    if let Err(e) = t.resume() {
+                        out.emit(Event::Error { catalog_id: Some(t.id().to_string()), message: format!("resume: {e:#}"), fatal: false });
+                    }
                 }
             }
             Some(Msg::Outputs) => {
@@ -1962,6 +2152,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 &mut warming,
             ) {
                 eprintln!("{catalog_id} is joined again on the output songs are built on now");
+                // The loop prepares a song again by itself once per ask of the app's at most.
+                lapse_rescue = false;
                 if let Some(t) = track.take() {
                     media.retire(t);
                 }
@@ -2063,6 +2255,27 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
             }
         }
 
+        // A Resume that waits for its licence's renewal (see [`Awaiting`]): it ends with the pipeline
+        // it waits on (another song, a Stop), and after [`LAPSED_WAIT`] with no fresh licence the
+        // pipeline is let go and the song prepared again at its place, as a Play there is (the app
+        // heard it load already). A failure of that goes to the app.
+        if let Some(a) = awaiting.take() {
+            if track.as_ref().is_some_and(|t| t.serial() == a.serial && !t.is_playing()) {
+                if Instant::now() >= a.give_up {
+                    let t = track.take().expect("checked above");
+                    let (catalog_id, at) = (t.id().to_string(), t.position().max(0.0));
+                    eprintln!("no fresh licence for {catalog_id} within {:.0} s: preparing it again at {at:.1} s", lapsed_wait.as_secs_f64());
+                    media.retire(t);
+                    prepare_to_play(media, &mut prepared, &mut inflight, &catalog_id, at);
+                    pending = Some(Pending { catalog_id, position: at, reprepared: false, paused: false });
+                    outputs.told = false;
+                    last_device_check = Instant::now() - DEVICE_RECHECK;
+                } else {
+                    awaiting = Some(a);
+                }
+            }
+        }
+
         // Start a pending play once its track is prepared and there is somewhere to play it.
         if let Some(p) = pending.as_ref() {
             // A new Play backdates the check, so the first try is immediate; then once Windows says an
@@ -2105,12 +2318,18 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         // The song's pipeline lost its output while Windows has another (why, and whether it
         // played): it goes there below, at its place, before the app hears of any failure.
         let mut lost: Option<(String, bool)> = None;
+        // The song's pipeline failed for a licence that ran out (why, and whether it played): it is
+        // joined again at its place below, once per ask (see `lapse_rescue`).
+        let mut expired: Option<(String, bool)> = None;
         if let Some(t) = track.as_mut() {
             // A song held silent while its output went plays, for the app (see [`follow_output`]).
             let was_playing = t.is_playing() || holding == Some(t.serial());
             for e in t.poll() {
                 if lost.is_some() {
                     // What a failed pipeline says after its failure: it is replaced below.
+                    continue;
+                }
+                if expired.is_some() {
                     continue;
                 }
                 match e {
@@ -2157,9 +2376,14 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                         // pipeline built again from what another held (a move) that fails in any
                         // way before it plays: an unchecked case costs a preparation, never an
                         // error. Anything else is the app's.
+                        // A licence that ran out as it played on (the PC slept past its end, or its
+                        // renewals failed while the network was gone) is joined again at its place,
+                        // once per ask of the app's, unless that is what it was already.
                         let moved = rescue == Some(Rescue::Rebuilt(t.serial()));
                         if end.is_none() && rescue != Some(Rescue::Joined(t.serial())) && (moved || (is_no_output(&m) && media.output_available())) {
                             lost = Some((m, was_playing));
+                        } else if end.is_none() && lapse_rescue && rescue != Some(Rescue::Joined(t.serial())) && is_licence_expired(&m) {
+                            expired = Some((m, was_playing));
                         } else {
                             out.emit(Event::Error { catalog_id: Some(t.id().to_string()), message: m, fatal: false });
                             end = Some(TrackEnd::Failed);
@@ -2225,6 +2449,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 }
                 None => {
                     eprintln!("{catalog_id} {what} ({why}): joined again at {at:.1} s on the output songs are built on now");
+                    // The loop prepares a song again by itself once per ask of the app's at most.
+                    lapse_rescue = false;
                     rescue = Some(Rescue::Joining(catalog_id.clone()));
                     pending = Some(join_again(media, out, &mut prepared, &mut inflight, catalog_id, at, !was_playing));
                     play_asked = Instant::now();
@@ -2232,6 +2458,29 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                     last_device_check = Instant::now() - DEVICE_RECHECK;
                 }
             }
+        }
+        if let Some((why, was_playing)) = expired {
+            let failed = track.take().expect("its pipeline failed above");
+            let serial = failed.serial();
+            lapse_rescue = false;
+            holding = None;
+            stranded = None;
+            awaiting = None;
+            if let Some(h) = handoff.take() {
+                media.retire(h.track);
+            }
+            let at = Some(failed.position())
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .or(place.filter(|(s, _)| *s == serial).map(|(_, p)| p))
+                .unwrap_or(0.0);
+            let catalog_id = failed.id().to_string();
+            media.retire(failed);
+            eprintln!("the licence of {catalog_id} ran out as it played ({why}): joined again at {at:.1} s");
+            rescue = Some(Rescue::Joining(catalog_id.clone()));
+            pending = Some(join_again(media, out, &mut prepared, &mut inflight, catalog_id, at, !was_playing));
+            play_asked = Instant::now();
+            outputs.told = false;
+            last_device_check = Instant::now() - DEVICE_RECHECK;
         }
         // A pre-built track that fails (for want of an output, say) is not prepared again until an
         // output arrives (see [`Outputs::build_failed`]).
@@ -2263,7 +2512,11 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                     play_asked = Instant::now();
                     auto_advanced = Some((t.id().to_string(), Instant::now()));
                     out.emit(Event::Loading { catalog_id: t.id().to_string() });
-                    if let Err(e) = t.resume() {
+                    if lapsed(&*t, Instant::now()) {
+                        // Its licence ran out (its renewals failed while the network was gone): it
+                        // starts once one brings a fresh licence (see [`Awaiting`]).
+                        awaiting = Some(await_renewal(&*t, &mut renewals, lapsed_wait));
+                    } else if let Err(e) = t.resume() {
                         out.emit(Event::Error { catalog_id: Some(t.id().to_string()), message: format!("{e:#}"), fatal: false });
                         track = None;
                     }
@@ -2305,10 +2558,19 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
 
         // Keep the wanted set warm, a few at a time, and drop stale preparations, and those made at a
         // place of a song that is wanted from its start now (see [`keeps_build`]): it is prepared
-        // again from its start, and nothing is built ahead from the middle.
+        // again from its start, and nothing is built ahead from the middle. While nothing plays or
+        // waits to (a paused song, say, which the engine may hold for hours with Settings' warm-up
+        // on), a wanted song whose preparation goes stale, or whose build ahead failed long enough
+        // ago to be tried again, is held back until the app next asks for something (`went_stale`):
+        // nobody may play it meanwhile, and it would be prepared again every ten minutes.
+        let quiet = !track.as_ref().is_some_and(|t| t.is_playing() || holding == Some(t.serial())) && pending.is_none() && awaiting.is_none();
         let waiting = pending.as_ref().map(|q| (q.catalog_id.as_str(), q.position));
         prepared.retain(|id, p| {
-            p.prepared_at().elapsed() < PREPARED_TTL
+            let fresh = p.prepared_at().elapsed() < PREPARED_TTL;
+            if !fresh && quiet && wanted.contains(id) {
+                went_stale.insert(id.clone());
+            }
+            fresh
                 && keeps_build(id, p.begins_at(), &wanted, wanted_from.as_ref(), waiting)
                 && (wanted.contains(id)
                     || pending.as_ref().is_some_and(|q| &q.catalog_id == id)
@@ -2340,6 +2602,11 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
             }
         }
         failed.retain(|_, at| at.elapsed() < FAILED_BACKOFF);
+        for id in outputs.forget_failures(Instant::now()) {
+            if quiet {
+                went_stale.insert(id);
+            }
+        }
         let live: Vec<&str> = track.iter().chain(next.iter()).chain(second.iter()).map(|t| t.id()).collect();
         // With no output (a Play waits for speakers, or a build or warm-up found none) nothing is
         // prepared ahead: no song could play before one arrives, and the wanted songs' preparations
@@ -2354,7 +2621,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 &inflight,
                 &live,
                 &failed,
-                &outputs.unbuildable,
+                |id| outputs.cannot_build(id) || went_stale.contains(id),
                 Instant::now(),
                 MAX_PREFETCH_WORKERS,
             )
@@ -2373,7 +2640,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         // under the cursor while idle (or the paused song at its place), so Play on it is just
         // "start". Only on an output that is there: with none it waits, prepared, for one to arrive.
         if next.is_none() && pending.is_none() && !outputs.away {
-            if let Some(id) = wanted.first().filter(|id| prepared.contains_key(*id) && !outputs.unbuildable.contains(*id)) {
+            if let Some(id) = wanted.first().filter(|id| prepared.contains_key(*id) && !outputs.cannot_build(id)) {
                 if track.as_ref().is_none_or(|t| t.id() != id.as_str()) {
                     next = build_ahead(media, &mut prepared, id, volume, &mut outputs);
                 }
@@ -2383,8 +2650,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         // cannot be: Next on it is then as fast as Space on the held song.
         if held && second.is_none() && track.is_none() && pending.is_none() && !outputs.away {
             let first = wanted.first();
-            let first_done = next.is_some() || first.is_some_and(|f| failed.contains_key(f) || outputs.unbuildable.contains(f));
-            if let Some(id) = wanted.get(1).filter(|id| first_done && Some(*id) != first && prepared.contains_key(*id) && !outputs.unbuildable.contains(*id)) {
+            let first_done = next.is_some() || first.is_some_and(|f| failed.contains_key(f) || outputs.cannot_build(f));
+            if let Some(id) = wanted.get(1).filter(|id| first_done && Some(*id) != first && prepared.contains_key(*id) && !outputs.cannot_build(id)) {
                 second = build_ahead(media, &mut prepared, id, volume, &mut outputs);
             }
         }
@@ -2393,8 +2660,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         // renewed before it runs out, on a worker; the loop only keeps the books, and forgets those
         // of pipelines that went. Nothing is renewed for after the idle exit.
         let now = Instant::now();
-        let busy = playing || held_song || pending.as_ref().is_some_and(|q| !q.paused) || !inflight.is_empty() || warming.is_some();
-        let idle_at = if busy { None } else { idle_limit.map(|limit| last_active + limit) };
+        let busy = playing || held_song || pending.as_ref().is_some_and(|q| !q.paused) || awaiting.is_some() || !inflight.is_empty() || warming.is_some();
+        let idle_at = if busy { None } else { idle_limit.and_then(|limit| last_active.checked_add(limit)) };
         for t in [&track, &next, &second, &warm_track].into_iter().flatten() {
             if renewals.due(t).is_some_and(|due| due <= now && idle_at.is_none_or(|idle| due < idle)) {
                 let left = t.licence_expires().map_or(0.0, |e| secs_until(e, now));
@@ -2405,7 +2672,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         renewals.keep_only(&[&track, &next, &second, &warm_track].map(|t| t.as_ref().map(|t| t.serial())));
 
         // Nothing playing for a while: exit, so the PlayReady watchdog goes with us.
-        let busy = playing || held_song || pending.as_ref().is_some_and(|q| !q.paused) || !inflight.is_empty() || warming.is_some();
+        let busy = playing || held_song || pending.as_ref().is_some_and(|q| !q.paused) || awaiting.is_some() || !inflight.is_empty() || warming.is_some();
         if let Some(limit) = idle_limit.filter(|limit| !busy && last_active.elapsed() >= *limit) {
             out.emit(Event::Exiting { reason: format!("idle for {} s", limit.as_secs()) });
             return Exit::Leave(tracks(track, next, second, warm_track, handoff));
@@ -2563,7 +2830,7 @@ mod tests {
         failed.insert("bad".to_string(), now);
         let none = HashSet::new();
         let pick = |at: Instant| -> Vec<String> {
-            to_prefetch(&wanted, |_| true, |_| false, &none, &[], &failed, &HashSet::new(), at, 3).into_iter().cloned().collect()
+            to_prefetch(&wanted, |_| true, |_| false, &none, &[], &failed, |_| false, at, 3).into_iter().cloned().collect()
         };
         assert_eq!(pick(now), ids(&["good"]));
         assert_eq!(pick(now + Duration::from_secs(59)), ids(&["good"]));
@@ -2574,7 +2841,7 @@ mod tests {
     fn a_song_is_prepared_only_after_it_stayed_wanted_for_the_dwell() {
         let wanted = ids(&["scrolled-past", "settled"]);
         let none = HashSet::new();
-        let picked: Vec<String> = to_prefetch(&wanted, |id| id == "settled", |_| false, &none, &[], &HashMap::new(), &HashSet::new(), Instant::now(), 3)
+        let picked: Vec<String> = to_prefetch(&wanted, |id| id == "settled", |_| false, &none, &[], &HashMap::new(), |_| false, Instant::now(), 3)
             .into_iter()
             .cloned()
             .collect();
@@ -2592,7 +2859,7 @@ mod tests {
             &inflight,
             &["c"],
             &HashMap::new(),
-            &HashSet::new(),
+            |_| false,
             Instant::now(),
             3,
         )
@@ -2602,7 +2869,7 @@ mod tests {
         // 3 workers, 1 busy: two slots, filled in order with the ids that still need work.
         assert_eq!(picked, ids(&["d", "e"]));
         let full: HashSet<String> = ["x", "y", "z"].iter().map(|s| s.to_string()).collect();
-        assert!(to_prefetch(&wanted, |_| true, |_| false, &full, &[], &HashMap::new(), &HashSet::new(), Instant::now(), 3).is_empty());
+        assert!(to_prefetch(&wanted, |_| true, |_| false, &full, &[], &HashMap::new(), |_| false, Instant::now(), 3).is_empty());
     }
 
     /// The loop's timers for a state with nothing but what the arguments say.
@@ -2736,7 +3003,7 @@ mod tests {
                 std::iter::empty(),
             );
             assert_eq!(timers.earliest(), Some(now + DWELL));
-            picked += to_prefetch(&wanted, |_| true, |_| false, &inflight, &[], &failed, &HashSet::new(), now, MAX_PREFETCH_WORKERS).len();
+            picked += to_prefetch(&wanted, |_| true, |_| false, &inflight, &[], &failed, |_| false, now, MAX_PREFETCH_WORKERS).len();
         }
         let took = t.elapsed();
         assert_eq!(picked, 10_000 * MAX_PREFETCH_WORKERS);
@@ -3316,7 +3583,16 @@ mod tests {
     /// How the loop starts in a test: no seed warming, the output as the stand-in has it at the
     /// start, and Windows telling of outputs.
     fn start(stand: &Stand) -> Start<Built> {
-        Start { seed: None, idle_limit: Some(Duration::from_secs(600)), position_every: Duration::from_millis(250), output: stand.default_output(), notified: true, renew_margin: RENEW_MARGIN }
+        Start {
+            seed: None,
+            idle_limit: Some(Duration::from_secs(600)),
+            cold_limit: Duration::from_secs(600),
+            position_every: Duration::from_millis(250),
+            output: stand.default_output(),
+            notified: true,
+            renew_margin: RENEW_MARGIN,
+            lapsed_wait: LAPSED_WAIT,
+        }
     }
 
     /// Runs the loop over `stand` through `script` (see [`drive_from`]), started as [`start`] says.
@@ -5232,26 +5508,98 @@ mod tests {
     }
 
     /// With no idle limit (the player's engine with Settings' warm-up on) the engine never idles out:
-    /// a paused song stays built at its place however long the pause, and its Resume plays it at
-    /// once, with no new preparation (issue #116).
+    /// with a song paused the loop sets no idle timer, and after a pause longer than an idle limit of
+    /// 300 ms would allow the song is still built at its place, and its Resume plays it at once, with
+    /// no new preparation (issue #116). The same script with that limit exits.
     #[test]
     fn with_no_idle_limit_a_paused_song_stays_built_and_resumes_at_once() {
+        for limit in [None, Some(ms(300))] {
+            let stand = Stand::new(true);
+            // Its licence lasts a day: its renewal is no timer to mistake for the idle exit.
+            stand.lifetime.set(secs(86_400));
+            let mut begin = start(&stand);
+            begin.idle_limit = limit;
+            let mut script = vec![play_at("c0", None)];
+            script.extend(passes(2));
+            script.push(cmd(Command::Pause));
+            script.push(Step::Check(Box::new(move |s, _| {
+                let due = last_due(s);
+                match limit {
+                    None => assert!(due.is_none_or(|d| d > Instant::now() + secs(3_600)), "no idle timer with no limit: {due:?}"),
+                    Some(limit) => assert!(due.is_some_and(|d| d <= Instant::now() + limit), "the idle exit is the loop's timer: {due:?}"),
+                }
+            })));
+            script.extend(passes(1));
+            script.push(Step::Wait(ms(600)));
+            script.extend(passes(1));
+            script.push(cmd(Command::Resume));
+            script.extend(passes(2));
+            let (heard, _) = drive_from(&stand, begin, script);
+            let idled = heard.count(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle")));
+            if limit.is_some() {
+                assert_eq!(idled, 1, "with the limit, the same pause idles out");
+                continue;
+            }
+            assert_eq!(idled, 0, "it never idles out");
+            assert_eq!(stand.preparations_of("c0"), 1, "the paused song was never prepared again");
+            assert_eq!(stand.builds_of("c0"), 1, "nor built again");
+            assert_eq!(played(&heard, "c0"), 2, "played, and resumed");
+        }
+    }
+
+    /// An engine told to stay warm no longer (Settings' warm-up turned off while it runs) exits after
+    /// its cold limit with nothing playing, counted from the command; one told to stay warm never
+    /// idles out, whatever limit it was started with.
+    #[test]
+    fn the_warm_up_switch_reaches_an_engine_that_runs() {
         let stand = Stand::new(true);
-        let mut begin = start(&stand);
-        begin.idle_limit = None;
+        let begin = Start { idle_limit: None, cold_limit: ms(300), ..start(&stand) };
+        let mut script = vec![cmd(Command::StayWarm { on: false })];
+        script.push(Step::Check(Box::new(|s, _| assert!(last_due(s).is_some_and(|d| d <= Instant::now() + ms(300)), "its idle exit is a timer now"))));
+        script.push(Step::Wait(ms(350)));
+        script.extend(passes(2));
+        let (heard, exit) = drive_from(&stand, begin, script);
+        assert_eq!(heard.count(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle"))), 1);
+        assert!(matches!(exit, Exit::Leave(_)));
+
+        let stand = Stand::new(true);
+        let begin = Start { idle_limit: Some(ms(300)), ..start(&stand) };
+        let mut script = vec![cmd(Command::StayWarm { on: true })];
+        script.push(Step::Check(Box::new(|s, _| assert!(last_due(s).is_none(), "no timer at all"))));
+        script.push(Step::Wait(ms(400)));
+        script.extend(passes(2));
+        let (heard, _) = drive_from(&stand, begin, script);
+        assert_eq!(heard.count(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle"))), 0);
+    }
+
+    /// The person coming back asks nothing of the engine: it does not hold off the idle exit of an
+    /// engine that has a limit (Settings' warm-up off).
+    #[test]
+    fn the_person_coming_back_does_not_hold_off_the_idle_exit() {
+        let stand = Stand::new(true);
+        let begin = Start { idle_limit: Some(ms(400)), ..start(&stand) };
+        let mut script = vec![Step::Wait(ms(250)), cmd(Command::PersonBack)];
+        script.push(Step::Check(Box::new(|s, _| assert!(last_due(s).is_some_and(|d| d <= Instant::now() + ms(200)), "still due 400 ms after the start"))));
+        script.push(Step::Wait(ms(200)));
+        script.extend(passes(1));
+        let (heard, _) = drive_from(&stand, begin, script);
+        assert_eq!(heard.count(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle"))), 1);
+    }
+
+    /// An idle limit too long to add to the clock is none: nothing panics, and the engine does not
+    /// idle out.
+    #[test]
+    fn an_idle_limit_too_long_for_the_clock_is_none() {
+        let stand = Stand::new(true);
+        stand.lifetime.set(secs(86_400));
+        let begin = Start { idle_limit: Some(Duration::MAX), ..start(&stand) };
         let mut script = vec![play_at("c0", None)];
         script.extend(passes(2));
         script.push(cmd(Command::Pause));
-        script.extend(passes(1));
-        // Well past what an idle limit of 300 ms would allow.
-        script.push(Step::Wait(Duration::from_millis(600)));
-        script.extend(passes(1));
-        script.push(cmd(Command::Resume));
+        script.push(Step::Check(Box::new(|s, _| assert!(last_due(s).is_none_or(|d| d > Instant::now() + secs(3_600))))));
         script.extend(passes(2));
         let (heard, _) = drive_from(&stand, begin, script);
-        assert_eq!(heard.count(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle"))), 0, "it never idles out");
-        assert_eq!(stand.preparations_of("c0"), 1, "the paused song was never prepared again");
-        assert_eq!(played(&heard, "c0"), 2, "played, and resumed");
+        assert_eq!(heard.count(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle"))), 0);
     }
 
     /// A paused song prepared again for a seek that waits for an output is a paused song: nothing
@@ -5713,7 +6061,7 @@ mod tests {
     fn a_song_whose_build_failed_is_not_prepared_ahead() {
         let wanted = ids(&["a", "b"]);
         let unbuildable: HashSet<String> = ["a".to_string()].into();
-        let picked: Vec<String> = to_prefetch(&wanted, |_| true, |_| false, &HashSet::new(), &[], &HashMap::new(), &unbuildable, Instant::now(), 3)
+        let picked: Vec<String> = to_prefetch(&wanted, |_| true, |_| false, &HashSet::new(), &[], &HashMap::new(), |id| unbuildable.contains(id), Instant::now(), 3)
             .into_iter()
             .cloned()
             .collect();
@@ -6048,6 +6396,46 @@ mod tests {
         assert_eq!(heard.count(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle"))), 1);
     }
 
+    /// With no idle limit (Settings' warm-up on, issue #116) the paused song and the song built ahead
+    /// of the cases above have their licences renewed in place where an engine with a limit idles out
+    /// first: nothing ends the engine, and the loop sleeps until each renewal.
+    #[test]
+    fn with_no_idle_limit_a_paused_song_and_a_song_built_ahead_are_renewed_in_place() {
+        // The paused song, due for renewal 1.2 s in.
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(1_500));
+        let mut script = vec![play_at("a", None)];
+        script.extend(passes(2));
+        script.push(cmd(Command::Pause));
+        script.push(Step::Check(Box::new(|s, _| {
+            let due = last_due(s).expect("the renewal's timer");
+            assert!(due > Instant::now() + ms(700), "asleep until the renewal, with no idle exit before it");
+        })));
+        script.push(Step::Wait(ms(800)));
+        script.extend(passes(2));
+        script.push(Step::Wait(ms(500)));
+        script.extend(passes(2));
+        let (heard, exit) = drive_from(&stand, Start { idle_limit: None, ..renewing(&stand, ms(300)) }, script);
+        assert_eq!(stand.renewals_of("a"), 1, "renewed where an engine with a limit idled out");
+        assert_eq!(heard.count(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle"))), 0);
+        let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+        assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.playing, t.licences.len())).collect::<Vec<_>>(), [("a", false, 1)], "still paused, with the fresh licence");
+
+        // The song built ahead with nothing playing, due for renewal 1.2 s after it was prepared.
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(1_500));
+        let mut script = vec![prefetch(&["b"]), dwell()];
+        script.extend(passes(3));
+        script.push(Step::Check(Box::new(|s, _| assert_eq!(s.builds_of("b"), 1))));
+        script.push(Step::Wait(ms(400)));
+        script.extend(passes(2));
+        script.push(Step::Wait(ms(900)));
+        script.extend(passes(2));
+        let (heard, _) = drive_from(&stand, Start { idle_limit: None, ..renewing(&stand, ms(300)) }, script);
+        assert_eq!(stand.renewals_of("b"), 1, "renewed where an engine with a limit idled out");
+        assert_eq!(heard.count(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle"))), 0);
+    }
+
     /// A renewal that fails (the network, say) is tried again shortly, and the song plays on
     /// meanwhile: nothing is said to the app, nothing is stopped or prepared again.
     #[test]
@@ -6203,5 +6591,272 @@ mod tests {
         assert_eq!(fatal_of(&cause), Some(&Fatal::TokenRefused { status: 403 }));
         assert_eq!(tracks.iter().map(|t| t.id.as_str()).collect::<HashSet<_>>(), HashSet::from(["ra.s", "b"]), "every pipeline goes with the engine");
         assert_eq!(heard.count(|e| matches!(e, Event::Error { .. } | Event::Exiting { .. })), 0, "the caller tells the app (crate::serve::exit_fatal)");
+    }
+
+    // ---- an engine that stays up for days (issue #116) ----
+
+    /// What a pipeline whose licence ran out fails with as it decrypts on, as the engine logs it.
+    const LICENCE_RAN_OUT: &str = r#"media engine error code 6 (Err(Error { code: HRESULT(0x8004C009), message: "" }))"#;
+
+    /// Answers the first renewal asked for `id` now, with a fresh licence.
+    fn answer_renewal(id: &'static str) -> Step {
+        Step::Act(Box::new(move |s| {
+            let serial = s.renewals.borrow().iter().find(|(r, _)| r == id).expect("a renewal was asked").1;
+            s.answer(serial, None);
+        }))
+    }
+
+    fn loadings(heard: &Heard, id: &str) -> usize {
+        heard.count(|e| matches!(e, Event::Loading { catalog_id } if catalog_id == id))
+    }
+
+    /// A song paused while the PC slept past its licence's end (its renewal went out and never came
+    /// back): its Resume does not start a pipeline whose licence ran out. The app hears it load, and
+    /// it plays as the renewal brings a fresh licence, with nothing prepared or built again and no
+    /// error.
+    #[test]
+    fn a_resume_of_a_song_whose_licence_ran_out_waits_for_its_renewal_and_plays_with_it() {
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(500));
+        stand.renew_delivers.set(false);
+        let mut script = vec![play_at("c0", None)];
+        script.extend(passes(2));
+        script.push(at_place("c0", 42.0));
+        script.push(cmd(Command::Pause));
+        script.extend(passes(1));
+        script.push(Step::Wait(ms(600)));
+        script.extend(passes(1));
+        script.push(Step::Check(Box::new(|s, _| assert_eq!(s.renewals_of("c0"), 1, "its renewal went out, and no answer came"))));
+        script.push(cmd(Command::Resume));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(played(heard, "c0"), 1, "not started with a licence that ran out");
+            assert_eq!(loadings(heard, "c0"), 2, "the app hears it load");
+            assert_eq!(s.renewals_of("c0"), 1, "the renewal under way is waited for");
+            assert!(last_due(s).is_some_and(|d| d <= Instant::now() + LAPSED_WAIT), "the wait has a limit");
+        })));
+        script.push(answer_renewal("c0"));
+        script.extend(passes(2));
+        let (heard, exit) = drive_from(&stand, renewing(&stand, ms(100)), script);
+        assert_eq!(played(&heard, "c0"), 2, "it plays with the fresh licence");
+        assert_eq!(errors(&heard), 0);
+        assert_eq!((stand.preparations_of("c0"), stand.builds_of("c0")), (1, 1), "nothing prepared or built again");
+        let Exit::Leave(tracks) = exit else { panic!("no fatal error") };
+        assert_eq!(tracks.iter().map(|t| (t.id.as_str(), t.serial, t.playing)).collect::<Vec<_>>(), [("c0", 1, true)]);
+    }
+
+    /// The network is not back yet as the person resumes after a wake: the renewal the Resume asks
+    /// for at once fails, and is tried again shortly, and the song plays as one works. The pauses
+    /// of the renewals that failed before it start again from the shortest.
+    #[test]
+    fn a_resume_after_a_wake_rides_out_a_renewal_that_fails_at_first() {
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(500));
+        stand.renew_failing.borrow_mut().extend(["no route to host".to_string(), "no route to host".to_string()]);
+        let mut script = vec![play_at("c0", None)];
+        script.extend(passes(2));
+        script.push(cmd(Command::Pause));
+        script.extend(passes(1));
+        script.push(Step::Wait(ms(1_000)));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(s.renewals_of("c0"), 1, "one failed");
+            assert_eq!(played(heard, "c0"), 1);
+        })));
+        script.push(cmd(Command::Resume));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(s.renewals_of("c0"), 2, "asked again at once, and failed again");
+            assert_eq!(played(heard, "c0"), 1, "not started meanwhile");
+        })));
+        script.push(Step::Wait(ms(600)));
+        script.extend(passes(3));
+        let (heard, _) = drive_from(&stand, renewing(&stand, ms(100)), script);
+        assert_eq!(stand.renewals_of("c0"), 3, "the third worked");
+        assert_eq!(played(&heard, "c0"), 2);
+        assert_eq!(errors(&heard), 0);
+        assert_eq!(stand.preparations_of("c0"), 1);
+    }
+
+    /// No fresh licence comes within the wait: the pipeline is let go and the song prepared again
+    /// at its place, as a Play there is, and it plays from there; the app hears no error.
+    #[test]
+    fn a_resume_whose_renewal_does_not_come_prepares_the_song_again_at_its_place() {
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(500));
+        stand.renew_delivers.set(false);
+        let mut script = vec![play_at("c0", None)];
+        script.extend(passes(2));
+        script.push(at_place("c0", 42.0));
+        script.push(cmd(Command::Pause));
+        script.extend(passes(1));
+        script.push(Step::Wait(ms(600)));
+        script.extend(passes(1));
+        script.push(cmd(Command::Resume));
+        script.extend(passes(1));
+        script.push(Step::Wait(ms(350)));
+        script.extend(passes(3));
+        let (heard, _) = drive_from(&stand, Start { lapsed_wait: ms(300), ..renewing(&stand, ms(100)) }, script);
+        assert_eq!(*stand.prepared.borrow(), [("c0".to_string(), 0.0), ("c0".to_string(), 42.0)], "prepared again at its place");
+        assert_eq!(stand.built.borrow().last(), Some(&("c0".to_string(), 42.0, true)), "and it plays from there");
+        assert_eq!(played(&heard, "c0"), 2);
+        assert_eq!(loadings(&heard, "c0"), 2, "the Resume's Loading is the one the app hears");
+        assert_eq!(errors(&heard), 0);
+    }
+
+    /// The held song's Play (Space on a song the app holds paused with no track) does not start the
+    /// pipeline built for it when its licence ran out: it plays as the renewal brings a fresh one.
+    #[test]
+    fn the_held_songs_play_waits_for_its_renewal_when_its_licence_ran_out() {
+        let stand = Stand::new(true);
+        stand.lifetime.set(ms(700));
+        stand.renew_delivers.set(false);
+        let mut script = vec![held_prefetch(&["c0", "c1"], 83.0), dwell()];
+        script.extend(passes(4));
+        script.push(Step::Check(Box::new(|s, _| assert_eq!(s.builds_of("c0"), 1))));
+        script.push(Step::Wait(ms(800)));
+        script.extend(passes(1));
+        script.push(play_at("c0", Some(83.0)));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|_, heard| {
+            assert_eq!(played(heard, "c0"), 0, "not started with a licence that ran out");
+            assert_eq!(loadings(heard, "c0"), 1);
+        })));
+        script.push(answer_renewal("c0"));
+        script.extend(passes(2));
+        let (heard, _) = drive_from(&stand, renewing(&stand, ms(100)), script);
+        assert_eq!(played(&heard, "c0"), 1);
+        assert_eq!(errors(&heard), 0);
+        assert_eq!((stand.preparations_of("c0"), stand.builds_of("c0")), (1, 1));
+    }
+
+    /// A song that fails as it plays on for a licence that ran out (the engine could not know: the
+    /// clock it slept on did not count the PC's sleep) is joined again at its place, once per ask
+    /// of the app's (a Play, a Resume, or the person coming back), and the app hears no error. A
+    /// failure with no ask since goes to the app, so a licence that runs out at once cannot loop.
+    #[test]
+    fn a_song_whose_licence_ran_out_as_it_played_is_joined_again_once_per_ask() {
+        let stand = Stand::new(true);
+        let mut script = vec![play_at("c0", None)];
+        script.extend(passes(2));
+        script.push(at_place("c0", 42.0));
+        script.push(cmd(Command::Pause));
+        script.extend(passes(1));
+        script.push(cmd(Command::Resume));
+        script.push(Step::Act(Box::new(|s| s.track_says("c0", TrackEvent::Error(LICENCE_RAN_OUT.into())))));
+        script.extend(passes(3));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(*s.prepared.borrow(), [("c0".to_string(), 0.0), ("c0".to_string(), 42.0)], "joined again at its place");
+            assert_eq!(s.built.borrow().last(), Some(&("c0".to_string(), 42.0, true)));
+            assert_eq!(errors(heard), 0);
+        })));
+        // The person comes back: one more.
+        script.push(cmd(Command::PersonBack));
+        script.push(Step::Act(Box::new(|s| s.track_says("c0", TrackEvent::Error(LICENCE_RAN_OUT.into())))));
+        script.extend(passes(3));
+        script.push(Step::Check(Box::new(|s, heard| {
+            assert_eq!(s.preparations_of("c0"), 3, "joined again once more");
+            assert_eq!(errors(heard), 0);
+        })));
+        // No ask since: the app's.
+        script.push(Step::Act(Box::new(|s| s.track_says("c0", TrackEvent::Error(LICENCE_RAN_OUT.into())))));
+        script.extend(passes(3));
+        let (heard, _) = drive(&stand, script);
+        assert_eq!(stand.preparations_of("c0"), 3, "not joined again with no ask");
+        assert_eq!(errors(&heard), 1);
+    }
+
+    /// The person coming back to the PC has a renewal that failed tried again at once (the network
+    /// may be back), not after the pause its failure set.
+    #[test]
+    fn the_person_coming_back_tries_a_failed_renewal_again_at_once() {
+        let stand = Stand::new(true);
+        stand.lifetime.set(secs(3));
+        stand.renew_failing.borrow_mut().extend((0..4).map(|_| "no route to host".to_string()));
+        let mut script = vec![play_at("a", None)];
+        script.extend(passes(2));
+        script.push(cmd(Command::Pause));
+        script.push(Step::Wait(ms(900)));
+        script.extend(passes(2));
+        script.push(Step::Wait(ms(600)));
+        script.extend(passes(2));
+        script.push(Step::Wait(ms(1_100)));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, _| {
+            assert_eq!(s.renewals_of("a"), 3, "three failed");
+            assert!(last_due(s).is_some_and(|d| d > Instant::now() + ms(1_500)), "the next try is 2 s off");
+        })));
+        script.push(cmd(Command::PersonBack));
+        script.extend(passes(2));
+        script.push(Step::Check(Box::new(|s, _| assert_eq!(s.renewals_of("a"), 4, "tried again at once"))));
+        let (heard, _) = drive_from(&stand, renewing(&stand, ms(2_200)), script);
+        assert_eq!(errors(&heard), 0);
+    }
+
+    /// While nothing plays or waits (a song paused, held for hours with Settings' warm-up on), a
+    /// wanted song that is only prepared, not built (the queue's second next song, the song under
+    /// the cursor), is not prepared again as its preparation goes stale: the next Prefetch, Play or
+    /// Resume prepares it again. While a song plays it is prepared again at once, as before.
+    #[test]
+    fn a_wanted_song_gone_stale_while_nothing_plays_is_prepared_again_only_when_asked() {
+        /// A preparation of `id` from its start, done `ago`.
+        fn prepared_ago(id: &'static str, ago: Duration) -> Step {
+            Step::Act(Box::new(move |s| {
+                let at = Instant::now().checked_sub(ago).expect("the clock goes back that far");
+                s.finished.borrow_mut().push_back(Msg::Prepared(id.to_string(), Ok(Prep { id: id.to_string(), begins_at: 0.0, at, expires: Some(at + LICENCE_LIFETIME) })));
+            }))
+        }
+        for paused in [true, false] {
+            let stand = Stand::new(true);
+            stand.delivers.set(false);
+            let mut script = vec![play_at("c0", None), finish("c0", 0.0)];
+            script.extend(passes(2));
+            if paused {
+                script.push(cmd(Command::Pause));
+                script.extend(passes(1));
+            }
+            script.push(prefetch(&["c1", "c2"]));
+            script.push(dwell());
+            script.extend(passes(1));
+            script.push(finish("c1", 0.0));
+            script.push(prepared_ago("c2", PREPARED_TTL - ms(300)));
+            script.extend(passes(2));
+            script.push(Step::Check(Box::new(move |s, _| {
+                assert_eq!(s.builds_of("c1"), 1, "the next song is built ahead: paused {paused}");
+                assert_eq!(s.preparations_of("c2"), 1, "paused {paused}");
+            })));
+            script.push(Step::Wait(ms(400)));
+            script.extend(passes(3));
+            script.push(Step::Wait(ms(100)));
+            script.extend(passes(3));
+            script.push(Step::Check(Box::new(move |s, _| {
+                let want = if paused { 1 } else { 2 };
+                assert_eq!(s.preparations_of("c2"), want, "stale: prepared again only while a song plays: paused {paused}");
+            })));
+            if paused {
+                script.push(cmd(Command::Resume));
+                script.extend(passes(2));
+            }
+            let (_, _) = drive(&stand, script);
+            assert_eq!(stand.preparations_of("c2"), 2, "the Resume prepares it again: paused {paused}");
+            assert_eq!(stand.preparations_of("c1"), 1, "the song built ahead is renewed in place, never prepared again");
+        }
+    }
+
+    /// A song whose build ahead failed is not tried again until [`UNBUILDABLE_FOR`] has passed (or an
+    /// output arrives), then it may be.
+    #[test]
+    fn a_failed_build_ahead_is_tried_again_after_a_while() {
+        let mut outputs = Outputs::default();
+        let now = Instant::now();
+        let long_ago = now.checked_sub(UNBUILDABLE_FOR + secs(1)).expect("the clock goes back that far");
+        outputs.unbuildable.insert("old".into(), long_ago);
+        outputs.unbuildable.insert("new".into(), now.checked_sub(secs(5)).unwrap());
+        outputs.rebuilt.insert("old".into());
+        assert_eq!(outputs.forget_failures(now), ["old"]);
+        assert!(!outputs.cannot_build("old") && outputs.cannot_build("new"));
+        assert!(outputs.rebuilt.is_empty(), "built once more on another output, once more from now");
+        assert!(outputs.forget_failures(now).is_empty());
+        assert_eq!(outputs.forget_failures(now + UNBUILDABLE_FOR), ["new"]);
     }
 }

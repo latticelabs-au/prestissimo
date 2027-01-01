@@ -270,7 +270,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
             app.expect_window();
         }
         // The demo runs no claude.ai relay: its songs are not Apple Music's.
-        return launch(app, Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on: open, quiet: at_sign_in, relay: None });
+        return launch(app, Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on: open, relay: None });
     }
 
     let lib_path = prestissimo_library::default_path();
@@ -315,9 +315,15 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     // warm up the first time, and this pays that before the first Play instead of on it (unless
     // Settings turned the warm-up off). With a song handed over, it waits for that song
     // (see launch), so it never starts the engine for nothing. A window that attaches warms a
-    // stopped engine too. A player started at sign-in warms nothing until then.
+    // stopped engine too. A player started at sign-in warms it after its first pass (see launch),
+    // as any player does, so the first Play after sign-in is warm too; it opens no sign-in window
+    // for it, should Apple refuse the sign-in, until something plays or a window shows Apple
+    // Music's mode.
     if saved.warm_up && handed.is_none() && !at_sign_in {
         app.enable_auto_warm();
+    }
+    if at_sign_in {
+        app.hold_sign_in_window();
     }
     // The song under the cursor is prepared too, so Enter on it starts like a skip to the next
     // track: while a window is attached, which says so (see App::window_attached).
@@ -428,7 +434,7 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
         let relay = relay.clone();
         app.set_relay_running(move || relay.running());
     }
-    launch(app, Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on: open, quiet: at_sign_in, relay: Some(relay) })
+    launch(app, Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on: open, relay: Some(relay) })
 }
 
 /// The saved state the player starts with: the volume, Autoplay, the sidebar and Settings' choices
@@ -451,8 +457,6 @@ struct Launch {
     handed: Option<HandedOver>,
     /// The plugin whose mode the player starts in (`--open`), once its plugins have loaded.
     start_on: Option<String>,
-    /// Started at sign-in: no warm-up until a window opens or something plays.
-    quiet: bool,
     /// The claude.ai relay: started after the first frame, stopped as the loop ends. None for the
     /// demo.
     relay: Option<prestissimo_mcp::relay::host::Host>,
@@ -460,7 +464,7 @@ struct Launch {
 
 /// Runs the built app as the player: its one loop draws for whichever window attaches to its link.
 fn launch<C: Catalog + 'static, E: EngineLink + 'static>(mut app: App<C, E>, start: Launch) -> anyhow::Result<()> {
-    let Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on, quiet, relay } = start;
+    let Launch { state_path, queue_path, media_keys, link, notifier, handed, start_on, relay } = start;
     // A copy the player could not make on the clipboard (or that went to another Windows session's
     // clipboard than the window's) goes to the window's terminal (OSC 52): the link queues it for
     // the window's writer, and never waits.
@@ -470,10 +474,11 @@ fn launch<C: Catalog + 'static, E: EngineLink + 'static>(mut app: App<C, E>, sta
     }
     // The first frame comes first. Then the plugins load, and what a player of another build
     // handed over plays on, with the plugins that hear it. The warm-up, held back for a song
-    // handed over, follows it. What could not load goes to headless.log, which Settings shows
-    // too, once a window opens.
+    // handed over, follows it, and so does that of a player started at sign-in (issue #116: its
+    // engine stays warm too, so the first Play after sign-in is warm). What could not load goes to
+    // headless.log, which Settings shows too, once a window opens.
     let places = plugin_places(&state_path);
-    let warm = app.saved().warm_up && !quiet;
+    let warm = app.saved().warm_up;
     let stopping = relay.clone();
     let parts = Parts {
         link: link.clone(),

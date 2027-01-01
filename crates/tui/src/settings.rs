@@ -4,7 +4,7 @@
 //! goes back. `?` (Alt+? while typing) shows every key in a scrollable overlay, from anywhere.
 //!
 //! Its sections, top to bottom: Account (signed in or not, the storefront, Sign in again, Sign out
-//! after a question), Playback (Autoplay, the warm-up at start, lyrics open at start, Hide
+//! after a question), Playback (Autoplay, Keep playback warm, lyrics open at start, Hide
 //! songs (nothing, explicit songs or clean versions, one choice of the three), the audio output:
 //! the outputs Windows has, "System default" first, and the choice, which applies to Apple Music
 //! and to every plugin's playback at once; and Windows' sound settings),
@@ -150,7 +150,7 @@ impl Item {
             Item::SignInAgain => "Sign in again",
             Item::SignOut => "Sign out",
             Item::Autoplay => "Autoplay",
-            Item::WarmUp => "Warm up playback at start",
+            Item::WarmUp => "Keep playback warm",
             Item::KeepPlaying => "Keep playing when the window closes",
             Item::Lyrics => "Lyrics open at start",
             Item::HideSongs => "Hide songs",
@@ -191,7 +191,7 @@ impl Item {
             Item::SignInAgain => "Opens Apple's own sign-in window, as at the first start",
             Item::SignOut => "Deletes the saved sign-in and the sign-in window's data; playback stops (asked first)",
             Item::Autoplay => "When the queue ends, similar songs follow it (also o)",
-            Item::WarmUp => "Prepares Windows' protected playback as Prestissimo starts, so the first song starts at once",
+            Item::WarmUp => "Keeps playback ready while Prestissimo runs, so a song starts or resumes at once after any pause; off, it stops after 10 idle minutes",
             Item::KeepPlaying => "Closing the window leaves Prestissimo playing; its icon by the clock opens it again",
             Item::Lyrics => "Opens the lyrics pane when Prestissimo starts (l shows or hides it any time)",
             Item::HideSongs => {
@@ -1347,12 +1347,18 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             Item::WarmUp => {
                 let on = !self.settings.warm_up;
                 self.settings.warm_up = on;
-                // On keeps the engine warm from now on, as at the start; off stops warming it.
+                // On keeps the engine warm from now on, as at the start: the engine running stays up
+                // with nothing playing, and a stopped one is warmed now. Off stops warming it, and
+                // the engine running exits after its 10 idle minutes from now on (issue #116).
                 self.auto_warm = on;
+                self.engine.stay_warm(on);
+                if on {
+                    self.maybe_warm();
+                }
                 self.status = Some(if on {
-                    "Warm-up on: playback is prepared as Prestissimo starts".into()
+                    "Warm-up on: playback stays ready, so a song starts or resumes at once".into()
                 } else {
-                    "Warm-up off: the first song after starting takes a few seconds longer".into()
+                    "Warm-up off: playback stops after 10 idle minutes, and starts a few seconds later then".into()
                 });
             }
             Item::KeepPlaying => {
@@ -1642,9 +1648,12 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
     }
 
     /// Apple Music's mode came on screen: what waited for it runs ([`App::on_apple_music_shown`]),
-    /// and after a start straight into a plugin's, the sync due at launch runs now, and the auto
-    /// sync timer is told.
+    /// a refused sign-in may open Apple's window again ([`App::hold_sign_in_window`]), and after a
+    /// start straight into a plugin's, the sync due at launch runs now, and the auto sync timer is
+    /// told.
     pub(crate) fn release_deferred_sync(&mut self) {
+        // Someone looks at Apple Music: a refused sign-in may open Apple's window again.
+        self.sign_in_quiet = false;
         if let Some(shown) = self.settings.on_shown.take() {
             shown();
         }
@@ -2623,11 +2632,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// Keep playback warm changed while the player runs reaches the engine link at once, which
+    /// tells the engine running (issue #116): on, a stopped engine is warmed now too; off, nothing is
+    /// warmed from then on.
+    #[test]
+    fn the_warm_up_switch_reaches_the_engine_link_and_on_warms_a_stopped_engine() {
+        let mut app = app();
+        assert_eq!(Item::WarmUp.label(), "Keep playback warm");
+        select(&mut app, Item::WarmUp);
+        app.engine_mut().take_sent();
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.engine().stay_warm, [false]);
+        assert!(app.status().is_some_and(|s| s.contains("10 idle minutes")));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Up);
+        assert!(app.engine_mut().take_sent().iter().all(|c| !matches!(c, Command::Warm { .. })), "off: nothing warms");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.engine().stay_warm, [false, true]);
+        assert!(app.engine_mut().take_sent().iter().any(|c| matches!(c, Command::Warm { .. })), "on: the stopped engine is warmed now");
+    }
+
     #[test]
     fn keep_playing_toggles_and_is_saved() {
         let path = temp_state("keep-playing");
         let mut app = app();
-        // On by default, right after Warm up playback at start.
+        // On by default, right after Keep playback warm.
         assert!(app.keep_playing());
         assert_eq!(app.settings_value(Item::KeepPlaying), ("On".to_string(), Tone::On));
         assert_eq!(Item::KeepPlaying.label(), "Keep playing when the window closes");

@@ -2,8 +2,9 @@
 //! object per line. Commands go in, events come out. stderr is free-form logging.
 //!
 //! The engine is a separate process because Windows' PlayReady stack starts a display-polling
-//! watchdog thread that lives until its process exits: the engine runs only while music plays
-//! (plus a short grace period after pausing) and exits when idle.
+//! watchdog thread that lives until its process exits. With Settings' warm-up on (the default) the
+//! player's engine stays up while the player runs ([`Command::StayWarm`]); with it off the engine
+//! exits after its idle limit with nothing playing.
 
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +84,21 @@ pub enum Command {
     /// at volume 0, so Windows' one-time protected-path warm-up (seconds, once per engine
     /// process) is paid before the first real Play. A Play that arrives meanwhile takes over.
     Warm { catalog_id: String },
+    /// The person came back to the PC: it woke from sleep, the session was unlocked or connected
+    /// to, the display came on, or the window gained focus. An engine that lived through a sleep
+    /// holds licences that ran out meanwhile, and the timers it slept on do not count the time the
+    /// PC slept: it renews at once every licence it holds that ran out or is due, tries at once a
+    /// renewal that failed, and a song whose licence ran out that fails as it plays on is joined
+    /// again at its place, once, rather than told as an error. Nothing is answered. Engines from
+    /// before it log the line as one they do not know and go on.
+    PersonBack,
+    /// Whether the engine stays up with nothing playing (Settings' warm-up, changed while the
+    /// engine runs; an engine started later is told by its environment,
+    /// `PRESTISSIMO_ENGINE_IDLE_SECS`). On: it never exits on idle. Off: it exits after its idle
+    /// limit with nothing playing, counted from this command (the limit it was started with, or
+    /// 600 s when it was started to stay warm). Nothing is answered. Engines from before it log the
+    /// line as one they do not know and go on.
+    StayWarm { on: bool },
     /// Exit now.
     Shutdown,
 }
@@ -164,6 +180,17 @@ mod tests {
         assert_eq!(decode::<Command>(&encode(&default)).unwrap(), default);
         let d = Event::Warmed { catalog_id: "7".into(), ms: 3100 };
         assert_eq!(decode::<Event>(&encode(&d)).unwrap(), d);
+    }
+
+    #[test]
+    fn the_person_coming_back_and_the_warm_up_switch_are_lines_of_their_own() {
+        assert_eq!(encode(&Command::PersonBack), r#"{"cmd":"person_back"}"#);
+        assert_eq!(decode::<Command>(r#"{"cmd":"person_back"}"#).unwrap(), Command::PersonBack);
+        let on = Command::StayWarm { on: true };
+        assert_eq!(encode(&on), r#"{"cmd":"stay_warm","on":true}"#);
+        assert_eq!(decode::<Command>(&encode(&on)).unwrap(), on);
+        assert_eq!(decode::<Command>(r#"{"cmd":"stay_warm","on":false}"#).unwrap(), Command::StayWarm { on: false });
+        assert!(decode::<Command>(r#"{"cmd":"stay_warm"}"#).is_err(), "it says which way");
     }
 
     #[test]

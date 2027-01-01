@@ -1,9 +1,11 @@
 //! The link to the playback engine: [`EngineLink`], the real [`ProcessEngine`] that drives the
 //! `prestissimo-engine serve` child process, and [`RecordingEngine`] for tests.
 //!
-//! The engine exits by itself when idle, so [`ProcessEngine`] starts it only when something has to
-//! play: a `Play` on a stopped engine starts a fresh one; other commands to a stopped engine are
-//! dropped (the volume is remembered and replayed at the next start). The app learns that the
+//! An engine may exit by itself when idle (with Settings' warm-up off; with it on the link starts
+//! every engine to stay up, [`ProcessEngine::staying_warm`]), and it ends on a fatal error or a
+//! crash, so [`ProcessEngine`] starts it only when something has to play: a `Play` (or a `Warm`) on
+//! a stopped engine starts a fresh one; other commands to a stopped engine are dropped (the volume
+//! is remembered and replayed at the next start). The app learns that the
 //! engine went away from its `Exiting` event, which this link synthesises if the process ends
 //! without sending one, and that a fresh process took over from [`EngineLink::generation`]. An
 //! engine that could not load (a DLL it needs is missing, a file is damaged) fails before any of its
@@ -68,6 +70,15 @@ pub trait EngineLink {
     fn has_output(&self, _device: Option<&str>) -> bool {
         false
     }
+    /// The person came back to the PC (it woke from sleep, say): a running engine renews at once the
+    /// licences that ran out or came due meanwhile (`Command::PersonBack`). Nothing is started for
+    /// it, and a link with no engine to tell does nothing.
+    fn person_back(&mut self) {}
+    /// Settings' warm-up changed while the player runs: every engine the link starts from now on
+    /// stays up with nothing playing when `on`, and never exits on idle; off, it exits after its idle
+    /// limit. A running engine is told too (`Command::StayWarm`). A link with no engines of its own
+    /// to start does nothing.
+    fn stay_warm(&mut self, _on: bool) {}
 }
 
 impl<T: EngineLink + ?Sized> EngineLink for Box<T> {
@@ -86,6 +97,12 @@ impl<T: EngineLink + ?Sized> EngineLink for Box<T> {
     fn has_output(&self, device: Option<&str>) -> bool {
         (**self).has_output(device)
     }
+    fn person_back(&mut self) {
+        (**self).person_back()
+    }
+    fn stay_warm(&mut self, on: bool) {
+        (**self).stay_warm(on)
+    }
 }
 
 /// Records every command and hands out queued events: for tests and audio-less runs.
@@ -97,6 +114,10 @@ pub struct RecordingEngine {
     pub fail_with: Option<String>,
     /// What [`EngineLink::generation`] reports: bump it to act out a fresh engine process.
     pub generation: u64,
+    /// How many times the link was told the person came back ([`EngineLink::person_back`]).
+    pub persons_back: usize,
+    /// What the link was told of Settings' warm-up, in order ([`EngineLink::stay_warm`]).
+    pub stay_warm: Vec<bool>,
 }
 
 impl RecordingEngine {
@@ -120,6 +141,14 @@ impl EngineLink for RecordingEngine {
 
     fn generation(&self) -> u64 {
         self.generation
+    }
+
+    fn person_back(&mut self) {
+        self.persons_back += 1;
+    }
+
+    fn stay_warm(&mut self, on: bool) {
+        self.stay_warm.push(on);
     }
 }
 
@@ -226,6 +255,9 @@ pub const POSITION_LIMIT: Duration = Duration::from_secs(10);
 pub const EXIT_LIMIT: Duration = Duration::from_secs(5);
 /// The reason of the `Exiting` the link makes up for an engine its watchdog killed.
 pub const HUNG: &str = "hung";
+/// The reason of the `Exiting` the link makes up for an engine that ended with no word of its own
+/// and that the watchdog did not kill: it crashed, or something outside ended it.
+pub const ENDED: &str = "engine process ended";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -493,8 +525,9 @@ struct Launch {
     args: Vec<OsString>,
     log: Option<PathBuf>,
     /// Each engine stays up with nothing playing (Settings' warm-up on): a paused song stays built at
-    /// its place however long the pause, so Play resumes it at once.
-    stay_warm: bool,
+    /// its place however long the pause, so Play resumes it at once. Read as each engine starts, and
+    /// set by the link as the setting changes ([`EngineLink::stay_warm`]).
+    stay_warm: AtomicBool,
 }
 
 /// The idle limit to give an engine: "0" (it never exits on idle) when it is to stay warm, unless
@@ -502,6 +535,13 @@ struct Launch {
 /// an idle exit set it), which the engine then inherits as it is. None: nothing is set.
 fn idle_setting(stay_warm: bool, inherited: Option<&std::ffi::OsStr>) -> Option<&'static str> {
     (stay_warm && inherited.is_none()).then_some("0")
+}
+
+/// Whether a running engine is told of a change of Settings' warm-up ([`Command::StayWarm`]): not
+/// when this process was started with `PRESTISSIMO_ENGINE_IDLE_SECS` set, whose limit its engines
+/// keep, as they do as they start ([`idle_setting`]).
+fn tells_stay_warm(inherited: Option<&std::ffi::OsStr>) -> bool {
+    inherited.is_none()
 }
 
 impl Launch {
@@ -522,7 +562,7 @@ impl Launch {
         let log = self.log_file();
         let mut cmd = std::process::Command::new(&self.program);
         cmd.args(&self.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if log.is_some() { Stdio::piped() } else { Stdio::null() });
-        if let Some(idle) = idle_setting(self.stay_warm, std::env::var_os("PRESTISSIMO_ENGINE_IDLE_SECS").as_deref()) {
+        if let Some(idle) = idle_setting(self.stay_warm.load(Ordering::Relaxed), std::env::var_os("PRESTISSIMO_ENGINE_IDLE_SECS").as_deref()) {
             cmd.env("PRESTISSIMO_ENGINE_IDLE_SECS", idle);
         }
         #[cfg(windows)]
@@ -734,7 +774,7 @@ impl ProcessEngine {
     pub fn with_command(program: impl Into<PathBuf>, args: Vec<OsString>, log: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::channel();
         ProcessEngine {
-            launch: Arc::new(Launch { program: program.into(), args, log, stay_warm: false }),
+            launch: Arc::new(Launch { program: program.into(), args, log, stay_warm: AtomicBool::new(false) }),
             running: None,
             tx,
             rx,
@@ -763,10 +803,10 @@ impl ProcessEngine {
     /// Every engine this link starts stays up with nothing playing when `on` (Settings' warm-up, read
     /// from the state file as the player starts, `main.rs`): it never exits on idle, so a song
     /// paused for any length of time resumes at once. Off, an engine exits after its idle limit
-    /// (600 s) as before. A change of the setting applies to the next engine started.
-    pub fn staying_warm(mut self, on: bool) -> Self {
-        let launch = &*self.launch;
-        self.launch = Arc::new(Launch { program: launch.program.clone(), args: launch.args.clone(), log: launch.log.clone(), stay_warm: on });
+    /// (600 s) as before. A change of the setting while the player runs comes through
+    /// [`EngineLink::stay_warm`], which tells the engine running too.
+    pub fn staying_warm(self, on: bool) -> Self {
+        self.launch.stay_warm.store(on, Ordering::Relaxed);
         self
     }
 
@@ -885,6 +925,21 @@ impl EngineLink for ProcessEngine {
     fn has_output(&self, device: Option<&str>) -> bool {
         self.output.as_ref().is_some_and(|told| told.as_deref() == device)
     }
+
+    fn person_back(&mut self) {
+        // It owes no answer: the watchdog is not told. A stopped engine has no licence to renew.
+        if self.is_running() {
+            self.write(&Command::PersonBack);
+        }
+    }
+
+    fn stay_warm(&mut self, on: bool) {
+        let was = self.launch.stay_warm.swap(on, Ordering::Relaxed);
+        // The engine running stays up from now on, or exits after its idle limit counted from now.
+        if was != on && self.is_running() && tells_stay_warm(std::env::var_os("PRESTISSIMO_ENGINE_IDLE_SECS").as_deref()) {
+            self.write(&Command::StayWarm { on });
+        }
+    }
 }
 
 impl Drop for ProcessEngine {
@@ -974,7 +1029,7 @@ pub(crate) fn read_events<R: Read>(
             let _ = tx.send((generation, Event::Error { catalog_id: None, message, fatal: true }));
             wake(waker);
         }
-        let reason = if hung { HUNG } else { "engine process ended" };
+        let reason = if hung { HUNG } else { ENDED };
         let _ = tx.send((generation, Event::Exiting { reason: reason.into() }));
         wake(waker);
     }
@@ -1090,6 +1145,8 @@ mod tests {
         assert_eq!(super::idle_setting(true, None), Some("0"), "warm-up on: it never idles out");
         assert_eq!(super::idle_setting(false, None), None, "warm-up off: its own 600 s");
         assert_eq!(super::idle_setting(true, Some(std::ffi::OsStr::new("15"))), None, "a limit set for this process is the engine's");
+        assert!(super::tells_stay_warm(None));
+        assert!(!super::tells_stay_warm(Some(std::ffi::OsStr::new("15"))), "nor is it changed while the engine runs");
     }
 
     fn counting_waker() -> (Arc<Mutex<Option<Waker>>>, Arc<AtomicUsize>) {
@@ -1873,6 +1930,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The person coming back, and Settings' warm-up changing while the player runs, reach the
+    /// engine that runs as commands of their own, in order with the rest. The warm-up it has already
+    /// is not told again, and with no engine running nothing is started for either: the next engine
+    /// is started as the warm-up says by then.
+    #[test]
+    fn the_person_coming_back_and_the_warm_up_switch_reach_the_engine_that_runs() {
+        if std::env::var_os("PRESTISSIMO_ENGINE_IDLE_SECS").is_some() {
+            // A limit set for this process is its engines', and a change of the warm-up is not told.
+            return;
+        }
+        let mut e = stand_in("echoes", Limits::all(Duration::from_secs(20))).staying_warm(true);
+        e.person_back();
+        e.stay_warm(false);
+        assert!(!e.is_running(), "nothing is started for them");
+        assert!(!e.launch.stay_warm.load(Ordering::Relaxed), "the next engine starts as the warm-up says now");
+        let wakes = channel_waker(&mut e);
+        let warm = Command::Warm { catalog_id: "7".into() };
+        e.send(warm.clone()).unwrap();
+        e.stay_warm(false);
+        e.stay_warm(true);
+        e.person_back();
+        e.stay_warm(false);
+        e.send(Command::Shutdown).unwrap();
+        let told: Vec<Command> = until_exiting(&mut e, &wakes, Duration::from_secs(20))
+            .into_iter()
+            .filter_map(|ev| match ev {
+                Event::Error { message, .. } => prestissimo_protocol::decode::<Command>(&message).ok(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [warm, Command::StayWarm { on: true }, Command::PersonBack, Command::StayWarm { on: false }, Command::Shutdown]);
+    }
+
     /// This test binary, run again as a stand-in engine in `mode` (see [`stand_in_engine`]),
     /// behind a link whose watchdog allows `limits`.
     fn stand_in(mode: &str, limits: Limits) -> ProcessEngine {
@@ -1978,6 +2068,19 @@ mod tests {
                     let starts = matches!(c, Command::Play { .. } | Command::Warm { .. });
                     say(Event::Error { catalog_id: None, message: prestissimo_protocol::encode(&c), fatal: false });
                     if starts {
+                        say(Event::Exiting { reason: "told".into() });
+                        break;
+                    }
+                }
+            }
+            // Says back every command it is given, as an error's words, until a Shutdown, then says
+            // it is exiting and ends.
+            "echoes" => {
+                say(Event::Ready { startup_ms: 1 });
+                for c in commands {
+                    let last = c == Command::Shutdown;
+                    say(Event::Error { catalog_id: None, message: prestissimo_protocol::encode(&c), fatal: false });
+                    if last {
                         say(Event::Exiting { reason: "told".into() });
                         break;
                     }

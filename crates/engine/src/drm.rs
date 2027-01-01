@@ -13,7 +13,7 @@
 //! (crate::machine schedules it; a live station's streamer renews its keys', crate::player).
 
 use crate::apple::{cache_dir, Client};
-use crate::fatal::{check_token, Call};
+use crate::fatal::{fresh_dev_token, with_fresh_dev_token, Call};
 use crate::machine::licence_runs_out;
 use prestissimo_media::win::playready::{self, SessionEvent};
 use anyhow::{anyhow, bail, Context, Result};
@@ -78,10 +78,14 @@ impl Drm {
         Ok(Drm { cdm })
     }
 
-    /// Licenses one key: challenge from the module, license from Apple, key usable.
+    /// Licenses one key: challenge from the module, license from Apple, key usable. A license
+    /// server that answers 401 (the developer token expired in an engine that ran for days) is asked
+    /// once more with a fresh one before that is a refused sign-in (see crate::fatal).
     pub fn license(&self, client: &Client, adam_id: &str, key_id: &[u8; 16], key_uri: &str) -> Result<License> {
         let pssh = pssh_box(&PLAYREADY_SYSTEM_ID, &playready_object(key_id));
-        self.license_with(&pssh, |challenge| client.license(adam_id, key_uri, challenge).map_err(|e| check_token(e, Call::License)))
+        self.license_with(&pssh, |challenge| {
+            with_fresh_dev_token(Call::License, || client.license(adam_id, key_uri, challenge), || fresh_dev_token(client))
+        })
     }
 
     /// Licenses the key a PlayReady Object names (a radio stream carries its own, a PlayReady 4.3

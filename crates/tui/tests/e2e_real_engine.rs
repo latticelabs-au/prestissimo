@@ -1499,6 +1499,8 @@ fn sent_name(cmd: &EngineCommand) -> &'static str {
         EngineCommand::Stop => "Stop",
         EngineCommand::Prefetch { .. } => "Prefetch",
         EngineCommand::Warm { .. } => "Warm",
+        EngineCommand::PersonBack => "PersonBack",
+        EngineCommand::StayWarm { .. } => "StayWarm",
         EngineCommand::Shutdown => "Shutdown",
     }
 }
@@ -1555,6 +1557,16 @@ impl<E: EngineLink> EngineLink for Timed<E> {
 
     fn has_output(&self, device: Option<&str>) -> bool {
         self.inner.has_output(device)
+    }
+
+    fn person_back(&mut self) {
+        self.timeline.note(Said::Sent("PersonBack"));
+        self.inner.person_back()
+    }
+
+    fn stay_warm(&mut self, on: bool) {
+        self.timeline.note(Said::Sent("StayWarm"));
+        self.inner.stay_warm(on)
     }
 }
 

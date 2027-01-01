@@ -272,7 +272,9 @@ one folder:
       default) off quits it instead.
     - The person coming back to the PC (`App::person_back`, issue #101): the session unlocked or
       connected to, a resume from sleep they made, the display coming on (from the message window,
-      `Update::PersonBack`), or the window gaining focus (`WindowInput::Focused`). When a song waits
+      `Update::PersonBack`), or the window gaining focus (`WindowInput::Focused`). A running engine
+      is told (`Command::PersonBack`, issue #116): one that lived through a sleep renews at once the
+      licences that ran out meanwhile (see `prestissimo-engine` below). When a song waits
       paused and no engine holds it (`App::paused_without_track`: it idled out, say), the player
       warms a new engine, through `maybe_warm` and its rules (`WARM_RETRY`, never while halted, in
       the demo, for radio, while a plugin plays or a plugin's mode is open, or with Settings'
@@ -437,8 +439,11 @@ one folder:
       as its run ends, only while relay.json is there: after `--remove` it never asks for the mutex
       again, which `--remove`'s wait may hold just then.
     - A player started at sign-in (`--at-sign-in`, from `prestissimo-start`) starts quietly: it
-      opens no Apple sign-in window as it starts, and warms no engine until a window opens or
-      something plays. Its library syncs at launch when due and by the clock (Settings' Auto sync)
+      opens no Apple sign-in window as it starts. It warms the engine after its first pass as any
+      player does (with Settings' warm-up on, issue #116), so the first Play after sign-in is warm;
+      an engine's refused sign-in then opens no window until something plays or a window shows
+      Apple Music's mode (`App::hold_sign_in_window`), and the status line says to play something
+      to sign in. Its library syncs at launch when due and by the clock (Settings' Auto sync)
       as any player's does (`settings::launch_sync`): claude.ai's library tools read `library.db`,
       and that player may run for days with no window. It syncs with the saved sign-in only: until a
       window shows Apple Music's mode, a sync whose sign-in Apple refuses fails quietly instead of
@@ -491,9 +496,31 @@ one folder:
   stays warm (issue #116): with Settings' warm-up on, the default, `ProcessEngine::staying_warm`
   starts every engine with the limit 0 (unless the player's own environment sets one, as the
   tests that time an idle exit do), so a song paused for any length of time stays built at its
-  place and resumes at once. Measured, a paused engine with its song held costs 0.04% of one core
-  and 68 MB, one with nothing held 0.000% and 14 MB. With warm-up off an engine exits after 600 s. Speed comes from `Prefetch` and `Warm`
-  commands and from building the next track paused so the handover at a track's end is near gapless.
+  place and resumes at once. The setting changed while the player runs reaches the engine running
+  (`EngineLink::stay_warm`, `Command::StayWarm`): off, it exits after 600 s with nothing playing,
+  counted from then; on, it stays. An engine that crashed or was killed as hung is warmed again at
+  once (`App::maybe_warm`). What staying up costs depends on the PC, measured with a song paused:
+  in a Windows 11 virtual machine with no graphics card of its own, the engine costs 0.04% of one
+  core and 68 MB (0.000% and 14 MB with nothing held); on a desktop with a dedicated graphics card,
+  the engine and Windows' protected media process together cost about half of one core (Windows'
+  display-protection watchdog). Warm-up off trades that for a cold start after 10 idle minutes.
+  - An engine that lives for days meets what a short-lived one never did. The PC sleeps, and the
+    loop's timers do not count it: the player tells the engine as the person comes back
+    (`App::person_back`: a wake, an unlock, the display on, the window's focus;
+    `EngineLink::person_back`, `Command::PersonBack`), which renews at once what ran out or came
+    due and tries a failed renewal again. A Resume (or the Play that starts a song built for it)
+    never starts a pipeline whose licence ran out: it waits for the renewal, up to 10 s
+    (`machine::Awaiting`, `LAPSED_WAIT`), then prepares the song again at its place. A song that
+    fails with `0x8004C009` as it plays on is joined again at its place, once per ask of the app's
+    (a Play, a Resume, the person coming back), with no error. While nothing plays or waits, a
+    wanted song that is only prepared (the queue's second next song, the song under the cursor) is
+    not prepared again as it goes stale until the next Prefetch, Play or Resume (`went_stale` in
+    `machine::run`). Apple's developer token, taken once as the engine starts, expires in time: a
+    401 from webPlayback or the license server loads a fresh one into every clone of the client
+    (`Client::refresh_dev_token`) and the call is made once more before it counts as a refused
+    sign-in (`fatal::with_fresh_dev_token`).
+  Speed comes from `Prefetch` and `Warm` commands and from building the next track paused so the
+  handover at a track's end is near gapless.
   Its control loop is `machine.rs` (`run`): everything it does to Windows and Apple goes through a
   `Media` (the real one in `serve.rs`), so its tests drive the very loop with a stand-in output,
   pipelines and Apple and count preparations. With no audio output (issue #102) it prepares, builds
@@ -505,8 +532,9 @@ one folder:
   `IMMNotificationClient` the engine and the player share; no timer). That word covers every
   endpoint, microphones too, so the loop looks at the default output (`meter::default_output`) and
   acts only when it changed (`Outputs::changed`). A build ahead that fails any way is not prepared
-  again until then, so no failure loops licence requests; only one that lost its output while
-  another is there is built again on that one, once (`Outputs::build_failed`).
+  again until then, or for 10 minutes (`UNBUILDABLE_FOR`, `Outputs::forget_failures`), so no failure
+  loops licence requests; only one that lost its output while another is there is built again on
+  that one, once (`Outputs::build_failed`).
   The output chosen in Settings (`Command::SetOutput`, issue #6) is given to the media engine
   (`IMFMediaEngineAudioEndpointId`, in `protected_engine`) only while Windows has it active
   (`meter::output_active`: `GetDevice` and `GetState`, checked against Windows by a test that runs

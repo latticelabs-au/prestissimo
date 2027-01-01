@@ -11,7 +11,7 @@
 
 use crate::apple::Client;
 use crate::drm::{Drm, License, Renew};
-use crate::fatal::{check_token, fatal_of, Call, Fatal};
+use crate::fatal::{fatal_of, fresh_dev_token, with_fresh_dev_token, Call, Fatal};
 use crate::hls::{self, MediaPlaylist};
 use crate::machine::{keep_fresh, renew_due, Renewal, RENEW_MARGIN};
 use crate::radio::{self, Live, LiveKey};
@@ -270,7 +270,8 @@ impl Prepared {
 /// Stream lookup, license and the first audio bytes for one track, starting at `position` s.
 pub fn prepare(client: &Client, drm: &Arc<Drm>, catalog_id: &str, position: f64) -> Result<Prepared> {
     let t0 = Instant::now();
-    let assets = client.web_playback(catalog_id).map_err(|e| check_token(e, Call::WebPlayback))?;
+    // A 401 is tried once more with a fresh developer token (see crate::fatal).
+    let assets = with_fresh_dev_token(Call::WebPlayback, || client.web_playback(catalog_id), || fresh_dev_token(client))?;
     let asset = ["ctrp256", "ctrp64"]
         .iter()
         .find_map(|f| assets.iter().find(|a| a.flavor.ends_with(f)))
@@ -373,6 +374,15 @@ pub enum TrackEvent {
 /// the expected end: Windows' protected path is set up by then, which is all the warm-up is for.
 pub fn is_no_license(message: &str) -> bool {
     message.contains("0x8004B896")
+}
+
+/// Whether a track error is Windows reporting that the licence the pipeline decrypts with ran out
+/// (0x8004C009: it decrypts on past the licence's end, issue #106). Windows says nothing as a licence
+/// runs out, so this is how one that was not renewed in time shows (the PC slept past its end, or
+/// the network was gone for its last minute and a half): the song plays again from a fresh
+/// licence.
+pub fn is_licence_expired(message: &str) -> bool {
+    message.contains("0x8004C009")
 }
 
 /// Whether a pipeline error is Windows having no output to play on: none at all
@@ -1432,7 +1442,7 @@ pub fn load_seed(drm: &Drm) -> Option<Prepared> {
 #[cfg(test)]
 mod tests {
     use super::{
-        at_gap, fetch_until, is_no_license, is_no_output, plain_error, prepare, range_spans, read_ahead_rest, rebuild_span, retire, retry_pause, shifted, Download, Store, Track,
+        at_gap, fetch_until, is_licence_expired, is_no_license, is_no_output, plain_error, prepare, range_spans, read_ahead_rest, rebuild_span, retire, retry_pause, shifted, Download, Store, Track,
         TrackEvent, EPISODE_AHEAD, EPISODE_LOW, RETRY_PAUSE_MAX, SEGMENTS_PER_FETCH, TRIES_BEFORE_STALL,
     };
     use std::cell::Cell;
@@ -1685,6 +1695,16 @@ mod tests {
         assert!(plain_error("render failed: HRESULT(0x88890004)").is_some_and(|m| m.contains("disconnected")));
         assert!(plain_error(r#"media engine error code 3 (HRESULT(0x8004B896))"#).is_none());
         assert!(plain_error("anything else").is_none());
+    }
+
+    /// A licence that ran out as the pipeline decrypts on is told apart from every other failure,
+    /// the seed's missing licence included.
+    #[test]
+    fn a_licence_that_ran_out_is_told_apart_from_other_failures() {
+        assert!(is_licence_expired(r#"media engine error code 6 (Err(Error { code: HRESULT(0x8004C009), message: "" }))"#));
+        assert!(!is_licence_expired(r#"media engine error code 3 (HRESULT(0x8004B896))"#));
+        assert!(!is_licence_expired(r#"media engine error code 4 (Err(Error { code: HRESULT(0xC00D36FA), message: "Activate failed to create mediasink." }))"#));
+        assert!(!is_licence_expired("render failed: HRESULT(0x88890004)"));
     }
 
     /// The errors that say Windows has no output to play on, as the engine logs them, and the ones

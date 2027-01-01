@@ -7,10 +7,13 @@
 //!
 //! The process exits after `PRESTISSIMO_ENGINE_IDLE_SECS` (default 600) with nothing playing, and
 //! never on idle when it is 0: the player's engine with Settings' warm-up on (the default) gets 0
-//! and stays warm, a paused song built at its place however long the pause. Windows' PlayReady
-//! stack keeps a display-polling watchdog thread alive for as long as the process lives; measured,
-//! a paused engine with its song held costs 0.04% of one core and 68 MB, one with nothing held
-//! 0.000% and 14 MB, so staying up costs next to nothing.
+//! and stays warm, a paused song built at its place however long the pause. A change of the setting
+//! while it runs comes as Command::StayWarm. Windows' PlayReady stack keeps a display-polling
+//! watchdog thread alive for as long as the process lives. What that costs depends on the PC,
+//! measured with a song paused: in a Windows 11 virtual machine with no graphics card of its own,
+//! the engine 0.04% of one core and 68 MB (0.000% and 14 MB with nothing held); on a desktop with a
+//! dedicated graphics card, about half of one core for the engine and Windows' protected media
+//! process together. Settings' warm-up off has the engine exit after 600 s instead.
 //!
 //! It also exits after a fatal error (see crate::fatal: Apple refused the sign-in token, none is
 //! set up, or PlayReady is not available), which it reports first: no song can play, and a fresh
@@ -23,7 +26,7 @@
 use crate::apple::Client;
 use crate::drm::{Drm, License};
 use crate::fatal::{fatal_of, forget_dev_token, playready_unavailable, start_client, user_token_present, Fatal};
-use crate::machine::{run, Exit, Media, Msg, Pipeline, Say, Song, Start, RENEW_MARGIN};
+use crate::machine::{run, Exit, Media, Msg, Pipeline, Say, Song, Start, LAPSED_WAIT, RENEW_MARGIN};
 use crate::meter;
 use crate::outbox::Outbox;
 use crate::player::{load_seed, prepare, retire, save_seed, Prepared, Track, TrackEvent, Waker};
@@ -355,7 +358,11 @@ pub fn serve() -> Result<()> {
     let position_every = Duration::from_millis(
         std::env::var("PRESTISSIMO_POSITION_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(POSITION_EVERY_DEFAULT_MS).max(5),
     );
-    let idle_limit = idle_limit(std::env::var("PRESTISSIMO_ENGINE_IDLE_SECS").ok().as_deref());
+    let idle_setting = std::env::var("PRESTISSIMO_ENGINE_IDLE_SECS").ok();
+    let idle_limit = idle_limit(idle_setting.as_deref());
+    // What staying warm turned off while it runs leaves (Command::StayWarm): the limit it was
+    // started with, or 600 s for an engine started to stay warm.
+    let cold_limit = idle_limit.unwrap_or(DEFAULT_IDLE);
     {
         let tx = tx.clone();
         std::thread::Builder::new().name("stdin".into()).spawn(move || {
@@ -395,7 +402,16 @@ pub fn serve() -> Result<()> {
         }
         msg
     };
-    let start = Start { seed, idle_limit, position_every, output, notified: watch.is_some(), renew_margin: RENEW_MARGIN };
+    let start = Start {
+        seed,
+        idle_limit,
+        cold_limit,
+        position_every,
+        output,
+        notified: watch.is_some(),
+        renew_margin: RENEW_MARGIN,
+        lapsed_wait: LAPSED_WAIT,
+    };
     let exit = run(&media, &out, next_msg, start);
     drop(watch);
     match exit {
@@ -404,13 +420,17 @@ pub fn serve() -> Result<()> {
     }
 }
 
+/// The idle limit of an engine that is not told otherwise.
+const DEFAULT_IDLE: Duration = Duration::from_secs(600);
+
 /// The idle limit `PRESTISSIMO_ENGINE_IDLE_SECS` names: 600 s when it is not set (or not a number),
-/// none at all for 0 (the engine never exits on idle), else that many seconds.
+/// none at all for 0 (the engine never exits on idle), else that many seconds (the loop takes one
+/// too long to add to its clock as none).
 fn idle_limit(value: Option<&str>) -> Option<Duration> {
     match value.and_then(|v| v.trim().parse::<u64>().ok()) {
         Some(0) => None,
         Some(secs) => Some(Duration::from_secs(secs)),
-        None => Some(Duration::from_secs(600)),
+        None => Some(DEFAULT_IDLE),
     }
 }
 
@@ -423,6 +443,7 @@ mod tests {
         assert_eq!(super::idle_limit(Some("0")), None, "0: never idles out");
         assert_eq!(super::idle_limit(Some("15")), Some(Duration::from_secs(15)));
         assert_eq!(super::idle_limit(Some("soon")), Some(Duration::from_secs(600)));
+        assert_eq!(super::idle_limit(Some("18446744073709551615")), Some(Duration::from_secs(u64::MAX)), "the loop takes it as none");
     }
 
     use super::*;

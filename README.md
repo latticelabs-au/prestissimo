@@ -28,13 +28,17 @@ Measured head to head against Apple Music on an M1 MacBook Air, same songs, same
 | Pause | 108 to 124 ms | 0 to 1 ms |
 | Resume | 166 to 208 ms | 32 to 64 ms |
 
-The Resume row is for a song the engine still holds. After the engine has exited under a paused
-song (10 idle minutes), Space starts a new one cold, unless you came back to the PC first (see How
-it works), which gets the song ready again.
+The Resume row is for a song the engine holds. With "Keep playback warm" on in Settings (the
+default) the engine stays up as long as Prestissimo runs and holds a paused song ready at its place,
+so Space resumes it without a cold start however long it was paused; after the PC slept, its
+license is renewed first. With the setting off the engine exits after 10 idle minutes, and Space
+after that starts a new one cold, unless you came back to the PC first (see How it works), which
+gets the song ready again.
 
 Memory while playing: about 105 MB (engine plus Windows' protected media process) against about
 490 MB for Apple Music on the Mac. Search over a 50,000-song library answers in under 2 ms; the
-first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
+first frame draws in about 1 ms; the app sleeps (0% CPU) when idle (what the warm engine costs is
+under How it works).
 
 ## How it works
 
@@ -55,13 +59,20 @@ first frame draws in about 1 ms; the app sleeps (0% CPU) when idle.
 - Speed comes from prediction: the engine warms Windows' protected path silently on launch,
   prepares the song under the cursor and the next songs in the queue, pre-builds the next one
   paused, and hands over when a song ends (about 11 ms gap).
-- The engine exits after 10 idle minutes: while it runs, Windows' display-protection watchdog
-  for PlayReady costs about a third of a CPU core (on this NVIDIA setup), so it only runs while
-  you are using the player. A song you paused before it exited is made ready again when you come
-  back: unlocking the PC, waking it, the display coming on or switching to the window starts a new
-  engine that builds the song at its place and the next song too, so Space resumes it as fast as
-  a resume, not a cold start, and Next is as fast as ever. If nothing plays, that engine exits
-  again after 10 minutes.
+- The engine stays warm: with "Keep playback warm" on in Settings (the default) it runs as long as
+  Prestissimo does, with a paused song built at its place and the next song built too, so a paused
+  song resumes at once after any pause and Next is as fast as ever. It keeps its licenses through
+  the PC's sleep: when you come back (waking the PC, unlocking it, the display coming on or
+  switching to the window) it renews at once what ran out, and a song is never started on a
+  license that ran out. The cost: Windows' display-protection watchdog that comes with PlayReady
+  runs as long as the engine does, and on a desktop with a dedicated graphics card that costs about
+  half of one CPU core (the engine and Windows' protected media process together, measured with a
+  song paused); without one it is next to nothing. Turning "Keep playback warm" off makes the
+  engine exit after 10 idle minutes instead. A song you paused before it exited is then made ready
+  again when you come back: unlocking the PC, waking it, the display coming on or switching to the
+  window starts a new engine that builds the song at its place and the next song too, so Space
+  resumes it as fast as a resume, not a cold start. If nothing plays, that engine exits again after
+  10 minutes.
 - With no speakers or headphones connected, the engine prepares nothing ahead (no requests to
   Apple) from the moment Windows says the last one went, and gets the next song ready when Windows
   says one is connected. A song you play then waits for one, and the status line says so while it
@@ -199,11 +210,13 @@ queue.
 Settings (`,`, or the sidebar's Settings row) is one page of sections: `Up` / `Down` pick an item,
 `Enter` or `Space` runs or toggles it, `Left` / `Right` change an option, `Esc` goes back.
 Account: signed in or not, your storefront, Sign in again, Sign out (asked first: `y` signs
-out). Playback: Autoplay, the warm-up at start, "Keep playing when the window closes", lyrics open
-at start, Hide songs (one choice of three: Off, Explicit songs, or Clean versions; the one you pick
-is left out of search, pages and their shelves, Autoplay and stations, and so are albums marked the
-same way. Apple sells some songs and albums in an explicit and a clean edition, and Clean versions
-leaves out the clean edition so the original shows; a song with no rating stays), the audio output
+out). Playback: Autoplay, "Keep playback warm" (on by default: the playback engine stays ready, so a
+song starts or resumes at once after any pause; off, it stops after 10 idle minutes), "Keep playing
+when the window closes", lyrics open at start, Hide songs (one choice of three: Off, Explicit songs,
+or Clean versions; the one you pick is left out of search, pages and their shelves, Autoplay and
+stations, and so are albums marked the same way. Apple sells some songs and albums in an explicit
+and a clean edition, and Clean versions leaves out the clean edition so the original shows; a song
+with no rating stays), the audio output
 (the outputs Windows has, "System default" first: the one you pick plays Apple Music and every
 plugin's audio at once, is remembered, and while it is unplugged, asleep or turned off the system
 default plays and the status line says so; plugged back in, it plays again at once, with the window
@@ -246,8 +259,10 @@ once. A window that opens after a failure shows it on its status line.
 
 `q`, a second `Ctrl+C` within 2 seconds, or Quit on the icon quits Prestissimo: the music stops, the
 plugins finish, the icon goes and an open window closes. Until then the player stays, so the next
-open finds it warm. Idle it costs memory and no CPU, and the playback engine still exits after 10
-idle minutes; a paused song is made ready again when you come back to the PC or the window. With no icon (no Explorer in the session, say) a player with no window, nothing
+open finds it warm. Idle, the player costs memory and no CPU. The playback engine stays warm with
+it while "Keep playback warm" is on (see How it works for what that costs); with the setting off
+it exits after 10 idle minutes, and a paused song is made ready again when you come back to the PC
+or the window. With no icon (no Explorer in the session, say) a player with no window, nothing
 playing and no request for 15 minutes exits.
 
 Apple Music's queue comes back after Prestissimo is quit and opened again: its songs, the song it

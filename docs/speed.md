@@ -93,11 +93,16 @@ README has them until a case is added.
 
 ### Resuming after the engine idled out (issue #101)
 
-The README's Resume row holds while the engine lives. With Settings' warm-up on (the default) the
-player's engine never idles out (issue #116), so a paused song resumes as fast after an hour as after
-a second. With warm-up off the engine exits after its idle limit with nothing playing, and a resume
-after that is measured by `resuming_after_the_engine_idled_out`, in
-the same file. It runs the app in process with the real engine, as the launch case does, on the
+The README's Resume row holds while the engine lives, and is measured half a second after the
+engine said it paused (`launch_search_play_next_quit_with_the_real_engine`). With Settings' "Keep
+playback warm" on (the default) the player's engine never idles out (issue #116), so a song paused
+for longer is still built at its place and its Space is the same resume, with nothing prepared
+again. A resume after a long pause is to be measured: no committed case pauses for an hour, and
+none puts the PC to sleep, after which the engine renews the song's licence before it plays it
+(`Command::PersonBack`, and the wait for the renewal in the engine's loop), which adds a licence
+request when the Space comes before the renewal has. With warm-up off the engine exits after its
+idle limit with nothing playing, and a resume after that is measured by
+`resuming_after_the_engine_idled_out`, in the same file. It runs the app in process with the real engine, as the launch case does, on the
 saved sign-in and the synced library, at volume 0, with the engine's idle limit at 15 s
 (`PRESTISSIMO_ENGINE_IDLE_SECS`, set by the case) so a run takes seconds, not ten minutes. It needs
 the network and an active audio output, and no other Prestissimo running (a running player shares

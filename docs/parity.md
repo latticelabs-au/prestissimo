@@ -149,5 +149,6 @@ the sidebar's playlists) or, with nothing selected, for the playing song.
 
 ## Prestissimo extras the web app does not have
 
-Instant song starts (warm-up and prefetch), media keys while a game has focus, AI clients
+Instant song starts (warm-up and prefetch), a paused song that resumes at once after any pause
+(the playback engine stays warm), media keys while a game has focus, AI clients
 (Claude Code, Codex, Claude Desktop, claude.ai), a terminal UI that uses no browser engine.

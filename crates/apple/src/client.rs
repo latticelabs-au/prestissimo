@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub const ORIGIN: &str = "https://music.apple.com";
@@ -27,7 +27,9 @@ pub struct Asset {
 #[derive(Clone)]
 pub struct Client {
     http: ureq::Agent,
-    dev: String,
+    /// The web player's developer token, one for every clone of this client: a fresh one loaded
+    /// into any of them ([`Client::refresh_dev_token`]) serves them all.
+    dev: Arc<DevToken>,
     user: String,
     pub storefront: String,
     /// State every clone of this client shares (clones fetch pages on worker threads).
@@ -44,6 +46,30 @@ pub(crate) type FakeApi = dyn Fn(&str, &str, &[(&str, &str)], Option<&Value>) ->
 
 /// Longest `Retry-After` honoured on HTTP 429, in seconds.
 const MAX_RETRY_AFTER_SECS: u64 = 10;
+
+/// A developer token loaded afresh this recently is taken as the fresh one by another request Apple
+/// refused with it meanwhile ([`Client::refresh_dev_token`]): requests refused side by side load
+/// one token, not one each.
+const DEV_TOKEN_SHARED_FOR: Duration = Duration::from_secs(60);
+
+/// The web player's developer token as the clones of one [`Client`] share it. Nothing prints it:
+/// it has no Debug form.
+pub(crate) struct DevToken {
+    token: RwLock<String>,
+    /// When a fresh one was last loaded ([`Client::refresh_dev_token`]); also what several
+    /// refreshes at once take turns on.
+    loaded: Mutex<Option<Instant>>,
+}
+
+impl DevToken {
+    pub(crate) fn new(token: String) -> Arc<DevToken> {
+        Arc::new(DevToken { token: RwLock::new(token), loaded: Mutex::new(None) })
+    }
+
+    fn get(&self) -> String {
+        self.token.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
 
 /// What the clones of one [`Client`] learn about the API together.
 #[derive(Debug)]
@@ -125,7 +151,7 @@ impl Client {
             .user_agent(UA)
             .build()
             .into();
-        let dev = dev_token(&http)?;
+        let dev = DevToken::new(dev_token(&http)?);
         let mut c = Client {
             http,
             dev,
@@ -142,8 +168,53 @@ impl Client {
         Ok(c)
     }
 
+    /// The `Authorization` header's value: the developer token as it is now.
+    fn bearer(&self) -> String {
+        format!("Bearer {}", self.dev.get())
+    }
+
+    /// Loads a fresh developer token into this client and every clone of it, after Apple answered a
+    /// request that carries it with HTTP 401, which is how it refuses one that expired (a refused
+    /// user token is 403). A long-lived process needs it: the token is taken once, as the client is
+    /// made. The cached one is dropped and the web player's current one fetched and cached, unless
+    /// the cache holds another one still good for a day (another program fetched it): that one is
+    /// loaded then. A token loaded within the last minute is taken as the fresh one, so requests
+    /// refused side by side load one. Ok(false) when there is nothing to load:
+    /// `PRESTISSIMO_DEV_TOKEN` names the token. Nothing here prints or logs the token.
+    pub fn refresh_dev_token(&self) -> Result<bool> {
+        if std::env::var("PRESTISSIMO_DEV_TOKEN").is_ok_and(|t| !t.trim().is_empty()) {
+            return Ok(false);
+        }
+        self.refresh_dev_token_from(&cache_dir().join("dev-token.txt"), || scrape_dev_token(&self.http))
+    }
+
+    /// [`Client::refresh_dev_token`] with the cache file `cache`, and `fetch` for the web player's
+    /// current token.
+    pub(crate) fn refresh_dev_token_from(&self, cache: &Path, fetch: impl FnOnce() -> Result<String>) -> Result<bool> {
+        let mut loaded = self.dev.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        if loaded.is_some_and(|at| at.elapsed() < DEV_TOKEN_SHARED_FOR) {
+            return Ok(true);
+        }
+        let now_held = self.dev.get();
+        let fresh = match cached_dev_token(cache).filter(|t| *t != now_held) {
+            Some(t) => t,
+            None => {
+                let _ = std::fs::remove_file(cache);
+                let t = fetch()?;
+                if let Some(dir) = cache.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(cache, &t);
+                t
+            }
+        };
+        *self.dev.token.write().unwrap_or_else(|e| e.into_inner()) = fresh;
+        *loaded = Some(Instant::now());
+        Ok(true)
+    }
+
     fn authed(&self, req: ureq::RequestBuilder<ureq::typestate::WithoutBody>) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
-        req.header("Authorization", &format!("Bearer {}", self.dev))
+        req.header("Authorization", &self.bearer())
             .header("Media-User-Token", &self.user)
             .header("Origin", ORIGIN)
             .header("Referer", &format!("{ORIGIN}/"))
@@ -152,7 +223,7 @@ impl Client {
     fn authed_post(&self, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
         self.http
             .post(url)
-            .header("Authorization", &format!("Bearer {}", self.dev))
+            .header("Authorization", &self.bearer())
             .header("Media-User-Token", &self.user)
             .header("X-Apple-Music-User-Token", &self.user)
             .header("Origin", ORIGIN)
@@ -188,7 +259,7 @@ impl Client {
             "POST" | "PUT" => {
                 let req = if method == "POST" { self.http.post(&url) } else { self.http.put(&url) };
                 let req = add_query(
-                    req.header("Authorization", &format!("Bearer {}", self.dev))
+                    req.header("Authorization", &self.bearer())
                         .header("Media-User-Token", &self.user)
                         .header("Origin", ORIGIN)
                         .header("Referer", &format!("{ORIGIN}/")),
@@ -463,16 +534,19 @@ fn dev_token(http: &ureq::Agent) -> Result<String> {
         return Ok(t.trim().to_string());
     }
     let cache = cache_dir().join("dev-token.txt");
-    if let Ok(t) = std::fs::read_to_string(&cache) {
-        let t = t.trim().to_string();
-        if expires_at(&t).is_some_and(|exp| exp > now_secs() + 86_400) {
-            return Ok(t);
-        }
+    if let Some(t) = cached_dev_token(&cache) {
+        return Ok(t);
     }
     let t = scrape_dev_token(http)?;
     let _ = std::fs::create_dir_all(cache_dir());
     let _ = std::fs::write(&cache, &t);
     Ok(t)
+}
+
+/// The developer token cached in `cache`, when it is still good for more than a day.
+fn cached_dev_token(cache: &Path) -> Option<String> {
+    let t = std::fs::read_to_string(cache).ok()?.trim().to_string();
+    expires_at(&t).is_some_and(|exp| exp > now_secs() + 86_400).then_some(t)
 }
 
 fn now_secs() -> u64 {
@@ -539,7 +613,7 @@ impl Client {
             .user_agent(UA)
             .build()
             .into();
-        let dev = dev_token(&http)?;
+        let dev = DevToken::new(dev_token(&http)?);
         Ok(Client {
             http,
             dev,
@@ -560,7 +634,7 @@ impl Client {
     ) -> Client {
         Client {
             http: ureq::Agent::config_builder().build().into(),
-            dev: String::new(),
+            dev: DevToken::new(String::new()),
             user: String::new(),
             storefront: storefront.to_string(),
             shared: Arc::new(Shared::new()),
@@ -813,5 +887,74 @@ mod token_status_tests {
         let e = token_status(502, &body).unwrap_err().to_string();
         assert!(e.len() < 300, "{}", e.len());
         assert!(t.elapsed().as_millis() < 500, "{:?}", t.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod dev_token_tests {
+    use super::{now_secs, Client, DEV_TOKEN_SHARED_FOR};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use std::cell::Cell;
+    use std::path::PathBuf;
+
+    /// A made-up developer token that runs out `days` from now (only its `exp` is read).
+    fn token(days: u64, mark: &str) -> String {
+        let claims = format!(r#"{{"iss":"AMPWebPlay","exp":{},"mark":"{mark}"}}"#, now_secs() + days * 86_400);
+        format!("eyJhbGciOiJFUzI1NiJ9.{}.c2ln", URL_SAFE_NO_PAD.encode(claims))
+    }
+
+    fn cache(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("prestissimo-apple-dev-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("dev-token.txt")
+    }
+
+    fn client_with(dev: &str) -> Client {
+        let c = Client::faked("us", |_, _, _, _| unreachable!("no request is made"));
+        *c.dev.token.write().unwrap() = dev.to_string();
+        c
+    }
+
+    /// A token Apple refused is dropped from the cache and a fresh one fetched, cached and loaded
+    /// into every clone of the client at once.
+    #[test]
+    fn a_refused_developer_token_is_fetched_afresh_for_every_clone() {
+        let (old, new) = (token(3, "old"), token(60, "new"));
+        let file = cache("fetched");
+        std::fs::write(&file, &old).unwrap();
+        let c = client_with(&old);
+        let clone = c.clone();
+        let fetched = Cell::new(0);
+        let loaded = c.refresh_dev_token_from(&file, || {
+            fetched.set(fetched.get() + 1);
+            Ok(new.clone())
+        });
+        assert!(loaded.unwrap());
+        assert_eq!(fetched.get(), 1);
+        assert_eq!(clone.bearer(), format!("Bearer {new}"), "the clone has it too");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), new, "and it is cached");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// A newer token another program cached is loaded as it is, with nothing fetched; one refused
+    /// side by side with the first loads nothing more; and a fetch that fails leaves the token held
+    /// as it was.
+    #[test]
+    fn a_newer_cached_token_is_loaded_and_refusals_side_by_side_load_one() {
+        let (old, cached) = (token(3, "old"), token(60, "cached"));
+        let file = cache("cached");
+        std::fs::write(&file, &cached).unwrap();
+        let c = client_with(&old);
+        assert!(c.refresh_dev_token_from(&file, || panic!("the cached one is newer")).unwrap());
+        assert_eq!(c.bearer(), format!("Bearer {cached}"));
+        assert!(c.clone().refresh_dev_token_from(&file, || panic!("loaded a moment ago")).unwrap(), "taken as the fresh one");
+        assert!(DEV_TOKEN_SHARED_FOR.as_secs() >= 30);
+
+        let failing = client_with(&old);
+        let _ = std::fs::remove_file(&file);
+        assert!(failing.refresh_dev_token_from(&file, || anyhow::bail!("no network")).is_err());
+        assert_eq!(failing.bearer(), format!("Bearer {old}"), "kept as it was");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 }
