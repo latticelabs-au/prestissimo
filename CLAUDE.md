@@ -499,11 +499,14 @@ one folder:
   place and resumes at once. The setting changed while the player runs reaches the engine running
   (`EngineLink::stay_warm`, `Command::StayWarm`): off, it exits after 600 s with nothing playing,
   counted from then; on, it stays. An engine that crashed or was killed as hung is warmed again at
-  once (`App::maybe_warm`). What staying up costs depends on the PC, measured with a song paused:
-  in a Windows 11 virtual machine with no graphics card of its own, the engine costs 0.04% of one
-  core and 68 MB (0.000% and 14 MB with nothing held); on a desktop with a dedicated graphics card,
-  the engine and Windows' protected media process together cost about half of one core (Windows'
-  display-protection watchdog). Warm-up off trades that for a cold start after 10 idle minutes.
+  once (`App::maybe_warm`), three times in a row at most with no Play or window in between
+  (`CRASH_WARMS`), then on the next key. What staying up costs depends on the PC, measured with a
+  song paused (`docs/speed.md`, "What the warm engine costs"): in a Windows 11 virtual machine with
+  no graphics card of its own, the engine costs 0.04% of one core and 68 MB (0.000% and 14 MB with
+  nothing held); on a desktop with a dedicated graphics card, the engine and Windows' protected
+  media process together cost about half of one core (Windows' display-protection watchdog). A
+  laptop with integrated graphics is not measured yet. Warm-up off trades that for a cold start
+  after 10 idle minutes.
   - An engine that lives for days meets what a short-lived one never did. The PC sleeps, and the
     loop's timers do not count it: the player tells the engine as the person comes back
     (`App::person_back`: a wake, an unlock, the display on, the window's focus;
@@ -512,11 +515,17 @@ one folder:
     never starts a pipeline whose licence ran out: it waits for the renewal, up to 10 s
     (`machine::Awaiting`, `LAPSED_WAIT`), then prepares the song again at its place. A song that
     fails with `0x8004C009` as it plays on is joined again at its place, once per ask of the app's
-    (a Play, a Resume, the person coming back), with no error. While nothing plays or waits, a
+    (a Play, a Resume, the person coming back), with no error. A pipeline the engine held as the
+    person came back (paused, built ahead, held or playing) that fails in any other way as it is
+    resumed or started, or while it waits, is joined again at its place (a song built ahead is
+    built again there) once, with no error (`back` in `machine::run`): sleep or hibernation may take
+    the protected media path it was built on. While nothing plays or waits, a
     wanted song that is only prepared (the queue's second next song, the song under the cursor) is
     not prepared again as it goes stale until the next Prefetch, Play or Resume (`went_stale` in
     `machine::run`). Apple's developer token, taken once as the engine starts, expires in time: a
-    401 from webPlayback or the license server loads a fresh one into every clone of the client
+    401 from webPlayback or the license server, or from a radio station's or episode's stream
+    lookup or key server (`radio::look_up`, `radio::license_key`, for an episode's renewals and a
+    live station's keys too), loads a fresh one into every clone of the client
     (`Client::refresh_dev_token`) and the call is made once more before it counts as a refused
     sign-in (`fatal::with_fresh_dev_token`).
   Speed comes from `Prefetch` and `Warm` commands and from building the next track paused so the
@@ -637,7 +646,12 @@ one folder:
     preparation. For a pipeline that plays the tries stop as the licence runs out (it then fails as
     it decrypts on). One that does not play (built ahead, the second song of a held set, a paused
     song) decrypts nothing until it starts, so its tries go on past the end, 30 s apart at most,
-    until one works, and its Play starts it with that licence; the idle exit still ends them.
+    for 5 minutes (`RENEW_PAST_END`, `Renewals::due`), and its Play starts it with the licence one
+    brought. Then they stop, with no timer for them, until the person comes back or a Resume or
+    Play asks for that song (`Renewals::hurry`), which tries at once and for 5 minutes more: an
+    engine that stays warm under a song paused on a PC that went offline, or a song Apple no longer
+    serves, asks Apple nothing meanwhile. Such a Resume waits for the renewal (`Awaiting`) and
+    prepares the song again at its place when none comes.
   - `prestissimo-engine play` renews its track's licence by the same rule (`player::play_once`: on
     a thread, one renewal at a time), so a song or an episode longer than a licence plays through.
   - The renewal's time is one of the loop's timers only while a pipeline holds a licence, and none

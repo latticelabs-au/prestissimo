@@ -100,7 +100,11 @@ for longer is still built at its place and its Space is the same resume, with no
 again. A resume after a long pause is to be measured: no committed case pauses for an hour, and
 none puts the PC to sleep, after which the engine renews the song's licence before it plays it
 (`Command::PersonBack`, and the wait for the renewal in the engine's loop), which adds a licence
-request when the Space comes before the renewal has. With warm-up off the engine exits after its
+request when the Space comes before the renewal has. A paused pipeline that cannot be resumed after
+a sleep or hibernation is joined again at its place, which costs a preparation; that path is held
+by the loop's tests only (`a_song_held_as_the_person_came_back_that_fails_as_it_resumes_is_joined_again_at_its_place`
+in `crates/engine/src/machine.rs`), and no run on a real PC through a sleep or hibernation is
+recorded yet. With warm-up off the engine exits after its
 idle limit with nothing playing, and a resume after that is measured by
 `resuming_after_the_engine_idled_out`, in the same file. It runs the app in process with the real engine, as the launch case does, on the
 saved sign-in and the synced library, at volume 0, with the engine's idle limit at 15 s
@@ -219,6 +223,40 @@ place at Windows' word and builds the song again there.
 | The chosen output pulled out mid-song: the place lost | 4.3 s | none: built again at the place held (builds of 89 to 233 ms) |
 | Windows names another default with both outputs there, nothing chosen: what is skipped | 11.4 s and 15.2 s | none: handed over |
 | The default output pulled out, or plugged back in, nothing chosen: what is skipped | about 2 s | none: built again at the place held when it went, handed over when it came back |
+
+### What the warm engine costs (issue #116)
+
+With "Keep playback warm" on (the default) the player's engine runs as long as Prestissimo does, and
+Windows' display-protection watchdog that comes with PlayReady runs with it. The README and
+CLAUDE.md publish what that costs while nothing plays. These are the readings behind them, each of
+the real engine started by the player with the setting on, on a PC otherwise idle:
+
+| Setup | Held | Processes read | CPU | Memory | Reading |
+|---|---|---|---|---|---|
+| Windows 11 virtual machine with no graphics card of its own | a song paused, built at its place | `prestissimo-engine` | 0.04% of one core | 68 MB | length not recorded |
+| The same | nothing, PlayReady loaded | `prestissimo-engine` | 0.000% of one core | 14 MB | 60 s |
+| Desktop with a dedicated graphics card | a song paused, built at its place | `prestissimo-engine` and `mfpmp` (Windows' protected media process) together | about half of one core | not read | length not recorded |
+
+The tool the readings were taken with was not recorded with them, nor the length of two of them.
+Only these two setups are measured: a laptop with integrated graphics is not, and the README says
+so. The next reading, of any setup, goes in this table with the length of the reading, taken this
+way:
+
+1. Quit every Prestissimo, then open it with "Keep playback warm" on, play a song for 10 s and
+   pause it. Wait a minute, so the engine's warm-up and the song's build ahead are over.
+2. Read the total CPU time of `prestissimo-engine.exe` and of `mfpmp.exe` (in PowerShell,
+   `(Get-Process prestissimo-engine, mfpmp).CPU`, in seconds), wait 60 s, and read it again. The
+   difference over 60 is the share of one core. Read the engine's working set
+   (`(Get-Process prestissimo-engine).WorkingSet64`) at the end.
+3. For "nothing held": the engine warmed up with no song prepared or built, as in a player with
+   no window, nothing played and an empty queue. Wait a minute after its warm-up, then read as in
+   step 2.
+
+What the engine asks Apple for meanwhile is held by tests rather than read: with a song paused it
+renews only the licences it holds, about every 13.5 minutes each, and renewals that keep failing
+stop 5 minutes past a licence's end until the person comes back
+(`renewals_that_keep_failing_past_the_end_stop_after_a_while_with_no_idle_limit` in
+`crates/engine/src/machine.rs`).
 
 ### In process, at 50,000 songs
 

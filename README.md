@@ -63,16 +63,19 @@ under How it works).
   Prestissimo does, with a paused song built at its place and the next song built too, so a paused
   song resumes at once after any pause and Next is as fast as ever. It keeps its licenses through
   the PC's sleep: when you come back (waking the PC, unlocking it, the display coming on or
-  switching to the window) it renews at once what ran out, and a song is never started on a
-  license that ran out. The cost: Windows' display-protection watchdog that comes with PlayReady
-  runs as long as the engine does, and on a desktop with a dedicated graphics card that costs about
-  half of one CPU core (the engine and Windows' protected media process together, measured with a
-  song paused); without one it is next to nothing. Turning "Keep playback warm" off makes the
-  engine exit after 10 idle minutes instead. A song you paused before it exited is then made ready
-  again when you come back: unlocking the PC, waking it, the display coming on or switching to the
-  window starts a new engine that builds the song at its place and the next song too, so Space
-  resumes it as fast as a resume, not a cold start. If nothing plays, that engine exits again after
-  10 minutes.
+  switching to the window) it renews at once what ran out, a song is never started on a license
+  that ran out, and a paused song that cannot be resumed after the sleep is built again at its
+  place. The cost: Windows' display-protection watchdog that comes with PlayReady runs as long as
+  the engine does. With a song paused, the engine and Windows' protected media process together
+  took about half of one CPU core on a desktop with a dedicated graphics card, and the engine 0.04%
+  of one core in a Windows 11 virtual machine with no graphics card of its own; a laptop with
+  integrated graphics is not measured yet. The engine holds about 68 MB of memory while a song
+  waits paused (14 MB with nothing held). [docs/speed.md](docs/speed.md) says how these were
+  measured. Turning "Keep playback warm" off makes the engine exit after 10 idle minutes instead.
+  A song you paused before it exited is then made ready again when you come back: unlocking the PC,
+  waking it, the display coming on or switching to the window starts a new engine that builds the
+  song at its place and the next song too, so Space resumes it as fast as a resume, not a cold
+  start. If nothing plays, that engine exits again after 10 minutes.
 - With no speakers or headphones connected, the engine prepares nothing ahead (no requests to
   Apple) from the moment Windows says the last one went, and gets the next song ready when Windows
   says one is connected. A song you play then waits for one, and the status line says so while it
