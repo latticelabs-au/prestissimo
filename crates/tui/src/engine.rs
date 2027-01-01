@@ -492,6 +492,16 @@ struct Launch {
     program: PathBuf,
     args: Vec<OsString>,
     log: Option<PathBuf>,
+    /// Each engine stays up with nothing playing (Settings' warm-up on): a paused song stays built at
+    /// its place however long the pause, so Play resumes it at once.
+    stay_warm: bool,
+}
+
+/// The idle limit to give an engine: "0" (it never exits on idle) when it is to stay warm, unless
+/// this process was started with `PRESTISSIMO_ENGINE_IDLE_SECS` already set (the tests that time
+/// an idle exit set it), which the engine then inherits as it is. None: nothing is set.
+fn idle_setting(stay_warm: bool, inherited: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    (stay_warm && inherited.is_none()).then_some("0")
 }
 
 impl Launch {
@@ -512,6 +522,9 @@ impl Launch {
         let log = self.log_file();
         let mut cmd = std::process::Command::new(&self.program);
         cmd.args(&self.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(if log.is_some() { Stdio::piped() } else { Stdio::null() });
+        if let Some(idle) = idle_setting(self.stay_warm, std::env::var_os("PRESTISSIMO_ENGINE_IDLE_SECS").as_deref()) {
+            cmd.env("PRESTISSIMO_ENGINE_IDLE_SECS", idle);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -721,7 +734,7 @@ impl ProcessEngine {
     pub fn with_command(program: impl Into<PathBuf>, args: Vec<OsString>, log: Option<PathBuf>) -> Self {
         let (tx, rx) = mpsc::channel();
         ProcessEngine {
-            launch: Arc::new(Launch { program: program.into(), args, log }),
+            launch: Arc::new(Launch { program: program.into(), args, log, stay_warm: false }),
             running: None,
             tx,
             rx,
@@ -744,6 +757,16 @@ impl ProcessEngine {
         if let Some(choice) = crate::state::load_output(state) {
             self.output = Some(Some(choice.id));
         }
+        self
+    }
+
+    /// Every engine this link starts stays up with nothing playing when `on` (Settings' warm-up, read
+    /// from the state file as the player starts, `main.rs`): it never exits on idle, so a song
+    /// paused for any length of time resumes at once. Off, an engine exits after its idle limit
+    /// (600 s) as before. A change of the setting applies to the next engine started.
+    pub fn staying_warm(mut self, on: bool) -> Self {
+        let launch = &*self.launch;
+        self.launch = Arc::new(Launch { program: launch.program.clone(), args: launch.args.clone(), log: launch.log.clone(), stay_warm: on });
         self
     }
 
@@ -1061,6 +1084,13 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn an_engine_that_stays_warm_is_told_never_to_idle_out_unless_a_limit_is_inherited() {
+        assert_eq!(super::idle_setting(true, None), Some("0"), "warm-up on: it never idles out");
+        assert_eq!(super::idle_setting(false, None), None, "warm-up off: its own 600 s");
+        assert_eq!(super::idle_setting(true, Some(std::ffi::OsStr::new("15"))), None, "a limit set for this process is the engine's");
+    }
 
     fn counting_waker() -> (Arc<Mutex<Option<Waker>>>, Arc<AtomicUsize>) {
         let n = Arc::new(AtomicUsize::new(0));

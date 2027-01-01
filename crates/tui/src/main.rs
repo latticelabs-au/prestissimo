@@ -198,7 +198,9 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     // the link tells it to every engine it starts before anything else: a Play that comes before
     // the first frame (an AI client's, a media key's) or a take-over's song is built on it too.
     let state_path = prestissimo_tui::state::state_path();
-    let mut engine = ProcessEngine::new()?.with_saved_output(&state_path);
+    // With Settings' warm-up on (the default) every engine stays up with nothing playing, so a
+    // song paused for any length of time resumes at once (issue #116).
+    let mut engine = ProcessEngine::new()?.with_saved_output(&state_path).staying_warm(prestissimo_tui::state::load(&state_path).warm_up);
     let demo = cfg!(feature = "demo") || std::env::var_os("PRESTISSIMO_DEMO").is_some_and(|v| v == "1");
     let build = prestissimo_tui::build::id();
     let (started, prepared) = if demo {

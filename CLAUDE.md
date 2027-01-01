@@ -281,7 +281,9 @@ one folder:
       queue's next songs after it. The engine builds the song there and the next one too
       (`machine.rs`, `Second`), so Space, which sends a Play at the place (an engine that exits
       leaves the song `Hold::Released`), starts it as a resume, and Next starts the next song as
-      fast as ever. An engine nothing plays on exits again after its idle limit.
+      fast as ever. With warm-up on the engine does not idle out (issue #116), so this is for an
+      engine that ended otherwise (a crash, a fatal error) or one with warm-up off, which exits
+      again after its idle limit with nothing playing.
     - `clipboard.rs` is every copy (Copy Link, Settings' update command and claude.ai setup command),
       on the worker that asks for it and never the UI thread: CF_UNICODETEXT written in process
       through Win32 by a thread of its own (`OpenClipboard` retried with a backoff for about a
@@ -483,9 +485,14 @@ one folder:
 - **`prestissimo-engine`** (`crates/engine`): the playback process. The TUI drives
   `prestissimo-engine serve` over stdin/stdout, one JSON object per line (`prestissimo_protocol::Command`
   in, `Event` out, stderr is free-form logging). It is a separate process because Windows' PlayReady
-  stack starts a display-polling watchdog thread that lives until its process exits, so the engine
-  exits after `PRESTISSIMO_ENGINE_IDLE_SECS` (default 600) with nothing playing, and after a fatal
-  error (sign-in refused or missing, PlayReady unavailable). Speed comes from `Prefetch` and `Warm`
+  stack starts a display-polling watchdog thread that lives until its process exits. It exits after
+  `PRESTISSIMO_ENGINE_IDLE_SECS` with nothing playing (600 s when unset), never on idle when that is
+  0, and after a fatal error (sign-in refused or missing, PlayReady unavailable). The player's engine
+  stays warm (issue #116): with Settings' warm-up on, the default, `ProcessEngine::staying_warm`
+  starts every engine with the limit 0 (unless the player's own environment sets one, as the
+  tests that time an idle exit do), so a song paused for any length of time stays built at its
+  place and resumes at once. Measured, a paused engine with its song held costs 0.04% of one core
+  and 68 MB, one with nothing held 0.000% and 14 MB. With warm-up off an engine exits after 600 s. Speed comes from `Prefetch` and `Warm`
   commands and from building the next track paused so the handover at a track's end is near gapless.
   Its control loop is `machine.rs` (`run`): everything it does to Windows and Apple goes through a
   `Media` (the real one in `serve.rs`), so its tests drive the very loop with a stand-in output,

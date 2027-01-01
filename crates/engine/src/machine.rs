@@ -945,8 +945,9 @@ fn handoff_place(at: f64, duration: f64) -> Option<f64> {
 pub(crate) struct Start<T> {
     /// The seed warm-up, started as the engine started, and when.
     pub seed: Option<(T, Instant)>,
-    /// The engine exits after this long with nothing to do (`PRESTISSIMO_ENGINE_IDLE_SECS`).
-    pub idle_limit: Duration,
+    /// The engine exits after this long with nothing to do (`PRESTISSIMO_ENGINE_IDLE_SECS`); None
+    /// when it never does (the player's engine with Settings' warm-up on: it stays warm).
+    pub idle_limit: Option<Duration>,
     /// How often a playing track's place is reported (`PRESTISSIMO_POSITION_MS`).
     pub position_every: Duration,
     /// The default output as the engine started (its Windows id); None when there was none, so the
@@ -1339,7 +1340,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         // a paused track would: nothing waits to play.
         let busy = playing || held_song || pending.as_ref().is_some_and(|q| !q.paused) || !inflight.is_empty() || warming.is_some();
         // While nothing keeps the engine busy, nothing is renewed for after its idle exit.
-        let idle_at = (!busy).then_some(last_active + idle_limit);
+        let idle_at = if busy { None } else { idle_limit.map(|limit| last_active + limit) };
         let renew_dues = [&track, &next, &second, &warm_track].into_iter().flatten().filter_map(|t| renewals.due(t)).filter(|due| idle_at.is_none_or(|idle| *due < idle));
         let timers = Timers::at(
             now,
@@ -1357,8 +1358,9 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                 .filter(|(id, _)| !prepared.contains_key(*id) && !inflight.contains(*id))
                 .map(|(_, since)| *since + DWELL),
             warming.as_ref().map(|(_, asked)| *asked),
-            busy,
-            last_active + idle_limit,
+            // With no idle limit nothing idles out: as busy as a playing engine, for the idle timer.
+            busy || idle_limit.is_none(),
+            last_active + idle_limit.unwrap_or_default(),
             renew_dues,
         );
         let timers = Timers { handoff: handoff.as_ref().zip(track.as_ref()).map(|(h, t)| h.due(t, now)), ..timers };
@@ -2392,7 +2394,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
         // of pipelines that went. Nothing is renewed for after the idle exit.
         let now = Instant::now();
         let busy = playing || held_song || pending.as_ref().is_some_and(|q| !q.paused) || !inflight.is_empty() || warming.is_some();
-        let idle_at = (!busy).then_some(last_active + idle_limit);
+        let idle_at = if busy { None } else { idle_limit.map(|limit| last_active + limit) };
         for t in [&track, &next, &second, &warm_track].into_iter().flatten() {
             if renewals.due(t).is_some_and(|due| due <= now && idle_at.is_none_or(|idle| due < idle)) {
                 let left = t.licence_expires().map_or(0.0, |e| secs_until(e, now));
@@ -2404,8 +2406,8 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
 
         // Nothing playing for a while: exit, so the PlayReady watchdog goes with us.
         let busy = playing || held_song || pending.as_ref().is_some_and(|q| !q.paused) || !inflight.is_empty() || warming.is_some();
-        if !busy && last_active.elapsed() >= idle_limit {
-            out.emit(Event::Exiting { reason: format!("idle for {} s", idle_limit.as_secs()) });
+        if let Some(limit) = idle_limit.filter(|limit| !busy && last_active.elapsed() >= *limit) {
+            out.emit(Event::Exiting { reason: format!("idle for {} s", limit.as_secs()) });
             return Exit::Leave(tracks(track, next, second, warm_track, handoff));
         }
     }
@@ -3314,7 +3316,7 @@ mod tests {
     /// How the loop starts in a test: no seed warming, the output as the stand-in has it at the
     /// start, and Windows telling of outputs.
     fn start(stand: &Stand) -> Start<Built> {
-        Start { seed: None, idle_limit: Duration::from_secs(600), position_every: Duration::from_millis(250), output: stand.default_output(), notified: true, renew_margin: RENEW_MARGIN }
+        Start { seed: None, idle_limit: Some(Duration::from_secs(600)), position_every: Duration::from_millis(250), output: stand.default_output(), notified: true, renew_margin: RENEW_MARGIN }
     }
 
     /// Runs the loop over `stand` through `script` (see [`drive_from`]), started as [`start`] says.
@@ -4544,7 +4546,7 @@ mod tests {
         script.extend(passes(1));
         script.push(cmd(Command::Resume));
         script.extend(passes(2));
-        let (heard, exit) = drive_from(&stand, Start { idle_limit: idle, ..start(&stand) }, script);
+        let (heard, exit) = drive_from(&stand, Start { idle_limit: Some(idle), ..start(&stand) }, script);
         assert_eq!(*stand.moves.borrow(), [("c0".to_string(), 42.0, false, Some("{headphones}".to_string()))], "built again paused at its place");
         assert_eq!(stand.preparations_of("c0"), 1);
         assert_eq!((errors(&heard), no_output_told(&heard)), (0, 0));
@@ -5229,6 +5231,29 @@ mod tests {
         assert_eq!(playing_at_exit(exit), ("c0".to_string(), 0.0, true));
     }
 
+    /// With no idle limit (the player's engine with Settings' warm-up on) the engine never idles out:
+    /// a paused song stays built at its place however long the pause, and its Resume plays it at
+    /// once, with no new preparation (issue #116).
+    #[test]
+    fn with_no_idle_limit_a_paused_song_stays_built_and_resumes_at_once() {
+        let stand = Stand::new(true);
+        let mut begin = start(&stand);
+        begin.idle_limit = None;
+        let mut script = vec![play_at("c0", None)];
+        script.extend(passes(2));
+        script.push(cmd(Command::Pause));
+        script.extend(passes(1));
+        // Well past what an idle limit of 300 ms would allow.
+        script.push(Step::Wait(Duration::from_millis(600)));
+        script.extend(passes(1));
+        script.push(cmd(Command::Resume));
+        script.extend(passes(2));
+        let (heard, _) = drive_from(&stand, begin, script);
+        assert_eq!(heard.count(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle"))), 0, "it never idles out");
+        assert_eq!(stand.preparations_of("c0"), 1, "the paused song was never prepared again");
+        assert_eq!(played(&heard, "c0"), 2, "played, and resumed");
+    }
+
     /// A paused song prepared again for a seek that waits for an output is a paused song: nothing
     /// waits to play it, so it keeps the engine up no longer than one with its track would, and the
     /// engine idles out as it would then.
@@ -5236,7 +5261,7 @@ mod tests {
     fn a_paused_song_prepared_again_for_a_seek_lets_the_engine_idle_out() {
         let stand = Stand::new(true);
         let mut begin = start(&stand);
-        begin.idle_limit = Duration::from_millis(300);
+        begin.idle_limit = Some(Duration::from_millis(300));
         let mut script = vec![play_at("c0", Some(83.0))];
         script.extend(passes(2));
         script.push(cmd(Command::Pause));
@@ -6000,7 +6025,7 @@ mod tests {
         })));
         script.push(Step::Wait(ms(800)));
         script.extend(passes(2));
-        let (heard, exit) = drive_from(&stand, Start { idle_limit: ms(700), ..renewing(&stand, ms(300)) }, script);
+        let (heard, exit) = drive_from(&stand, Start { idle_limit: Some(ms(700)), ..renewing(&stand, ms(300)) }, script);
         assert_eq!(stand.renewals.borrow().len(), 0);
         assert_eq!(heard.count(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle"))), 1);
         assert!(matches!(exit, Exit::Leave(_)));
@@ -6018,7 +6043,7 @@ mod tests {
         })));
         script.push(Step::Wait(ms(400)));
         script.extend(passes(2));
-        let (heard, _) = drive_from(&stand, Start { idle_limit: ms(700), ..renewing(&stand, ms(300)) }, script);
+        let (heard, _) = drive_from(&stand, Start { idle_limit: Some(ms(700)), ..renewing(&stand, ms(300)) }, script);
         assert_eq!(stand.renewals.borrow().len(), 0, "not renewed for after the exit");
         assert_eq!(heard.count(|e| matches!(e, Event::Exiting { reason } if reason.starts_with("idle"))), 1);
     }

@@ -93,8 +93,10 @@ README has them until a case is added.
 
 ### Resuming after the engine idled out (issue #101)
 
-The README's Resume row holds while the engine lives. The engine exits after its idle limit with
-nothing playing, and a resume after that is measured by `resuming_after_the_engine_idled_out`, in
+The README's Resume row holds while the engine lives. With Settings' warm-up on (the default) the
+player's engine never idles out (issue #116), so a paused song resumes as fast after an hour as after
+a second. With warm-up off the engine exits after its idle limit with nothing playing, and a resume
+after that is measured by `resuming_after_the_engine_idled_out`, in
 the same file. It runs the app in process with the real engine, as the launch case does, on the
 saved sign-in and the synced library, at volume 0, with the engine's idle limit at 15 s
 (`PRESTISSIMO_ENGINE_IDLE_SECS`, set by the case) so a run takes seconds, not ten minutes. It needs
