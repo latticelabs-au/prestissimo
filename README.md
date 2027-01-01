@@ -69,9 +69,9 @@ under How it works).
   the engine does. With a song paused, the engine and Windows' protected media process together
   took about half of one CPU core on a desktop with a dedicated graphics card, and the engine 0.04%
   of one core in a Windows 11 virtual machine with no graphics card of its own; a laptop with
-  integrated graphics is not measured yet. The engine holds about 68 MB of memory while a song
-  waits paused (14 MB with nothing held). [docs/speed.md](docs/speed.md) says how these were
-  measured. Turning "Keep playback warm" off makes the engine exit after 10 idle minutes instead.
+  integrated graphics is not measured yet. In the virtual machine the engine held 68 MB of memory
+  while a song waited paused (14 MB with nothing held). [docs/speed.md](docs/speed.md) says how
+  these were measured. Turning "Keep playback warm" off makes the engine exit after 10 idle minutes instead.
   A song you paused before it exited is then made ready again when you come back: unlocking the PC,
   waking it, the display coming on or switching to the window starts a new engine that builds the
   song at its place and the next song too, so Space resumes it as fast as a resume, not a cold

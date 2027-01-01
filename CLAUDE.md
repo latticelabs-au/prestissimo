@@ -515,11 +515,14 @@ one folder:
     never starts a pipeline whose licence ran out: it waits for the renewal, up to 10 s
     (`machine::Awaiting`, `LAPSED_WAIT`), then prepares the song again at its place. A song that
     fails with `0x8004C009` as it plays on is joined again at its place, once per ask of the app's
-    (a Play, a Resume, the person coming back), with no error. A pipeline the engine held as the
-    person came back (paused, built ahead, held or playing) that fails in any other way as it is
-    resumed or started, or while it waits, is joined again at its place (a song built ahead is
-    built again there) once, with no error (`back` in `machine::run`): sleep or hibernation may take
-    the protected media path it was built on. While nothing plays or waits, a
+    (a Play, a Resume, the person coming back), with no error. A pipeline the engine held at the
+    person's last return (paused, built ahead, held or playing) that later fails in any other way
+    is joined again at its place (a song built ahead is built again there) once, with no error
+    (`back` in `machine::run`): sleep or hibernation may take the protected media path it was built
+    on. The window gaining focus counts as a return, so this covers any such pipeline's first
+    failure after the window was last focused, not only one after a sleep. A failure that reaches
+    the engine before the player has told it of the return (the wake is seen by the player's
+    message window first) is told as any playback error is. While nothing plays or waits, a
     wanted song that is only prepared (the queue's second next song, the song under the cursor) is
     not prepared again as it goes stale until the next Prefetch, Play or Resume (`went_stale` in
     `machine::run`). Apple's developer token, taken once as the engine starts, expires in time: a

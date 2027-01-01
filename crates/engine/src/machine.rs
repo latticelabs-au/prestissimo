@@ -2065,7 +2065,7 @@ pub(crate) fn run<M: Media, O: Say>(media: &M, out: &O, mut next_msg: impl FnMut
                             let failures = renewals.answered(serial, false, now);
                             let left = t.licence_expires().map_or(0.0, |e| secs_until(e, now));
                             let again = renewals.due(t).map_or_else(
-                                || "not tried again: it runs out first".to_string(),
+                                || "not tried again for now: it plays and runs out first, or it does not play and its tries past the end are over until the song is asked for or the person comes back".to_string(),
                                 |at| format!("trying again in {:.1} s", secs_until(at, now)),
                             );
                             eprintln!("renewing the licence of {} failed ({failures} in a row, {left:.0} s left; {again}): {e:#}", t.id());

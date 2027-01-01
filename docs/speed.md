@@ -233,11 +233,14 @@ the real engine started by the player with the setting on, on a PC otherwise idl
 
 | Setup | Held | Processes read | CPU | Memory | Reading |
 |---|---|---|---|---|---|
-| Windows 11 virtual machine with no graphics card of its own | a song paused, built at its place | `prestissimo-engine` | 0.04% of one core | 68 MB | length not recorded |
+| Windows 11 virtual machine with no graphics card of its own | a song paused, built at its place | `prestissimo-engine` | 0.04% of one core | 68 MB | 120 s |
 | The same | nothing, PlayReady loaded | `prestissimo-engine` | 0.000% of one core | 14 MB | 60 s |
-| Desktop with a dedicated graphics card | a song paused, built at its place | `prestissimo-engine` and `mfpmp` (Windows' protected media process) together | about half of one core | not read | length not recorded |
+| Desktop with a dedicated graphics card | a song paused, built at its place | `prestissimo-engine` and `mfpmp` (Windows' protected media process) together | about half of one core (23.8% and 24.7%) | not read | 30 s |
 
-The tool the readings were taken with was not recorded with them, nor the length of two of them.
+Each reading is the process's CPU time (`TotalProcessorTime` from PowerShell's `Get-Process`) read
+twice, the given length apart, divided by that length, and its working set read at the end. The
+virtual machine's readings ran the engine directly (`prestissimo-engine serve` with the idle limit
+off), the desktop's read the engine the player had started, with a song paused and no window.
 Only these two setups are measured: a laptop with integrated graphics is not, and the README says
 so. The next reading, of any setup, goes in this table with the length of the reading, taken this
 way:
