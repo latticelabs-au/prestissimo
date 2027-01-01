@@ -490,6 +490,9 @@ pub struct Settings {
     /// Music's mode first comes on screen: whether a sync was due at launch. The timer is not told
     /// meanwhile.
     deferred_sync: Option<bool>,
+    /// What runs once, the first time Apple Music's mode comes on screen
+    /// ([`App::on_apple_music_shown`]).
+    on_shown: Option<Box<dyn FnOnce()>>,
     assistants_asked: Option<Instant>,
     /// The user asked for the update check (its answer goes to the status line too).
     update_asked: bool,
@@ -1630,9 +1633,21 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
         self.settings.deferred_sync = Some(due);
     }
 
-    /// Apple Music's mode came on screen after a start straight into a plugin's: the sync due at
-    /// launch runs now, and the auto sync timer is told.
+    /// What runs once, the first time Apple Music's mode comes on screen in a window (or after a
+    /// start straight into a plugin's mode, once that mode goes): a player started at sign-in lets
+    /// its library sync open Apple's sign-in window from then on (main.rs,
+    /// [`crate::signin::Hold`]). It never waits.
+    pub fn on_apple_music_shown(&mut self, shown: impl FnOnce() + 'static) {
+        self.settings.on_shown = Some(Box::new(shown));
+    }
+
+    /// Apple Music's mode came on screen: what waited for it runs ([`App::on_apple_music_shown`]),
+    /// and after a start straight into a plugin's, the sync due at launch runs now, and the auto
+    /// sync timer is told.
     pub(crate) fn release_deferred_sync(&mut self) {
+        if let Some(shown) = self.settings.on_shown.take() {
+            shown();
+        }
         let Some(due) = self.settings.deferred_sync.take() else { return };
         if due && self.settings.sync.is_some() {
             self.sync_now();
@@ -2186,6 +2201,29 @@ pub use crate::inproc::open_target;
 // ---------------------------------------------------------------------------------------------
 // Auto sync
 // ---------------------------------------------------------------------------------------------
+
+/// How Apple Music's library sync starts in a player (main.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchSync {
+    /// The library syncs at launch (the rest of the player's start goes on meanwhile).
+    pub now: bool,
+    /// The sync due at launch and the auto sync timer wait until Apple Music's mode comes on
+    /// screen ([`App::defer_library_sync`]).
+    pub deferred: bool,
+    /// Apple's sign-in window waits for a window that shows Apple Music's mode
+    /// ([`crate::signin::Hold`]).
+    pub sign_in_held: bool,
+}
+
+/// [`LaunchSync`] for a library `due` a sync (empty, or last synced over an hour ago) in a player
+/// started straight into a plugin's mode (`plugin_start`: it asks nothing of Apple Music until
+/// Apple Music's mode comes on screen), or by Windows at sign-in (`at_sign_in`: it syncs at launch
+/// when due and by Settings' Auto sync as any player does, since claude.ai's library tools read the
+/// library it keeps and it may run for days with no window, but opens no sign-in window for a sync
+/// until a window shows Apple Music's mode), or as any other player (it syncs at launch when due).
+pub fn launch_sync(plugin_start: bool, at_sign_in: bool, due: bool) -> LaunchSync {
+    LaunchSync { now: due && !plugin_start, deferred: plugin_start, sign_in_held: at_sign_in }
+}
 
 /// Starts the auto sync timer: a thread asleep until the next sync is due (by the last
 /// [`Schedule`] it was sent), which then calls `sync` (the same resync as Sync now) and sleeps
@@ -3017,6 +3055,61 @@ mod tests {
         key(&mut gone, KeyCode::Enter);
         assert!(!gone.settings.library.syncing);
         assert!(gone.status().unwrap().starts_with("Syncing is not available"), "{:?}", gone.status());
+    }
+
+    /// A player Windows started at sign-in for claude.ai (issue #115) may run for days with no
+    /// window, and claude.ai's library tools read the library it keeps. With a stale library (and
+    /// a saved sign-in) it syncs at launch and by the clock with no window attached. Only Apple's
+    /// sign-in window waits, for a window that shows Apple Music's mode, and a sync whose sign-in
+    /// Apple refused meanwhile is asked for again then, once.
+    #[test]
+    fn a_player_started_at_sign_in_syncs_at_launch_and_by_the_clock_with_no_window() {
+        let plan = launch_sync(false, true, true);
+        assert_eq!(plan, LaunchSync { now: true, deferred: false, sign_in_held: true }, "not held back");
+        // As main.rs starts it: a player with no window, nothing deferred, the hold, the timer,
+        // and what lets the hold go.
+        let mut app = app();
+        app.set_headless();
+        if plan.deferred {
+            app.defer_library_sync(true);
+        }
+        let hold = crate::signin::Hold::new(plan.sign_in_held);
+        let schedules: Rc<RefCell<Vec<Schedule>>> = Rc::default();
+        let t = schedules.clone();
+        app.set_settings_sync(|| true, move |x| t.borrow_mut().push(x), plan.now);
+        let asked_again = Rc::new(RefCell::new(0));
+        {
+            let (hold, again) = (hold.clone(), asked_again.clone());
+            app.on_apple_music_shown(move || {
+                if hold.let_go() {
+                    *again.borrow_mut() += 1;
+                }
+            });
+        }
+        assert!(!app.window, "no window attached");
+        assert_eq!(schedules.borrow().len(), 1, "the auto sync timer is told at once, with no window");
+        let last = schedules.borrow()[0].last.expect("counted from the sync at launch");
+        assert!(last.abs_diff(now_unix()) < 5, "the sync at launch runs now");
+        // Apple refuses the sync's sign-in: no sign-in window while nobody shows Apple Music.
+        assert!(hold.holds_back());
+        app.library_sync_failed();
+        // The clock goes on: each sync that ends tells the timer when the next is due.
+        app.library_synced();
+        assert_eq!(schedules.borrow().len(), 2, "told again by the clock, with no window");
+        assert_eq!(*asked_again.borrow(), 0);
+
+        // A window shows Apple Music's mode: the sync refused meanwhile is asked for again, and may
+        // open the sign-in window now.
+        app.window_attached(None);
+        assert_eq!(*asked_again.borrow(), 1);
+        assert!(!hold.holds_back());
+        app.window_attached(None);
+        assert_eq!(*asked_again.borrow(), 1, "once");
+
+        // Any other player syncs at launch when due; a start in a plugin's mode holds it back.
+        assert_eq!(launch_sync(false, false, true), LaunchSync { now: true, deferred: false, sign_in_held: false });
+        assert_eq!(launch_sync(true, false, true), LaunchSync { now: false, deferred: true, sign_in_held: false });
+        assert!(!launch_sync(false, true, false).now, "a library synced within the hour waits for the clock");
     }
 
     #[test]

@@ -47,7 +47,7 @@ export function relayAuth(secret = TEST_RELAY_SECRET): Record<string, string> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// A fake PC: the prestissimo-relay side of the WebSocket link.
+// A fake PC: the side of the WebSocket link the relay inside Prestissimo's player holds.
 
 export interface Envelope {
   type: string;

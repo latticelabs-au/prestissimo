@@ -9,7 +9,10 @@ export { RelayHub } from "./relay-hub";
 /**
  * prestissimo relay: claude.ai reaches the prestissimo MCP tools on your PC through this Worker.
  *
- *   claude.ai --HTTPS + OAuth--> this Worker <--WebSocket-- prestissimo-relay on your PC
+ *   claude.ai --HTTPS + OAuth--> this Worker <--WebSocket-- Prestissimo's player on your PC
+ *
+ * The PC side is the relay inside Prestissimo's player (`prestissimo --headless`), which Windows
+ * starts at sign-in through `prestissimo-start`.
  *
  * Contract: docs/remote-mcp.md, "Wire contract (v1)". The Worker never logs message bodies,
  * tokens or secrets: nothing in it writes a log line at all.

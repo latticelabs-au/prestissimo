@@ -413,26 +413,36 @@ one folder:
     - The claude.ai relay (`relay.rs`, over `prestissimo_mcp::relay::host::Host`, issue #115). The
       player that serves the pipe keeps the link to the user's own Worker on threads of its own
       while claude.ai is connected (a valid `relay.json` with no `.exposed` note): a thread that
-      holds the per-user mutex `Local\prestissimo-relay-<SID>` and drives a current-thread tokio
-      runtime, each tool call on a blocking thread, answered with `dispatch.rs`' handler, the one
-      `prestissimo-mcp` serves over stdio (`parity.rs`). It starts after the first frame, in
-      `Parts::after_first_pass` after the plugins, and when `prestissimo connect claude-web` asks
-      (`ControlRequest::StartRelay`, `App::set_relay_starter`); with claude.ai not connected its
-      thread reads relay.json and ends, writing nothing. The tools reach the player through its own
-      loop, not the pipe (`LoopPlayer`: `control::ask_loop`, the pipe server's `ask`, with its
-      `REPLY_TIMEOUT` and `SHUTTING_DOWN`), so the loop never waits on the relay and the relay never
-      starts another player; searches read `library.db` and ask Apple off the loop, and a search
-      that needs a sign-in opens the player's own sign-in window (`signin::request`, Background).
-      It is told to stop as the loop ends (`Parts::on_loop_end`, before the plugins quit, never
-      waited for): the link closes with code 1001 and a player that took over starts its own after
-      its first frame. relay.log, the backoff and the refusals (an `.exposed` note, a relay.json
-      others can open, one another account encrypted) are the relay's as before. The demo runs
-      none (`NO_RELAY`). The keepalive (a ping every 30 s, the wire contract's) is the relay
-      runtime's one timer while linked; the loop never wakes for it.
-    - A player started at sign-in (`--at-sign-in`, from `prestissimo-start`) starts quietly: like a
-      start in a plugin's mode it asks nothing of Apple Music (no sign-in window, the library sync
-      held back until a window shows Apple Music's mode, `App::window_attached` lets it go), and it
-      warms no engine until a window opens or something plays.
+      holds the per-user mutex `Local\prestissimo-relay-<SID>` and drives a tokio runtime with two
+      workers (as `prestissimo-relay` did: a current-thread one answered the 1,000-envelope burst
+      about half as fast), each tool call on a blocking thread, answered with `dispatch.rs`'
+      handler, the one `prestissimo-mcp` serves over stdio (`parity.rs`). It starts after the first
+      frame, in `Parts::after_first_pass` after the plugins, and when `prestissimo connect
+      claude-web` asks (`ControlRequest::StartRelay`, `App::set_relay_starter`); with claude.ai not
+      connected its thread reads relay.json and ends, writing nothing. The tools reach the player
+      through its own loop, not the pipe (`LoopPlayer`: `control::ask_loop`, the pipe server's
+      `ask`, with its `REPLY_TIMEOUT` and `SHUTTING_DOWN`), so the loop never waits on the relay and
+      the relay never starts another player; searches read `library.db` and ask Apple off the loop,
+      and a search that needs a sign-in opens the player's own sign-in window (`signin::request`,
+      Background). It is told to stop as the loop ends (`Parts::on_loop_end`, before the plugins
+      quit, never waited for): the link closes with code 1001 and a player that took over starts its
+      own after its first frame. relay.log, the backoff and the refusals (an `.exposed` note, a
+      relay.json others can open, one another account encrypted) are the relay's as before. The demo
+      runs none (`NO_RELAY`). While linked the relay runtime keeps two timers: the keepalive (a ping
+      every 30 s, the wire contract's) and the silence limit (a link that said nothing for 75 s is
+      dropped; each frame from the Worker moves it on); the loop never wakes for either. A start
+      asked while the relay runs (`connect claude-web` with it linked) makes it go round once more
+      as its run ends, only while relay.json is there: after `--remove` it never asks for the mutex
+      again, which `--remove`'s wait may hold just then.
+    - A player started at sign-in (`--at-sign-in`, from `prestissimo-start`) starts quietly: it
+      opens no Apple sign-in window as it starts, and warms no engine until a window opens or
+      something plays. Its library syncs at launch when due and by the clock (Settings' Auto sync)
+      as any player's does (`settings::launch_sync`): claude.ai's library tools read `library.db`,
+      and that player may run for days with no window. It syncs with the saved sign-in only: until a
+      window shows Apple Music's mode, a sync whose sign-in Apple refuses fails quietly instead of
+      opening the sign-in window (`signin::Hold`), and is asked for again as a window shows that
+      mode (`App::on_apple_music_shown`, from `App::window_attached`), when the window may open.
+      Only a start in a plugin's mode holds the sync itself back (`App::defer_library_sync`).
   - **Taking over** is only for a player that replaces one of another build. A build is the
     program's version plus its file's size and write time (`build.rs`; `prs.exe` is a hard link, so
     the same build), and `Attach` and `HandOver` carry it: a window and a player pair only when their

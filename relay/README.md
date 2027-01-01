@@ -5,13 +5,15 @@ deploy it to your own Cloudflare account (the free plan is enough); there is no 
 project between you and your music.
 
 ```
-claude.ai  --HTTPS + OAuth-->  this Worker (your *.workers.dev)  <--outbound WebSocket--  prestissimo-relay on your PC
+claude.ai  --HTTPS + OAuth-->  this Worker (your *.workers.dev)  <--outbound WebSocket--  Prestissimo's player on your PC
 ```
 
 - claude.ai calls the Worker at `https://<your worker>/mcp` (MCP Streamable HTTP) with an OAuth
   2.1 access token the Worker issued.
-- Your PC keeps one outbound WebSocket open to the Worker (`prestissimo-relay`, started by
-  `prestissimo connect claude-web`). It works behind any router or carrier network; no ports are opened.
+- Your PC keeps one outbound WebSocket open to the Worker: the relay inside Prestissimo's player
+  (`prestissimo --headless`), which Windows starts at sign-in through `prestissimo-start` once
+  `prestissimo connect claude-web` has set it up. It works behind any router or carrier network;
+  no ports are opened.
 - The Worker hands each MCP message to your PC over that link and returns your PC's answer.
 
 The exact protocol is the "Wire contract (v1)" in [docs/remote-mcp.md](../docs/remote-mcp.md).
@@ -37,9 +39,9 @@ prestissimo connect claude-web
 ```
 
 It deploys this Worker to your Cloudflare account with Wrangler (you sign in to Cloudflare in the
-browser), sets the two secrets below, keeps the link up and prints the connector URL and the
-approval code. In claude.ai: Settings, Connectors, Add custom connector, paste the URL, connect,
-and type the approval code on the page that opens.
+browser), sets the two secrets below, starts the relay in Prestissimo's player and prints the
+connector URL and the approval code. In claude.ai: Settings, Connectors, Add custom connector,
+paste the URL, connect, and type the approval code on the page that opens.
 
 ### Deploy button
 

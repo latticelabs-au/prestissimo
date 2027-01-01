@@ -868,9 +868,9 @@ impl<C: Catalog, E: EngineLink> App<C, E> {
             self.auto_warm = true;
             self.maybe_warm();
         }
-        // A player that started quietly (at sign-in, or straight into a plugin's mode) held Apple
-        // Music's library sync back until Apple Music's mode comes on screen: a window that shows
-        // it lets the sync go.
+        // A start straight into a plugin's mode held Apple Music's library sync back until Apple
+        // Music's mode comes on screen, and a player started at sign-in held Apple's sign-in
+        // window back for its syncs: a window that shows Apple Music's mode lets them go.
         if !waiting && self.plugin.is_none() {
             self.release_deferred_sync();
         }

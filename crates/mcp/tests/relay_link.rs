@@ -5,8 +5,9 @@
 //! yet, one others can read (encrypted as it is read, and refused until new secrets are saved), a
 //! plain one from an earlier release (encrypted as it is read), one another account encrypted, a
 //! refused secret, the admin calls, and the relay as the player holds it ([`Host`]): started once,
-//! nothing without relay.json, stopped as the player quits or hands over (the link closed with
-//! code 1001), and the relay of the player that took over linking after it.
+//! nothing without relay.json, not run again for a start asked while linked once relay.json is
+//! removed, stopped as the player quits or hands over (the link closed with code 1001), and the
+//! relay of the player that took over linking after it.
 
 mod common;
 
@@ -771,6 +772,92 @@ async fn without_relay_json_the_host_starts_nothing_and_writes_nothing() {
     assert!(host.wait_ended(Duration::from_secs(2)));
     worker.no_link_within(Duration::from_millis(200)).await;
     host.stop();
+}
+
+/// `prestissimo connect claude-web` run while the relay is linked asks the player to start it
+/// again, which it needs not (a relay that runs reads a new relay.json by itself). A later
+/// `--remove` takes relay.json away and waits for the relay's mutex as the relay lets go of it.
+/// The relay does not go round again for the start it was asked for while linked, as relay.json
+/// is gone: it never finds the mutex held by that wait, and never says that another relay runs.
+/// The next `connect claude-web` starts it as before.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_asked_while_linked_is_not_run_again_once_relay_json_is_removed() {
+    let temp = Temp::new("host-again");
+    let mut worker = Worker::start(SECRET).await;
+    save_relay_json(&temp.relay_json(), &relay_json_text(worker.addr, SECRET));
+    let instance = instance_name("again");
+    let host = host_for(&temp, fast(), &instance);
+    assert!(host.start());
+    let mut link = worker.next_link().await;
+    assert!(host.start(), "asked again while linked");
+
+    // `--remove`: a wait for the relay's mutex, opened while the relay holds it, which wins it the
+    // moment the relay lets go. The real wait lets go at once; this one holds it a while, so a
+    // relay that asked for the mutex again then would find it held.
+    let waiter = mutex_wait::win_and_hold(&instance, Duration::from_millis(500));
+    std::fs::remove_file(temp.relay_json()).unwrap();
+    assert_eq!(link.closed_by_pc().await, Some(1000));
+    assert!(host.wait_ended(Duration::from_secs(3)), "the relay's thread ends");
+    assert!(waiter.join().unwrap(), "the wait won the mutex as the relay let go of it");
+    let log = std::fs::read_to_string(temp.log()).unwrap();
+    assert!(!log.contains("another relay runs"), "no other relay runs:\n{log}");
+
+    // `prestissimo connect claude-web` again: relay.json is back, and the relay starts.
+    save_relay_json(&temp.relay_json(), &relay_json_text(worker.addr, SECRET));
+    assert!(host.start());
+    let mut link = worker.next_link().await;
+    link.rpc("e1", request(1, "ping", json!({}))).await;
+    assert_eq!(link.next_reply().await["id"], "e1");
+    host.stop();
+    assert!(host.wait_ended(Duration::from_secs(3)));
+}
+
+/// A wait for the relay's mutex as `prestissimo connect claude-web --remove` makes one.
+#[cfg(windows)]
+mod mutex_wait {
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+        fn ReleaseMutex(handle: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x80;
+
+    /// Opens the mutex `name` (which must exist: the relay holds it) before it returns, then, on a
+    /// thread of its own, waits up to 5 s to win it, holds it for `hold` and lets it go. Whether it
+    /// was won.
+    pub fn win_and_hold(name: &str, hold: Duration) -> std::thread::JoinHandle<bool> {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let (opened, is_open) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            // SAFETY: a NUL-terminated name; the handle is released (when won) and closed here.
+            unsafe {
+                let h = OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr());
+                opened.send(!h.is_null()).unwrap();
+                if h.is_null() {
+                    return false;
+                }
+                let r = WaitForSingleObject(h, 5_000);
+                let won = r == WAIT_OBJECT_0 || r == WAIT_ABANDONED;
+                if won {
+                    std::thread::sleep(hold);
+                    ReleaseMutex(h);
+                }
+                CloseHandle(h);
+                won
+            }
+        });
+        assert!(is_open.recv().unwrap(), "the relay holds its mutex");
+        waiter
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

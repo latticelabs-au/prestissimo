@@ -54,7 +54,7 @@ use prestissimo_tui::media_keys::{Balloons, LazyMediaKeys};
 use prestissimo_tui::player::{self, Parts};
 use prestissimo_tui::plugins_dll::{start_window_plugins, PluginPlaces};
 use prestissimo_tui::screen::{WindowBackend, WindowLink};
-use prestissimo_tui::signin::{Finished, Kept, Trigger};
+use prestissimo_tui::signin::{self, Finished, Kept, Trigger};
 use prestissimo_tui::{inbox, App, Catalog, EngineLink, Notifier, ProcessEngine, Update};
 use ratatui::Terminal;
 use std::path::{Path, PathBuf};
@@ -304,8 +304,9 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     // Started for a window that opens in a plugin's mode: Apple Music's sign-in and library sync
     // wait for its own mode. The plugin loads after the first frame ([`launch`]); should it not,
     // Apple Music's mode is what is on screen, and the sync is let go then. A player started at
-    // sign-in for claude.ai waits the same way, for a window that shows Apple Music's mode: nobody
-    // asked for music yet, so no sign-in window opens and no sync runs as Windows starts.
+    // sign-in for claude.ai opens no sign-in window as it starts either (nobody asked for music
+    // yet), but its library syncs at launch and by the clock (Auto sync) as any player's does:
+    // claude.ai's library tools read it, and that player may run for days with no window.
     let plugin_start = open.is_some();
     let quiet = plugin_start || at_sign_in;
     // Warm the engine right away, silently: Windows' protected playback path takes seconds to
@@ -367,17 +368,29 @@ fn run(flags: control::PlayerFlags) -> anyhow::Result<()> {
     app.set_settings_worker(move |request| {
         let _ = settings.send(request);
     });
-    let sync = !quiet && (empty || stale);
-    if quiet {
+    let plan = prestissimo_tui::settings::launch_sync(plugin_start, at_sign_in, empty || stale);
+    let sync = plan.now;
+    if plan.deferred {
         // Apple Music's library sync (at launch and by the clock) waits until Apple Music's mode
-        // first comes on screen: a start straight into a plugin, or at sign-in, asks nothing of
-        // Apple Music.
+        // first comes on screen: a start straight into a plugin asks nothing of Apple Music.
         app.defer_library_sync(empty || stale);
     }
     if empty && sync {
         app.set_status("Syncing your Apple Music library...");
     }
-    let (lyrics, resync) = start_background(notifier.clone(), lib_path, sync, quiet);
+    // A player started at sign-in syncs with the saved sign-in only: a sync whose sign-in Apple
+    // refuses opens no sign-in window until a window shows Apple Music's mode, and is asked for
+    // again then (see below).
+    let sign_in_hold = prestissimo_tui::signin::Hold::new(plan.sign_in_held);
+    let (lyrics, resync) = start_background(notifier.clone(), lib_path, sync, quiet, sign_in_hold.clone());
+    if plan.sign_in_held {
+        let again = resync.clone();
+        app.on_apple_music_shown(move || {
+            if sign_in_hold.let_go() {
+                let _ = again.send(());
+            }
+        });
+    }
     // Settings' Sync now and Auto sync take the same path; the timer sleeps until a sync is due.
     // The one player syncs by the clock: it is the one that has the library.
     let (now, timed) = (resync.clone(), resync.clone());
@@ -501,7 +514,11 @@ fn log_headless(what: &str) {
 /// sign-in window closed, or offline): a later resync (Sync now after Sign in again, say) connects
 /// then. Its clients are made afresh once the sign-in changed ([`Kept`]), so a sync after a
 /// sign-out never syncs the old account.
-fn start_background(n: Notifier, lib_path: PathBuf, sync: bool, quiet: bool) -> (mpsc::Sender<String>, mpsc::Sender<()>) {
+///
+/// `quiet`: a start in a plugin's mode or at sign-in, which opens no sign-in window as it starts.
+/// `hold`: whether a sync whose sign-in Apple refuses may open the sign-in window now (a player
+/// started at sign-in waits for a window that shows Apple Music's mode).
+fn start_background(n: Notifier, lib_path: PathBuf, sync: bool, quiet: bool, hold: signin::Hold) -> (mpsc::Sender<String>, mpsc::Sender<()>) {
     let (tx, requests) = mpsc::channel::<String>();
     let (resync, resyncs) = mpsc::channel::<()>();
     std::thread::Builder::new()
@@ -541,17 +558,24 @@ fn start_background(n: Notifier, lib_path: PathBuf, sync: bool, quiet: bool) -> 
                     }
                 });
             }
-            if let Some((c, stamp)) = first {
-                client.keep(c, stamp);
-                if sync {
-                    sync_library(&n, &lib_path, &mut client, true);
+            match first {
+                Some((c, stamp)) => {
+                    client.keep(c, stamp);
+                    if sync {
+                        sync_library(&n, &lib_path, &mut client, true, &hold);
+                    }
                 }
+                // A player started at sign-in made no client above, so as to open no sign-in
+                // window: its sync at launch makes one from the saved sign-in (none saved: it says
+                // so, and that is all), and shows no progress, as nobody looks.
+                None if sync && quiet => sync_library(&n, &lib_path, &mut client, false, &hold),
+                None => {}
             }
-            // An action changed the library, or Settings asked: synced again. Requests that piled
-            // up during a sync count once.
+            // An action changed the library, the clock or Settings asked: synced again. Requests
+            // that piled up during a sync count once.
             for () in resyncs.iter() {
                 while resyncs.try_recv().is_ok() {}
-                sync_library(&n, &lib_path, &mut client, false);
+                sync_library(&n, &lib_path, &mut client, false, &hold);
             }
         })
         .expect("spawning the background thread");
@@ -586,7 +610,9 @@ fn sync_failure(e: &anyhow::Error) -> String {
 /// One library sync with the kept client (made afresh after a sign-in change, and again should
 /// Apple refuse the sign-in and the user sign in again). `progress` shows its stages on the status
 /// line; either way the app hears when it is done and reloads its lists, or hears why it failed.
-fn sync_library(n: &Notifier, lib_path: &Path, kept: &mut Kept<prestissimo_apple::Client>, progress: bool) {
+/// While `hold` holds the sign-in window back (a player started at sign-in, before a window shows
+/// Apple Music's mode), a sign-in Apple refuses fails the sync quietly instead.
+fn sync_library(n: &Notifier, lib_path: &Path, kept: &mut Kept<prestissimo_apple::Client>, progress: bool, hold: &signin::Hold) {
     let (client, stamp) = match kept.take_or(prestissimo_apple::Client::new) {
         Ok(c) => c,
         Err(e) => {
@@ -624,9 +650,13 @@ fn sync_library(n: &Notifier, lib_path: &Path, kept: &mut Kept<prestissimo_apple
         }
         Err(e) if needs_sign_in(&e) => {
             // Apple refused the sign-in during the sync: sign in, then sync once more with a
-            // client made from the new token (the refused one is dropped).
+            // client made from the new token (the refused one is dropped). A player started at
+            // sign-in opens no sign-in window until a window shows Apple Music's mode: the sync is
+            // asked for again then.
             drop(client);
-            if sign_in_and_wait(n, Trigger::Background) {
+            if hold.holds_back() {
+                n.send(Update::SyncFailed(sync_failure(&e)));
+            } else if sign_in_and_wait(n, Trigger::Background) {
                 let retried = kept.take_or(prestissimo_apple::Client::new).and_then(|(c, stamp)| {
                     let s = lib.sync(&c, &mut |_| {})?;
                     Ok((c, stamp, s))

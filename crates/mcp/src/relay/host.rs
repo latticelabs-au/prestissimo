@@ -9,9 +9,11 @@
 //!   can open, or could while it was plain text, or that this account cannot decrypt, is refused
 //!   (said in relay.log) until `prestissimo connect claude-web` saves new secrets, which asks the
 //!   player to start the relay again.
-//! - The link ([`run_with`]) runs on a tokio runtime on the relay's own thread, and each tool call
-//!   on a blocking thread of its own. The player's loop never waits on the relay: the relay asks
-//!   the loop what `prestissimo-mcp` asks the player, and waits for the answer on its own threads.
+//! - The link ([`run_with`]) runs on a tokio runtime with two workers, driven from the relay's own
+//!   thread (as `prestissimo-relay` ran it: a burst of envelopes is read and answered on both
+//!   workers at once), and each tool call on a blocking thread of its own. The player's loop never
+//!   waits on the relay: the relay asks the loop what `prestissimo-mcp` asks the player, and waits
+//!   for the answer on its own threads. The workers sleep while nothing comes.
 //! - [`Host::stop`] tells the relay to stop and returns at once; the link is closed with code
 //!   1001. A stopped host starts nothing more: the player that takes over starts its own.
 //! - relay.log and the backoff are [`link::run_link`]'s.
@@ -27,12 +29,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Keeps the link for the relay.json at `path` until it is removed or `stop` comes: a watch on
-/// its folder, a tokio runtime on the calling thread (tools run on blocking threads of their
-/// own), and [`link::run_link`]. It stops at once only without a relay.json, or with one other
-/// accounts can open (or could while it was plain text) or this account cannot decrypt; a
-/// relay.json that cannot be read yet (a scanner holding it, a roaming AppData not reachable yet at
-/// sign-in) is tried again on the backoff schedule, as it is once linked.
+/// Keeps the link for the relay.json at `path` until it is removed or `stop` comes: a watch on its
+/// folder, a tokio runtime with two workers driven from the calling thread (tools run on blocking
+/// threads of their own), and [`link::run_link`]. It stops at once only without a relay.json, or
+/// with one other accounts can open (or could while it was plain text) or this account cannot
+/// decrypt; a relay.json that cannot be read yet (a scanner holding it, a roaming AppData not
+/// reachable yet at sign-in) is tried again on the backoff schedule, as it is once linked.
 pub fn run_with(path: &Path, server: AmServer, settings: &LinkSettings, log: &Log, stop: Stop) -> anyhow::Result<Ended> {
     match config::load(path) {
         Ok(Some(_)) => {}
@@ -47,7 +49,7 @@ pub fn run_with(path: &Path, server: AmServer, settings: &LinkSettings, log: &Lo
         // run_link says why in the log, and tries again.
         Err(_) => {}
     }
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("claude.ai relay worker").enable_all().build()?;
     let result = runtime.block_on(async {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let folder = path.parent().unwrap_or(Path::new("."));
@@ -92,7 +94,9 @@ struct Inner {
 #[derive(Default)]
 struct State {
     phase: Phase,
-    /// Asked to start while its thread was on its way out: it goes round once more.
+    /// Asked to start while its thread ran: it goes round once more as its run ends, if relay.json
+    /// is there then (a run that had not read it yet when `prestissimo connect claude-web` saved it
+    /// would otherwise miss it).
     again: bool,
     thread: Option<JoinHandle<()>>,
 }
@@ -189,17 +193,29 @@ impl Host {
 /// The relay's thread: one run for each start, holding the per-user mutex meanwhile, released on
 /// this thread before the host hears that the relay is idle, so a start that comes next finds it
 /// free.
+///
+/// A start that came while it ran makes it go round once more, but only while relay.json is
+/// there: with relay.json gone (`prestissimo connect claude-web --remove`, or Settings' unlink)
+/// there is nothing to run, and the mutex is not asked for again. `--remove` waits for the mutex
+/// as this thread lets go of it, so a second ask could find it held by that wait and say another
+/// relay runs when none does. relay.json is looked at off the state's lock (the player's loop
+/// starts the relay under it, and never waits on the disk), and a start that came meanwhile is
+/// seen after the look, so none is lost.
 fn relay_thread(inner: &Inner, stop: Stop) {
     let instance = inner.instance.clone().unwrap_or_else(sys::instance_name);
+    let mut first = true;
     loop {
-        match sys::single_instance(&instance) {
-            Ok(Some(held)) => {
-                run_once(inner, stop.clone());
-                drop(held);
+        if first || inner.path.exists() {
+            match sys::single_instance(&instance) {
+                Ok(Some(held)) => {
+                    run_once(inner, stop.clone());
+                    drop(held);
+                }
+                Ok(None) => inner.log.line("another relay runs for this account (an older prestissimo-relay, say), so the player leaves the link to it"),
+                Err(e) => inner.log.line(&format!("cannot tell whether another relay runs for this account: {e}")),
             }
-            Ok(None) => inner.log.line("another relay runs for this account (an older prestissimo-relay, say), so the player leaves the link to it"),
-            Err(e) => inner.log.line(&format!("cannot tell whether another relay runs for this account: {e}")),
         }
+        first = false;
         let mut state = lock(&inner.state);
         let again = std::mem::take(&mut state.again);
         if !matches!(state.phase, Phase::Running(_)) || stop.is_set() {

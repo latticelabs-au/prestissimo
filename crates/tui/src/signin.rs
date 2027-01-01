@@ -15,7 +15,7 @@
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -108,6 +108,48 @@ impl<T> Kept<T> {
     /// Whether a value is kept (stale or not).
     pub fn holds(&self) -> bool {
         self.held.is_some()
+    }
+}
+
+// ---- a player started at sign-in ----
+
+/// Holds Apple's sign-in window back for the library sync of a player Windows started at sign-in
+/// (`--at-sign-in`, for claude.ai) until a window shows Apple Music's mode. That player syncs at
+/// launch and by the clock (Auto sync) as any player does, since claude.ai's library tools read the
+/// library it keeps, but nobody asked for music: a sign-in window that opened by itself as Windows
+/// starts, or later with nobody at the PC, would only be in the way. A sync whose sign-in Apple
+/// refuses meanwhile fails quietly and is noted here, and is asked for again as the hold is let go,
+/// when the window may open. Every other player's hold is let go from the start. Clones are the
+/// same hold.
+#[derive(Clone, Debug)]
+pub struct Hold(Arc<AtomicU8>);
+
+/// The sign-in window may open.
+const LET_GO: u8 = 0;
+/// Held back, and no sync needed it yet.
+const HELD: u8 = 1;
+/// Held back, and a sync needed it (Apple refused the sign-in).
+const HELD_NEEDED: u8 = 2;
+
+impl Hold {
+    /// Held (a player started at sign-in), or let go from the start (every other player).
+    pub fn new(held: bool) -> Hold {
+        Hold(Arc::new(AtomicU8::new(if held { HELD } else { LET_GO })))
+    }
+
+    /// Whether a sync that needs Apple's sign-in window must do without it now. When it must, that
+    /// is noted, so the sync is asked for again as the hold is let go ([`Hold::let_go`]).
+    pub fn holds_back(&self) -> bool {
+        match self.0.compare_exchange(HELD, HELD_NEEDED, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => true,
+            Err(now) => now == HELD_NEEDED,
+        }
+    }
+
+    /// A window shows Apple Music's mode: the sign-in window may open from now on. Whether a sync
+    /// needed it meanwhile, and should be asked for again now.
+    pub fn let_go(&self) -> bool {
+        self.0.swap(LET_GO, Ordering::SeqCst) == HELD_NEEDED
     }
 }
 
@@ -277,6 +319,32 @@ fn wait_for_window_to_close() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A player started at sign-in holds the sign-in window back for its library sync until a
+    /// window shows Apple Music's mode; a sync that needed it meanwhile is asked for again then,
+    /// once. Every other player's sync may open it from the start.
+    #[test]
+    fn the_hold_keeps_the_sign_in_window_back_until_let_go_and_says_whether_a_sync_needed_it() {
+        // Let go with no sync that needed the window: nothing to ask again.
+        let quiet = Hold::new(true);
+        assert!(!quiet.let_go());
+        assert!(!quiet.holds_back(), "let go: the window may open");
+
+        // A sync whose sign-in Apple refused does without the window, and so does the next.
+        let hold = Hold::new(true);
+        let same = hold.clone();
+        assert!(hold.holds_back());
+        assert!(same.holds_back(), "a clone is the same hold");
+        // A window shows Apple Music's mode: the sync is asked for again, once, and may open it.
+        assert!(same.let_go());
+        assert!(!hold.let_go(), "only once");
+        assert!(!hold.holds_back());
+
+        // Every other player's sync may open the window from the start.
+        let open = Hold::new(false);
+        assert!(!open.holds_back());
+        assert!(!open.let_go());
+    }
 
     #[test]
     fn a_kept_client_is_made_afresh_once_the_sign_in_changed() {

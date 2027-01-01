@@ -710,8 +710,9 @@ pub struct PlayerFlags {
     /// Music (no sign-in, no library sync) until Apple Music's mode comes on screen.
     pub open: Option<String>,
     /// Started at sign-in, for claude.ai: nobody asked for music yet, so the player starts quietly.
-    /// It asks nothing of Apple Music (no sign-in window, no library sync) until a window shows
-    /// Apple Music's mode, and warms no engine until a window opens or something plays.
+    /// It opens no Apple sign-in window until a window shows Apple Music's mode, and warms no
+    /// engine until a window opens or something plays. Its library syncs at launch and by the
+    /// clock as any player's does, with the saved sign-in: claude.ai's library tools read it.
     pub at_sign_in: bool,
 }
 
